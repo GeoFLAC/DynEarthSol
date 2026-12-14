@@ -1,4 +1,7 @@
-# Build environment for the nvc++ / OpenACC CI jobs (.github/workflows/nvc-build.yml).
+# check=skip=InvalidDefaultArgInFrom
+# Build environment for the nvc++ / OpenACC CI jobs (.github/workflows/nvc-build.yml),
+# one image per nvc++ version: nvhpc-build-env (25.7) and nvhpc26-build-env
+# (26.5), the IMAGES rows of ci-image-resolve.yml that name this file.
 #
 # The upstream nvhpc devel image unpacks to roughly 20 GB, and GitHub-hosted
 # runners have no image cache between jobs, so every matrix job pays the full
@@ -10,7 +13,16 @@
 #
 # The bases are pinned by digest and apt by date, as in Dockerfile.ci, so that
 # the tag, a hash of this file and the files it copies, names one image. The
-# ARGs and the base stage are the same text in both files: keep them so.
+# ARGs UBUNTU and SNAPSHOT and the base stage are the same text in both files:
+# keep them so.
+
+# The image to build, the name of its IMAGES row; the build job passes it, and
+# there is no default, so a build without it stops at its first FROM (the
+# check directive on line 1 drops the lint warning for that). It picks
+# the stages sdk-<name> and <name> below, so the version of each image is in
+# this file, which the tag hashes: a version bump gives a new tag in the same
+# package.
+ARG CI_IMAGE
 
 # ubuntu:24.04, the multi-arch index digest.
 ARG UBUNTU=ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
@@ -27,50 +39,51 @@ ARG SNAPSHOT
 # snapshot.ubuntu.com is HTTPS only, and the base image has no CA
 # certificates: without them apt ignores the snapshot and reports no error.
 # So ca-certificates comes from the live archive, before the snapshot.
+# The same silent fallback follows a dropped or misspelled setting, so the
+# build stops unless apt's lists come from the snapshot (apt names each
+# list file after its source).
 # amd64 only: the snapshot server has no ports archive (arm64 and others),
 # so a local build on arm64 takes the live archive's versions.
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       ca-certificates \
  && if [ "$(dpkg --print-architecture)" = amd64 ]; then \
-      echo "APT::Snapshot \"$SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot; \
+      echo "APT::Snapshot \"$SNAPSHOT\";" > /etc/apt/apt.conf.d/50snapshot \
+      && apt-get update \
+      && { ls /var/lib/apt/lists | grep -q '^snapshot\.ubuntu\.com_' \
+           || { echo "apt does not read snapshot.ubuntu.com:" \
+                     "check APT::Snapshot and ca-certificates" >&2; exit 1; }; }; \
     fi \
  && rm -rf /var/lib/apt/lists/*
 
-# The multi-arch index digest of nvhpc:25.7-devel-cuda12.9-ubuntu24.04.
-FROM nvcr.io/nvidia/nvhpc:25.7-devel-cuda12.9-ubuntu24.04@sha256:777412a2977d4feeb054d1076d6cfb74dd4afbb44c2b0225c70554bc298b9dbc AS sdk
+# The SDK of each image, by the multi-arch index digest; BuildKit pulls only
+# the one that CI_IMAGE picks.
+FROM nvcr.io/nvidia/nvhpc:25.7-devel-cuda12.9-ubuntu24.04@sha256:777412a2977d4feeb054d1076d6cfb74dd4afbb44c2b0225c70554bc298b9dbc AS sdk-nvhpc-build-env
+FROM nvcr.io/nvidia/nvhpc:26.5-devel-cuda13.2-ubuntu24.04@sha256:92b02ca368d37a4e22316928dcafaafab047c14e74940b9260e36d33e34c94e6 AS sdk-nvhpc26-build-env
 
-# Keep in sync with the image tag above.
-ENV NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/25.7
+FROM sdk-${CI_IMAGE} AS sdk
 
 # comm_libs   MPI, NCCL, NVSHMEM      -- DynEarthSol is OpenMP/OpenACC only.
 # math_libs   cuBLAS, cuFFT, cuSOLVER -- nothing in the build links them.
 # profilers   Nsight Systems/Compute  -- CI compiles, it never profiles.
 # REDIST      deploy-time copies of the compiler runtimes.
 # The nvtx headers the nprof build needs live under cuda/, which is kept whole.
+# The SDK is the one directory named <major>.<minor> (beside it, a year symlink).
 RUN set -eux; \
-    du -sh "$NVHPC_DIR"; \
-    cd "$NVHPC_DIR"; \
+    cd /opt/nvidia/hpc_sdk/Linux_x86_64; \
+    set -- [0-9]*.[0-9]*; \
+    [ "$#" -eq 1 ] && [ -d "$1" ] || { echo "not one SDK directory: $*" >&2; exit 1; }; \
+    cd "$1"; \
+    du -sh .; \
     rm -rf comm_libs math_libs profilers examples REDIST; \
-    du -sh "$NVHPC_DIR"
+    du -sh .
 
 
-# The Ubuntu release of base MUST match the -ubuntu24.04 suffix of the image
-# above: nvc++ has no C++ standard library of its own and drives the system GNU
-# toolchain for headers, startup files and ld, using paths baked into
+# The Ubuntu release of base MUST match the -ubuntu24.04 suffix of the SDK
+# images above: nvc++ has no C++ standard library of its own and drives the
+# system GNU toolchain for headers, startup files and ld, using paths baked into
 # compilers/bin/localrc when the upstream image was built.
-FROM base
-
-ENV NVARCH=Linux_x86_64
-ENV NVHPC_DIR=/opt/nvidia/hpc_sdk/${NVARCH}/25.7
-# cuda/bin carries nvcc, which is a separate entry from compilers/bin in the
-# upstream image. knn-bvh calls nvcc unqualified and derives CUDA_HOME from
-# `which nvcc`, so dropping it here would both fail the compile and silently
-# point that build at the wrong include tree.
-ENV PATH=${NVHPC_DIR}/compilers/bin:${NVHPC_DIR}/cuda/bin:${PATH}
-ENV LD_LIBRARY_PATH=${NVHPC_DIR}/compilers/lib:${NVHPC_DIR}/cuda/lib64
-
-COPY --from=sdk /opt/nvidia/hpc_sdk /opt/nvidia/hpc_sdk
+FROM base AS tools
 
 # The devel image carried a full distro toolchain that a bare Ubuntu base does
 # not, and the build leans on more of it than just the compiler:
@@ -100,6 +113,26 @@ RUN apt-get update && \
     pkg-config \
     python3 && \
     rm -rf /var/lib/apt/lists/*
+
+# Per image, the SDK directory of its sdk-<name> stage. nvc++ is found through
+# it, so a version that does not match the SDK fails the check at the end.
+FROM tools AS nvhpc-build-env
+ENV NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/25.7
+
+FROM tools AS nvhpc26-build-env
+ENV NVHPC_DIR=/opt/nvidia/hpc_sdk/Linux_x86_64/26.5
+
+FROM ${CI_IMAGE}
+
+ENV NVARCH=Linux_x86_64
+# cuda/bin carries nvcc, which is a separate entry from compilers/bin in the
+# upstream image. knn-bvh calls nvcc unqualified and derives CUDA_HOME from
+# `which nvcc`, so dropping it here would both fail the compile and silently
+# point that build at the wrong include tree.
+ENV PATH=${NVHPC_DIR}/compilers/bin:${NVHPC_DIR}/cuda/bin:${PATH}
+ENV LD_LIBRARY_PATH=${NVHPC_DIR}/compilers/lib:${NVHPC_DIR}/cuda/lib64
+
+COPY --from=sdk /opt/nvidia/hpc_sdk /opt/nvidia/hpc_sdk
 
 # Fail here, while the image is still being built, rather than after it has been
 # pushed under the tag that the nvc build jobs pull. The flags mirror what

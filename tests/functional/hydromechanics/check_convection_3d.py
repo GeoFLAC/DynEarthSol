@@ -64,7 +64,7 @@ def study(exe,out,spacing,ratio,steps,dt,seed,threads,fluid_bulk=1000.):
         mat = material_properties(cfg)
         phi, biot = mat['porosity'], mat['biot']
         storage = phi/fluid_bulk + (biot-phi)/mat['grain_bulk'] + biot**2/mat['bulk']
-        hydraulic_ratio=value('hydraulic_perm')/value('fluid_visc')/storage/(cc.LAMBDA/cc.CAPACITY)
+        hydraulic_ratio=mat['permeability']/mat['viscosity']/storage/(cc.LAMBDA/cc.CAPACITY)
         exact=storage_growth_rate(ra,hydraulic_ratio,cc.LAMBDA,cc.CAPACITY,1,1,transverse=1,width_y=1)
         result.update(fitted_rate_s_inv=fitted,reference_rate_s_inv=exact,
                       hydraulic_to_thermal_diffusivity=hydraulic_ratio,reference_model='finite-storage',

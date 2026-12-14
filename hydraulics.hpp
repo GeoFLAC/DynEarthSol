@@ -227,24 +227,24 @@ struct TableLaws {
 
 // Relative permeability of an element's materials at node n, with laws
 // giving each material's kr_m and Se_m there. A mixed element takes the
-// marker-weighted harmonic mean of k_m*kr_m over that of k_m, the mean
+// composition-weighted harmonic mean of k_m*kr_m over that of k_m, the mean
 // MatProps::perm() takes, so its materials pass water in series as they do
 // when saturated; the ratio is exactly 1 where every law is saturated.
 // effective and sat, if given, receive the pore-volume means of
 // element_effective_saturation().
 #pragma acc routine seq
 template <class Laws>
-inline double element_relative_permeability(const MatProps &mat, const int_vec &markers, const Laws &laws,
+inline double element_relative_permeability(const MatProps &mat, int e, const Laws &laws,
                                             int n, double *effective = nullptr, double *sat = nullptr)
 {
     if (mat.nmat == 1 && mat.porous_material(0) && !effective && !sat)
         return laws(n, 0, mat.saturation_law(0), nullptr);
     double kr = 0, se = 0, s = 0, pores = 0;
-    // Sums of n_m/(k_m*kr_m) and n_m/k_m over the present permeable materials.
+    // Sums of w_m/(k_m*kr_m) and w_m/k_m over the present permeable materials.
     double resistance = 0, saturated_resistance = 0;
-    int total = 0;
     for (int m = 0; m < mat.nmat; ++m) {
-        if (markers[m] == 0) continue;
+        const double amount = mat.material_weight(e, m);
+        if (amount == 0) continue;
         const bool porous = mat.porous_material(m);
         const SaturationLaw &r = mat.saturation_law(m);
         double se_m = 1;
@@ -254,18 +254,17 @@ inline double element_relative_permeability(const MatProps &mat, const int_vec &
         } else {
             const double k = mat.material_permeability(m);
             if (k > 0) {
-                resistance += markers[m] / (k * kr_m);
-                saturated_resistance += markers[m] / k;
+                resistance += amount / (k * kr_m);
+                saturated_resistance += amount / k;
             }
         }
         if (!porous) continue;
-        const double w = markers[m] * mat.pore_share(m);
+        const double w = mat.pore_weight(e, m);
         if (effective) se += w * se_m;
         if (sat) s += w * saturation_of_effective(r, se_m);
-        total += markers[m];
         pores += w;
     }
-    if (total == 0) {
+    if (pores == 0) {
         if (effective) *effective = 1;
         if (sat) *sat = 1;
         return 0;
@@ -278,18 +277,18 @@ inline double element_relative_permeability(const MatProps &mat, const int_vec &
 
 // Effective saturation Se of an element's materials at pressure p; sat, if
 // given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
-// its marker count times its reference porosity, its share of the pores, so
+// its composition weight times its reference porosity, its share of the pores, so
 // that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
 // so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
 // present law is saturated.
 #pragma acc routine seq
-inline double element_effective_saturation(const MatProps &mat, const int_vec &markers, double p, double *sat = nullptr)
+inline double element_effective_saturation(const MatProps &mat, int e, double p, double *sat = nullptr)
 {
     double se = 0, s = 0, pores = 0;
     for (int m = 0; m < mat.nmat; ++m) {
-        if (markers[m] == 0 || !mat.porous_material(m)) continue;
+        const double w = mat.pore_weight(e, m);
+        if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
-        const double w = markers[m] * mat.pore_share(m);
         const double se_m = effective_saturation(r, p);
         se += w * se_m;
         s += w * saturation_of_effective(r, se_m);
@@ -303,13 +302,13 @@ inline double element_effective_saturation(const MatProps &mat, const int_vec &m
 // element_effective_saturation(): Sr for an unsaturated law, 1 for a
 // saturated one.
 #pragma acc routine seq
-inline double element_residual_saturation(const MatProps &mat, const int_vec &markers)
+inline double element_residual_saturation(const MatProps &mat, int e)
 {
     double s = 0, pores = 0;
     for (int m = 0; m < mat.nmat; ++m) {
-        if (markers[m] == 0 || !mat.porous_material(m)) continue;
+        const double w = mat.pore_weight(e, m);
+        if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
-        const double w = markers[m] * mat.pore_share(m);
         s += w * (r.model == saturation_full ? 1.0 : r.sr);
         pores += w;
     }
@@ -320,24 +319,24 @@ inline double element_residual_saturation(const MatProps &mat, const int_vec &ma
 // saturated storage: 1 unless MatProps::saturation_weighted_storage, which
 // removes the fluid storage of the pores left empty at residual saturation.
 #pragma acc routine seq
-inline double hydraulic_storage_floor_ratio(const Param &param, const MatProps &mat, const int_vec &markers, int e)
+inline double hydraulic_storage_floor_ratio(const Param &param, const MatProps &mat, int e)
 {
     if (!mat.saturation_weighted_storage) return 1;
     const double storage = hydraulic_storage(param, mat, e);
-    return 1 - hydraulic_fluid_storage(mat, e) * (1 - element_residual_saturation(mat, markers)) / storage;
+    return 1 - hydraulic_fluid_storage(mat, e) * (1 - element_residual_saturation(mat, e)) / storage;
 }
 
 // Element means of the nodal saturation S and effective saturation Se
 // (Bishop's chi), and of the relative permeability kr: one averaging rule for
 // the body force, the Darcy flux, the pressure step and the output.
 #pragma acc routine seq
-inline double element_mean_saturation(const MatProps &mat, const int_vec &markers,
+inline double element_mean_saturation(const MatProps &mat, int e,
                                       ConstConnAccessor conn, const double_vec &p)
 {
     double s = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         double sat;
-        element_effective_saturation(mat, markers, p[conn[j]], &sat);
+        element_effective_saturation(mat, e, p[conn[j]], &sat);
         s += sat;
     }
     return s / NODES_PER_ELEM;
@@ -345,14 +344,14 @@ inline double element_mean_saturation(const MatProps &mat, const int_vec &marker
 
 #pragma acc routine seq
 template <class Laws>
-inline double element_mean_relative_permeability(const MatProps &mat, const int_vec &markers,
+inline double element_mean_relative_permeability(const MatProps &mat, int e,
                               ConstConnAccessor conn, const Laws &laws,
                               double *se_mean = nullptr, double *sat_mean = nullptr)
 {
     double kr = 0, se = 0, s = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         double se_j, s_j;
-        kr += element_relative_permeability(mat, markers, laws, conn[j], se_mean ? &se_j : nullptr,
+        kr += element_relative_permeability(mat, e, laws, conn[j], se_mean ? &se_j : nullptr,
                          sat_mean ? &s_j : nullptr);
         if (se_mean) se += se_j;
         if (sat_mean) s += s_j;
@@ -444,10 +443,11 @@ struct CellOverlap;
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
-    using CellTransfer = std::function<void(
+    using CellTransfer = std::function<std::optional<double>(
         int cell, const std::vector<CellOverlap> &overlaps, double covered_volume,
-        double uncovered_volume)>;
+        double uncovered_volume, const double_vec &old_porosity)>;
     // Other transfers can share the overlap pass, including the shape products if needed.
+    // The callback can supply porosity when pore and solid volumes are transferred together.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity, bool integrate_first_moments = false,
                   const CellTransfer &transfer_cells = {});
@@ -467,10 +467,9 @@ private:
 // PT constitutive trials must not advance transport or its stress reference.
 void initial_hydrostatic_state(const Param &param, const Variables &var,
                               double_vec &ppressure, double_vec &dppressure);
-// Stops a phase change that moves markers between saturation laws holding
-// different saturations at a node's pressure; before holds the element marker
-// counts from just before the change.
-void check_saturation_phase_change(const Variables &var, const int_vec2D &before);
+// Stops a conversion between materials that hold different saturations at
+// the same pressure. Before stores the material weights by element.
+void check_saturation_phase_change(const Variables &var, const double_vec &before);
 void update_old_mean_stress(const Param &param, const Variables &var,
                            tensor_t &stress, double_vec &old_mean_stress);
 

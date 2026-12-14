@@ -25,10 +25,10 @@ on:
       - '*.py'
 
 jobs:
-  # The image these jobs run in; see ci-image.yml. It has SEACAS's exodus library
-  # in /opt/seacas, built on Ubuntu's NetCDF and HDF5.
+  # The image these jobs run in; see ci-image-resolve.yml. It has SEACAS's
+  # exodus library in /opt/seacas, built on Ubuntu's NetCDF and HDF5.
   ci-image:
-    uses: ./.github/workflows/ci-image.yml
+    uses: ./.github/workflows/ci-image-resolve.yml
     permissions:
       contents: read
       packages: write

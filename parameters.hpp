@@ -199,6 +199,8 @@ struct Mesh {
     int remeshing_option;
     bool conservative_plstrain_remap;
     bool conservative_radiogenic_remap;
+    bool conservative_material_remap;
+    bool force_balanced_stress_remap;
     int remesh_bottom_material;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
@@ -349,6 +351,7 @@ struct BC {
     bool has_elastic_foundation;
 
     bool has_water_loading;
+    bool consistent_pressure_load = false;
     double sea_water_density;
 
     int vbc_x0;
@@ -1215,6 +1218,7 @@ struct Variables {
     std::vector<MarkerSet*> markersets;
 
     int_vec2D *elemmarkers = nullptr; // for markersets[0] (mattype markers)
+    double_vec2D *material_fractions = nullptr; // conservative composition between remeshes
 
     bool initial_equilibrium_done = false;
     // Cached marker-cell index (when uses_serpentinization_grid(), see

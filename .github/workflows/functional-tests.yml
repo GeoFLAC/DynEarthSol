@@ -25,9 +25,9 @@ on:
       - '*.py'
 
 jobs:
-  # The image these jobs run in; see ci-image.yml.
+  # The image these jobs run in; see ci-image-resolve.yml.
   ci-image:
-    uses: ./.github/workflows/ci-image.yml
+    uses: ./.github/workflows/ci-image-resolve.yml
     permissions:
       contents: read
       packages: write
@@ -83,6 +83,15 @@ jobs:
       run: >-
         OMP_NUM_THREADS=1 python3 hydromechanics/check_fluid_remap.py
         ../../dynearthsol2d fluid-remap-2d
+
+    - name: test 2D yield and prescribed velocities through stress remapping
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        for case in yield-affine fully-prescribed startup-boundary; do
+          python3 check_stress_remap.py ../../dynearthsol2d ../../dynearthsol2d \
+            "$RUNNER_TEMP/stress-remap-2d-$case" --ndims 2 --case "$case"
+        done
 
     - name: test exact simplex overlap moments
       run: >-
@@ -146,6 +155,11 @@ jobs:
     - name: test 2d RSF ATS benchmark subset
       run: bash 2d-rsf-ats.sh
 
+    - name: test 2d RSF controls
+      env:
+        OMP_NUM_THREADS: 1
+      run: python3 rsf_controls/check_rsf_controls.py --exe ../../dynearthsol2d
+
     - name: test 2d homogeneous initial stress
       run: python3 initial_stress/check_initial_stress.py --exe ../../dynearthsol2d
 
@@ -154,6 +168,21 @@ jobs:
 
     - name: test 2d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe ../../dynearthsol2d
+
+    - name: test 2d material remapping, deposition and phase change
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        python3 check_material_remap.py ../../dynearthsol2d "$RUNNER_TEMP/material-remap-2d" --ndims 2 --hydraulic
+        python3 check_material_surface.py ../../dynearthsol2d "$RUNNER_TEMP/material-surface-2d" --ndims 2
+        python3 check_material_phase_change.py ../../dynearthsol2d "$RUNNER_TEMP/material-phase-change-2d" --ndims 2
+
+    - name: test 2d conservative scalar remapping
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 check_plastic_strain_remap.py ../../dynearthsol2d ../../dynearthsol2d
+        "$RUNNER_TEMP/scalar-remap-2d" --ndims 2
 
   tests-3d:
     name: 3D build and tests
@@ -182,9 +211,19 @@ jobs:
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
 
-    # One run of 3d-evp-regular.cfg (remeshing temperature dome), restarted from each frame, also
-    # those before and after a remesh. The marker-file, converter and reader parts run in 2D only:
-    # they do not depend on the dimension.
+    - name: test 3D yield, prescribed velocities, and hinge modes in stress remapping
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        for case in yield-affine fully-prescribed; do
+          python3 check_stress_remap.py ../../dynearthsol3d ../../dynearthsol3d \
+            "$RUNNER_TEMP/stress-remap-3d-$case" --ndims 3 --case "$case"
+        done
+        python3 check_stress_remap.py ../../dynearthsol3d ../../dynearthsol3d \
+          "$RUNNER_TEMP/stress-remap-3d-hinge" --ndims 3 --case all-free --resolution .26
+
+    # Run the temperature dome from each frame, including both sides of a remesh.
+    # The dimension-independent marker, converter and reader checks run in 2D.
     - name: test 3d restart from every frame, with remesh frames
       run: >-
         OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol3d 3d-evp-regular.cfg
@@ -206,6 +245,21 @@ jobs:
 
     - name: test 3d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d
+
+    - name: test 3d material remapping, deposition and phase change
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        python3 check_material_remap.py ../../dynearthsol3d "$RUNNER_TEMP/material-remap-3d" --ndims 3 --hydraulic
+        python3 check_material_surface.py ../../dynearthsol3d "$RUNNER_TEMP/material-surface-3d" --ndims 3
+        python3 check_material_phase_change.py ../../dynearthsol3d "$RUNNER_TEMP/material-phase-change-3d" --ndims 3
+
+    - name: test 3d conservative scalar remapping
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 check_plastic_strain_remap.py ../../dynearthsol3d ../../dynearthsol3d
+        "$RUNNER_TEMP/scalar-remap-3d" --ndims 3
 
     - name: make 3d opt=-1
       working-directory: .
