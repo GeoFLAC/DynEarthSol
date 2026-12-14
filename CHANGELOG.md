@@ -57,8 +57,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
   inlet temperature and its adiabat. Fixed temperature faces can evaluate
   their temperature at the current depth ([#188]).
-- Improve robustness of shared 2D overlap clipping near coincident edges.
-  This applies to every overlap-based remap, including hydraulic remapping.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -591,8 +589,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 ### Fixed
 
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
-  meet at a shared vertex.
-
+  meet at a shared vertex. The shared overlap clipping also applies to
+  hydraulic remapping ([#188]).
+- Material remapping folds fractions at or below `1e-9` of the solid volume
+  into the dominant material to preserve total solid volume ([#188]).
+- Restarting a checkpoint that stores material volume fractions warns when
+  conservative material remapping is disabled and properties use marker
+  weights ([#188]).
+- Conservative material remapping reports the percentage of domain volume
+  where markers and volume fractions identify different dominant materials
+  after each remesh ([#188]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
