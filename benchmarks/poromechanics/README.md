@@ -159,6 +159,9 @@ restart. In the finite-density model, the accepted increment
 $(b-\alpha)\Delta\varepsilon_v^p$ changes pore volume at frozen pressure
 and temperature, where \(b\) is `mat.failure_pressure_coeff`. Transport
 uses that updated pore volume to solve for pressure and conserve water.
+Pore recovery decays the plastic volumetric strain that enters the Biot
+porosity law. The independent contribution controlled by
+`failure_pressure_coeff - biot_coeff` persists.
 Its hydrostatic initialization integrates the exponential density law from
 the water table, using a depth profile of horizontally averaged temperature.
 The assembled Darcy flux can have a spatial discretization residual on a

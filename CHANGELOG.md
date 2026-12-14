@@ -161,8 +161,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
-- `mat.pore_recovery_time` enables recovery of accepted plastic pore dilation.
-  The other `mat.pore_recovery_*` parameters set its temperature dependence.
+- `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
+  porosity contribution. The additional pore content controlled by
+  `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.
 - `control.fluid_mass_option=1` evolves finite-density water mass and
   retained sensible heat. It supports evolving porosity with isothermal
   retention and saturation-dependent Darcy flow. Output reports physical water

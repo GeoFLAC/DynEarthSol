@@ -19,6 +19,51 @@ from Dynearthsol import Dynearthsol
 
 
 from des_case import material_properties, read_config, restart_check, write_json
+from des_test_utils import edit_checkpoint, run_des, simplex_volumes
+from Dynearthsol import scan_frames
+
+def check_sediment(exe, folder):
+    """New sediment contributes its own pores to the mixed surface cell."""
+    cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
+    cfg['mesh'].update(zlength='1', resolution='.25', min_quality='.01', smallest_size='.025',
+                       conservative_material_remap='true')
+    cfg['control'].update(gravity='0', fixed_dt='.0001', has_PT='false', has_moving_mesh='true',
+                          has_thermal_diffusion='false', porosity_evolution_option='1',
+                          surface_diffusivity='5')
+    cfg['ic'].update(weakzone_option='0', porosity_by_mattype='[.3,.12]', pore_pressure_option='2',
+                     pore_pressure_value='0')
+    cfg['mat'].update(num_materials='2', mattype_sediment='1', hydraulic_perm='[0]')
+    cfg['bc'].update(stress_bc_z1='0', hbc_z1='0')
+    run_des(exe, folder, 'seed', cfg)
+
+    def relief(coords):
+        coords = coords.copy()
+        top = np.isclose(coords[:, -1], 0.)
+        coords[top, -1] = .05 * np.prod(np.cos(2*np.pi*coords[top, :-1]), axis=1)
+        return coords
+
+    edit_checkpoint(folder/'seed.save.000000', replace={'coordinate': relief, 'pore strain': -.08})
+    cfg['control']['surface_process_option'] = '1'
+    cfg['sim'].update(modelname='deposited', max_steps='1', is_restarting='true',
+                      restarting_from_modelname='seed', restarting_from_frame='0')
+    run_des(exe, folder, 'deposited', cfg)
+    model = Dynearthsol(str(folder/'deposited'))
+    before, after = scan_frames(model.modelname)
+    i, j = before['frame'], after['frame']
+    cells = model.read_field(i, 'connectivity')
+    np.testing.assert_array_equal(cells, model.read_field(j, 'connectivity'))
+    old_volume = simplex_volumes(model.read_field(i, 'coordinate'), cells)
+    new_volume = simplex_volumes(model.read_field(j, 'coordinate'), cells)
+    grew = new_volume > old_volume*(1. + 1e-10)
+    assert grew.any()
+    added = new_volume[grew] - old_volume[grew]
+    phi = model.read_field(i, 'porosity').ravel()[grew]
+    expected = (old_volume[grew]*phi + added*.12)/new_volume[grew]
+    actual = model.read_field(j, 'porosity').ravel()[grew]
+    np.testing.assert_allclose(actual, expected, rtol=0., atol=5e-14)
+    return dict(deposited_cells=int(grew.sum()), max_porosity_error=float(np.abs(actual - expected).max()))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -90,6 +135,21 @@ def main():
                              phi_min=float(phi.min()), phi_max=float(phi.max()),
                              max_phi_error=max_phi_error if mode in ('fixed', 'thermal-only') else None,
                              exact_restart=True, changed_mesh=mode == 'remesh')
+    mixed = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
+    mixed['control'].update(porosity_evolution_option='1', PT_absolute_tolerance='1e-8')
+    mixed['mesh']['conservative_material_remap'] = 'true'
+    mixed['ic'].update(mattype_option='1', num_mattype_layers='2',
+                       layer_mattypes='[0, 1]', mattype_layer_depths='[.5]')
+    mixed['mat'].update(num_materials='2', hydraulic_perm='[1.03e-12, 2e-13]',
+                        permeability_evolution_option=str(args.permeability_model))
+    if args.permeability_model == 2:
+        mixed['mat']['permeability_exponent'] = repr([args.exponent])
+    restart_check(exe, mixed, output / 'mixed-material-remesh', 4, 1, require_remesh=True)
+    fresh = Dynearthsol(str(output / 'mixed-material-remesh' / 'fresh'))
+    f = fresh.read_field(fresh.frames[-1], 'material volume fractions').reshape(-1, 2)
+    assert (f > 0.).any(axis=0).all()
+    summary['mixed-material-remesh'] = dict(exact_restart=True, changed_mesh=True)
+    summary['sediment'] = check_sediment(exe, output / 'sediment')
     write_json(output / 'summary.json', summary)
     print('PASS: Biot porosity, permeability law', args.permeability_model,
           'exact restart and remeshing')

@@ -1543,7 +1543,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Positive dimensionless exponent n in k=k0*(phi/phi0)^n for permeability_evolution_option=2. "
          "Material exponents use material volume fractions when available and marker counts otherwise.")
         ("mat.pore_recovery_time", opt::list()->default_value("[0]"),
-         "Reference recovery time of plastic pore dilation (s); 0 disables recovery. Requires porosity_evolution_option=1.")
+         "Recovery time in seconds at pore_recovery_temperature; 0 disables recovery. "
+         "Recovery acts on the Biot porosity change from plastic volumetric strain. "
+         "The extra pore content proportional to failure_pressure_coeff minus biot_coeff persists. "
+         "Requires porosity_evolution_option=1.")
         ("mat.pore_recovery_temperature", opt::list()->default_value("[293]"),
          "Reference absolute temperature for pore recovery (K).")
         ("mat.pore_recovery_energy", opt::list()->default_value("[0]"),

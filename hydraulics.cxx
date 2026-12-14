@@ -814,6 +814,8 @@ void check_saturation_phase_change(const Variables &var, const double_vec &befor
 void prepare_pore_recovery(const Variables &var)
 {
     if (!var.pore_dilation) return;
+    // Recovery reads temperatures from the asynchronous heat update.
+    #pragma acc wait
     int invalid = 0;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) reduction(|:invalid)
@@ -1738,20 +1740,28 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             }
         }
     }
+    const auto *element_geometry = geometry.data();
+    const auto *conductance_rows = conduction.empty() ? nullptr : conduction.data();
+    auto *const step = this;
     double elapsed = 0, boundary = 0, extraction = 0;
     double supplied_heat = 0, well_heat = 0, carried_heat = 0, thermal_reaction = 0;
     std::uint64_t steps = 0;
     while (elapsed < interval) {
         const double fraction = elapsed/interval, time = elapsed-interval;
-        std::fill(transport.data(),transport.data()+transport.num_elements(),0.0);
-        if (thermal)
-            std::fill(heat_transport.data(),heat_transport.data()+heat_transport.num_elements(),0.0);
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(param,var) \
+            firstprivate(element_geometry,conductance_rows,step,thermal,cf) if(var.nelem >= 256)
+#endif
+        #pragma acc parallel loop gang vector deviceptr(element_geometry,conductance_rows) copyin(step[0:1]) \
+            firstprivate(thermal,cf) if(des_acc_offload_enabled() && var.nelem >= 256)
         for (int e = 0; e < var.nelem; ++e) {
-            const auto &g = geometry[e].grad;
+            const auto &g = element_geometry[e].grad;
             double q[NDIMS], rho[NODES_PER_ELEM], max_rho = 0, mean_rho = 0;
             const auto conn = (*var.connectivity)[e];
-            auto work = transport[e];
-            auto heat = heat_transport[e];
+            auto work = step->transport[e];
+            auto heat = step->heat_transport[e];
+            work = 0.;
+            if (thermal) heat = 0.;
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 rho[i] = nodal_fluid_density(var,e,conn[i]);
                 max_rho = std::max(max_rho,rho[i]);
@@ -1764,7 +1774,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             var.mat->permeability_shape_at(e).apply(gravity_drive, -mobility, gravity_velocity);
             const double volume = (*var.volume)[e], beta = var.mat->beta_fluid(e);
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                work[NODES_PER_ELEM+i] += max_rho*mobility*volume*geometry[e].row[i];
+                work[NODES_PER_ELEM+i] += max_rho*mobility*volume*element_geometry[e].row[i];
                 for (int j = i+1; j < NODES_PER_ELEM; ++j) {
                     double flux = 0, gravity_flux = 0;
                     for (int d = 0; d < NDIMS; ++d) {
@@ -1782,7 +1792,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     if (thermal) {
                         const double ti = (*var.temperature)[conn[i]], tj = (*var.temperature)[conn[j]];
                         const double advected = cf*flux*(flux >= 0 ? ti : tj);
-                        const double conductance = conduction.empty() ? 0 : conduction[e][j*(j-1)/2+i];
+                        const double conductance = conductance_rows ? conductance_rows[e][j*(j-1)/2+i] : 0.;
                         const double heat_flux = advected+conductance*(ti-tj);
                         heat[i] += heat_flux; heat[j] -= heat_flux;
                         const double heat_bound = cf*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
@@ -1897,7 +1907,6 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 }
             });
             accepted = true;
-            auto *const step = this;
 #ifndef ACC
             #pragma omp parallel for default(none) shared(param,var) \
                 firstprivate(step,cf,thermal,wells,well_ratio,dt,next_fraction,boundary_value,faces,porous_tags) \
@@ -1993,8 +2002,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             (*var.ppressure)[n] = candidate[n];
             (*var.temperature)[n] = candidate_temperature[n];
         }
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(step,next_fraction) if(var.nelem >= 256)
+#endif
+        #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(next_fraction) \
+            if(des_acc_offload_enabled() && var.nelem >= 256)
         for (int e = 0; e < var.nelem; ++e) {
-            const auto r = reference[e];
+            const auto r = step->reference[e];
             double p, t; fluid_means(var,e,p,t);
             (*var.pore_strain)[e] = r[fluid_pore_strain]+next_fraction*(r[fluid_pore_motion]-r[fluid_recovery])+
                 var.mat->beta_mineral(e)*(p-r[fluid_pressure])-var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
@@ -2267,14 +2281,16 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
             heat_total += (*var.pending_shear_heat)[e];
         }
     }
+    if (nonlinear || (var.pore_strain && param.mesh.conservative_material_remap)) {
+        old_pore_fraction.resize(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) old_pore_fraction[e] = var.mat->phi(e);
+    }
     if (nonlinear) {
         const auto volume = lumped_volume(var);
         const bool thermal = has_temperature_transport(param);
         CompensatedSum total_inventory[inventory_channels];
         inventory.resize(var.nelem);
-        old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
-            old_pore_fraction[e] = var.mat->phi(e);
             double p, t; fluid_means(var,e,p,t);
             const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -2325,7 +2341,9 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     if (!hydraulic && !var.porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return;
     #pragma acc wait
     double_vec old_porosity;
-    if (var.porosity) {
+    if (var.pore_strain) {
+        var.porosity->resize(var.nelem);
+    } else if (var.porosity) {
         const double seed = param.ic.porosity.front();
         const auto matches_seed = [seed](double phi) { return phi == seed; };
         if (std::all_of(param.ic.porosity.begin(), param.ic.porosity.end(), matches_seed) &&
@@ -2337,6 +2355,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         }
     }
     const bool transfer_porosity = !old_porosity.empty();
+    const auto &porosity_donors = old_pore_fraction.empty() ? old_porosity : old_pore_fraction;
     if (!hydraulic && !transfer_porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return;
     const bool transfer_strain = !old_volumetric_strain.empty();
     double_vec old_plastic, old_pending_plastic;
@@ -2364,8 +2383,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                                                     : "Overlapping donor cells in field remapping.");
         const double uncovered = std::max(volume - covered_volume, 0.0);
         const auto porosity = transfer_cells ?
-            transfer_cells(e, overlaps, covered_volume, uncovered, old_porosity) : std::nullopt;
-        if (porosity) {
+            transfer_cells(e, overlaps, covered_volume, uncovered, porosity_donors) : std::nullopt;
+        if (porosity && !var.pore_strain) {
             (*var.porosity)[e] = *porosity;
         } else if (transfer_porosity) {
             const double exterior = uncovered > 0 ? initial_porosity(param.ic, (*var.elemmarkers)[e]) : 0;
@@ -2606,9 +2625,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         const double phi0 = var.mat->phi0(e), alpha = var.mat->alpha_biot(e);
         const double reference_gap = alpha-phi0, pore_gap = alpha-phi;
         if (phi > 0. && pore_gap > 0. && reference_gap > 0.) {
-            const double change = (phi0-phi)/reference_gap;
-            (*var.pore_strain)[e] = change > -.5 ? -std::log1p(change) :
-                std::log(reference_gap/pore_gap);
+            (*var.pore_strain)[e] = biot_pore_strain(phi0,alpha,phi);
         } else {
             // The receiving material cannot represent the projected porosity.
             pore_volume_residual.add((covered+uncovered)*std::fabs(phi-exterior));

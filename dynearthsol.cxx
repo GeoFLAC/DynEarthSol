@@ -468,7 +468,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
-    if (bin.has_array("porosity")) {
+    if (!param.control.porosity_evolution_option && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),
@@ -1082,6 +1082,9 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     double top_before[NSIDEWALL] = {};
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
+    double_vec surface_pores;
+    if (var.pore_strain && param.control.surface_process_option != 0)
+        surface_pores.resize(2 * var.ntop_elems);
     {
         // Surface processes are timed whole: under MPI, with the boundary gather below
         // and the op's own gather to rank zero and redistribution.
@@ -1096,7 +1099,8 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
         }
         surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
                       *var.plstrain, *var.volume, \
-                      var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem);
+                      var.surfinfo, var.markersets, *var.elemmarkers, *var.markers_in_elem,
+                      surface_pores.empty() ? nullptr : surface_pores.data());
     }
     ++var.nsurface;
     if (track_tops) {
@@ -1118,6 +1122,30 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
         if (!var.mpi || !var.mpi->distributed())
 #endif
             material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
+    }
+
+    if (!surface_pores.empty()) {
+        // Encode the mixed pore fractions against the receiving material, after refreshing it.
+        for (int i = 0; i < var.ntop_elems; ++i) {
+            const int e = (*var.top_elems)[i];
+            const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
+            const double alpha = var.mat->alpha_biot(e);
+            if (phi != var.mat->phi(e)) {
+                const double reference = var.mat->phi0(e);
+                if (!(phi > 0. && phi < alpha && reference < alpha))
+                    die(EXIT_RUNTIME_NAN, "Deposited pore volume is outside the receiving Biot porosity range.");
+                (*var.pore_strain)[e] = biot_pore_strain(reference,alpha,phi);
+            }
+            if (var.pore_dilation) {
+                const double gap = alpha-phi;
+                double &dilation = (*var.pore_dilation)[e];
+                if (recoverable != gap*std::expm1(dilation)) {
+                    if (!(gap > 0.))
+                        die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
+                    dilation = std::log1p(recoverable/gap);
+                }
+            }
+        }
     }
 
     if (assemble_mass) {

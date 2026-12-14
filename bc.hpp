@@ -50,7 +50,8 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
 void save_surface_element_volumes(const Variables& var, double_vec& volume);
 void restore_top_volumes(const Variables& var, double_vec& volume);
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume,
-                             tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain);
+                             tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
+                             double *pore_volume_fractions = nullptr);
 // Moves the top nodes by this step's surface process and accumulates what the
 // mesh-check marker update reads; part of surface_processes(). It is
 // compute_surface_dh(), this step's change of each top node (surfinfo.dh), then
@@ -62,6 +63,7 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \
-                       int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+                       int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
+                       double *pore_volume_fractions = nullptr);
 
 #endif
