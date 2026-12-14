@@ -12,6 +12,7 @@ constexpr double prem_max_depth = 2891e3;
 #pragma acc routine seq
 double ref_pressure(const Param& param, double z);
 double initial_porosity(const IC &ic, const int_vec &marker_counts);
+double initial_porosity(const IC &ic, const double_vec &fractions);
 void initialize_porosity(const Param &param, Variables &var);
 
 // Cartesian shape of a Darcy or Fourier conductivity: the element's scalar
@@ -144,12 +145,9 @@ public:
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
-    // Weight of material m in sharing an element's pores among its materials:
-    // its reference porosity, the pore volume per unit volume of its markers.
-    // Saturation and content weights read it here, so that a porosity that
-    // evolves per material changes only this accessor.
+    // Unnormalized pore share: the material weight times its reference porosity.
     #pragma acc routine seq
-    double pore_share(int m) const { return porosity0[m]; }
+    double pore_weight(int e, int m) const { return material_weight(e, m) * porosity0[m]; }
     // Intrinsic permeability of material m (m^2).
     #pragma acc routine seq
     double material_permeability(int m) const { return hydraulic_perm[m]; }
@@ -252,9 +250,9 @@ public:
                                  double state_variable, double& dyn_fric_coeff,
                                  int state_model) const;
 
-    // Rebuild the per-element property means if elemmarkers changed since the last call.
-    // Must be called after ANYTHING that mutates elemmarkers, before the next read.
-    bool refresh_elem_cache();
+    // Refresh the property means before reading changed material weights. A supplied
+    // element list must contain every element whose weights could have changed.
+    bool refresh_elem_cache(const int_vec *elements = nullptr);
 
     const bool is_plane_strain;
     const double visc_min;
@@ -274,6 +272,14 @@ public:
     static constexpr int rh_ep_rsf = rh_elastic | rh_plastic | rh_rsf;            // 21
     static constexpr int rh_evp_rsf = rh_elastic | rh_viscous | rh_plastic | rh_rsf;  // 23
 
+    // Weight of a material in element e: its volume fraction when the
+    // conservative material remap keeps fractions, else its marker count.
+    #pragma acc routine seq
+    double material_weight(int e, int material) const;
+    // The fractions table the means weight by, fixed at construction; null while
+    // they weight by marker counts.
+    const double_vec2D* fractions() const { return material_fractions; }
+
 private:
 
     // alias to field variables in var
@@ -284,17 +290,27 @@ private:
     const tensor_t &stress;
     const tensor_t &strain_rate;
     const int_vec2D &elemmarkers;
+    const double_vec2D *material_fractions;
+
+    // A porosity table excludes nonporous materials from fluid property means.
+    #pragma acc routine seq
+    double arithmetic_property(const double_vec &values, int e,
+                               const double_vec *porosity = nullptr) const;
+    #pragma acc routine seq
+    double harmonic_property(const double_vec &values, int e,
+                             const double_vec *porosity = nullptr) const;
 
     double_vec rho0, alpha;
     double_vec bulk_modulus, shear_modulus;
     MaterialAnisotropy *anisotropy = nullptr;  // null without TI rheology or per-material shapes
+    double material_weight_sum(int e) const;
     void refresh_anisotropy(int nelem);
     struct CreepState { double temperature, pressure, rate; };
     #pragma acc routine seq
     CreepState creep_state(int e) const;
     #pragma acc routine seq
     double material_visc(int m, CreepState state) const;
-    // Marker mixture of the TI fluidities of element e, on the host.
+    // Material mixture of the TI fluidities of element e, on the host.
     template <class Add, class Scale>
     double mix_fluidity(int e, Add add, Scale scale) const;
     double_vec visc_exponent, visc_coefficient, visc_activation_energy;
@@ -304,16 +320,18 @@ private:
     // Pure function of visc_exponent / visc_coefficient, never mutated.
     double_vec visc_pow_edot, visc_coef_term, visc_nR;
 
-    // refresh_elem_cache() updates these material means from marker counts.
+    // refresh_elem_cache() updates these material means from the material weights.
     // Density and viscosity also depend on evolving fields.
     static constexpr int MP_STRIDE = 8;  // One 64-byte stride per element.
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
                            MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
 
-    // Flat copy of elemmarkers, kept ONLY to detect that it moved. A version counter
-    // bumped by each mutation site would go stale the first time one is added.
+    // Flat copy of elemmarkers, or of the material volume fractions, kept ONLY to
+    // detect that it moved. A version counter bumped by each mutation site would go
+    // stale the first time one is added.
     int_vec cache_markers;
+    double_vec cache_fractions;
     double_vec heat_capacity, therm_cond;
     double_vec fluid_heat_capacity;
     double_vec pls0, pls1;
@@ -338,11 +356,11 @@ private:
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;
     // double_vec static_friction_coefficient;
 
-    // Marker means at pls over n markers: cohesion, friction and dilation angles in degrees,
-    // and the cohesion slope; all zero without markers.
+    // Material means at pls: cohesion, friction and dilation angles in degrees,
+    // and the cohesion slope.
     struct Weakening {
         double cohesion, friction, dilation, hardening;
-        int n;
+        double weight;
     };
     #pragma acc routine seq
     Weakening weakening_means(int e, double pls) const;

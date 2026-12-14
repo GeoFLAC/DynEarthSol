@@ -27,9 +27,9 @@ env:
   GWB_SHA: c092c5aa629bc28dbacf7fdc7cb6fe033f283af0
 
 jobs:
-  # The image these jobs run in; see ci-image.yml.
+  # The image these jobs run in; see ci-image-resolve.yml.
   ci-image:
-    uses: ./.github/workflows/ci-image.yml
+    uses: ./.github/workflows/ci-image-resolve.yml
     permissions:
       contents: read
       packages: write
