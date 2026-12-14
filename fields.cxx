@@ -210,7 +210,11 @@ static double temperature_boundary_at_node(const Param &param, const Variables &
     const double reference_temperature = thermal_boundary_value(param, side);
     if (!param.bc.tbc_adiabatic[side] || param.control.gravity == 0.) return reference_temperature;
 
-    const uint face_flag = 1u << side;
+    // A shared boundary node has one material adiabat across its incident fixed faces.
+    uint face_flag = 0;
+    for (int i = 0; i < nbdrytypes_hydro; ++i)
+        if (param.bc.tbc[i] == 1 && param.bc.tbc_adiabatic[i]) face_flag |= 1u << i;
+    face_flag &= (*var.bcflag)[node];
     const int count = var.support.size(node);
     const int *elements = var.support.patch(node);
     const int *corners = var.support.local(node);
@@ -245,7 +249,7 @@ static double temperature_boundary_at_node(const Param &param, const Variables &
             if (!exterior) continue;
             const double area = compute_facet_measure(var.coord->view_const(nodes));
             measure += area;
-            gradient += area * adiabatic_gradient(var.mat->thermal_expansivity(e), param.control.gravity,
+            gradient += area * adiabatic_gradient(var.mat->alpha_solid(e), param.control.gravity,
                                                    var.mat->specific_heat(e));
         }
     }

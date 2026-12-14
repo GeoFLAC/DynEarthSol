@@ -109,8 +109,6 @@ public:
     #pragma acc routine seq
     double cp(int e) const;
     #pragma acc routine seq
-    double thermal_expansivity(int e) const { return arithmetic_property(alpha, e); }
-    #pragma acc routine seq
     double specific_heat(int e) const { return arithmetic_property(heat_capacity, e); }
     #pragma acc routine seq
     double cp_fluid(int e) const;

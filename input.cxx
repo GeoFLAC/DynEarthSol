@@ -411,9 +411,11 @@ static void declare_parameters(opt::Registry &cfg,
          "defect is offered to its free vertices and then to the free vertices of adjacent cells. "
          "The correction includes the heat of surviving cells that share these nodes. Added volume "
          "uses the prescribed inlet heat or the interpolated temperature after boundary restoration. "
-         "The 273 K datum is the material density reference and gives zero sensible heat there. A "
-         "capacity change affects the temperature anomaly relative to this datum. With mat.alpha, "
-         "heat capacity uses the corrected cell temperature. The remap reports "
+         "The 273 K datum is the material density reference and gives zero sensible heat there. "
+         "For a small relative increase in heat capacity at fixed sensible heat, the temperature "
+         "anomaly (T - 273 K) decreases by about the same fraction. Enable "
+         "mesh.conservative_material_remap to reduce capacity changes caused by shifts in material "
+         "composition. With mat.alpha, heat capacity uses the corrected cell temperature. The remap reports "
          "heat residuals left by temperature bounds or fixed nodes.\n")
 
         ("mesh.remesh_bottom_material", opt::value<int>(&p.mesh.remesh_bottom_material)->default_value(-1),
@@ -817,8 +819,9 @@ static void declare_parameters(opt::Registry &cfg,
              "Reference depth in m below z=0 for a depth-dependent fixed temperature.")
             (("bc.tbc_adiabatic_" + side).c_str(), opt::value<bool>(&p.bc.tbc_adiabatic[i])->default_value(false),
              "For tbc=1, evaluate the prescribed temperature at the node's current depth. The "
-             "logarithmic gradient alpha*g/Cp uses the material fractions of cells on this face. "
-             "This profile sets the boundary value only. The heat equation has no adiabatic source.")
+             "logarithmic gradient alpha*g/Cp uses the adjacent materials weighted by facet measure. "
+             "A node shared by fixed adiabatic faces uses one gradient. The heat equation has no "
+             "adiabatic source, so rising material keeps its temperature in the absence of other heat terms.")
             ;
     }
     cfg.add_options()

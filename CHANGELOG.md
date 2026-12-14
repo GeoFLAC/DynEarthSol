@@ -57,8 +57,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mesh.remesh_bottom_reference_depth` to prescribe the basal
   inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
   temperature face uses the adjacent materials to evaluate its profile at the
-  current depth. `ic.temperature_option = 3` uses the asthenosphere material
-  to compute the initial mantle adiabat ([#188]).
+  current depth. Adiabatic faces meeting at a node share one facet-weighted
+  material gradient ([#188]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -292,6 +292,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- `ic.temperature_option = 3` now uses the thermal expansivity and specific
+  heat of `mat.mattype_asthenosphere` for the initial mantle adiabat. This
+  changes results with existing inputs, including the default
+  `benchmarks-cores/test-3d-equ-tiny.cfg` for `make cmp`. In that example
+  `alpha/c_p` changes from `4e-8` to `3e-8` and the initial mantle adiabat
+  at 125 km changes from about 1810 K to 1788 K ([#188]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or

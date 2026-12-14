@@ -510,7 +510,7 @@ def check_basal_locality(exe, folder, dim):
     return dict(shallow_nodes=int(shallow.sum()), inlet_heat_difference=float(actual_difference))
 
 
-def check_fixed_temperature_profile(exe, folder, dim):
+def check_fixed_temperature_profile(exe, folder, dim, corner=False):
     cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
     cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
     cfg['mesh'].update(remeshing_option='1', zlength='1', resolution='1', smallest_size='.25', largest_size='1',
@@ -527,6 +527,11 @@ def check_fixed_temperature_profile(exe, folder, dim):
                           f'hbc_{face}': '0', f'stress_bc_{face}': '0'})
     cfg['bc'].update(vbc_val_z0='.1', vbc_val_z1='.1', mantle_temperature='300', tbc_z0='1',
                      tbc_val_z0='300', tbc_reference_depth_z0='.75', tbc_adiabatic_z0='true')
+    active_faces = 16  # z0
+    if corner:
+        active_faces |= 1  # x0
+        cfg['ic']['mattype_layer_depths'] = '[.9]'
+        cfg['bc'].update(tbc_x0='1', tbc_val_x0='300', tbc_reference_depth_x0='.75', tbc_adiabatic_x0='true')
     run_des(exe,folder,'seed',cfg)
     seed = Dynearthsol(str(folder/'seed'))
     velocity = np.zeros_like(seed.read_field(0,'coordinate'))
@@ -548,10 +553,13 @@ def check_fixed_temperature_profile(exe, folder, dim):
     last = scan_frames(stationary.modelname)[-1]
     assert last['steps'] == 2
     errors = []
-    mixed_floor_cells = 0
+    mixed_boundary_cells = 0
     for result, row in ((model,frames[0]), (model,after), (stationary,last)):
         n = row['frame']
-        floor = (result.read_field(n,'bcflag').ravel() & 16) != 0
+        flags = result.read_field(n,'bcflag').ravel() & active_faces
+        boundary = flags != 0
+        if corner:
+            assert (flags == active_faces).any()
         x = result.read_field(n,'coordinate')
         cells = result.read_field(n,'connectivity')
         try:
@@ -563,27 +571,29 @@ def check_fixed_temperature_profile(exe, folder, dim):
             np.add.at(weights,(element,material),1.)
             weights[~weights.any(axis=1),0] = 1.
         # Count facets once to exclude interior faces. Integrate the cell
-        # gradients against the nodal shape functions on the outer floor.
+        # gradients against the nodal shape functions on the prescribed faces.
         local = np.asarray(list(combinations(range(dim + 1), dim)))
         facets = cells[:,local].reshape(-1,dim)
         _, ids, counts = np.unique(np.sort(facets,axis=1), axis=0, return_inverse=True, return_counts=True)
-        mask = (counts[ids] == 1) & floor[facets].all(axis=1)
+        mask = (counts[ids] == 1) & (np.bitwise_and.reduce(flags[facets],axis=1) != 0)
         owners = np.repeat(np.arange(len(cells)), dim + 1)[mask]
         facets = facets[mask]
         edges = x[facets[:,1:]] - x[facets[:,:1]]
         measure = (np.linalg.norm(edges[:,0],axis=1) if dim == 2 else
                    np.linalg.norm(np.cross(edges[:,0],edges[:,1]),axis=1)/2.)
-        mixed_floor_cells = max(mixed_floor_cells, int(np.count_nonzero((weights[owners] > 0.).all(axis=1))))
+        mixed_boundary_cells = max(mixed_boundary_cells, int(np.count_nonzero((weights[owners] > 0.).all(axis=1))))
         gradient = 10. * (weights[owners] @ [0.,3e-4]) / (weights[owners] @ [1500.,1000.])
         numerator, denominator = np.zeros(len(x)), np.zeros(len(x))
         for column in facets.T:
             np.add.at(numerator, column, measure*gradient)
             np.add.at(denominator, column, measure)
-        assert (denominator[floor] > 0.).all()
-        expected = 300.*np.exp(-(numerator[floor]/denominator[floor])*(x[floor,-1]+.75))
-        t = result.read_field(n,'temperature').ravel()[floor]
+        assert (denominator[boundary] > 0.).all()
+        expected = 300.*np.exp(-(numerator[boundary]/denominator[boundary])*(x[boundary,-1]+.75))
+        t = result.read_field(n,'temperature').ravel()[boundary]
         np.testing.assert_allclose(t,expected,rtol=0,atol=1e-12)
         errors.append(float(np.max(np.abs(t-expected))))
+    if corner:
+        return dict(max_temperature_error_k=max(errors), mixed_boundary_cells=mixed_boundary_cells)
     cfg['sim'].update(modelname='initial-adiabat', max_steps='0', is_restarting='false')
     cfg['mesh']['conservative_material_remap'] = 'false'
     cfg['bc']['surface_temperature'] = '1000'
@@ -595,7 +605,7 @@ def check_fixed_temperature_profile(exe, folder, dim):
     expected = 300.*np.exp(-(3e-4*10./1000.)*(z+.75))
     initial_temperature = initial.read_field(0,'temperature').ravel()
     np.testing.assert_allclose(initial_temperature,expected,rtol=0,atol=1e-12)
-    return dict(max_temperature_error_k=max(errors), mixed_floor_cells=mixed_floor_cells,
+    return dict(max_temperature_error_k=max(errors), mixed_floor_cells=mixed_boundary_cells,
                 initial_adiabat_error_k=float(np.max(np.abs(initial_temperature-expected))))
 
 
@@ -617,4 +627,6 @@ if __name__ == '__main__':
     results['basal-locality'] = check_basal_locality(args.candidate, args.output/'basal-locality', args.ndims)
     results['fixed-temperature-profile'] = check_fixed_temperature_profile(
         args.candidate, args.output/'fixed-temperature-profile', args.ndims)
+    results['adiabatic-corner'] = check_fixed_temperature_profile(
+        args.candidate, args.output/'adiabatic-corner', args.ndims, corner=True)
     print(json.dumps(results, indent=2, allow_nan=False))
