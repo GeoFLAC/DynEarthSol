@@ -74,7 +74,7 @@ def configuration(case, saturation_law=None):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
     if case == 'matrix':
-        cfg['mat'].update(matrix_storage='[1e-9]', matrix_exchange='[1e-12]')
+        cfg['mat'].update(dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
     if case in ('uncoupled', 'uncoupled-thermal'):
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
     if saturation_law is not None:
@@ -183,9 +183,9 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
         temperature = model.read_field(frame, 'temperature')[cells].mean(axis=1)
         mobile -= float(volume@(beta*(temperature-cfg.getfloat('bc', 'surface_temperature'))))
     matrix = 0.
-    if cfg.has_option('mat', 'matrix_storage'):
+    if cfg.has_option('mat', 'dual_porosity_storage'):
         matrix = float(volume@(model.read_field(frame, 'matrix pressure') *
-                                average(json.loads(cfg['mat']['matrix_storage']))))
+                                average(json.loads(cfg['mat']['dual_porosity_storage']))))
     result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile, matrix=matrix,
                   max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
     if saturation_law is not None:
@@ -798,14 +798,15 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
     if finite_density:
         assert thermal
-        cfg['control'].update(hydraulic_content_model='1', has_darcy_heat_advection='true',
+        cfg['control'].update(fluid_mass_option='1', has_darcy_heat_advection='true',
                               has_poroelastic_pressure_feedback='true', is_quasi_static='true')
-        cfg['mat'].update(porosity_model='1', fluid_heat_capacity='[4180]', therm_cond='[0]')
+        cfg['control']['porosity_evolution_option'] = '1'
+        cfg['mat'].update(fluid_heat_capacity='[4180]', therm_cond='[0]')
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='30000', temperature_option='4',
                          temperature_background='273', temperature_anomaly_amplitude='0')
         reset_boundaries(cfg['bc'], tbc='0')
     if matrix:
-        cfg['mat'].update(matrix_storage='[1e-9]', matrix_exchange='[1e-12]')
+        cfg['mat'].update(dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
     seed = run_model(exe, folder, cfg, 'seed')
     assert seed.ndims == dim
     x, cells, flags = (seed.read_field(0, name) for name in ('coordinate', 'connectivity', 'bcflag'))

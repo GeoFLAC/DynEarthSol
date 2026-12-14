@@ -391,7 +391,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(relperm, "relative permeability");
         bin.write_cell_array(density, "bulk density");
     }
-    if (var.pore_strain || var.mat->permeability_model) {
+    if (var.pore_strain || var.mat->permeability_evolution_option) {
         double_vec phi(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
             phi[e] = var.mat->phi(e);

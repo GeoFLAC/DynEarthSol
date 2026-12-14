@@ -94,7 +94,7 @@ public:
     // permeability_shape_at() give each element's own.
     const DiffusionShape permeability_shape, conductivity_shape;
     const bool has_conductivity_shape;
-    const int permeability_model;
+    const int permeability_evolution_option;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
     double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
 
@@ -149,7 +149,7 @@ public:
     #pragma acc routine seq
     double exchange(int e) const;
     #pragma acc routine seq
-    double pore_healing_rate(int e) const;
+    double pore_recovery_rate(int e) const;
     #pragma acc routine seq
     double beta_fluid(int e) const;
     // Constant material reference density for Darcy gravity and mixture weight.
@@ -372,9 +372,9 @@ private:
 
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm, fluid_rho0;
-    double_vec matrix_storage, matrix_exchange;
+    double_vec dual_porosity_storage, dual_porosity_exchange;
     double_vec permeability_exponent;
-    double_vec pore_healing_time, pore_healing_temperature, pore_healing_energy;
+    double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     const double_vec *pore_strain;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;

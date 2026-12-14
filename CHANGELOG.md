@@ -136,22 +136,23 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
-- `mat.matrix_storage` and `mat.matrix_exchange` add an immobile pore reservoir
+- `mat.dual_porosity_storage` and `mat.dual_porosity_exchange` add an immobile pore reservoir
   whose pressure is saved through checkpoint continuation and remeshing.
   The exchange substep bounds the full coupled pressure operator.
-- `mat.porosity_model=1` evolves Biot porosity. `mat.permeability_model` selects
+- `control.porosity_evolution_option=1` evolves Biot porosity. `mat.permeability_evolution_option` selects
   Kozeny–Carman or power-law permeability, with the power set by
   `mat.permeability_exponent`. The current porosity and permeability are output.
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
-- `mat.pore_healing_time` enables recovery of accepted plastic pore dilation.
-  The other `mat.pore_healing_*` parameters set its temperature dependence.
-- `control.hydraulic_content_model=1` evolves finite-density water mass and
+- `mat.pore_recovery_time` enables recovery of accepted plastic pore dilation.
+  The other `mat.pore_recovery_*` parameters set its temperature dependence.
+- `control.fluid_mass_option=1` evolves finite-density water mass and
   retained sensible heat. It supports evolving porosity with isothermal
   retention and saturation-dependent Darcy flow. Output reports physical water
-  and the numerical fixed-stress buffer separately. Remeshing and restart carry
-  water, solid mass and heat capacity. Hydrostatic initialization uses the
+  and the numerical fixed-stress buffer separately. Remeshing recovers water
+  mass and sensible heat at each receiving node and records exchange with
+  prescribed boundaries. Hydrostatic initialization uses the
   compressible fluid equation of state.
   Finite-density remapping owns its heat budget and requires
   `mesh.conservative_temperature_remap=false`.

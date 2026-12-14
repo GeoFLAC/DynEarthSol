@@ -221,7 +221,7 @@ inline bool hydraulic_explicit_coupling(const Param &param)
 
 inline bool hydraulic_strain_form(const Param &param)
 {
-    return param.control.hydraulic_content_model == 0 && hydraulic_explicit_coupling(param);
+    return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
 }
 
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)

@@ -328,7 +328,7 @@ inline void hydraulic_flux(const Param &param, const Variables &var, int e,
     for (int d = 0; d < NDIMS; ++d) q[d] = 0;
     ConstConnAccessor conn = (*var.connectivity)[e];
     double drive[NDIMS];
-    if (param.control.hydraulic_content_model == 1) {
+    if (param.control.fluid_mass_option == 1) {
         for (int d = 0; d < NDIMS; ++d) {
             drive[d] = d == NDIMS-1 ? density*param.control.gravity : 0;
             for (int j = 0; j < NODES_PER_ELEM; ++j) drive[d] += g[d][j]*(*var.ppressure)[conn[j]];
@@ -356,7 +356,7 @@ void hydraulic_element_flux(const Param &param, const Variables &var, int e, dou
         gradient = g;
     }
     double density = 0;
-    if (param.control.hydraulic_content_model == 1) {
+    if (param.control.fluid_mass_option == 1) {
         const auto conn = (*var.connectivity)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j)
             density += nodal_fluid_density(var,e,conn[j])/NODES_PER_ELEM;
@@ -689,7 +689,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
     const int option = param.ic.pore_pressure_option;
     double weight = 0, pressure_excess = 0, x0 = 0, length = 0;
-    const bool finite_density = param.control.hydraulic_content_model == 1;
+    const bool finite_density = param.control.fluid_mass_option == 1;
     double alpha_f = 0, beta_f = 0, table = 0;
     double_vec zs, area;
     if (option == 0) {
@@ -820,7 +820,7 @@ void prepare_pore_recovery(const Variables &var)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid)
     for (int e = 0; e < var.nelem; ++e) {
-        const double rate = var.mat->pore_healing_rate(e);
+        const double rate = var.mat->pore_recovery_rate(e);
         const double change = (*var.pore_dilation)[e]*(-std::expm1(-var.dt*rate));
         const double loss = (var.mat->alpha_biot(e)-var.mat->phi(e))*std::expm1(change);
         (*var.pore_recovery)[e] = change;
@@ -2246,8 +2246,8 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 }
 
 ContentRemap::ContentRemap(const Param &param, const Variables &var) :
-    fluid(param.control.has_hydraulic_diffusion && !param.mat.porosity_model),
-    nonlinear(param.control.hydraulic_content_model == 1)
+    fluid(param.control.has_hydraulic_diffusion && !param.control.porosity_evolution_option),
+    nonlinear(param.control.fluid_mass_option == 1)
 {
     if (!param.control.has_hydraulic_diffusion && !var.pending_shear_heat) return;
     #pragma acc wait

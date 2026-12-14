@@ -41,7 +41,7 @@ void allocate_variables(const Param &param, Variables& var)
     var.edvoldt = new double_vec(e);
 
     allocate_hydraulic_state(var);
-    if (param.control.hydraulic_content_model == 1) {
+    if (param.control.fluid_mass_option == 1) {
         var.fluid_reference_temperature = param.bc.surface_temperature;
         var.fluid_split = new double_vec(n,0);
         var.solid_mass = new double_vec(n,0);
@@ -52,20 +52,20 @@ void allocate_variables(const Param &param, Variables& var)
     }
     allocate_source_fields(param, var);
     if (!var.porosity) initialize_porosity(param, var);
-    if (std::any_of(param.mat.matrix_exchange.begin(), param.mat.matrix_exchange.end(),
+    if (std::any_of(param.mat.dual_porosity_exchange.begin(), param.mat.dual_porosity_exchange.end(),
                     [](double h) { return h > 0; }))
         var.matrix_pressure = new double_vec(e, 0);
     if (param.control.has_thermal_pressurization ||
-        (param.mat.porosity_model && param.control.hydraulic_content_model == 0 &&
+        (param.control.porosity_evolution_option && param.control.fluid_mass_option == 0 &&
          has_temperature_transport(param)))
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
     }
-    if (param.mat.porosity_model)
+    if (param.control.porosity_evolution_option)
         var.pore_strain = new double_vec(e, 0);
-    if (std::any_of(param.mat.pore_healing_time.begin(), param.mat.pore_healing_time.end(),
+    if (std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
                     [](double t) { return t > 0; })) {
         var.pore_dilation = new double_vec(e,0);
         var.pore_plastic_increment = new double_vec(e,0);

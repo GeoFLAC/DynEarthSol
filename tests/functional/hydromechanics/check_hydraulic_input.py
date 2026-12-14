@@ -135,24 +135,24 @@ def main():
         expect_exit(exe, tmp, 'duplicate-load', cfg, 11, timeout=10,
                     message='Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.')
         extra = [
-            ('mat', {'permeability_model': '3'}, None),
-            ('mat', {'permeability_model': '1'}, 'Evolving permeability requires mat.porosity_model=1'),
-            ('mat', {'permeability_model': '2'}, 'Evolving permeability requires mat.porosity_model=1'),
+            ('mat', {'permeability_evolution_option': '3'}, None),
+            ('mat', {'permeability_evolution_option': '1'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
+            ('mat', {'permeability_evolution_option': '2'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
             ('mat', {'permeability_exponent': '[0]'}, None),
             ('mat', {'permeability_exponent': '[-1]'}, None),
             ('mat', {'permeability_exponent': '[nan]'}, None),
             ('mat', {'permeability_exponent': '[inf]'}, None),
-            ('mat', {'pore_healing_time': '[-1]'}, None),
-            ('mat', {'pore_healing_time': '[nan]'}, None),
-            ('mat', {'pore_healing_time': '[inf]'}, None),
-            ('mat', {'pore_healing_temperature': '[0]'}, None),
-            ('mat', {'pore_healing_temperature': '[nan]'}, None),
-            ('mat', {'pore_healing_energy': '[-1]'}, None),
-            ('mat', {'pore_healing_energy': '[inf]'}, None),
-            ('mat', {'pore_healing_time': '[1]', 'porosity_model': '0'}, None),
-            ('mat', {'pore_healing_time': '[1]', 'porosity_model': '1'}, None),
-            ('mat', {'matrix_exchange': '[1]', 'matrix_storage': '[0]'}, None),
-            ('mat', {'matrix_exchange': '[-1]'}, None),
+            ('mat', {'pore_recovery_time': '[-1]'}, None),
+            ('mat', {'pore_recovery_time': '[nan]'}, None),
+            ('mat', {'pore_recovery_time': '[inf]'}, None),
+            ('mat', {'pore_recovery_temperature': '[0]'}, None),
+            ('mat', {'pore_recovery_temperature': '[nan]'}, None),
+            ('mat', {'pore_recovery_energy': '[-1]'}, None),
+            ('mat', {'pore_recovery_energy': '[inf]'}, None),
+            ('mat', {'pore_recovery_time': '[1]', 'porosity_evolution_option': '0'}, None),
+            ('mat', {'pore_recovery_time': '[1]', 'porosity_evolution_option': '1'}, None),
+            ('mat', {'dual_porosity_exchange': '[1]', 'dual_porosity_storage': '[0]'}, None),
+            ('mat', {'dual_porosity_exchange': '[-1]'}, None),
             ('bc', {'hbc_z1': '4'}, 'Hydraulic boundary types must be 0, 1, 2 or 3'),
             ('bc', {'num_hbc_period_z1': '2', 'hbc_period_z1_time_in_yr': '[1,0]',
                     'hbc_period_z1_ratio': '[1,1]'}, 'bc.hbc_period_z1_time_in_yr must be non-decreasing'),
@@ -170,11 +170,14 @@ def main():
             ('mat', {'pore_saturation_option': '[1]', 'pore_saturation_storage_option': '1'},
              'mat.pore_saturation_storage_option = 1 requires'),
             # Valid laws in combinations whose content balance is not implemented.
-            ('mat', {'pore_saturation_option': '[1]', 'pore_saturation_n': '[1.6]', 'porosity_model': '1'}, None),
-            ('mat', {'pore_saturation_option': '[3]', 'matrix_storage': '[1e-9]', 'matrix_exchange': '[1e-6]'}, None),
+            ('mat', {'pore_saturation_option': '[1]', 'pore_saturation_n': '[1.6]', 'porosity_evolution_option': '1'}, None),
+            ('mat', {'pore_saturation_option': '[3]', 'dual_porosity_storage': '[1e-9]', 'dual_porosity_exchange': '[1e-6]'}, None),
         ]
         for section, updates, message in extra:
             cfg = read_config(base)
+            if 'porosity_evolution_option' in updates:
+                updates = updates.copy()
+                cfg['control']['porosity_evolution_option'] = updates.pop('porosity_evolution_option')
             cfg[section].update(updates)
             expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10, message=message)
         cfg = read_config(base)

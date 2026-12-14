@@ -2258,7 +2258,7 @@ static void test_darcy_gravity_limit() {
     }
     reset_material(*m);
     {
-        p.hydraulic_perm={0}; p.matrix_storage={1}; p.matrix_exchange={0.1};
+        p.hydraulic_perm={0}; p.dual_porosity_storage={1}; p.dual_porosity_exchange={0.1};
         reset_material(*m);
         auto& matrix=m->matrix_pressure; matrix.assign(ne,0); m->var.matrix_pressure=&matrix;
         std::fill(mass->begin(),mass->end(),0.0);
@@ -2305,12 +2305,12 @@ static void test_darcy_gravity_limit() {
         }
         check("equal-capacity exchange approaches equilibrium",previous < .50001,1);
         m->var.matrix_pressure=nullptr;
-        p.matrix_exchange.clear(); p.matrix_storage.clear(); p.hydraulic_perm={1e-12};
+        p.dual_porosity_exchange.clear(); p.dual_porosity_storage.clear(); p.hydraulic_perm={1e-12};
     }
     {
         const bool feedback=m->param.control.has_poroelastic_pressure_feedback;
         m->param.control.has_poroelastic_pressure_feedback=true;
-        p.biot_coeff={.6}; p.matrix_storage={1e-9};
+        p.biot_coeff={.6}; p.dual_porosity_storage={1e-9};
         auto& strain=m->strain; strain.resize(ne,0.0);
         auto& matrix=m->matrix_pressure; matrix.assign(ne,2e5);
         m->var.strain=&strain; m->var.matrix_pressure=&matrix;
@@ -2383,11 +2383,11 @@ static void test_darcy_gravity_limit() {
         m->param.bc.hbc_type[iboundz1] = hbc_no_flow;
         m->var.strain=nullptr;
         m->var.matrix_pressure=nullptr;
-        p.matrix_storage.clear();
+        p.dual_porosity_storage.clear();
         m->param.control.has_poroelastic_pressure_feedback=feedback;
     }
     p.biot_coeff[0]=0.6; p.grain_compressibility[0]=1.0/2.5e9;
-    p.permeability_model=1;
+    p.permeability_evolution_option=1;
     m->var.pore_strain=new double_vec(ne,0);
     m->var.etmp=new double_vec(ne);
     m->strain_rate.resize(ne,0.0);
@@ -2416,7 +2416,7 @@ static void test_darcy_gravity_limit() {
             check("Kozeny-Carman pore resistance",resistance,0.8*0.8/(0.2*0.2*0.2));
         }
     }
-    p.permeability_model=2;
+    p.permeability_evolution_option=2;
     for (double exponent : {0.5, 3.0, 5.0}) {
         p.permeability_exponent={exponent};
         reset_material(*m);
@@ -2441,7 +2441,7 @@ static void test_darcy_gravity_limit() {
     delete m->var.pore_strain; delete m->var.etmp;
     m->var.pore_strain = nullptr;
     m->var.etmp = nullptr;
-    p.permeability_model = 0;
+    p.permeability_evolution_option = 0;
     {
         const double alpha = .6, pore_saturation_alpha = 2e-4;
         const double target = -5000, interpolated = -1000, pending = -125;
@@ -2682,7 +2682,7 @@ static void test_heat_remap() {
 static void test_evolving_porosity_plastic_remap() {
     auto* m = new Fixture(); build_mesh(*m);
     m->param.control.has_hydraulic_diffusion = true;
-    m->param.mat.porosity_model = 1;
+    m->param.control.porosity_evolution_option = 1;
     const array_t old_coordinate(m->coord);
     const conn_t old_connectivity(m->connectivity);
     double_vec plastic(m->var.nelem, 2), pending(m->var.nelem, 3);
