@@ -59,23 +59,28 @@ jobs:
       packages: write
       actions: read
 
-  nvc-build:
-    needs: [ci-image, ci-image-26]
+  # 26.5 (CUDA 13) rejects code that 25.7 accepts, so both build. One job per
+  # version, each needing only its own image, so a failed image skips only its
+  # own builds; nvc-build-26 runs the same steps (the YAML anchor nvc-steps).
+  nvc-build-25:
+    needs: ci-image
     runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
       matrix:
-        # 26.5 (CUDA 13) rejects code that 25.7 accepts, so both build.
-        nvhpc: ["25.7", "26.5"]
+        nvhpc: ["25.7"]
         ndims: [2, 3]
 
     name: Build ${{ matrix.ndims }}D_All_Targets nvc++ ${{ matrix.nvhpc }}
 
     container:
-      image: ${{ matrix.nvhpc == '26.5' && needs.ci-image-26.outputs.image || needs.ci-image.outputs.image }}
+      image: ${{ needs.ci-image.outputs.image }}
 
-    steps:
+    env:
+      IMAGE: ${{ needs.ci-image.outputs.image }}
+
+    steps: &nvc-steps
     - uses: actions/checkout@v4
       with:
         submodules: recursive
@@ -86,7 +91,7 @@ jobs:
     # With CXX = nvc++, the Makefile builds MMG with gcc: the action's default.
     - uses: ./.github/actions/mmg-cache
       with:
-        image: ${{ matrix.nvhpc == '26.5' && needs.ci-image-26.outputs.image || needs.ci-image.outputs.image }}
+        image: ${{ env.IMAGE }}
 
     - name: set path for nvc (${{ matrix.ndims }}D)
       # No HDF5_*_DIR: the Makefile finds the paths itself.
@@ -112,3 +117,23 @@ jobs:
 
     - name: make ndims=${{ matrix.ndims }} nprof=1 opt=0
       run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0 -j
+
+  nvc-build-26:
+    needs: ci-image-26
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        nvhpc: ["26.5"]
+        ndims: [2, 3]
+
+    name: Build ${{ matrix.ndims }}D_All_Targets nvc++ ${{ matrix.nvhpc }}
+
+    container:
+      image: ${{ needs.ci-image-26.outputs.image }}
+
+    env:
+      IMAGE: ${{ needs.ci-image-26.outputs.image }}
+
+    steps: *nvc-steps
