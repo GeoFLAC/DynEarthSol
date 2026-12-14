@@ -1102,7 +1102,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 
     #pragma acc wait
 
-    const bool consistent = param.mesh.conservative_stress_remap;
+    const bool consistent = param.bc.consistent_pressure_load;
     static_assert(FACETS_PER_ELEM*NDIMS <= NODES_PER_ELEM*3, "a row holds every facet");
     for (int i=0; i<nbdrytypes; i++) {
         // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading

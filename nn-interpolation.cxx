@@ -613,7 +613,7 @@ namespace {
 
             #pragma acc wait
 
-            if (rs.conservative_stress_remap) {
+            if (rs.force_balanced_stress_remap) {
                 rs.old_centered_stress.reset(var.stress);
                 rs.old_centered_stressyy.reset(var.stressyy);
             } else {

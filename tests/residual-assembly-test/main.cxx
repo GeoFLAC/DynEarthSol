@@ -268,7 +268,6 @@ static void test_facet_pressure_moments()
     bind_fields(*m, 273.);
     m->etmp_int.resize(m->var.nelem);
     m->var.etmp_int = &m->etmp_int;
-    m->param.mesh.conservative_stress_remap = true;
     m->param.control.gravity = 1.;
     m->param.bc.has_water_loading = true;
     m->param.bc.sea_water_density = 100.;
@@ -288,6 +287,21 @@ static void test_facet_pressure_moments()
 #endif
     m->var.bfacets[iboundz1] = &facets;
     m->var.bnodes[iboundz1] = &nodes;
+    m->param.mesh.force_balanced_stress_remap = true;
+    m->param.bc.consistent_pressure_load = false;
+    m->param.control.surf_base_level = 1.;
+    array_t legacy_force(m->var.nnode, 0.);
+    apply_stress_bcs(m->param, m->var, legacy_force);
+    #pragma acc wait
+    for (int n : nodes) {
+#ifdef THREED
+        check("legacy water load with stress remap", legacy_force[n][0], -200./9.);
+#else
+        check("legacy water load with stress remap", legacy_force[n][0], 75.);
+#endif
+    }
+    m->param.mesh.force_balanced_stress_remap = false;
+    m->param.bc.consistent_pressure_load = true;
     for (double sea_level : {1., -.5}) {
         m->param.control.surf_base_level = sea_level;
         array_t force(m->var.nnode,0.);

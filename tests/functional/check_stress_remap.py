@@ -257,7 +257,7 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
         cfg['sim']['modelname'] = mode
         cfg['control']['has_moving_mesh'] = 'false' if mode == 'control' else 'true'
         if mode == 'conservative':
-            cfg['mesh']['conservative_stress_remap'] = 'true'
+            cfg['mesh']['force_balanced_stress_remap'] = 'true'
         log = run_des(exe if mode == 'conservative' else reference, folder, mode, cfg, timeout=300).stdout
         remesh_logs = log.split('Remeshing finished.')[:-1]
         assert len(remesh_logs) == (0 if mode == 'control' else steps), (mode, len(remesh_logs))
@@ -424,7 +424,7 @@ def check_fully_prescribed(exe, reference, folder, dim):
         return points
     edit_checkpoint(folder/'seed.save.000001', replace={'stress': high_shear, 'coordinate': shift})
     cfg['control']['has_moving_mesh'] = 'true'
-    cfg['mesh']['conservative_stress_remap'] = 'true'
+    cfg['mesh']['force_balanced_stress_remap'] = 'true'
     cfg['sim'].update(modelname='prescribed', max_steps='2', is_restarting='yes',
                       restarting_from_modelname='seed', restarting_from_frame='1')
     log = run_des(exe, folder, 'prescribed', cfg).stdout
@@ -465,7 +465,7 @@ def check_uniform_pressure(exe, reference, folder, dim):
     stress[:, :dim] = -pressure
     edit_checkpoint(folder/'seed.save.000001', replace={'stress': stress})
     cfg['control']['has_moving_mesh'] = 'true'
-    cfg['mesh']['conservative_stress_remap'] = 'true'
+    cfg['mesh']['force_balanced_stress_remap'] = 'true'
     cfg['sim'].update(modelname='pressure', max_steps='2', is_restarting='yes',
                       restarting_from_modelname='seed', restarting_from_frame='1')
     run_des(exe, folder, 'pressure', cfg)
@@ -496,7 +496,7 @@ def check_rigid_platen(exe, reference, folder, dim):
     edit_checkpoint(folder/'seed.save.000001',
                     replace={'stress': seed_stress(x, cells, 'all-free'), 'velocity': np.zeros_like(x)})
     cfg['control']['has_moving_mesh'] = 'true'
-    cfg['mesh']['conservative_stress_remap'] = 'true'
+    cfg['mesh']['force_balanced_stress_remap'] = 'true'
     cfg['sim'].update(modelname='platen', max_steps='2', is_restarting='yes',
                       restarting_from_modelname='seed', restarting_from_frame='1')
     log = run_des(exe, folder, 'platen', cfg).stdout
@@ -543,7 +543,7 @@ def check_rigid_platen(exe, reference, folder, dim):
 
 def check_startup_boundary(exe, folder):
     cfg = read_config(ROOT/'tests/functional/pt_oblique_restart.cfg')
-    cfg['mesh'].update(conservative_stress_remap='true',
+    cfg['mesh'].update(force_balanced_stress_remap='true',
                        poly_filename=str(ROOT/'tests/functional/pt_oblique_restart.poly'))
     cfg['control'].update(has_PT='false', has_moving_mesh='false')
     cfg['sim']['max_steps'] = '0'
