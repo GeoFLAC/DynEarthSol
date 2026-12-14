@@ -649,7 +649,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   permeability_shape(shared_shape(p.mat.permeability_shapes)),
   conductivity_shape(shared_shape(p.mat.conductivity_shapes)),
   has_conductivity_shape(conductivity_shape.anisotropic || shapes_differ(p.mat.conductivity_shapes)),
-  permeability_model(p.mat.permeability_model),
+  permeability_evolution_option(p.mat.permeability_evolution_option),
   has_partial_saturation(std::any_of(p.mat.pore_saturation_option.begin(), p.mat.pore_saturation_option.end(),
                             [](int m) { return m != saturation_full; })),
   use_saturated_heat_capacity(p.control.has_hydraulic_diffusion && !has_partial_saturation),
@@ -707,13 +707,13 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     porosity0 = p.ic.porosity;
     has_nonporous_material = p.control.has_hydraulic_diffusion &&
         std::find(porosity0.begin(), porosity0.end(), 0.0) != porosity0.end();
-    matrix_storage = p.mat.matrix_storage;
-    matrix_exchange = p.mat.matrix_exchange;
+    dual_porosity_storage = p.mat.dual_porosity_storage;
+    dual_porosity_exchange = p.mat.dual_porosity_exchange;
     hydraulic_perm = p.mat.hydraulic_perm;
     permeability_exponent = p.mat.permeability_exponent;
-    pore_healing_time = p.mat.pore_healing_time;
-    pore_healing_temperature = p.mat.pore_healing_temperature;
-    pore_healing_energy = p.mat.pore_healing_energy;
+    pore_recovery_time = p.mat.pore_recovery_time;
+    pore_recovery_temperature = p.mat.pore_recovery_temperature;
+    pore_recovery_energy = p.mat.pore_recovery_energy;
     fluid_rho0 = p.mat.fluid_rho0;
     fluid_alpha = p.mat.fluid_alpha;
     fluid_bulk_modulus = p.mat.fluid_bulk_modulus;
@@ -890,7 +890,7 @@ MatProps::~MatProps()
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
     #pragma acc exit data delete(permeability_exponent)
-    #pragma acc exit data delete(pore_healing_time,pore_healing_temperature,pore_healing_energy)
+    #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
     // #pragma acc exit data delete(static_friction_coefficient)
@@ -1567,14 +1567,14 @@ double MatProps::phi0(int e) const
 double MatProps::perm(int e) const
 {
     const double k0 = harmonic_property(hydraulic_perm,e);
-    if (permeability_model == 2) {
+    if (permeability_evolution_option == 2) {
         if (k0 == 0) return k0;
         return k0 * std::pow(phi(e) / phi0(e), arithmetic_property(permeability_exponent,e));
     }
-    return permeability_model == 1 ? kozeny_carman(k0, phi0(e), phi(e)) : k0;
+    return permeability_evolution_option == 1 ? kozeny_carman(k0, phi0(e), phi(e)) : k0;
 }
 
-double MatProps::pore_healing_rate(int e) const
+double MatProps::pore_recovery_rate(int e) const
 {
     double t = 0, rate = 0;
     double total = 0.;
@@ -1584,22 +1584,22 @@ double MatProps::pore_healing_rate(int e) const
     for (int m = 0; m < nmat; ++m) {
         const double weight = material_weight(e,m);
         total += weight;
-        if (weight == 0 || pore_healing_time[m] == 0) continue;
-        const double t0 = pore_healing_temperature[m];
-        rate += weight*(t0/t)/pore_healing_time[m] *
-                std::exp(-pore_healing_energy[m]/gas_constant*(1/t-1/t0));
+        if (weight == 0 || pore_recovery_time[m] == 0) continue;
+        const double t0 = pore_recovery_temperature[m];
+        rate += weight*(t0/t)/pore_recovery_time[m] *
+                std::exp(-pore_recovery_energy[m]/gas_constant*(1/t-1/t0));
     }
     return rate/total;
 }
 
 double MatProps::matrix_capacity(int e) const
 {
-    return matrix_storage.empty() ? 0 : arithmetic_property(matrix_storage,e);
+    return dual_porosity_storage.empty() ? 0 : arithmetic_property(dual_porosity_storage,e);
 }
 
 double MatProps::exchange(int e) const
 {
-    return matrix_exchange.empty() ? 0 : arithmetic_property(matrix_exchange,e);
+    return dual_porosity_exchange.empty() ? 0 : arithmetic_property(dual_porosity_exchange,e);
 }
 
 double MatProps::alpha_solid(int e) const

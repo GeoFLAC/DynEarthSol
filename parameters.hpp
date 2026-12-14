@@ -203,7 +203,7 @@ struct Mesh {
     bool conservative_temperature_remap;
     int remesh_bottom_material;
     double remesh_bottom_temperature;
-    double remesh_bottom_temperature_reference_depth;
+    double remesh_bottom_reference_depth;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
     double mmg_remesh_active_plstrain;
@@ -270,7 +270,8 @@ struct Control {
     bool has_darcy_heat_advection;
     bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
-    int hydraulic_content_model = 0;
+    int fluid_mass_option = 0;
+    int porosity_evolution_option = 0;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;
@@ -342,7 +343,7 @@ struct BC {
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
     double tbc_reference_depth[nbdrytypes_hydro] = {};
-    double tbc_adiabatic_gradient[nbdrytypes_hydro] = {};
+    bool tbc_adiabatic[nbdrytypes_hydro] = {};
     bool has_nondefault_temperature_boundary = false;
 
 
@@ -652,13 +653,12 @@ struct Mat {
     double_vec dilation_angle0, dilation_angle1;
 
     // hydraulic parameters
-    int porosity_model;
-    int permeability_model;
+    int permeability_evolution_option;
     double_vec permeability_exponent;
-    double_vec pore_healing_time, pore_healing_temperature, pore_healing_energy;
+    double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
-    double_vec matrix_storage, matrix_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
+    double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_heat_capacity;
     double_vec fluid_alpha; // pore fluid thermal expansivity

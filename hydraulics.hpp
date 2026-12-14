@@ -40,7 +40,7 @@ inline double element_effective_saturation(const MatProps &mat, int e, double p,
         const double w = mat.pore_weight(e,m);
         if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
-        double derivative;
+        double derivative = 0.;
         const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
         se += w * se_m;
         s += w * saturation_of_effective(r, se_m);
@@ -221,7 +221,7 @@ inline bool hydraulic_explicit_coupling(const Param &param)
 
 inline bool hydraulic_strain_form(const Param &param)
 {
-    return param.control.hydraulic_content_model == 0 && hydraulic_explicit_coupling(param);
+    return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
 }
 
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)
@@ -622,7 +622,6 @@ private:
     double matrix_total = 0;
     Array2D<double,6*NODES_PER_ELEM> inventory;
     Array2D<double,6> projected;
-    uchar_vec rebuilt_inventory_cell;
     double physical_total[6] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;

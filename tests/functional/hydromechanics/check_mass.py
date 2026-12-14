@@ -42,14 +42,15 @@ def configuration():
     cfg = cell_tests.configuration('pt',0,elastic=True)
     cfg['sim'].update(max_time_in_yr='1e9',has_marker_output='false')
     cfg['mesh'].update(xlength='1',ylength='1',zlength='1',resolution='1',smallest_size='1',largest_size='1')
-    cfg['control'].update(hydraulic_content_model='1',has_thermal_diffusion='false',
+    cfg['control'].update(fluid_mass_option='1',has_thermal_diffusion='false',
                           has_darcy_heat_advection='false',is_using_mixed_stress='false',inertial_scaling='1e5')
     cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
     reset_boundaries(cfg['bc'], tbc='0')
     cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0',
                      weakzone_option='0',has_body_force_adjustment='false')
     cfg['ic']['porosity_by_mattype'] = '[0.25]'
-    cfg['mat'].update(porosity_model='1',biot_coeff='[.98]',rho0='[2650]',
+    cfg['control']['porosity_evolution_option'] = '1'
+    cfg['mat'].update(biot_coeff='[.98]',rho0='[2650]',
                       bulk_modulus='[2e7]',shear_modulus='[1e7]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
                       alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',
                       therm_cond='[0]',hydraulic_perm='[0]')
@@ -154,7 +155,7 @@ def unsaturated_checks(exe, out, timeout=600):
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(initial))
         cfg['mat'].update(pore_saturation_option=repr([option]), pore_saturation_n='[2]',
                           pore_saturation_alpha=repr([alpha]), pore_saturation_residual=repr([sr]),
-                          permeability_model='1', hydraulic_perm=repr([initial_permeability]))
+                          permeability_evolution_option='1', hydraulic_perm=repr([initial_permeability]))
         model = run_model(exe, folder, cfg, 'column', timeout=timeout)
         bulk = 2e7 + (1e7/3 if model.ndims == 2 else 0)
         initial_stress = model.read_field(0,'stress')[:,model.ndims-1]
@@ -247,11 +248,12 @@ def shear_checks(exe, out, timeout=600):
     cfg = plastic.configuration(dimensions,'pt1',.0025,40)
     # The grain modulus follows from biot_coeff and the drained bulk modulus.
     cfg['mat'].pop('bulk_modulus_s',None)
-    cfg['control'].update(has_hydraulic_diffusion='true',hydraulic_content_model='1',
+    cfg['control'].update(has_hydraulic_diffusion='true',fluid_mass_option='1',
                           has_thermal_diffusion='true',has_darcy_heat_advection='true',
                           has_thermal_pressurization='true',has_poroelastic_pressure_feedback='true')
     cfg['ic']['porosity_by_mattype'] = '[.25]'
-    cfg['mat'].update(porosity_model='1',hydraulic_perm='[0]',
+    cfg['control']['porosity_evolution_option'] = '1'
+    cfg['mat'].update(hydraulic_perm='[0]',
                       fluid_rho0='[1000]',fluid_heat_capacity='[4180]')
     model = plastic.run(exe,out,cfg,timeout=timeout)
     def inspect(model, initial_energy=None):
@@ -356,11 +358,12 @@ def mass_checks(exe, out, timeout=600):
         cfg=c.configuration(method,0,elastic=True)
         cfg['sim'].update(max_steps='100',has_marker_output='true')
         cfg['mesh'].update(resolution='1',smallest_size='1',largest_size='1')
-        cfg['control'].update(hydraulic_content_model='1',fixed_dt='.01',is_using_mixed_stress='false',use_global_velocity_scaling=str(method=='gvs'))
+        cfg['control'].update(fluid_mass_option='1',fixed_dt='.01',is_using_mixed_stress='false',use_global_velocity_scaling=str(method=='gvs'))
         cfg['bc'].update(vbc_val_z1='-.01',surface_temperature='273',mantle_temperature='273')
         if drained:
             reset_boundaries(cfg['bc'], hbc='2')
-        cfg['mat'].update(porosity_model='1',biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]')
+        cfg['control']['porosity_evolution_option'] = '1'
+        cfg['mat'].update(biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]')
         cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0')
         return cfg
     reports=[]
@@ -454,11 +457,12 @@ def heat_checks(exe, out, timeout=600):
     cfg=c.configuration('pt',0,elastic=True)
     cfg['sim'].update(max_steps='0',has_marker_output='true',max_time_in_yr='1e9')
     cfg['mesh'].update(resolution='1',smallest_size='1',largest_size='1')
-    cfg['control'].update(hydraulic_content_model='1',fixed_dt='.05',is_using_mixed_stress='false',
+    cfg['control'].update(fluid_mass_option='1',fixed_dt='.05',is_using_mixed_stress='false',
         has_thermal_diffusion='true',has_darcy_heat_advection='true',has_thermal_pressurization='true')
     cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
     reset_boundaries(cfg['bc'], tbc='0')
-    cfg['mat'].update(porosity_model='1',biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
+    cfg['control']['porosity_evolution_option'] = '1'
+    cfg['mat'].update(biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
         rho0='[2650]',alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',therm_cond='[0]')
     cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0')
     seed=out/'mesh';seed.mkdir();m=run_model(exe,seed,cfg,'column',timeout=timeout)
@@ -551,8 +555,8 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
     for kind in kinds:
         prescribed = kind.startswith('domain-prescribed')
         folder=out/kind;folder.mkdir();cfg=c.configuration('domain-add' if prescribed else kind)
-        cfg['control'].update(hydraulic_content_model='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
-        cfg['mat']['porosity_model']='1'
+        cfg['control'].update(fluid_mass_option='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
+        cfg['control']['porosity_evolution_option']='1'
         reset_boundaries(cfg['bc'], tbc='0')
         if kind=='thermal':cfg['control'].update(has_thermal_diffusion='true',has_darcy_heat_advection='true')
         boundary_pressures = {}

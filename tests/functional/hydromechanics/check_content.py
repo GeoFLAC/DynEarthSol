@@ -30,7 +30,7 @@ def analyze(config, until=None):
     assert not cfg.getboolean('control', 'has_moving_mesh', fallback=True)
 
     assert not cfg.getboolean('control', 'has_thermal_pressurization', fallback=False)
-    assert cfg.getint('mat', 'porosity_model', fallback=0) == 0
+    assert cfg.getint('control', 'porosity_evolution_option', fallback=0) == 0
     assert not any(json.loads(cfg.get('mat', 'pore_saturation_option', fallback='[0]')))
 
     def uniform(values, name):

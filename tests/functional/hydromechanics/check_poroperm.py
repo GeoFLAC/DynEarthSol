@@ -32,7 +32,8 @@ def main():
     summary = {}
     for mode in ('fixed', 'remesh', 'thermal-matrix', 'thermal-only'):
         cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
-        cfg['mat'].update(porosity_model='1', permeability_model=str(args.permeability_model))
+        cfg['control']['porosity_evolution_option'] = '1'
+        cfg['mat'].update(permeability_evolution_option=str(args.permeability_model))
         if args.permeability_model == 2:
             cfg['mat']['permeability_exponent'] = repr([args.exponent])
         cfg['control']['PT_absolute_tolerance'] = '1e-8'
@@ -41,7 +42,7 @@ def main():
         if mode == 'thermal-matrix':
             cfg['control']['has_thermal_pressurization'] = 'true'
             cfg['bc']['surface_temperature'] = '283'
-            cfg['mat'].update(alpha='[3e-5]', matrix_storage='[1e-9]', matrix_exchange='[1e-12]')
+            cfg['mat'].update(alpha='[3e-5]', dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
         if mode == 'thermal-only':
             cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='false', fixed_dt='500')
             cfg['ic'].update(temperature_option='4', temperature_background='303',

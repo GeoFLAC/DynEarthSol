@@ -382,7 +382,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     int content_model = 0;
     if (bin.has_array("hydraulic content model"))
         bin.read_scalar(content_model,"hydraulic content model");
-    if (content_model != param.control.hydraulic_content_model)
+    if (content_model != param.control.fluid_mass_option)
         die(EXIT_IO_RESTART,"Hydraulic content model differs from its checkpoint; numerical and material histories are not interchangeable.");
 
     //
@@ -1450,7 +1450,7 @@ int main(int argc, const char* argv[])
     var.initial_equilibrium_done = true;
     param.ic.has_body_force_adjustment = false;
 
-    if (!param.sim.is_restarting && param.control.hydraulic_content_model == 1)
+    if (!param.sim.is_restarting && param.control.fluid_mass_option == 1)
         initialize_fluid_content(param,var);
 
     int64_t init_time = get_nanoseconds() - var.func_time.start_time;
@@ -1491,7 +1491,7 @@ int main(int argc, const char* argv[])
     ShearHeatReport heat_report;
     init_earthquake_state(param, earthquake);
     HydraulicStep hydraulic_step;
-    const bool finite_density = param.control.hydraulic_content_model == 1;
+    const bool finite_density = param.control.fluid_mass_option == 1;
 
     std::cout << "Starting simulation...\n";
     std::cout << "  Showing model progress every "

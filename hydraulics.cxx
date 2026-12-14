@@ -157,7 +157,7 @@ HydraulicBoundaryValues hydraulic_boundary_values(const Param &param, const Vari
     if (values.hydrostatic) {
         const int reference = hydraulic_reference_material(param);
         values.weight = param.mat.fluid_rho0[reference]*param.control.gravity;
-        if (param.control.hydraulic_content_model == 1)
+        if (param.control.fluid_mass_option == 1)
             values.beta = 1./param.mat.fluid_bulk_modulus[reference];
     }
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
@@ -351,7 +351,7 @@ inline void hydraulic_flux(const Param &param, const Variables &var, int e,
     for (int d = 0; d < NDIMS; ++d) q[d] = 0;
     ConstConnAccessor conn = (*var.connectivity)[e];
     double drive[NDIMS];
-    if (param.control.hydraulic_content_model == 1) {
+    if (param.control.fluid_mass_option == 1) {
         for (int d = 0; d < NDIMS; ++d) {
             drive[d] = d == NDIMS-1 ? density*param.control.gravity : 0;
             for (int j = 0; j < NODES_PER_ELEM; ++j) drive[d] += g[d][j]*(*var.ppressure)[conn[j]];
@@ -379,7 +379,7 @@ void hydraulic_element_flux(const Param &param, const Variables &var, int e, dou
         gradient = g;
     }
     double density = 0;
-    if (param.control.hydraulic_content_model == 1) {
+    if (param.control.fluid_mass_option == 1) {
         const auto conn = (*var.connectivity)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j)
             density += nodal_fluid_density(var,e,conn[j])/NODES_PER_ELEM;
@@ -711,7 +711,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
     const int option = param.ic.pore_pressure_option;
     double weight = 0, pressure_excess = 0, x0 = 0, length = 0;
-    const bool finite_density = param.control.hydraulic_content_model == 1;
+    const bool finite_density = param.control.fluid_mass_option == 1;
     double alpha_f = 0, beta_f = 0, table = 0;
     double_vec zs, area;
     if (option == 0) {
@@ -848,7 +848,7 @@ void prepare_pore_recovery(const Variables &var)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid)
     for (int e = 0; e < var.nelem; ++e) {
-        const double rate = var.mat->pore_healing_rate(e);
+        const double rate = var.mat->pore_recovery_rate(e);
         const double change = (*var.pore_dilation)[e]*(-std::expm1(-var.dt*rate));
         const double loss = (var.mat->alpha_biot(e)-var.mat->phi(e))*std::expm1(change);
         (*var.pore_recovery)[e] = change;
@@ -2264,8 +2264,8 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 }
 
 ContentRemap::ContentRemap(const Param &param, const Variables &var) :
-    fluid(param.control.has_hydraulic_diffusion && !param.mat.porosity_model),
-    nonlinear(param.control.hydraulic_content_model == 1)
+    fluid(param.control.has_hydraulic_diffusion && !param.control.porosity_evolution_option),
+    nonlinear(param.control.fluid_mass_option == 1)
 {
     if (!param.control.has_hydraulic_diffusion && !var.pending_shear_heat) return;
     #pragma acc wait
@@ -2359,10 +2359,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     }
     const bool mixed = std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
                        param.ic.porosity.end();
-    if (nonlinear) {
-        projected.resize(var.nnode,0.0);
-        rebuilt_inventory_cell.assign(var.nelem,1);
-    }
+    if (nonlinear) projected.resize(var.nnode,0.0);
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
     if (transfer_matrix) matrix_overlap.resize(var.nelem);
     if (hydraulic) outside.resize(var.nelem,0.0);
@@ -2411,7 +2408,6 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             old_coordinate,old_connectivity,nonlinear ? match : nullptr) : -1;
         if (fluid) budget[e].changed = repeated < 0;
         if (nonlinear && repeated >= 0) {
-            rebuilt_inventory_cell[e] = 0;
             // Lumped nodal inventory is already on the same support.
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int k = 0; k < 6; ++k)
@@ -2450,7 +2446,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                             magnitude[k] += weight*std::fabs(value);
                         }
                     }
-                    if (nonlinear && rebuilt_inventory_cell[e])
+                    if (nonlinear && repeated < 0)
                         for (int k = 0; k < 6; ++k)
                             projected[(*var.connectivity)[e][i]][k] += weight*inventory[old][k*NODES_PER_ELEM+j];
                 }
@@ -2838,7 +2834,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var, const d
             !std::isfinite(recovered_pressure[n]))
             die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
         temperature_shift[n] = temperature-initial_temperature;
-        const double dp = recovered_pressure[n]-pressure;
+        const double dp = recovered_pressure[n]-(*var.ppressure)[n];
         recovered_nodes += dp != 0. || temperature_shift[n] != 0.;
         max_pressure_shift = std::max(max_pressure_shift,std::fabs(dp));
         max_temperature_shift = std::max(max_temperature_shift,std::fabs(temperature_shift[n]));
