@@ -136,9 +136,10 @@ The substeps cover the full mechanical interval. In both geometries, option 1
 with zero diffusivity follows the inactive surface path.
 
 Directions given in the cfg, such as the symmetry axis `mat.ti_axis`, are along the
-global axes: they do not turn with the radius. The conservative remaps of plastic strain
-and radiogenic heat take material that enters through a wall or the restored bottom as
-uncovered volume.
+global axes: they do not turn with the radius. The conservative remaps of plastic strain,
+radiogenic heat and material take material that enters through a wall or the restored
+bottom as uncovered volume, which the material remap fills with the receiving cell's
+marker fractions.
 
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
 diffusion, prescribed slip (`slip_source.slip_option`), the rigid top platen
