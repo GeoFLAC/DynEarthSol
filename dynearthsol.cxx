@@ -936,7 +936,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     if (bin.has_array("hydraulic timestep ratio"))
         bin.read_scalar(saved_ratio, "hydraulic timestep ratio");
     if (saved_ratio < 1) die(EXIT_IO_RESTART, "Invalid hydraulic timestep ratio in checkpoint.");
-    dt_controls_changed |= saved_ratio != param.control.max_hydraulic_substeps;
+    dt_controls_changed |= saved_ratio != param.control.hydraulic_dt_multiplier;
 
     const bool has_saved_speed = bin.has_array("max_vbc_val");
     if (has_saved_speed) {

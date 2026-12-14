@@ -268,7 +268,7 @@ struct Control {
     bool has_darcy_heat_advection;
     bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
-    int max_hydraulic_substeps = 1;
+    int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;

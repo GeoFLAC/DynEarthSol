@@ -17,7 +17,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
-- Increasing `control.max_hydraulic_substeps` above its default of 1
+- Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
   diffusion and `control.fixed_dt = 0` ([#197]).
