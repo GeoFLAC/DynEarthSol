@@ -170,6 +170,13 @@ jobs:
         --set control.has_shear_heating=yes --set sim.has_output_during_remeshing=yes
         --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
 
+    # The Duvaut-Lions update against the Laghost simple-shear recursion, six relaxation times.
+    - name: test 2d Duvaut-Lions simple shear against Laghost
+      working-directory: ./benchmarks/duvaut_lions_simple_shear
+      run: >-
+        python3 run_benchmark.py --exe ../../dynearthsol2d
+        --workdir "$RUNNER_TEMP/duvaut-lions-simple-shear"
+
     # High-pass damping keeps its mean velocity, rate and averaging time in each checkpoint and
     # interpolates the mean velocity
     # through remeshing. A restart from every frame, frame 0 and the frames around each remesh
