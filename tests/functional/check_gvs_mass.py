@@ -59,8 +59,9 @@ def main():
         cfg['control']['has_moving_mesh'] = str(args.moving_mesh)
         if args.content_model:
             cfg['control'].update(has_hydraulic_diffusion='true',has_poroelastic_pressure_feedback='true',
-                                  hydraulic_content_model='1')
-            cfg['mat'].update(porosity_model='1',hydraulic_perm='[0]',pore_saturation_option='[0]',
+                                  fluid_mass_option='1')
+            cfg['control']['porosity_evolution_option'] = '1'
+            cfg['mat'].update(hydraulic_perm='[0]',pore_saturation_option='[0]',
                               fluid_bulk_modulus='[1e6]')
             cfg['bc'].update(hbc_x1='0',stress_val_z1='-10000')
         timeout = 900 if args.content_model else 60

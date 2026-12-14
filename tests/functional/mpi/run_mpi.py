@@ -428,7 +428,7 @@ def main():
             x, z = float(cfg["mesh"]["xlength"]), float(cfg["mesh"]["zlength"])
             y = float(cfg["mesh"].get("ylength", "0"))
             cfg["mat"].update(hydraulic_perm="[1e-16]",
-                              matrix_storage="[1e-10]", matrix_exchange="[1e-17]")
+                              dual_porosity_storage="[1e-10]", dual_porosity_exchange="[1e-17]")
             cfg["bc"].update(hbc_x0="3", hbc_val_x0="1e-12", num_hbc_period_x0="2",
                              hbc_period_x0_time_in_yr="[0,1e-5]", hbc_period_x0_ratio="[1,2]",
                              hbc_z1="3", hbc_val_z1="-1e-12", num_hbc_period_z1="2",

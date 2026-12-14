@@ -32,10 +32,11 @@ def configuration(method, psi, *, sealed=False, temperature=T0, energy=0.):
     cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
     cfg['control'].update(fixed_dt='.01', is_using_mixed_stress='false',
                           use_global_velocity_scaling=str(method == 'gvs'))
+    cfg['control']['porosity_evolution_option'] = '1'
     cfg['mat'].update(biot_coeff=repr([ALPHA]), bulk_modulus_s=repr([GRAIN]),
-                      fluid_bulk_modulus=repr([FLUID]), porosity_model='1',
-                      permeability_model='2', hydraulic_perm='[1e-18]', pore_healing_time=repr([TAU]),
-                      pore_healing_temperature=repr([T0]), pore_healing_energy=repr([energy]))
+                      fluid_bulk_modulus=repr([FLUID]),
+                      permeability_evolution_option='2', hydraulic_perm='[1e-18]', pore_recovery_time=repr([TAU]),
+                      pore_recovery_temperature=repr([T0]), pore_recovery_energy=repr([energy]))
     cfg['ic'].update(temperature_option='4', temperature_background=repr(temperature),
                      temperature_anomaly_amplitude='0')
     if not sealed:
@@ -48,8 +49,8 @@ def check(model, cfg, method):
     x, conn = (model.read_field(0, k) for k in ('coordinate', 'connectivity'))
     volume = simplex_volumes(x, conn)
     lag = ALPHA**2/(plastic.BULK+(plastic.SHEAR/3 if dim == 2 else 0)) if method == 'pt' else 0
-    tau0 = json.loads(cfg['mat']['pore_healing_time'])[0]
-    energy = json.loads(cfg['mat']['pore_healing_energy'])[0]
+    tau0 = json.loads(cfg['mat']['pore_recovery_time'])[0]
+    energy = json.loads(cfg['mat']['pore_recovery_energy'])[0]
     old = None
     max_dilation = max_compaction = 0.
     errors = dict(plastic_volume=0., flow_rule=0., porosity=0., recoverable=0., source=0., pressure=0.)
@@ -125,7 +126,7 @@ def check(model, cfg, method):
 
 def check_finite_density(exe, folder, method):
     cfg = configuration(method, 10, sealed=True)
-    cfg['control'].update(hydraulic_content_model='1', is_quasi_static='true')
+    cfg['control'].update(fluid_mass_option='1', is_quasi_static='true')
     cfg['mat'].update(hydraulic_perm='[0]', failure_pressure_coeff='[1]')
     folder.mkdir()
     model = run_model(exe, folder, cfg, 'column')

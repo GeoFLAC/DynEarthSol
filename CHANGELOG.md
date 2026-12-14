@@ -57,15 +57,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   near changed cells and reports residuals left by local bounds. Nodes
   supported entirely by unchanged cells keep their interpolated temperature.
   Set `mesh.remesh_bottom_temperature` and optionally
-  `mesh.remesh_bottom_temperature_reference_depth` to prescribe the basal
-  inlet temperature and its adiabat. Fixed temperature faces can evaluate
-  their temperature at the current depth ([#188]).
-- Improve robustness of shared 2D overlap clipping near coincident edges.
-  This applies to every overlap-based remap, including hydraulic remapping.
-- Pressure remapping corrects water content and the fixed-stress buffer on
-  separate patches in the legacy model. The finite-density model recovers water
-  mass and sensible heat at each node. Prescribed face values remain fixed,
-  with their exchange accounted for in the boundary budget ([#190]).
+  `mesh.remesh_bottom_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
+  temperature face uses the adjacent materials to evaluate its profile at the
+  current depth. Adiabatic faces meeting at a node share one facet-weighted
+  material gradient ([#188]).
+- Linear Biot and Richards pressure remapping corrects water content and the
+  fixed-stress buffer on local patches. Prescribed face values are reapplied,
+  and the immobile reservoir's content is recovered by cell ([#190]).
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -143,22 +142,23 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
-- `mat.matrix_storage` and `mat.matrix_exchange` add an immobile pore reservoir
+- `mat.dual_porosity_storage` and `mat.dual_porosity_exchange` add an immobile pore reservoir
   whose pressure is saved through checkpoint continuation and remeshing.
   The exchange substep bounds the full coupled pressure operator.
-- `mat.porosity_model=1` evolves Biot porosity. `mat.permeability_model` selects
+- `control.porosity_evolution_option=1` evolves Biot porosity. `mat.permeability_evolution_option` selects
   Kozeny–Carman or power-law permeability, with the power set by
   `mat.permeability_exponent`. The current porosity and permeability are output.
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
-- `mat.pore_healing_time` enables recovery of accepted plastic pore dilation.
-  The other `mat.pore_healing_*` parameters set its temperature dependence.
-- `control.hydraulic_content_model=1` evolves finite-density water mass and
+- `mat.pore_recovery_time` enables recovery of accepted plastic pore dilation.
+  The other `mat.pore_recovery_*` parameters set its temperature dependence.
+- `control.fluid_mass_option=1` evolves finite-density water mass and
   retained sensible heat. It supports evolving porosity with isothermal
   retention and saturation-dependent Darcy flow. Output reports physical water
-  and the numerical fixed-stress buffer separately. Remeshing and restart carry
-  water, solid mass and heat capacity. Hydrostatic initialization uses the
+  and the numerical fixed-stress buffer separately. Remeshing recovers water
+  mass and sensible heat at each receiving node and records exchange with
+  prescribed boundaries. Hydrostatic initialization uses the
   compressible fluid equation of state.
   Finite-density remapping owns its heat budget and requires
   `mesh.conservative_temperature_remap=false`.
@@ -318,6 +318,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- `ic.temperature_option = 3` now uses the thermal expansivity and specific
+  heat of `mat.mattype_asthenosphere` for the initial mantle adiabat. This
+  changes results with existing inputs, including the default
+  `benchmarks-cores/test-3d-equ-tiny.cfg` for `make cmp`. In that example
+  `alpha/c_p` changes from `4e-8` to `3e-8` and the initial mantle adiabat
+  at 125 km changes from about 1810 K to 1788 K ([#188]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
@@ -617,8 +623,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 ### Fixed
 
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
-  meet at a shared vertex.
-
+  meet at a shared vertex. The shared overlap clipping also applies to
+  hydraulic remapping ([#188]).
+- Material remapping folds fractions at or below `1e-9` of the solid volume
+  into the dominant material to preserve total solid volume ([#188]).
+- Restarting a checkpoint that stores material volume fractions warns when
+  conservative material remapping is disabled and properties use marker
+  weights ([#188]).
+- Conservative material remapping reports the percentage of domain volume
+  where markers and volume fractions identify different dominant materials
+  after each remesh ([#188]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other

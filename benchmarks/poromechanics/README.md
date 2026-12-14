@@ -149,7 +149,7 @@ if it exceeds the explicit conduction bound.
 With evolving porosity and linear Biot content, remeshing
 interpolates pressure and porosity without a global fluid inventory
 constraint. The finite-density model remaps water and sensible heat.
-For evolving porosity with a retention law, set `hydraulic_content_model=1`
+For evolving porosity with a retention law, set `fluid_mass_option=1`
 and disable heat transport. The water mass is $V\rho_w\phi S_w$, and relative
 permeability multiplies the current intrinsic permeability. The porosity law
 uses water pressure for grain compression and the stress uses Bishop pressure.
