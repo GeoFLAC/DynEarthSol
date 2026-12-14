@@ -58,7 +58,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
   temperature face uses the adjacent materials to evaluate its profile at the
   current depth. Adiabatic faces meeting at a node share one facet-weighted
-  material gradient ([#188]).
+  material gradient. For `ic.temperature_option = 3`, enabling
+  `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
+  properties to the initial mantle adiabat and can move the initial
+  asthenosphere material boundary ([#188]).
 - Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
@@ -331,12 +334,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
-- `ic.temperature_option = 3` now uses the thermal expansivity and specific
-  heat of `mat.mattype_asthenosphere` for the initial mantle adiabat. This
-  changes results with existing inputs, including the default
-  `benchmarks-cores/test-3d-equ-tiny.cfg` for `make cmp`. In that example
-  `alpha/c_p` changes from `4e-8` to `3e-8` and the initial mantle adiabat
-  at 125 km changes from about 1810 K to 1788 K ([#188]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
@@ -646,6 +643,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Conservative material remapping reports the percentage of domain volume
   where markers and volume fractions identify different dominant materials
   after each remesh ([#188]).
+- The rate-and-state slip law (`mat.state_var_model = 2`) preserves the
+  transient after rapid reloads and holds the state fixed at zero slip rate
+  in explicit and PT runs. Steady-state and aging runs (`0` and `1`) are
+  unaffected ([#198]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
@@ -1278,4 +1279,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
+[#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
