@@ -1344,6 +1344,9 @@ void update_pore_pressure(const Param &param, const Variables &var,
 
 namespace {
 
+// Water mass, solid mass, solid heat capacity and sensible heat in the remap inventory.
+constexpr std::array<int,4> physical_inventory_channels = {0,2,3,4};
+
 struct CompensatedSum {
     double sum = 0, correction = 0;
 
@@ -2355,7 +2358,10 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     const bool mixed = std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
                        param.ic.porosity.end();
     if (hydraulic) outside.resize(var.nelem,0.0);
-    if (nonlinear) projected.resize(var.nnode,0.0);
+    if (nonlinear) {
+        projected.resize(var.nnode,0.0);
+        retained_cell_inventory.resize(var.nelem,0.0);
+    }
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
     visit_cell_overlaps(old_coordinate, old_connectivity, *var.coord, *var.connectivity,
                         hydraulic, integrate_first_moments,
@@ -2411,9 +2417,13 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                     if (fluid)
                         for (int k = 0; k < 3; ++k)
                             mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
-                    if (nonlinear && repeated < 0)
-                        for (int k = 0; k < 6; ++k)
-                            projected[nodes[i]][k] += overlap.product[i][j]*inventory[old][k*NODES_PER_ELEM+j];
+                    if (nonlinear && repeated < 0) {
+                        const double weight = overlap.product[i][j];
+                        for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k)
+                            retained_cell_inventory[e][k] += weight*inventory[old][physical_inventory_channels[k]*NODES_PER_ELEM+j];
+                        projected[nodes[i]][1] += weight*inventory[old][NODES_PER_ELEM+j];
+                        projected[nodes[i]][5] += weight*inventory[old][5*NODES_PER_ELEM+j];
+                    }
                 }
         }
         if (transfer_plastic) {
@@ -2591,9 +2601,17 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     const bool thermal = has_temperature_transport(param);
     CompensatedSum imported[6], physical_mapped[6];
     for (int e = 0; e < var.nelem; ++e) {
+        const auto retained = retained_cell_inventory[e];
+        // An overlap of porous solid has positive retained solid mass.
+        const bool distribute = retained[1] > 0.;
+        std::array<double,physical_inventory_channels.size()> shares[NODES_PER_ELEM]{}, totals{};
+        std::array<double,NODES_PER_ELEM> covered{};
+        double covered_volume = 0.;
         double p, t; fluid_means(var,e,p,t);
         const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double inlet = outside[e][j];
+            if (!distribute && inlet == 0.) continue;
             const int n = (*var.connectivity)[e][j];
             const auto state = remap_fluid_state(var,e,n,p,t);
             const double fluid = ratio*state.density*state.water_fraction;
@@ -2602,9 +2620,30 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             const double values[6] = {fluid,0,solid,capacity,(capacity+cf*fluid)*(*var.temperature)[n],
                                       (*var.temperature)[n]};
             for (int k = 0; k < 6; ++k) {
-                const double value = outside[e][j]*values[k];
+                const double value = inlet*values[k];
                 target[n][k] += value;
                 imported[k].add(value);
+            }
+            if (!distribute) continue;
+            covered[j] = std::max((*var.volume)[e]/NODES_PER_ELEM-inlet,0.);
+            covered_volume += covered[j];
+            for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k) {
+                shares[j][k] = covered[j]*values[physical_inventory_channels[k]];
+                totals[k] += shares[j][k];
+            }
+        }
+        if (!distribute) continue;
+        if (!(covered_volume > 0.))
+            die(EXIT_INTERNAL_ASSERT,"Retained fluid inventory requires cell overlap.");
+        // Normalize the receiving cell's inventory profile over its covered volume.
+        // This preserves the overlap total without imposing a donor profile on its nodes.
+        for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k) {
+            const int channel = physical_inventory_channels[k];
+            physical_mapped[channel].add(retained[k]);
+            if (retained[k] == 0.) continue;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const double share = totals[k] > 0. ? shares[j][k]/totals[k] : covered[j]/covered_volume;
+                target[(*var.connectivity)[e][j]][channel] += retained[k]*share;
             }
         }
     }

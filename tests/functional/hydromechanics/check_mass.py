@@ -596,6 +596,14 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
         solids=re.findall(r'Solid remap: removed/added mass \[kg\] = (\S+) (\S+); capacity \[J/K\] = (\S+) (\S+)',log)
         buffers=re.findall(r'Numerical buffer remap: removed/added/reset \[kg\] = (\S+) (\S+) (\S+)',log)
         assert len(solids)==len(buffers)==len(masses)==len(heats)==len(pairs),(kind,len(masses),len(pairs))
+        max_pressure_shift = None
+        if kind == 'thermal':
+            diagnostic = re.escape('maximum |dp| [Pa] / |dT| [K] = ')
+            shifts = re.findall(diagnostic + r'(\S+) (\S+)', log)
+            assert len(shifts) == len(pairs), (shifts, len(pairs))
+            max_pressure_shift = max(float(pressure) for pressure, _ in shifts)
+            # Catch amplification over repeated remeshes in this loaded column.
+            assert max_pressure_shift < 5*abs(cfg['bc'].getfloat('stress_val_z1')), shifts
         worst=0.;topologies=0
         boundary_remaps = []
         def state(frame):
@@ -648,6 +656,8 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False):
         else:
             exact = 0 if kind.startswith('domain') else c.continuation(exe, folder, cfg, rows)
         report = dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact)
+        if max_pressure_shift is not None:
+            report['max_remap_pressure_shift_pa'] = max_pressure_shift
         if prescribed:
             report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
         reports.append(report)

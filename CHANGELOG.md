@@ -163,9 +163,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `control.fluid_mass_option=1` evolves finite-density water mass and
   retained sensible heat. It supports evolving porosity with isothermal
   retention and saturation-dependent Darcy flow. Output reports physical water
-  and the numerical fixed-stress buffer separately. Remeshing recovers water
-  mass and sensible heat at each receiving node and records exchange with
-  prescribed boundaries. Hydrostatic initialization uses the
+  and the numerical fixed-stress buffer separately. Remeshing distributes each
+  rebuilt cell's overlapped water, solid mass, heat capacity and sensible heat
+  over its nodes using the receiving fluid and solid state. It recovers pressure
+  and temperature at those nodes and records exchange with prescribed
+  boundaries. Hydrostatic initialization uses the
   compressible fluid equation of state.
   Finite-density remapping owns its heat budget and requires
   `mesh.conservative_temperature_remap=false`.
