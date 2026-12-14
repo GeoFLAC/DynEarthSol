@@ -728,6 +728,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(*var.fluid_balance,"fluid mass balance");
                 if (var.energy_balance && bin.has_array("sensible energy balance"))
                     bin.read_array(*var.energy_balance,"sensible energy balance");
+                if (var.energy_balance && bin.has_array("fixed-stress energy balance"))
+                    bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
             if (var.pore_strain)

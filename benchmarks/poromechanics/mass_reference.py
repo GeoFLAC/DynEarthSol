@@ -112,13 +112,13 @@ class Transport:
             mass,mp,mt,moving = self.state(p,t,time/self.duration)
             rm,re = self.rates(p,t,phase,phase)
             cf = self.cell.fluid_heat
-            capacity = self.cs+cf*mass
-            a,b,c,d = mp+self.lag,mt,cf*t*mp,capacity+cf*t*mt
-            determinant = a*d-b*c
-            pdot = ((rm-moving)*d-b*(re-cf*t*moving))/determinant
-            tdot = (a*(re-cf*t*moving)-c*(rm-moving))/determinant
+            split = np.where(self.fixed,0.,self.lag*(p-self.p0))
+            capacity = self.cs+cf*(mass+split)
+            # Differentiate E=(Cs+cf(M+R))*T and eliminate d(M+R)/dt
+            # using the independently assembled mass flux.
+            tdot = (re-cf*t*rm)/capacity
+            pdot = (rm-moving-mt*tdot)/(mp+self.lag)
             pdot[self.fixed] = 0
-            tdot[self.fixed] = (re-cf*t*rm)[self.fixed]/capacity[self.fixed]
             return np.r_[pdot,tdot]
         y = np.r_[self.p0,self.t0]
         for a,b in zip((0.,.13,.47),(.13,.47,1.)):

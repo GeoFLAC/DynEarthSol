@@ -163,7 +163,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `control.fluid_mass_option=1` evolves finite-density water mass and
   retained sensible heat. It supports evolving porosity with isothermal
   retention and saturation-dependent Darcy flow. Output reports physical water
-  and the numerical fixed-stress buffer separately. Remeshing distributes each
+  and the numerical fixed-stress buffer separately. The buffer carries sensible
+  heat at the local fluid temperature during transport and remeshing.
+  The `fixed-stress energy balance` output reports the buffer's stored heat
+  change and any numerical reset at prescribed-pressure boundaries.
+  Remeshing distributes each
   rebuilt cell's overlapped water, solid mass, heat capacity and sensible heat
   over its nodes using the receiving fluid and solid state. It recovers pressure
   and temperature at those nodes and records exchange with prescribed

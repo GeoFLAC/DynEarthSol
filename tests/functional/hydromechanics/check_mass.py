@@ -261,7 +261,8 @@ def shear_checks(exe, out, timeout=600):
         for frame,time in zip(model.frames,model.time):
             mass = model.read_field(frame,'fluid mass')
             temperature = model.read_field(frame,'temperature')
-            energy = float(np.sum((model.read_field(frame,'solid heat capacity')+4180*mass)*temperature))
+            buffer = model.read_field(frame,'hydraulic split buffer')
+            energy = float(np.sum((model.read_field(frame,'solid heat capacity')+4180*(mass+buffer))*temperature))
             if initial_energy is None:initial_energy=energy
             expected = float(plastic.work(time))
             assert abs(energy-initial_energy-expected)<3e-5
@@ -326,8 +327,9 @@ def transport_checks(exe, out, timeout=600):
     predicted_mass = m0+reference.duration*rm
     predicted_heat = e0+reference.duration*re
     reservoir = np.where(reference.fixed,mass-predicted_mass,0.)
-    mass_error = float(np.max(np.abs((mass+reference.lag*(p-reference.p0)-predicted_mass)[~reference.fixed])))
-    energy_error = float(np.max(abs((reference.cs+4180*mass)*t-predicted_heat-4180*t*reservoir)))
+    split = np.where(reference.fixed,0.,reference.lag*(p-reference.p0))
+    mass_error = float(np.max(np.abs(mass+split-predicted_mass-reservoir)))
+    energy_error = float(np.max(abs((reference.cs+4180*(mass+split))*t-predicted_heat-4180*t*reservoir)))
     np.testing.assert_allclose(mass,model.read_field(frame,'fluid mass'),rtol=2e-13,atol=2e-11)
     assert mass_error<2e-10,mass_error
     assert energy_error<3e-5,energy_error
@@ -495,7 +497,7 @@ def heat_checks(exe, out, timeout=600):
                 if dim==3:case['heat_source']['point_y']=source_y
                 cell=ref
             model=run_model(exe,path,case,'column',timeout=timeout)
-            supplied=well=carried=reaction=boundary=0.;worst=0.;pold=0.;told=273.
+            supplied=well=carried=reaction=boundary=buffer_reset=0.;worst=0.;pold=0.;told=273.
             history=[]
             for f,t in zip(model.frames,model.time):
                 pn=model.read_field(f,'pore pressure');tn=model.read_field(f,'temperature')
@@ -503,16 +505,22 @@ def heat_checks(exe, out, timeout=600):
                 cs=float(model.read_field(f,'solid heat capacity').sum())
                 ledger=model.read_field(f,'sensible energy balance');water=model.read_field(f,'fluid mass balance')
                 supplied+=ledger[1];well+=ledger[2];carried+=ledger[3];reaction+=ledger[4];boundary+=water[3]
+                split_energy=model.read_field(f,'fixed-stress energy balance')
+                buffer_reset+=split_energy[1]
+                buffer_heat=float(np.sum(cell.fluid_heat*model.read_field(f,'hydraulic split buffer')*tn))
                 energy=float(np.sum((model.read_field(f,'solid heat capacity')+cell.fluid_heat*model.read_field(f,'fluid mass'))*tn))
-                assert abs(energy-cell.energy(0.,273.)-supplied-well-carried-reaction)<2e-5
+                assert abs(energy+buffer_heat-cell.energy(0.,273.)-supplied-well-carried-reaction-buffer_reset)<2e-5
                 np.testing.assert_allclose(mass,cell.mass(float(pn.mean()),float(tn.mean())),rtol=2e-12)
                 np.testing.assert_allclose(tn,tn.mean(),rtol=0,atol=2e-8)
                 if kind=='sealed' and f:
-                    dt=duration/steps;bulk=2e7+(1e7/3 if dim==2 else 0)
+                    bulk=2e7+(1e7/3 if dim==2 else 0)
                     lag=cell.density(pold,told)*.98**2/bulk
                     target=cell.energy(0.,273.)+power*t
+                    # At fixed total water, the unsplit heat equation has a constant heat capacity.
+                    expected_t=target/(cell.solid_capacity+cell.fluid_heat*cell.initial_mass)
+                    np.testing.assert_allclose(tn,expected_t,rtol=0,atol=2e-8)
                     solved=root(lambda v:[(cell.mass(v[0],v[1])+lag*(v[0]-pold)-cell.initial_mass)/cell.initial_mass,
-                        (cell.energy(v[0],v[1])-target)/target],[pold,told])
+                        (cell.energy(v[0],v[1])+cell.fluid_heat*lag*(v[0]-pold)*v[1]-target)/target],[pold,told])
                     assert solved.success,solved.message
                     pold,told=solved.x
                     worst=max(worst,abs(float(pn.mean())-pold)/1e5,abs(float(tn.mean())-told))
@@ -553,16 +561,20 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
         'sealed', 'drained', 'thermal', 'explicit', 'gvs', 'domain-add', 'domain-remove',
         'domain-prescribed', 'domain-prescribed-thermal')
     if repeated:
-        kinds = ('drained',)
+        kinds = ('drained', 'thermal', 'uniform-thermal')
     for kind in kinds:
         prescribed = kind.startswith('domain-prescribed')
-        folder=out/kind;folder.mkdir();cfg=c.configuration('domain-add' if prescribed else kind)
+        folder=out/kind;folder.mkdir()
+        cfg=c.configuration('domain-add' if prescribed else 'thermal' if kind == 'uniform-thermal' else kind)
         cfg['control'].update(fluid_mass_option='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
         cfg['control']['porosity_evolution_option']='1'
         reset_boundaries(cfg['bc'], tbc='0')
         if repeated:
             cfg['sim'].update(max_steps='40', max_time_in_yr='1', has_marker_output='false')
-        if kind=='thermal':cfg['control'].update(has_thermal_diffusion='true',has_darcy_heat_advection='true')
+        if kind in ('thermal', 'uniform-thermal'):
+            cfg['control'].update(has_thermal_diffusion='true',has_darcy_heat_advection='true')
+        if kind == 'uniform-thermal':
+            cfg['ic']['temperature_anomaly_amplitude'] = '0'
         boundary_pressures = {}
         if prescribed:
             cfg['sim']['max_steps'] = '2'
@@ -601,7 +613,8 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
         heats=re.findall(r'Sensible heat remap: removed/added/carried/reaction \[J\] = (\S+) (\S+) (\S+) (\S+);',log)
         solids=re.findall(r'Solid remap: removed/added mass \[kg\] = (\S+) (\S+); capacity \[J/K\] = (\S+) (\S+)',log)
         buffers=re.findall(r'Numerical buffer remap: removed/added/reset \[kg\] = (\S+) (\S+) (\S+)',log)
-        assert len(solids)==len(buffers)==len(masses)==len(heats)==len(pairs),(kind,len(masses),len(pairs))
+        buffer_heat=re.findall(r'Numerical buffer heat remap: removed/reset \[J\] = (\S+) (\S+)',log)
+        assert len(solids)==len(buffers)==len(masses)==len(heats)==len(buffer_heat)==len(pairs),(kind,len(masses),len(pairs))
         max_pressure_shift = None
         if kind == 'thermal' or repeated:
             diagnostic = re.escape('maximum |dp| [Pa] / |dT| [K] = ')
@@ -609,17 +622,22 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
             assert len(shifts) == len(pairs), (shifts, len(pairs))
             max_pressure_shift = max(float(pressure) for pressure, _ in shifts)
             # In the isothermal column, the remap kick stays small beside the applied traction.
-            limit = .1 if repeated else 5
+            limit = .1 if repeated and kind == 'drained' else 5
             assert max_pressure_shift < limit*abs(cfg['bc'].getfloat('stress_val_z1')), shifts
         worst=0.;topologies=0
         boundary_remaps = []
+        thermal=cfg['control'].getboolean('has_thermal_diffusion')
         def state(frame):
             mass=model.read_field(frame,'fluid mass');capacity=model.read_field(frame,'solid heat capacity');t=model.read_field(frame,'temperature')
-            return dict(mass=float(mass.sum()),buffer=float(model.read_field(frame,'hydraulic split buffer').sum()),
-                energy=float(np.sum((capacity+4180*mass)*t)),solid=float(model.read_field(frame,'solid mass').sum()),capacity=float(capacity.sum()),
+            buffer=model.read_field(frame,'hydraulic split buffer')
+            return dict(mass=float(mass.sum()),buffer=float(buffer.sum()),
+                energy=float(np.sum((capacity+4180*mass)*t)),buffer_heat=float(np.sum(4180*buffer*t)) if thermal else 0.,
+                solid=float(model.read_field(frame,'solid mass').sum()),capacity=float(capacity.sum()),
                 cells=model.read_field(frame,'connectivity'),nodes=model.read_field(frame,'coordinate'))
-        for (before,after),mi,ei,si,bi in zip(pairs,masses,heats,solids,buffers):
+        for (before,after),mi,ei,si,bi,hi in zip(pairs,masses,heats,solids,buffers,buffer_heat):
             x,y=state(before['frame']),state(after['frame']);removed,added,boundary,reset=map(float,mi);eremoved,eadded,carried,reaction=map(float,ei)
+            bheat_removed,bheat_reset=map(float,hi)
+            heat_residual=y['energy']-x['energy']+y['buffer_heat']-x['buffer_heat']+eremoved-eadded+bheat_removed-carried-reaction-bheat_reset
             if kind == 'sealed':
                 assert boundary == carried == 0
             if prescribed:
@@ -635,16 +653,20 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
                 # Same accepted step: reservoir exchange belongs to the remap ledger.
                 np.testing.assert_array_equal(model.read_field(before['frame'], 'fluid mass balance'),
                                               model.read_field(after['frame'], 'fluid mass balance'))
+                if thermal:
+                    for ledger in ('sensible energy balance', 'fixed-stress energy balance'):
+                        np.testing.assert_array_equal(model.read_field(before['frame'], ledger),
+                                                      model.read_field(after['frame'], ledger))
                 boundary_remaps.append(dict(time=after['time'], removed=removed, added=added,
                                             exchange=boundary, carried_heat=carried,
                                             mass_residual=y['mass']-x['mass']+removed-added-boundary,
-                                            heat_residual=y['energy']-x['energy']+eremoved-eadded-carried-reaction))
+                                            heat_residual=heat_residual))
             if partly_saturated:
                 for row in (before,after):
                     saturation = model.read_field(row['frame'],'pore saturation')
                     assert ((saturation > .1) & (saturation < 1)).all()
             mass_error=abs(y['mass']-x['mass']+removed-added-boundary)/x['mass']
-            heat_error=abs(y['energy']-x['energy']+eremoved-eadded-carried-reaction)/x['energy']
+            heat_error=abs(heat_residual)/x['energy']
             assert mass_error<3e-12,(kind,mass_error)
             assert heat_error<3e-12,(kind,heat_error)
             sremoved,sadded,cremoved,cadded=map(float,si);bremoved,badded,breset=map(float,bi)
@@ -665,6 +687,15 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
         report = dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact)
         if max_pressure_shift is not None:
             report['max_remap_pressure_shift_pa'] = max_pressure_shift
+        if repeated and kind in ('thermal','uniform-thermal'):
+            initial=model.read_field(rows[0]['frame'],'temperature')
+            lo, hi = min(initial.min(),273.), initial.max()
+            tolerance = 1e-8 if kind == 'uniform-thermal' else .5
+            bounds=[(t.min(),t.max()) for row in rows
+                    for t in (model.read_field(row['frame'],'temperature'),)]
+            min_t, max_t = min(x[0] for x in bounds), max(x[1] for x in bounds)
+            assert lo-tolerance <= min_t <= max_t <= hi+tolerance, (kind,min_t,max_t)
+            report.update(min_temperature_k=float(min_t),max_temperature_k=float(max_t))
         if prescribed:
             report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
         reports.append(report)

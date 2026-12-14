@@ -579,8 +579,6 @@ private:
                    double fraction, double &slope, double *thermal_slope = nullptr) const;
     double invert(const Param &param, const Variables &var, int n, double fraction,
                   double value, double guess, double t) const;
-    bool equilibrate(const Param &param, const Variables &var, int n, double fraction,
-                     double mass_target, double energy_target, double &p, double &t) const;
 };
 
 struct CellOverlap;
@@ -606,12 +604,13 @@ private:
     double total[3] = {};
     double magnitude[3] = {};
     double mapped[3] = {};
-    Array2D<double,6*NODES_PER_ELEM> inventory;
-    Array2D<double,6> projected;
+    static constexpr int inventory_channels = 7;
+    Array2D<double,inventory_channels*NODES_PER_ELEM> inventory;
+    Array2D<double,inventory_channels> projected;
     Array2D<double,4> retained_cell_inventory;
     double_vec old_pore_fraction;
     Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
-    double physical_total[6] = {};
+    double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
     void restore_inventory(const Param &param, Variables &var) const;

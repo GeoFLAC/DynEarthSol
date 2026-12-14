@@ -1344,8 +1344,8 @@ void update_pore_pressure(const Param &param, const Variables &var,
 
 namespace {
 
-// Water mass, solid mass, solid heat capacity and sensible heat in the remap inventory.
-constexpr std::array<int,4> physical_inventory_channels = {0,2,3,4};
+// Water mass, solid mass and solid heat capacity in the remap inventory.
+constexpr std::array<int,3> physical_inventory_channels = {0,2,3};
 
 struct CompensatedSum {
     double sum = 0, correction = 0;
@@ -1644,44 +1644,6 @@ double HydraulicStep::invert(const Param &param, const Variables &var, int n, do
     return invert_patch_fluid_mass(var,reference,n,fraction,value,guess,t,pressure[n],initial_mass[n],lag[n]);
 }
 
-#pragma acc routine seq
-bool HydraulicStep::equilibrate(const Param &param, const Variables &var, int n, double fraction,
-                                double mass_target, double energy_target, double &p, double &t) const
-{
-    const double cf = var.mat->cp_fluid(0), solid = (*var.solid_capacity)[n];
-    const double tolerance = 128*std::numeric_limits<double>::epsilon()*
-        std::max(std::fabs(energy_target),std::fabs(initial_energy[n]));
-    if (!(energy_target > 0 && std::isfinite(energy_target))) return false;
-    for (int i = 0; i < 80; ++i) {
-        p = invert(param,var,n,fraction,mass_target,p,t);
-        double mp, mt;
-        const double m = content(param,var,n,p,t,fraction,mp,&mt);
-        if (!(m > 0 && std::isfinite(m) && std::isfinite(p))) return false;
-        const double capacity = solid+cf*m;
-        const double residual = capacity*t-energy_target;
-        const double tangent = capacity+cf*t*mt*lag[n]/(mp+lag[n]);
-        if (!(t > 0 && tangent > 0 && std::isfinite(tangent))) return false;
-        if (std::fabs(residual) <= tolerance) return true;
-        double increment = -residual/tangent;
-        bool accepted = false;
-        for (int j = 0; j < 40; ++j) {
-            const double next_t = t+increment;
-            if (next_t > 0 && std::isfinite(next_t)) {
-                const double next_p = invert(param,var,n,fraction,mass_target,p,next_t);
-                double slope;
-                const double next_mass = content(param,var,n,next_p,next_t,fraction,slope);
-                if (next_mass > 0 && std::isfinite(next_mass) &&
-                    std::fabs((solid+cf*next_mass)*next_t-energy_target) < std::fabs(residual)) {
-                    t = next_t; p = next_p; accepted = true; break;
-                }
-            }
-            increment *= .5;
-        }
-        if (!accepted) return false;
-    }
-    return false;
-}
-
 void HydraulicStep::advance(const Param &param, Variables &var)
 {
     if (!var.fluid_split) return;
@@ -1843,8 +1805,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         double limit = deformation > .05 ? interval*.05/deformation : interval;
         for (int n = 0; n < var.nnode; ++n) {
             double slope;
-            double mt;
-            content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],fraction,slope,&mt);
+            content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],fraction,slope);
             rate[n] = row[n] = outgoing[n] = 0;
             if (thermal) energy_rate[n] = heat_row[n] = 0;
             const int *patch = var.support.patch(n), *local = var.support.local(n);
@@ -1872,12 +1833,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             if (row[n] > 0 && slope+lag[n] > 0) limit = std::min(limit,.5*(slope+lag[n])/row[n]);
             if (outgoing[n] > 0 && mass[n] > 0) limit = std::min(limit,.5*mass[n]/outgoing[n]);
             if (thermal) {
-                const double t = (*var.temperature)[n], capacity = (*var.solid_capacity)[n]+cf*mass[n];
-                const double tangent = capacity+cf*t*mt*lag[n]/(slope+lag[n]);
+                const double split = pressure_boundary(n,var,faces,porous_tags) < 0
+                    ? lag[n]*((*var.ppressure)[n]-pressure[n]) : 0.;
+                const double capacity = (*var.solid_capacity)[n]+cf*(mass[n]+split);
                 heat_row[n] += cf*source+std::fabs(var.mat->alpha_fluid(e))*source_heat[n];
-                if (!(tangent > 0 && std::isfinite(tangent)))
+                if (!(capacity > 0 && std::isfinite(capacity)))
                     die(EXIT_RUNTIME_NAN,"Finite-density sensible heat has nonpositive constrained capacity.");
-                if (heat_row[n] > 0) limit = std::min(limit,.5*tangent/heat_row[n]);
+                if (heat_row[n] > 0) limit = std::min(limit,.5*capacity/heat_row[n]);
             }
         }
         // Each natural face has its own peak over the remaining interval.
@@ -1969,16 +1931,31 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                         const double predicted_capacity = (*var.solid_capacity)[n]+cf*predicted_mass;
                         step->candidate_temperature[n] = predicted_capacity > 0 ? predicted_energy/predicted_capacity : -1;
                     }
-                } else if (thermal && !fixed) {
-                    if (!step->equilibrate(param,var,n,next_fraction,augmented_target,predicted_energy,
-                                     step->candidate[n],step->candidate_temperature[n])) accepted = false;
                 } else {
-                    step->candidate[n] = step->invert(param,var,n,next_fraction,augmented_target,
-                                          step->candidate[n],step->candidate_temperature[n]);
+                    if (thermal && !fixed) {
+                        // The mass equation fixes M + R. Use that same capacity
+                        // in the heat equation and ramp in c_f R_old T_old.
+                        const double capacity = (*var.solid_capacity)[n]+cf*augmented_target;
+                        const double old_buffer_heat = cf*step->initial_split[n]*step->temperature[n];
+                        step->candidate_temperature[n] = capacity > 0.
+                            ? (predicted_energy+next_fraction*old_buffer_heat)/capacity : -1.;
+                    }
+                    const double next_t = step->candidate_temperature[n];
+                    if (next_t > 0. && std::isfinite(next_t))
+                        step->candidate[n] = step->invert(param,var,n,next_fraction,augmented_target,
+                                                          step->candidate[n],next_t);
+                    else {
+                        accepted = false;
+                        continue;
+                    }
                 }
                 double slope;
                 step->candidate_mass[n] = step->content(param,var,n,step->candidate[n],step->candidate_temperature[n],next_fraction,slope);
-                step->candidate_energy[n] = ((*var.solid_capacity)[n]+cf*step->candidate_mass[n])*step->candidate_temperature[n];
+                const double split = side < 0 ? step->lag[n]*(step->candidate[n]-step->pressure[n]) : 0.;
+                const double new_t = step->candidate_temperature[n];
+                step->candidate_energy[n] = ((*var.solid_capacity)[n]+cf*(step->candidate_mass[n]+split))*new_t;
+                if (thermal && side < 0)
+                    step->candidate_energy[n] -= next_fraction*cf*step->initial_split[n]*step->temperature[n];
                 if (!(std::isfinite(step->candidate[n]) && step->candidate_mass[n] >= 0 && std::isfinite(step->candidate_mass[n]) &&
                       step->candidate_temperature[n] > 0 && std::isfinite(step->candidate_temperature[n]) &&
                       std::isfinite(step->candidate_energy[n]))) accepted = false;
@@ -2050,22 +2027,31 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         die(EXIT_INTERNAL_ASSERT,"Finite-density transport fails its mass constraint.");
     *var.fluid_balance = {stored,buffer,extraction,boundary,reset,residual};
     if (thermal) {
-        double change = 0, magnitude = 0;
+        CompensatedSum change, magnitude, buffer_heat_change, buffer_heat_reset;
         for (int n = 0; n < var.nnode; ++n) {
             const double actual = ((*var.solid_capacity)[n]+cf*nodal_fluid_mass(param,var,n))*(*var.temperature)[n];
-            change += actual-initial_energy[n];
-            magnitude += std::fabs(actual)+std::fabs(initial_energy[n]);
+            const double old_buffer_heat = cf*initial_split[n]*temperature[n];
+            const double new_buffer_heat = cf*(*var.fluid_split)[n]*(*var.temperature)[n];
+            change.add(actual-initial_energy[n]);
+            buffer_heat_change.add(new_buffer_heat-old_buffer_heat);
+            if (pressure_boundary(n,var,faces,porous_tags) >= 0)
+                buffer_heat_reset.add(-old_buffer_heat);
+            magnitude.add(std::fabs(actual)+std::fabs(initial_energy[n])+
+                          std::fabs(old_buffer_heat)+std::fabs(new_buffer_heat));
         }
-        const double error = change-supplied_heat-well_heat-carried_heat-thermal_reaction;
-        const double roundoff = 1024*std::numeric_limits<double>::epsilon()*magnitude+
-            1e-10*(std::fabs(change)+std::fabs(supplied_heat)+std::fabs(well_heat)+std::fabs(carried_heat)+std::fabs(thermal_reaction));
+        const double numerical_heat = buffer_heat_change.sum-buffer_heat_reset.sum;
+        const double error = change.sum+numerical_heat-supplied_heat-well_heat-carried_heat-thermal_reaction;
+        const double roundoff = 1024*std::numeric_limits<double>::epsilon()*magnitude.sum+
+            1e-10*(std::fabs(change.sum)+std::fabs(numerical_heat)+std::fabs(supplied_heat)+
+                   std::fabs(well_heat)+std::fabs(carried_heat)+std::fabs(thermal_reaction));
         if (!std::isfinite(error) || std::fabs(error) > roundoff) {
             std::fprintf(stderr,"Sensible heat: change %.17g, supplied %.17g, source %.17g, carried %.17g, reaction %.17g, error %.17g, tolerance %.17g, substeps %llu\n",
-                         change,supplied_heat,well_heat,carried_heat,thermal_reaction,error,roundoff,
+                         change.sum,supplied_heat,well_heat,carried_heat,thermal_reaction,error,roundoff,
                          static_cast<unsigned long long>(steps));
             die(EXIT_INTERNAL_ASSERT,"Finite-density transport fails its sensible-energy constraint.");
         }
-        *var.energy_balance = {change,supplied_heat,well_heat,carried_heat,thermal_reaction,error};
+        *var.energy_balance = {change.sum,supplied_heat,well_heat,carried_heat,thermal_reaction,error};
+        var.split_energy_balance = {buffer_heat_change.sum,buffer_heat_reset.sum};
         if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(),var.pending_shear_heat->end(),0.0);
     }
     if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
@@ -2283,7 +2269,8 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
     }
     if (nonlinear) {
         const auto volume = lumped_volume(var);
-        CompensatedSum inventory_total[6];
+        const bool thermal = has_temperature_transport(param);
+        CompensatedSum total_inventory[inventory_channels];
         inventory.resize(var.nelem);
         old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
@@ -2295,16 +2282,18 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
                 const auto state = remap_fluid_state(var,e,n,p,t);
                 const double mass = ratio*state.density*state.water_fraction;
                 const double solid = (*var.solid_mass)[n]/volume[n], capacity = (*var.solid_capacity)[n]/volume[n];
-                const double values[6] = {mass,(*var.fluid_split)[n]/volume[n],solid,capacity,
-                    (capacity+var.mat->cp_fluid(e)*mass)*(*var.temperature)[n],
-                    (*var.temperature)[n]-(*var.pending_temperature)[n]};
-                for (int k = 0; k < 6; ++k) {
+                const double cf = var.mat->cp_fluid(e), t_node = (*var.temperature)[n];
+                const double split = (*var.fluid_split)[n]/volume[n];
+                const double values[inventory_channels] = {mass,split,solid,capacity,
+                    (capacity+cf*mass)*t_node,t_node-(*var.pending_temperature)[n],
+                    thermal ? cf*split*t_node : 0.};
+                for (int k = 0; k < inventory_channels; ++k) {
                     inventory[e][k*NODES_PER_ELEM+j] = values[k];
-                    inventory_total[k].add((*var.volume)[e]*values[k]/NODES_PER_ELEM);
+                    total_inventory[k].add((*var.volume)[e]*values[k]/NODES_PER_ELEM);
                 }
             }
         }
-        for (int k = 0; k < 6; ++k) physical_total[k] = inventory_total[k].sum;
+        for (int k = 0; k < inventory_channels; ++k) inventory_total[k] = total_inventory[k].sum;
     }
     if (!fluid) return;
     old_content.resize(var.nelem);
@@ -2404,7 +2393,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         if (repeated >= 0) {
             // Lumped nodal inventory is already on the same support.
             for (int i = 0; i < NODES_PER_ELEM; ++i)
-                for (int k = 0; k < 6; ++k)
+                for (int k = 0; k < inventory_channels; ++k)
                     projected[nodes[i]][k] += volume/NODES_PER_ELEM*inventory[repeated][k*NODES_PER_ELEM+match[i]];
         }
         for (const auto &[old, overlap] : overlaps) {
@@ -2427,8 +2416,10 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                         const double weight = overlap.product[i][j];
                         for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k)
                             retained_cell_inventory[e][k] += weight*inventory[old][physical_inventory_channels[k]*NODES_PER_ELEM+j];
+                        retained_cell_inventory[e][3] += weight*inventory[old][4*NODES_PER_ELEM+j];
                         projected[nodes[i]][1] += weight*inventory[old][NODES_PER_ELEM+j];
                         projected[nodes[i]][5] += weight*inventory[old][5*NODES_PER_ELEM+j];
+                        projected[nodes[i]][6] += weight*inventory[old][6*NODES_PER_ELEM+j];
                     }
                 }
         }
@@ -2627,11 +2618,11 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     if (limited_cells != 0)
         std::printf("    Pore volume remap: %d cells outside the receiving Biot range; "
                     "absolute residual [m^%d] = %.17g\n",limited_cells,NDIMS,pore_volume_residual.sum);
-    Array2D<double,6> target(projected);
+    Array2D<double,inventory_channels> target(projected);
     const auto volume = lumped_volume(var);
     const double cf = var.mat->cp_fluid(0);
     const bool thermal = has_temperature_transport(param);
-    CompensatedSum imported[6], physical_mapped[6];
+    CompensatedSum imported[inventory_channels], mapped_inventory[inventory_channels];
     for (int e = 0; e < var.nelem; ++e) {
         const auto retained = retained_cell_inventory[e];
         // An overlap of porous solid has positive retained solid mass.
@@ -2649,9 +2640,9 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             const double fluid = ratio*state.density*state.water_fraction;
             const double solid = ratio*(1-state.porosity)*var.mat->rho(e);
             const double capacity = solid*var.mat->cp(e);
-            const double values[6] = {fluid,0,solid,capacity,(capacity+cf*fluid)*(*var.temperature)[n],
-                                      (*var.temperature)[n]};
-            for (int k = 0; k < 6; ++k) {
+            const double values[inventory_channels] = {fluid,0,solid,capacity,
+                (capacity+cf*fluid)*(*var.temperature)[n],(*var.temperature)[n],0.};
+            for (int k = 0; k < inventory_channels; ++k) {
                 const double value = inlet*values[k];
                 target[n][k] += value;
                 imported[k].add(value);
@@ -2669,15 +2660,30 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             die(EXIT_INTERNAL_ASSERT,"Retained fluid inventory requires cell overlap.");
         // Normalize the receiving cell's inventory profile over its covered volume.
         // This preserves the overlap total without imposing a donor profile on its nodes.
+        std::array<double,NODES_PER_ELEM> heat{};
         for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k) {
             const int channel = physical_inventory_channels[k];
-            physical_mapped[channel].add(retained[k]);
+            mapped_inventory[channel].add(retained[k]);
             if (retained[k] == 0.) continue;
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 const double share = totals[k] > 0. ? shares[j][k]/totals[k] : covered[j]/covered_volume;
-                target[(*var.connectivity)[e][j]][channel] += retained[k]*share;
+                const double amount = retained[k]*share;
+                target[(*var.connectivity)[e][j]][channel] += amount;
+                if (channel == 0) heat[j] += cf*amount;
+                if (channel == 3) heat[j] += amount;
             }
         }
+        // Weight heat by the transferred capacity so a uniform temperature
+        // remains uniform even when donor and receiving capacities differ.
+        double trial_energy = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            heat[j] *= (*var.temperature)[(*var.connectivity)[e][j]];
+            trial_energy += heat[j];
+        }
+        mapped_inventory[4].add(retained[3]);
+        if (retained[3] > 0. && trial_energy > 0.)
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                target[(*var.connectivity)[e][j]][4] += retained[3]*(heat[j]/trial_energy);
     }
     // Keep the interpolated pressure as the constitutive reference while
     // reconstructing the inventory against the actual face pressure.
@@ -2700,13 +2706,14 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
             die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive physical inventory.");
         (*var.solid_mass)[n] = target[n][2];
         (*var.solid_capacity)[n] = target[n][3];
-        for (int k = 0; k < 6; ++k) physical_mapped[k].add(projected[n][k]);
+        for (int k = 0; k < inventory_channels; ++k) mapped_inventory[k].add(projected[n][k]);
     }
-    const double mass_scale = physical_mapped[0].sum + imported[0].sum;
-    const double heat_scale = physical_mapped[4].sum + imported[4].sum;
+    const double mass_scale = mapped_inventory[0].sum + imported[0].sum;
+    const double heat_scale = mapped_inventory[4].sum + imported[4].sum + mapped_inventory[6].sum;
     const double roundoff = 512*std::numeric_limits<double>::epsilon();
     const double mass_tolerance = roundoff*mass_scale;
-    const double heat_tolerance = roundoff*heat_scale;
+    const double heat_tolerance = roundoff*(mapped_inventory[4].sum+imported[4].sum+
+                                            std::fabs(mapped_inventory[6].sum));
 
     // Each projected inventory already contains the contributions from the
     // full nodal support. Closing it independently prevents a common patch
@@ -2719,12 +2726,15 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         const double initial_temperature = (*var.temperature)[n];
         double temperature = initial_temperature;
         if (free_t[n]) {
-            // A prescribed pressure reservoir carries cf*T*dM. After removing
-            // that contribution the projected mass sets the heat capacity.
-            const double capacity = target[n][3]+cf*target[n][0];
+            // Boundary exchange and buffer resets carry heat at the recovered
+            // temperature, leaving the projected capacity in this equation.
+            const double capacity = target[n][3]+cf*(target[n][0]+target[n][1]);
+            const double heat = target[n][4]+target[n][6];
+            if (!(capacity > 0. && heat > 0.))
+                die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive augmented heat inventory.");
             const double energy = capacity*temperature;
-            if (std::fabs(energy-target[n][4]) > roundoff*std::max(energy,target[n][4]))
-                temperature = target[n][4]/capacity;
+            if (std::fabs(energy-heat) > roundoff*std::max(energy,heat))
+                temperature = heat/capacity;
         }
         double mp, mt;
         const double pressure = recovered_pressure[n];
@@ -2742,7 +2752,7 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         max_pressure_shift = std::max(max_pressure_shift,std::fabs(dp));
         max_temperature_shift = std::max(max_temperature_shift,std::fabs(temperature_shift[n]));
     }
-    CompensatedSum boundary, carried, reaction, numerical_reset;
+    CompensatedSum boundary, carried, reaction, numerical_reset, buffer_heat_reset;
     CompensatedSum remaining_mass, remaining_heat;
     for (int n = 0; n < var.nnode; ++n) {
         double mp, mt;
@@ -2750,14 +2760,17 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
         const double water_reaction = free_p[n] ? 0 : mass-target[n][0];
         const double heat_reaction = cf*t*water_reaction;
-        const double energy = (target[n][3]+cf*mass)*t;
+        const double split = free_p[n] ? target[n][1] : 0.;
+        const double energy = (target[n][3]+cf*(mass+(thermal ? split : 0.)))*t;
+        const double heat_reset = thermal ? cf*t*(split-target[n][1]) : 0.;
         boundary.add(water_reaction); carried.add(heat_reaction);
-        if (!free_t[n]) reaction.add(energy-target[n][4]-heat_reaction);
+        buffer_heat_reset.add(heat_reset);
+        if (!free_t[n]) reaction.add(energy-target[n][4]-target[n][6]-heat_reaction-heat_reset);
         if (!free_p[n]) numerical_reset.add(-target[n][1]);
         remaining_mass.add(mass); remaining_heat.add(energy);
     }
     if (std::fabs(remaining_mass.sum-mass_scale-boundary.sum) > 2*mass_tolerance ||
-        std::fabs(remaining_heat.sum-heat_scale-carried.sum-reaction.sum) > 2*heat_tolerance)
+        std::fabs(remaining_heat.sum-heat_scale-carried.sum-reaction.sum-buffer_heat_reset.sum) > 2*heat_tolerance)
         die(EXIT_INTERNAL_ASSERT,"Fluid remap fails its physical inventory constraints.");
     for (int e = 0; e < var.nelem; ++e) {
         double pressure_change = 0, temperature_change = 0;
@@ -2783,14 +2796,16 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
     if (std::fabs(actual.sum-remaining_mass.sum) > 2*mass_tolerance)
         die(EXIT_INTERNAL_ASSERT,"Fluid remap reconstruction changes its anchored mass.");
     std::printf("    Fluid mass remap: removed/added/boundary [kg] = %.17g %.17g %.17g; numerical reset [kg] = %.17g\n",
-                physical_total[0]-physical_mapped[0].sum,imported[0].sum,boundary.sum,numerical_reset.sum);
+                inventory_total[0]-mapped_inventory[0].sum,imported[0].sum,boundary.sum,numerical_reset.sum);
     std::printf("    Sensible heat remap: removed/added/carried/reaction [J] = %.17g %.17g %.17g %.17g;\n",
-                physical_total[4]-physical_mapped[4].sum,imported[4].sum,carried.sum,reaction.sum);
+                inventory_total[4]-mapped_inventory[4].sum,imported[4].sum,carried.sum,reaction.sum);
     std::printf("    Finite-density remap nodes: %d; maximum |dp| [Pa] / |dT| [K] = %.17g %.17g\n",
                 recovered_nodes,max_pressure_shift,max_temperature_shift);
     std::printf("    Solid remap: removed/added mass [kg] = %.17g %.17g; capacity [J/K] = %.17g %.17g\n",
-                physical_total[2]-physical_mapped[2].sum,imported[2].sum,
-                physical_total[3]-physical_mapped[3].sum,imported[3].sum);
+                inventory_total[2]-mapped_inventory[2].sum,imported[2].sum,
+                inventory_total[3]-mapped_inventory[3].sum,imported[3].sum);
     std::printf("    Numerical buffer remap: removed/added/reset [kg] = %.17g %.17g %.17g\n",
-                physical_total[1]-physical_mapped[1].sum,imported[1].sum,numerical_reset.sum);
+                inventory_total[1]-mapped_inventory[1].sum,imported[1].sum,numerical_reset.sum);
+    std::printf("    Numerical buffer heat remap: removed/reset [J] = %.17g %.17g\n",
+                inventory_total[6]-mapped_inventory[6].sum,buffer_heat_reset.sum);
 }

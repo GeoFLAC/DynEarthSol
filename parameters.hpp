@@ -1196,6 +1196,7 @@ struct Variables {
     double_vec *solid_capacity = nullptr; // material heat capacity carried by nodes (J/K; J/m/K)
     double_vec *pending_temperature = nullptr; // accepted increment awaiting mechanical consumption
     double_vec *energy_balance = nullptr; // sensible energy change, sources, carried heat, boundary reactions, error
+    double_vec split_energy_balance; // change and boundary reset of the fixed-stress energy buffer
     double fluid_reference_temperature = 0; // EOS reference, preserved when temperature boundaries change
     double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)
     PointSourceOwners fluid_points, heat_points;
