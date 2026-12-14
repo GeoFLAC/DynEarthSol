@@ -1225,20 +1225,37 @@ double SurfaceTopo::heff_at(ConstArrayAccessor p, double d) const
     return heff_at(c, d);
 }
 
+void SurfaceReference::build(const Param& param, const Variables& var)
+{
+    // The relief's load is attenuated with depth: the full (columnar) load at every depth would
+    // carry its horizontal gradient rho0 g dh/dx to the base, with no shear stress to balance it.
+    rock.build(param, var);
+}
+
+double SurfaceReference::pressure(const Param& param, const double* p) const
+{
+    return ref_pressure(param, rock.zeff(p));
+}
+
 void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    SurfaceReference surface;
+    surface.build(param, var);
+    // A host loop: it runs at most once per frame write, so it needs no device copy of the local surface.
+    #pragma acc wait
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, ref_pressure_e)
+    #pragma omp parallel for default(none) shared(param, var, surface, ref_pressure_e)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
-        double zc = 0;
+        double c[NDIMS] = {0.0};
         for (int k = 0; k < NODES_PER_ELEM; ++k)
-            zc += (*var.coord)[conn[k]][NDIMS-1];
-        zc /= NODES_PER_ELEM;
-        ref_pressure_e[e] = ref_pressure(param, zc);
+            for (int d = 0; d < NDIMS; ++d)
+                c[d] += (*var.coord)[conn[k]][d];
+        for (int d = 0; d < NDIMS; ++d)
+            c[d] /= NODES_PER_ELEM;
+        ref_pressure_e[e] = surface.pressure(param, c);
     }
 }
 
@@ -1321,16 +1338,16 @@ static double remesh_pore_load(const Variables &var, const double_vec &excess, i
 
 
 void center_stress_to_ref(const Param &param, const Variables &var,
-                          const SurfaceTopo &topo, RemeshScratch &rs)
+                          const SurfaceReference &surface, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Transfer the stress relative to the lithostat and excess pore load.
+    // Transfer the stress relative to the reference pressure and excess pore load.
     // This removes the depth dependence for nearest-neighbor interpolation
     // and reduces extrapolation error in the SPR fit at the surface.
     const double_vec *pore_excess = remesh_pore_excess(param, var);
     double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, topo, spr_p_ref_old, pore_excess)
+    #pragma omp parallel for default(none) shared(param, var, surface, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -1341,8 +1358,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
                 c[d] += (*var.coord)[conn[k]][d];
         for (int d = 0; d < NDIMS; ++d)
             c[d] /= NODES_PER_ELEM;
-        const double lithostat = ref_pressure(param, topo.zeff(c));
-        double p_ref_old = lithostat;
+        const double reference = surface.pressure(param, c);
+        double p_ref_old = reference;
         if (pore_excess) p_ref_old += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*var.stress)[e];
         // Shift diagonal components: add p_ref so stress becomes small deviatoric
@@ -1351,8 +1368,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
         if (param.mat.is_plane_strain)
             (*var.stressyy)[e] += p_ref_old;
 
-        // The new topo table can change the lithostat even at untouched elements.
-        (*spr_p_ref_old)[e] = lithostat;
+        // The new topo table can change the reference even at untouched elements.
+        (*spr_p_ref_old)[e] = reference;
     }
 
     #pragma acc wait
@@ -1407,7 +1424,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 }
 
 static void spr_node_to_elem(const Param &param, const Variables &var,
-                             const SurfaceTopo &topo, const RemeshScratch &rs,
+                             const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress_n, const double_vec *stressyy_n,
                              const double_vec *pore_excess, tensor_t *stress, double_vec *stressyy)
 {
@@ -1425,7 +1442,7 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
     const double_vec *spr_blend_weight = rs.spr_blend_weight.get();
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, topo, stress_n) \
+    #pragma omp parallel for default(none) shared(param, var, surface, stress_n) \
             firstprivate(sea_level, rho_w_g)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
@@ -1434,7 +1451,9 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
         double z = (*var.coord)[n][NDIMS-1];
         double p_water = (z < sea_level) ? rho_w_g * (sea_level - z) : 0.0;
 
-        double p_ref_node = ref_pressure(param, topo.zeff((*var.coord)[n]));
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
+        double p_ref_node = surface.pressure(param, c);
 
         (*stress_n)[n][NDIMS-1] = p_ref_node - p_water;
         (*stress_n)[n][(NDIMS-1)*2] = 0.0;
@@ -1541,7 +1560,7 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
 
 
 void restore_stress_from_ref(const Param &param, const Variables &var,
-                             const SurfaceTopo &topo, const RemeshScratch &rs,
+                             const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress, double_vec *stressyy, bool averaged)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -1550,20 +1569,20 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
     const double_vec *pore_excess = averaged ? nullptr : remesh_pore_excess(param, var);
     tensor_t *stress_n = averaged ? rs.avg_stress_n.get() : rs.stress_n.get();
     if (stress_n)
-        spr_node_to_elem(param, var, topo, rs, stress_n, rs.stressyy_n.get(),
+        spr_node_to_elem(param, var, surface, rs, stress_n, rs.stressyy_n.get(),
                          pore_excess, stress, stressyy);
 
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
     const double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, topo, \
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, surface, \
             remesh_is_changed, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         double p_ref;
         if ((*remesh_is_changed)[e] == 0) {
-            // Keep the old lithostat for untouched elements.
+            // Keep the old reference for untouched elements.
             p_ref = (*spr_p_ref_old)[e];
         } else {
             ConstConnAccessor conn = (*var.connectivity)[e];
@@ -1573,7 +1592,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                     c[d] += (*var.coord)[conn[k]][d];
             for (int d = 0; d < NDIMS; ++d)
                 c[d] /= NODES_PER_ELEM;
-            p_ref = ref_pressure(param, topo.zeff(c));
+            p_ref = surface.pressure(param, c);
         }
         if (pore_excess) p_ref += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*stress)[e];

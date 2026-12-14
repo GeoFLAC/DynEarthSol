@@ -84,7 +84,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
                 double_vec &etmp, double_vec *stressyy = nullptr, bool porous_only = false);
 
-// Surface-relative reference pressure for SPR remeshing: ref_pressure is evaluated
+// Surface-relative reference pressure for SurfaceReference (below): ref_pressure is evaluated
 // at the effective depth below the CURRENT surface instead of the fixed datum z = 0,
 //     zeff(x,z) = z - h_eff(x,d),   h_eff = sum_m w_m a_m e^{-k_m d},
 // where {a_m} is the DCT-I cosine series of the surface elevation z_surf(x)
@@ -136,7 +136,18 @@ struct SurfaceTopo {
 #endif
 };
 
-// ref_pressure() at each element centroid into ref_pressure_e.
+// The reference pressure below the current surface: ref_pressure() at the attenuated zeff() of
+// the rock surface. The initial stress (update_ref_pressure_e) and the remesh stress remap read
+// this one rule, so a remap centers the stress on the rule the initial stress used, evaluated
+// on the current surface.
+struct SurfaceReference {
+    SurfaceTopo rock;
+    void build(const Param& param, const Variables& var);
+    #pragma acc routine seq
+    double pressure(const Param& param, const double* p) const;   // p: double[NDIMS]
+};
+
+// SurfaceReference::pressure() at each element centroid into ref_pressure_e.
 void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e);
 
 // The remesh stress remap, in call order. center_/restore_ are the reference
@@ -149,7 +160,7 @@ void update_ref_pressure_e(const Param &param, const Variables &var, double_vec 
 //     stress trace, so centering changes the weight it would produce.
 //  2. restore_stress_from_ref LAST -- it undoes the centering for whatever
 //     produced the final centered stress (the blend, or the NN remap alone).
-// Each takes the SurfaceTopo of its own mesh, built once by the caller: old mesh
+// Each takes the SurfaceReference of its own mesh, built once by the caller: old mesh
 // for the weight/centering pair, new mesh for the recovery/restore pair. The
 // stress-remap transients they share are remesh()'s RemeshScratch (remesh-scratch.hpp).
 struct RemeshScratch;
@@ -157,7 +168,7 @@ struct RemeshScratch;
 void compute_spr_blend_weight(const Param& param, const Variables& var, RemeshScratch& rs);
 
 void center_stress_to_ref(const Param& param, const Variables& var,
-                          const SurfaceTopo& topo, RemeshScratch& rs);
+                          const SurfaceReference& surface, RemeshScratch& rs);
 
 // stressyy, stressyy_n: the out-of-plane stress in plane strain, else null.
 void spr_elem_to_node(const Param& param, const Variables& var,
@@ -165,7 +176,7 @@ void spr_elem_to_node(const Param& param, const Variables& var,
                       tensor_t* stress_n, double_vec* stressyy_n);
 
 void restore_stress_from_ref(const Param& param, const Variables& var,
-                             const SurfaceTopo& topo, const RemeshScratch& rs,
+                             const SurfaceReference& surface, const RemeshScratch& rs,
                              tensor_t* stress, double_vec* stressyy, bool averaged = false);
 
 constexpr int dt_controls_version = 2;

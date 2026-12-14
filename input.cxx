@@ -154,9 +154,10 @@ static void declare_parameters(opt::Registry &cfg,
          "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element at the frame's state, "
          "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor, and rho_f of the "
          "temperature with control.has_darcy_thermal_buoyancy; needs control.has_hydraulic_diffusion.\n"
-         "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame: "
-         "the lithostat the initial stress starts from, at the frame's state. The overpressure is "
-         "-(stress I) minus it, as the stress is tension positive.\n"
+         "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame, "
+         "below the frame's surface as control.ref_pressure_option says: the lithostat the initial "
+         "stress starts from, at the frame's state. The overpressure is -(stress I) minus it, as the "
+         "stress is tension positive.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -707,7 +708,15 @@ static void declare_parameters(opt::Registry &cfg,
          "1: computing reference pressure from the PREM model.\n"
          "2: computing reference pressure from the PREM model, modified for continent.\n"
          "Options 1 and 2 need mesh.zlength, and the depth of the mesh, <= 2891 km, the depth of the last row of the PREM table.\n"
-         "Any other value is rejected at startup.\n")
+         "Any other value is rejected at startup.\n"
+         "The initial stress, the derived \"reference pressure\" and the stress remap at remeshing\n"
+         "read it at the depth below the current surface z_surf(x), with the load of the relief\n"
+         "attenuated with the depth d below the local surface by the elastic half-space mean-stress\n"
+         "kernel, h_eff = sum_k h_k exp(-k d). A flat initial surface at z = 0 starts from the\n"
+         "lithostat below z = 0.\n"
+         "The Winkler compensation_pressure and the support of a side wall with a free normal carry\n"
+         "a reference column whose surface lies at z = 0, so the base sinks from the first step\n"
+         "under a mean elevation above z = 0.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
          "If use Nodal Mixed Discretization For Stress")
         ("control.iterative_return_mapping_option",
