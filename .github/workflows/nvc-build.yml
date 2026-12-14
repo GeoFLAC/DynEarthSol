@@ -96,8 +96,19 @@ jobs:
     - name: make ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80
       run: make clean openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80 -j
 
+    # 26.5 can build a data clause with no host address, which hangs the run on
+    # a GPU; the build itself passes. The scan finds it without a GPU.
+    - name: scan the ${{ matrix.ndims }}D GPU binary for data clauses with no host address
+      if: matrix.nvhpc == '26.5'
+      run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
+
     - name: make ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80
       run: make cleanall openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80 -j
+
+    # The NVTX calls change the generated code, so scan this binary too.
+    - name: scan the ${{ matrix.ndims }}D nprof GPU binary for data clauses with no host address
+      if: matrix.nvhpc == '26.5'
+      run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
 
     - name: make ndims=${{ matrix.ndims }} nprof=1 opt=0
       run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0 -j
