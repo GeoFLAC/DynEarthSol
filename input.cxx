@@ -730,6 +730,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Positive values count fluid removed.\n")
         ("control.hydraulic_timestep_ratio", opt::value<int>(&p.control.hydraulic_timestep_ratio)->default_value(1),
          "Multiplier on the hydraulic diffusion limit of the automatic global step, at least 1. "
+         "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
          "The default 1 uses the standard automatic limit. Larger values let mechanics advance "
          "over several hydraulic substeps, each bounded by the pressure solver's diffusion limit. "
          "Refine the ratio or timestep to check coupling accuracy during rapid transients.")
@@ -2646,6 +2647,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.hydraulic_timestep_ratio < 1 ||
             (p.control.hydraulic_timestep_ratio > 1 && !p.control.has_hydraulic_diffusion))
             die(EXIT_CONFIG_VALUE, "control.hydraulic_timestep_ratio must be at least 1 and requires hydraulic diffusion above 1.");
+        if (p.control.hydraulic_timestep_ratio > 1 && p.control.fixed_dt != 0.0)
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_timestep_ratio above 1 requires control.fixed_dt=0.");
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }

@@ -20,6 +20,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Increasing `control.hydraulic_timestep_ratio` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps. Each
   hydraulic substep still meets the pressure solver's diffusion limit.
+  Ratios above 1 require hydraulic diffusion and `control.fixed_dt = 0`.
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and

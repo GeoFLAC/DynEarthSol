@@ -196,6 +196,10 @@ REJECTED = [
      replace("surface_process_option = 0", "surface_process_option = 1\nsurface_diffusivity = 1e308\n"
              "surf_diff_ratio_terrig = 2"),
      EXIT_CONFIG_VALUE, "the largest diffusion ratio must be finite"),
+    ("hydraulic timestep ratio above one with a fixed timestep",
+     replace("has_hydraulic_diffusion = no",
+             "has_hydraulic_diffusion = yes\nhydraulic_timestep_ratio = 8"),
+     EXIT_CONFIG_VALUE, "control.hydraulic_timestep_ratio above 1 requires control.fixed_dt=0."),
     ("temperature option 90, retired for 91",
      replace("[ic]\n", "[ic]\ntemperature_option = 90\n"), EXIT_CONFIG_VALUE,
      "ic.temperature_option 90 is retired: use 91"),

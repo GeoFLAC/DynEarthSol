@@ -61,7 +61,8 @@ small common steps before increasing the mechanics step during consolidation.
 
 The regression compares a high-permeability Terzaghi column with a finer
 common step. A wave-limited case with physical inertia and zero damping
-compares the implicit and explicit defaults with a raised ratio.
+compares three settings: omitting the ratio, setting it to 1, and setting it
+above 1.
 
 ```sh
 python3 tests/functional/hydromechanics/check_hydraulic_multirate.py ./dynearthsol2d benchmarks/poromechanics/results/multirate-2d 2
