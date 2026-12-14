@@ -205,6 +205,20 @@ void write_heat_flux(HDF5Output& bin, const Variables& var)
     bin.write_cell_vec_array(flux, "heat flux");
 }
 
+// The Darcy volume flux of each element at the frame's pressure. One value per element: the P1
+// pressure gradient, and so the flux, is constant there.
+void write_darcy_flux(HDF5Output& bin, const Param& param, const Variables& var)
+{
+    Array2D<double,NDIMS> flux(var.nelem);
+    #pragma omp parallel for default(none) shared(param, var, flux)
+    for (int e = 0; e < var.nelem; ++e) {
+        double q[NDIMS];
+        hydraulic_element_flux(param, var, e, q);
+        for (int d = 0; d < NDIMS; ++d) flux[e][d] = q[d];
+    }
+    bin.write_cell_vec_array(flux, "darcy flux");
+}
+
 // The groups of fields that sim.derived_fields lists. strain_rate and stress are the tensors
 // the frame holds; averaged: they are the frame's "... averaged" arrays. A field that is one
 // column of a frame array is a virtual dataset of that column.
@@ -279,6 +293,7 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
     }
 
     if (selected & derived_heat_flux) write_heat_flux(bin, var);
+    if (selected & derived_darcy_flux) write_darcy_flux(bin, param, var);
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so

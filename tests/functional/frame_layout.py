@@ -22,8 +22,9 @@ vectors that 2vtk.py -u -p adds (2) or, with -o, writes over DES's (5).
 5. An array goes into PointData or CellData by what it is, not by its length. A 2 km x 1 km
    box at 0.5 km resolution has as many nodes as elements (8); at 1 km every node is on the
    boundary, so the boundary segments are as many as the nodes (6); at 0.4 km neither holds
-   (17 nodes, 19 elements, 13 segments). Frame 0 of each, with every derived field, must hold
-   the same names in PointData and in CellData.
+   (17 nodes, 19 elements, 13 segments). Frame 0 of each, with every derived field but
+   darcy-flux (the boxes have no hydraulics), must hold the same names in PointData and in
+   CellData.
 Each box also needs its restart state in the /Checkpoint group, outside VTKHDF, where ParaView
 does not list it: none of its names is in PointData, CellData or the grid block, and each has
 its root name.
@@ -47,7 +48,7 @@ BOXES = {'tie': '0.5e3', 'boundary': '1e3', 'apart': '0.4e3'}
 # The 2D vectors of each group, by name: a 2D tensor also has 3 components.
 VECTORS = {'PointData': ('velocity', 'velocity averaged', 'displacement', 'total displacement',
                          'force', 'PT residual force'),
-           'CellData': ('s1', 's3', 'heat flux')}
+           'CellData': ('s1', 's3', 'heat flux', 'darcy flux')}
 
 
 def run(executable, source, output, name, timeout, **sim):
@@ -65,7 +66,7 @@ def run(executable, source, output, name, timeout, **sim):
 
 
 def run_box(executable, source, output, name, resolution, timeout):
-    """Frame 0 of a box with every derived field: its sizes and the names in its groups."""
+    """Frame 0 of a box with every derived field but darcy-flux: its sizes and group names."""
     cfg = read_config(source)
     cfg['sim'].update(modelname=name, max_steps='0', has_derived_fields='yes',
                       derived_fields='[initial-position, invariants, tensor-components, '

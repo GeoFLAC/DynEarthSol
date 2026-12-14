@@ -146,7 +146,8 @@ enum DerivedField : unsigned {
     derived_invariants = 2,
     derived_tensor_components = 4,
     derived_principal_stress = 8,
-    derived_heat_flux = 16
+    derived_heat_flux = 16,
+    derived_darcy_flux = 32
 };
 
 struct Sim {

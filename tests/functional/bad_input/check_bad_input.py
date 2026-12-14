@@ -304,7 +304,7 @@ ACCEPTED = [
      replace("max_steps = 2", "max_steps = 02"), None),
     ("every derived-field name",
      append("[sim]\nderived_fields = [initial-position, invariants, tensor-components, "
-            "principal-stress, heat-flux]"), None),
+            "principal-stress, heat-flux, darcy-flux]"), None),
     ("no derived field",
      append("[sim]\nderived_fields = []"), None),
     ("derived fields on",

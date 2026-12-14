@@ -115,7 +115,7 @@ OPTIONAL_ELEM_FIELDS = ('pore saturation', 'effective pore saturation', 'relativ
 # The vectors of a frame, by name: VTK draws only a 3-component array as vectors, and a 2D
 # tensor also has 3 components.
 VECTORS = ('coordinate', 'velocity', 'velocity averaged', 'displacement', 'total displacement',
-           'force', 'PT residual force', 's1', 's3', 'heat flux')
+           'force', 'PT residual force', 's1', 's3', 'heat flux', 'darcy flux')
 
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.
@@ -303,7 +303,7 @@ def frame_derived_fields(des, frame):
     (point_data, cell_data) of {name: (values, components)}.'''
     point_names = ('horizon', 'location_x', 'location_y')
     cell_names = ['strain I', 'strain II', 'strain-rate II log10', 'stress I', 'stress II',
-                  'effective viscosity', 's1', 's3', 'heat flux']
+                  'effective viscosity', 's1', 's3', 'heat flux', 'darcy flux']
     if frame != getattr(des, '_header_frame', None):
         des.read_header(frame)
     cell_names += [q + ' ' + c for q in ('strain', 'strain-rate', 'stress')
