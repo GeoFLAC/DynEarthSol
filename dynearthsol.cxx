@@ -145,6 +145,7 @@ void init(const Param& param, Variables& var)
     create_new_mesh(param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
     // create_neighbor(var);
@@ -404,6 +405,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
     // create_neighbor(var);
@@ -726,6 +728,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(*var.fluid_balance,"fluid mass balance");
                 if (var.energy_balance && bin.has_array("sensible energy balance"))
                     bin.read_array(*var.energy_balance,"sensible energy balance");
+                if (var.energy_balance && bin.has_array("fixed-stress energy balance"))
+                    bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
             if (var.pore_strain)

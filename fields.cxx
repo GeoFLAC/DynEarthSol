@@ -47,7 +47,10 @@ void allocate_variables(const Param &param, Variables& var)
         var.solid_mass = new double_vec(n,0);
         var.solid_capacity = new double_vec(n,0);
         var.pending_temperature = new double_vec(n,0);
-        if (has_temperature_transport(param)) var.energy_balance = new double_vec(6,0);
+        if (has_temperature_transport(param)) {
+            var.energy_balance = new double_vec(6,0);
+            var.split_energy_balance.assign(2,0);
+        }
         var.fluid_balance->assign(6,0);
     }
     allocate_source_fields(param, var);

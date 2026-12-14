@@ -65,6 +65,19 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Linear Biot and Richards pressure remapping corrects water content and the
   fixed-stress buffer on local patches. Prescribed face values are reapplied,
   and the immobile reservoir's content is recovered by cell ([#190]).
+- Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
+  correction starts from the overlap-weighted stress and uses the default
+  stress remap outside the old mesh. It matches the force target on free
+  velocity components after removing the force residual along allowed rigid
+  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
+  The correction starts on patches of rebuilt cells and adds up to three
+  layers of neighboring cells where needed. The log reports unresolved
+  force mismatch, the residual along allowed rigid motions and the platen
+  resultant. The Frobenius metric matches the yield projection and is
+  independent of the local constitutive stiffness.
+- `bc.consistent_pressure_load` integrates water, Winkler and side-support
+  pressure against nodal shape functions at every timestep, including across
+  remeshing. Water loads are clipped at the waterline.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -156,9 +169,15 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `control.fluid_mass_option=1` evolves finite-density water mass and
   retained sensible heat. It supports evolving porosity with isothermal
   retention and saturation-dependent Darcy flow. Output reports physical water
-  and the numerical fixed-stress buffer separately. Remeshing recovers water
-  mass and sensible heat at each receiving node and records exchange with
-  prescribed boundaries. Hydrostatic initialization uses the
+  and the numerical fixed-stress buffer separately. The buffer carries sensible
+  heat at the local fluid temperature during transport and remeshing.
+  The `fixed-stress energy balance` output reports the buffer's stored heat
+  change and any numerical reset at prescribed-pressure boundaries.
+  Remeshing distributes each
+  rebuilt cell's overlapped water, solid mass, heat capacity and sensible heat
+  over its nodes using the receiving fluid and solid state. It recovers pressure
+  and temperature at those nodes and records exchange with prescribed
+  boundaries. Hydrostatic initialization uses the
   compressible fluid equation of state.
   Finite-density remapping owns its heat budget and requires
   `mesh.conservative_temperature_remap=false`.
@@ -1051,6 +1070,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   startup with `0-th segment is not on any element`, exit 61 ([#181]).
 - `2vtk.py` writes the time of a `.vtu` in years of 365.2422 days, as DES
   does; it used 365.2425 days, which is 0.1 yr off at 126 kyr ([#181]).
+- A GPU build with nvc++ 26.5 no longer hangs at the first step of a run with
+  `control.has_hydraulic_diffusion` ([#200]).
 
 ### Removed
 
@@ -1262,6 +1283,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
-
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
 [#190]: https://github.com/GeoFLAC/DynEarthSol/pull/190
+[#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

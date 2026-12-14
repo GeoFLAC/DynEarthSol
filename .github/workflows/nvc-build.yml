@@ -2,20 +2,17 @@ name: nvc build
 
 permissions:
   contents: read
-  pull-requests: read
   packages: read
 
-# The build jobs run in nvhpc-build-env:<tag>, where <tag> is a hash of the
-# files the image is built from (job ci-image). A pull request that changes them
-# builds and runs its own tag, and the tag of every other branch stays as it
-# was. Master needs no run: its tag is the merged pull request's.
+# The build jobs run in nvhpc-build-env:<tag> (nvc++ 25.7) and
+# nvhpc26-build-env:<tag> (nvc++ 26.5), where <tag> is a hash of the files the
+# image is built from (jobs ci-image and ci-image-26; ci-image-build.yml builds
+# them when a push to master or a pull request changes them). A pull request that
+# changes them runs its own tag, and the tag of every other branch stays as it
+# was. A manual run tests a branch that has no pull request.
 on:
   push:
-    branches:
-      - "**gpu**"
-      - "**GPU**"
-      - "**cuda**"
-      - "**CUDA**"
+    branches: [ "master" ]
     paths-ignore:
       - '**/README.md'
       - 'LICENSE'
@@ -35,68 +32,55 @@ on:
       - '*.md'
       - '*.py'
 
+  workflow_dispatch:
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 
 jobs:
-  check-duplicate:
-    runs-on: ubuntu-latest
-    outputs:
-      should_skip: ${{ steps.check.outputs.skip }}
-    steps:
-      - id: check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          EVENT: ${{ github.event_name }}
-          REPO: ${{ github.repository }}
-          BRANCH: ${{ github.ref_name }}
-        run: |
-          # A push to a branch with an open PR: the PR's run covers it.
-          skip=false
-          if [[ "$EVENT" == "push" ]]; then
-            PR_COUNT=$(gh pr list --repo "$REPO" --head "$BRANCH" --state open --json number | jq length)
-            if [[ "$PR_COUNT" -gt 0 ]]; then
-              echo "Open PR found. Skipping this push CI."
-              skip=true
-            fi
-          fi
-          echo "skip=$skip" >> "$GITHUB_OUTPUT"
-
-  # The image the build jobs run in; see ci-image.yml.
+  # The images the build jobs run in, one per nvc++ version; see
+  # ci-image-resolve.yml.
   ci-image:
-    needs: check-duplicate
-    if: ${{ needs.check-duplicate.outputs.should_skip != 'true' }}
-    uses: ./.github/workflows/ci-image.yml
+    uses: ./.github/workflows/ci-image-resolve.yml
     with:
       name: nvhpc-build-env
-      # The Dockerfile and the files of its COPY line, the build context.
-      files: docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
     permissions:
       contents: read
       packages: write
       actions: read
 
-  nvc-build:
-    # A skipped ci-image (a push that an open PR covers) skips this job too.
+  ci-image-26:
+    uses: ./.github/workflows/ci-image-resolve.yml
+    with:
+      name: nvhpc26-build-env
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
+  # 26.5 (CUDA 13) rejects code that 25.7 accepts, so both build. One job per
+  # version, each needing only its own image, so a failed image skips only its
+  # own builds; nvc-build-26 runs the same steps (the YAML anchor nvc-steps).
+  nvc-build-25:
     needs: ci-image
     runs-on: ubuntu-latest
 
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target_name: "2D_All_Targets"
-            ndims: 2
-          - target_name: "3D_All_Targets"
-            ndims: 3
+        nvhpc: ["25.7"]
+        ndims: [2, 3]
 
-    name: Build ${{ matrix.target_name }}
+    name: Build ${{ matrix.ndims }}D_All_Targets nvc++ ${{ matrix.nvhpc }}
 
     container:
       image: ${{ needs.ci-image.outputs.image }}
 
-    steps:
+    env:
+      IMAGE: ${{ needs.ci-image.outputs.image }}
+
+    steps: &nvc-steps
     - uses: actions/checkout@v4
       with:
         submodules: recursive
@@ -107,7 +91,7 @@ jobs:
     # With CXX = nvc++, the Makefile builds MMG with gcc: the action's default.
     - uses: ./.github/actions/mmg-cache
       with:
-        image: ${{ needs.ci-image.outputs.image }}
+        image: ${{ env.IMAGE }}
 
     - name: set path for nvc (${{ matrix.ndims }}D)
       # No HDF5_*_DIR: the Makefile finds the paths itself.
@@ -117,8 +101,39 @@ jobs:
     - name: make ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80
       run: make clean openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80 -j
 
+    # 26.5 can build a data clause with no host address, which hangs the run on
+    # a GPU; the build itself passes. The scan finds it without a GPU.
+    - name: scan the ${{ matrix.ndims }}D GPU binary for data clauses with no host address
+      if: matrix.nvhpc == '26.5'
+      run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
+
     - name: make ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80
       run: make cleanall openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80 -j
 
+    # The NVTX calls change the generated code, so scan this binary too.
+    - name: scan the ${{ matrix.ndims }}D nprof GPU binary for data clauses with no host address
+      if: matrix.nvhpc == '26.5'
+      run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
+
     - name: make ndims=${{ matrix.ndims }} nprof=1 opt=0
       run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0 -j
+
+  nvc-build-26:
+    needs: ci-image-26
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        nvhpc: ["26.5"]
+        ndims: [2, 3]
+
+    name: Build ${{ matrix.ndims }}D_All_Targets nvc++ ${{ matrix.nvhpc }}
+
+    container:
+      image: ${{ needs.ci-image-26.outputs.image }}
+
+    env:
+      IMAGE: ${{ needs.ci-image-26.outputs.image }}
+
+    steps: *nvc-steps
