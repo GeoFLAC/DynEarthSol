@@ -5898,7 +5898,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     auto gather = [&](int p, double_vec &out) {
         const int_vec &nodes = patches.nodes[p];
         const int nnodes = nodes.size();
-        #pragma omp parallel for
+        #pragma omp parallel for default(none) shared(nodes, var, part, out) firstprivate(nnodes)
         for (int j = 0; j < nnodes; ++j) {
             const int n = nodes[j];
             const int npatch = var.support.size(n);
@@ -6025,7 +6025,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         // Scale the rounding floor before cell loads cancel, as they can in equilibrium. The
         // floor counts every cell load on a patch node; the cells outside correct then carry no
         // part, since their stress stays fixed.
-        #pragma omp parallel for
+        #pragma omp parallel for default(none) shared(var, load, mean, part)
         for (int e = 0; e < var.nelem; ++e) {
             load(e, mean[e].data(), 1.);
             for (double &component : part[e]) component = std::abs(component);
@@ -6050,7 +6050,9 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
     auto evaluate = [&](int p, const double_vec &lambda, double_vec &f, int &moved) {
         const int_vec &cells = patches.cells[p];
         const int ncells = cells.size();
-        #pragma omp parallel for
+        #pragma omp parallel for default(none) \
+            shared(cells, lambda, strain, mean, strength, projection, sigma, cell_objective, var, frobenius, load) \
+            firstprivate(ncells, has_yield, plane_strain)
         for (int c = 0; c < ncells; ++c) {
             const int e = cells[c];
             double w[width], v[width], z[width], change[width];
@@ -6093,7 +6095,8 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
         // small patches and let larger patches use their own dimension.
         const std::size_t max_iterations = std::max<std::size_t>(2000,dofs[p].size());
         auto apply = [&](const double_vec &u, double_vec &out) {
-            #pragma omp parallel for
+            #pragma omp parallel for default(none) shared(cells, u, strain, projection, regularize, load) \
+                firstprivate(ncells, has_yield, plane_strain)
             for (int c = 0; c < ncells; ++c) {
                 const int e = cells[c];
                 double h[width];
