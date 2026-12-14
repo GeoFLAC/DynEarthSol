@@ -686,6 +686,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
         }
         bin.read_array(*var.ppressure, "pore pressure");
+        if (!var.matrix_pressure && bin.has_array("matrix pressure"))
+            die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
         if (param.control.has_hydraulic_diffusion) {
             if (!bin.has_array("pending pore pressure increment"))
                 die(EXIT_IO_RESTART, "Hydraulic checkpoint lacks the pending pressure increment; exact continuation is not recoverable.");
@@ -710,11 +712,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                       bin.has_array("hydraulic reference law")))
                     die(EXIT_IO_RESTART,"Finite-density checkpoint lacks its reference law.");
                 bin.read_scalar(var.fluid_reference_temperature,"fluid reference temperature");
-                auto reference = hydraulic_reference(param);
+                const auto reference = hydraulic_reference(param);
+                const char *mismatch = "Finite-density restart requires its saved EOS, porosity law and geometry ownership.";
+                if (bin.rows("hydraulic reference law") != reference.size())
+                    die(EXIT_IO_RESTART, mismatch);
                 double_vec saved(reference.size());
-                bin.read_array(saved,"hydraulic reference law");
+                bin.read_array(saved, "hydraulic reference law");
                 if (saved != reference || !std::isfinite(var.fluid_reference_temperature))
-                    die(EXIT_IO_RESTART,"Finite-density restart requires its saved EOS, porosity law and geometry ownership.");
+                    die(EXIT_IO_RESTART, mismatch);
                 const char *incomplete = "Incomplete finite-density content checkpoint.";
                 const char *invalid = "Invalid finite-density content checkpoint.";
                 read_required(bin, *var.fluid_split, "hydraulic split buffer", incomplete, invalid, finite);

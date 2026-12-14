@@ -684,6 +684,13 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
                                  for row in scan_frames(str(folder/'continued')))
         else:
             exact = 0 if kind.startswith('domain') or repeated else c.continuation(exe, folder, cfg, rows)
+        if partly_saturated:
+            changed_law = copy.deepcopy(cfg)
+            changed_law['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
+                                      restarting_from_frame=str(pairs[0][1]['frame']))
+            changed_law['mat']['pore_saturation_option'] = '[0]'
+            expect_exit(exe, folder, 'changed-saturation-law', changed_law, 22, timeout=timeout,
+                        message='Finite-density restart requires its saved EOS, porosity law and geometry ownership.')
         report = dict(case=kind,remaps=len(pairs),changed_meshes=topologies,relative_inventory_defect=worst,exact_restart_payloads=exact)
         if max_pressure_shift is not None:
             report['max_remap_pressure_shift_pa'] = max_pressure_shift
