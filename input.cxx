@@ -915,18 +915,6 @@ static void declare_parameters(opt::Registry &cfg,
          "change. A start is 10 * H / c, ten wave crossings of the smallest extent H of the\n"
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
-        ("control.compaction_solid_vel_state", opt::value<bool>(&p.control.compaction_solid_vel_state)->default_value(true),
-         "Compaction flow only: integrate the momentum in the solid velocity vel_s and derive the "
-         "mixture velocity vel = vel_s + phi_n*v_d. no "
-         "integrates the mixture and derives vel_s by subtraction, which feeds the pair-mode "
-         "velocity instability. The damping sign test follows the integrated state. Default yes. "
-         "Migration (DEV, 2026-08-19): the default was no.")
-        ("control.compaction_damp_solid_vel", opt::value<bool>(&p.control.compaction_damp_solid_vel)->default_value(false),
-         "Compaction flow + damping_option 1: test the damping sign against vel_s. "
-         "compaction_solid_vel_state = yes already does; with compaction_solid_vel_state = no the tested field "
-         "is not the integrated state, and the damper destabilizes the run. Default no. "
-         "DEV(tried, 2026-08-19): alone it grew the instability 2.4x faster (doc/dev/compaction-flow.md, "
-         "damp-solid-vel).")
 
         ("control.nmd_stab_modulus", opt::value<double>(&p.control.nmd_stab_modulus)->default_value(0.01),
          "Elastic penalty on the NMD sub-patch volumetric null space "
@@ -4585,15 +4573,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "declares incompressible grains -- compaction flow ignores it "
                               << "(grain_compressibility = 0).\n";
             }
-            // The pair + NMD coupling is stable with compaction_solid_vel_state (it removes the
-            // zeta-undamped accumulator); warn on the cure-off combination.
-            if ( p.control.compaction_yp_pair && !p.control.compaction_solid_vel_state
-                 && p.control.is_using_mixed_stress )
-                std::cerr << "Warning: control.compaction_yp_pair with NMD stress mixing while "
-                          << "control.compaction_solid_vel_state = no -- this detonates at ~8 kyr "
-                          << "on the EVP+pair smoke (modeldb skipab-c). Re-enable "
-                          << "compaction_solid_vel_state (the default) unless reproducing the "
-                          << "pre-cure instability on purpose.\n";
             if ( p.mat.has_bulk_yield ) {
                 if ( !p.control.compaction_yp_pair ) {
                     die_error(EXIT_CONFIG_VALUE, "mat.has_bulk_yield requires control.compaction_yp_pair (the clamp "
@@ -4963,9 +4942,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             else if ( p.mat.extrusion_latent_heat != 0.0 ) orphan = "mat.extrusion_latent_heat";
             else if ( p.mat.extrusion_spread != 0.0 )   orphan = "mat.extrusion_spread";
             else if ( p.mat.extrusion_temperature >= 0.0 ) orphan = "mat.extrusion_temperature";
-            else if ( p.control.compaction_damp_solid_vel )    orphan = "control.compaction_damp_solid_vel";
-            // compaction_solid_vel_state is NOT an orphan candidate: default ON, and inert
-            // without compaction flow (the update_velocity conditional requires porosity_evolution_option = 3).
             if ( orphan ) {
                 die_error(EXIT_CONFIG_VALUE, orphan, " requires control.porosity_evolution_option = 3 (it "
                           "configures the compaction-flow solid<->fluid coupling; with compaction flow off "

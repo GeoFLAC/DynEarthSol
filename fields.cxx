@@ -1162,15 +1162,11 @@ void apply_damping(const Param& param, const Variables& var, array_t& force)
     case 1: {
         // damping when force and velocity are parallel
         // acclerating when force and velocity are anti-parallel
-        // Sign source: the INTEGRATED momentum state -- var.vel by default, var.vel_s under
-        // compaction_solid_vel_state. FLAC damping is a Lyapunov pairing with the state the force
-        // actually advances: testing a field that is NOT the integrated state destabilizes.
-        // DEV(tried, 2026-08-19): the standalone vel_s test (compaction_damp_solid_vel alone) grew the
-        //   instability 2.4x faster (doc/dev/compaction-flow.md, damp-solid-vel).
-        const bool cf_on = param.control.is_compaction_flow();
-        const array_t& sv = (cf_on && (param.control.compaction_solid_vel_state
-                                        || param.control.compaction_damp_solid_vel))
-                          ? *var.vel_s : *var.vel;
+        // Sign source: the INTEGRATED momentum state -- var.vel, or var.vel_s under compaction flow
+        // flow. FLAC damping is a Lyapunov pairing with the state the force actually advances:
+        // testing a field that is NOT the integrated state destabilizes.
+        const array_t& sv = param.control.is_compaction_flow()
+            ? *var.vel_s : *var.vel;
 #ifndef ACC
 #ifdef GPP1X
         #pragma omp parallel for default(none) \

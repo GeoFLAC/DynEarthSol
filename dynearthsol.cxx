@@ -2349,17 +2349,15 @@ int main(int argc, const char* argv[])
 
             if (!current_pressure || param.control.has_moving_mesh) {
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-            // compaction_solid_vel_state: the integrated momentum state
-            // is the SOLID velocity; the mixture vel is DERIVED at the end of the step by
+            // Under compaction flow the integrated momentum state is the SOLID velocity
+            // and the mixture vel is DERIVED at the end of the step by
             // adjust_mixture_velocity (vel = vel_s + phi_n*v_d, below). Between here and there
-            // var.vel holds the previous step's value -- its only readers in that window are the
-            // debug.dt diagnostic and the legacy compute_solid_velocity subtraction (the PT loop
-            // and update_pore_pressure also sit in the window but compaction-flow excludes both by validation).
-            const bool solid_state = param.control.is_compaction_flow()
-                                  && param.control.compaction_solid_vel_state;
-            update_velocity(var, solid_state ? *var.vel_s : *var.vel);
-            apply_platen_velocity(param, var, solid_state ? *var.vel_s : *var.vel);
-
+            // var.vel holds the previous step's value -- its only reader in that window is the
+            // debug.dt diagnostic (the PT loop and update_pore_pressure also sit in the window but
+            // compaction-flow excludes both by validation). Integrating the mixture and deriving vel_s by
+            // subtraction feeds the pair-mode velocity instability.
+            update_velocity(var, param.control.is_compaction_flow() ? *var.vel_s : *var.vel);
+            apply_platen_velocity(param, var, param.control.is_compaction_flow() ? *var.vel_s : *var.vel);
             // debug.dt: per-step vmax / max nodal acceleration and their nodes -- traces where and
             // how fast an instability grows.
             if (param.debug.dt) {
@@ -2385,14 +2383,6 @@ int main(int argc, const char* argv[])
                          std::sqrt(fmax2), nfmax, (*var.mass)[nfmax]);
                 std::cout << buf;
             }
-
-            // With compaction_solid_vel_state the subtraction is skipped: vel_s IS the state, and
-            // deriving it from the mixture would re-inject the -div q copy the flag removes.
-            if (param.control.is_compaction_flow() && !solid_state) {
-                #pragma acc wait   // update_velocity is async; the split reads vel on the host
-                compute_solid_velocity(param, var, *var.vel_s);
-            }
-
                 var.l2_residual = calculate_residual_force(var, *var.force_residual);
             }
         }

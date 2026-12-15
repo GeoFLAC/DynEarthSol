@@ -469,7 +469,6 @@ enum PhiUpdateStages { PHI_TRANSPORT = 1, PHI_REGULARIZE = 2, PHI_ALL = 3 };
 void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
                      int stages = PHI_ALL);
 
-void compute_solid_velocity(const Param& param, const Variables& var, array_t& vel_s);
 void adjust_mixture_velocity(const Variables& var, array_t& vel);
 
 // cf_delta_c_bg's delta_c at the cf_background_eta_s viscosity, the value the banner prints;

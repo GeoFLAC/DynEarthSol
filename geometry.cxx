@@ -610,10 +610,9 @@ void NMD_stress(const Param &param, const Variables &var, tensor_t& stress, doub
         dp_nd[n] = touched ? (vopen > 0.0 ? acc / vopen : 0.0) : acc / (*var.volume_n)[n];
     }
 
-    // Pair-owned elements take the mean write; safe only with control.compaction_solid_vel_state. The
-    // operator conserves volume: sum V_e*ddp = 0.
-    // DEV(tried, 2026-08-21): the writes without compaction_solid_vel_state re-armed the ~8-kyr detonation
-    //   (doc/dev/compaction-flow.md, nmd-pair-write).
+    // Pair-owned elements take the mean write. It is safe because vel_s is the integrated
+    // momentum state: with the mixture as the state, the writes detonated the EVP+pair smoke at
+    // ~8 kyr. The operator conserves volume: sum V_e*ddp = 0.
 
     // dp_el is the averaged (i.e. smoothed) dp_nd on the element.
     mpi_sync(var, dp_nd, MpiEntity::Node);
@@ -2213,12 +2212,12 @@ double compute_dt(const Param& param, Variables& var)
     // min over elements of h / sqrt(inertial pwave): the Reynolds-cap Courant bound below the loop
     double minh_pw = std::numeric_limits<double>::max();
     double cfl_f = var.cf_cfl_eff;   // control.compaction_cfl_factor after the residual guard
-    // The pseudo-mass CFL bounds the SOLID momentum integration: under compaction_solid_vel_state vel_s is
+    // The pseudo-mass CFL bounds the SOLID momentum integration: under compaction flow vel_s is
     // the integrated state and the field the mesh moves with. The mixture adds phi_n*v_d, whose
     // explicit terms dt_cf and dt_tadv bound separately; read here, a melt burst would shrink dt
     // and lighten the solid pseudo-mass.
-    const array_t* vel_cfl = (param.control.is_compaction_flow() && param.control.compaction_solid_vel_state)
-                           ? var.vel_s : var.vel;
+    const array_t* vel_cfl = param.control.is_compaction_flow()
+        ? var.vel_s : var.vel;
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();

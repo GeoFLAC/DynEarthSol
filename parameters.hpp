@@ -287,10 +287,6 @@ struct Control {
     double fixed_dt;
     double damping_factor;
     int damping_option;
-    bool compaction_damp_solid_vel;  // damping_option 1 under compaction flow tests the sign of vel_s, not
-                              // vel; valid only with compaction_solid_vel_state (see --help)
-    bool compaction_solid_vel_state; // integrate the momentum in vel_s and derive vel = vel_s + phi_n*v_d
-                              // no = legacy mixture state
     double nmd_stab_modulus;  // NMD sub-patch volumetric penalty K_hg (force only, not var.stress)
                               // (doc/dev/nmd-subpatch-stabilization.md): < 1 = ratio to
                               // bulkm(e), >= 1 = [Pa], 0 = off

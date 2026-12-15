@@ -183,7 +183,7 @@ double background_compaction_length(const Param& param)
 // attractor's div(q) vanish to machine precision; a hydrostatic centering leaves a projection
 // residual, worst at one-sided boundary patches.
 // Outputs darcy_flux, vel_d and phi_n only; the compaction-flow flag still changes the mechanics, through
-// update_force's mixture stress and the vel_s split (compute_solid_velocity).
+// update_force's mixture stress and the solid-velocity state vel_s.
 void compute_darcy_flux(const Param& param, const Variables& var,
                         array_t& darcy_flux, array_t& vel_d)
 {
@@ -2311,23 +2311,6 @@ void write_cf_probe(const Param& param, const Variables& var)
     std::fclose(f);
 }
 
-
-void compute_solid_velocity(const Param& param, const Variables& var, array_t& vel_s)
-{
-    PROFILE_RANGE(__FUNCTION__);
-    #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, vel_s)
-    #endif
-    #pragma acc parallel loop gang vector async
-    for (int n = 0; n < var.nnode; ++n) {
-        ArrayAccessor vs = vel_s[n];
-        ConstArrayAccessor v = (*var.vel)[n];
-        ConstArrayAccessor vd = (*var.vel_d)[n];
-        const double phi = (*var.phi_n)[n];   // NODAL porosity (not element porosity by node)
-        for (int d = 0; d < NDIMS; ++d)
-            vs[d] = v[d] - phi * vd[d];
-    }
-}
 
 void adjust_mixture_velocity(const Variables& var, array_t& vel)
 {
