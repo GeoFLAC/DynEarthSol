@@ -105,7 +105,8 @@ namespace {
     //           mat.phase_change_pressure_option 0 = the marker's element mean
     //           stress (in 2D the in-plane mean DES itself uses), which carries
     //           the model's tectonic over- and underpressure; 1 = ref_pressure()
-    //           at depth, the lithostat the source used
+    //           at depth, the lithostat the source used, plus the water above the
+    //           local surface (loading_water_pressure(), with bc.has_water_loading)
     //   T       temperature in Kelvin (converted to Celsius inside each
     //           predicate, the unit of geoflac's thresholds and the cited
     //           diagrams)

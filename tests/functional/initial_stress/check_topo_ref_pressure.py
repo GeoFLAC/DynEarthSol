@@ -29,6 +29,11 @@ A remesh moves the stress relative to the same reference, the water included. Th
 on its reference and remeshes at its first step, a step too short to move the stress; the remeshed
 stress is then minus the reference of the new mesh, with the nearest-neighbor remap (elastic) and
 with the SPR recovery (Maxwell, below the Deborah number of the blend).
+
+mat.phase_change_pressure_option 1 reads ref_pressure() at the depth below the local surface, d,
+and, with the water loading, the full weight of the water above that surface:
+rho0 g d + rho_w g w. Metasediment under the water turns into schist where that pressure reaches
+the boundary of the schist rule.
 """
 import argparse
 from pathlib import Path
@@ -74,6 +79,12 @@ RHO_W_G = 1030.0 * 10.0
 WIDE_L = 4.0e4
 WIDE_TOP = [(0.0, -300.0), (15000.0, -300.0), (25000.0, 3000.0), (WIDE_L, 3000.0)]
 TOL_WIDE_DEEP = 1.0e4
+# The metasediment -> schist rule of mat.phase_change_option 3 (Wei et al. 2004) reads pressure and
+# temperature, not depth: at 783 K it converts at 0.151 GPa, about 5 km below the surface. The mesh does not move
+# (has_moving_mesh = no), so the pressure the check computes at a marker is the solver's to round-off.
+T_SCHIST = 783.0
+P_SCHIST = 0.88e9 - (0.88e9 - 0.704e9) * (710.8 - (T_SCHIST - 273.0)) / (710.8 - 662.3)
+TOL_PHASE = 1.0e-9 * P_SCHIST
 
 
 def write_poly(path, ndims, top=None, L=L):
@@ -265,6 +276,65 @@ def check_wide_water(exe, out):
           f'the {np.sum(deep)} deepest, {np.max(error):.3g} Pa anywhere: PASS')
 
 
+def check_phase_change(exe, out, ndims):
+    """mat.phase_change_pressure_option 1 under water: metasediment turns into schist where the
+    pressure reaches P_SCHIST. The pressure is ref_pressure() at the marker's depth below the local
+    surface, d = z_surf - z, and the water above that surface too, in full as the depth is
+    columnar: rho0 g d + rho_w g max(sea level - z_surf, 0)."""
+    label = 'phase-change'
+    folder = out/label
+    folder.mkdir()
+    write_poly(folder/'topo.poly', ndims)
+    cfg = config(ndims, True)
+    # phase_changes() runs on every tenth step.
+    cfg['sim'].update(max_steps='10', has_marker_output='yes')
+    # The markers that only the water carries over the boundary lie in a band about 7e5 m^2 wide in
+    # 2D (0.34 m of rock per m of water, times the integral of w over x): about 30 markers at 12 per
+    # element, 27 on one host. The placement is random (rand()), so 2D takes 48 per element: about
+    # 110 expected (126 on one host), far above the guard of 20 below on any host. 3D: 385 at 12.
+    cfg['markers'] = {'markers_per_element': '48' if ndims == 2 else '12'}
+    cfg['bc'].update(surface_temperature=f'{T_SCHIST:g}', mantle_temperature=f'{T_SCHIST:g}')
+    # Every marker starts as metasediment (material 0). The rest of the sediment chain and the
+    # mantle take their own indices, as the rule check asks.
+    cfg['mat'].update(num_materials='5', phase_change_option='3', phase_change_pressure_option='1',
+                      has_serpentinization='no', has_eclogitization='no',
+                      has_sediment_metamorphism='yes', mattype_metasediment='0', mattype_schist='1',
+                      mattype_sediment='2', mattype_sediment_rock='3', mattype_mantle='4')
+    run_des(exe, folder, 'topo', cfg, timeout=600)
+    model = Dynearthsol(str(folder/'topo'))
+
+    def markers(frame, name):
+        return model.read_field(frame, name)[np.argsort(model.read_field(frame, 'markerset.id'))]
+    kinds = [markers(f, 'markerset.mattype') for f in model.frames]
+    changed = [k for k in range(1, len(kinds)) if not np.array_equal(kinds[k], kinds[k - 1])]
+    if len(changed) != 1 or np.any(kinds[0] != 0):
+        raise AssertionError(f'{label}: the markers must all start as metasediment and convert in one step')
+    converted = kinds[changed[0]] == 1
+    if np.any(kinds[changed[0]][~converted] != 0):
+        raise AssertionError(f'{label}: only metasediment may convert, and only to schist')
+    # The markers where the rule ran: phase_changes() comes before the step moves the mesh.
+    xm = markers(model.frames[changed[0] - 1], 'markerset.coord')
+    xs, zs = np.array(TOP[ndims]).T
+    z_surf = np.interp(xm[:, 0], xs, zs)
+    rock = RHO_G * np.maximum(z_surf - xm[:, ndims - 1], 0.0)
+    water = RHO_W_G * np.maximum(SEA[ndims] - z_surf, 0.0)
+    pressure = rock + water
+    near = np.abs(pressure - P_SCHIST) < TOL_PHASE
+    wrong = (converted != (pressure >= P_SCHIST)) & ~near
+    if np.any(wrong):
+        worst = np.flatnonzero(wrong)[0]
+        raise AssertionError(f'{label}: {np.sum(wrong)} of {len(xm)} markers convert against the pressure '
+                             f'with the water, e.g. at {xm[worst]}: '
+                             f'{pressure[worst]:.6g} Pa against {P_SCHIST:.6g} Pa')
+    # Markers that the water alone carries over the boundary, by more than TOL_PHASE each side.
+    decides = (rock < P_SCHIST - TOL_PHASE) & (rock + water >= P_SCHIST + TOL_PHASE)
+    if np.sum(decides) < 20:
+        raise AssertionError(f'{label}: only {np.sum(decides)} markers where the water decides; weak fixture')
+    print(f'{ndims}D {label}: {np.sum(converted)} of {len(xm)} markers convert; the water decides for '
+          f'{np.sum(decides)}, which do; {np.sum(near)} within '
+          f'{TOL_PHASE:.3g} Pa: PASS')
+
+
 def check_balance(exe, out, ndims):
     stress_dry, dry = first_step(exe, out, ndims, 'balance-dry', False)
     stress_water, water = first_step(exe, out, ndims, 'balance-water', True)
@@ -335,6 +405,7 @@ def main():
         check_balance(args.exe, out, args.ndims)
         for rheology in ('elastic', 'maxwell'):
             check_remesh(args.exe, out, args.ndims, rheology)
+        check_phase_change(args.exe, out, args.ndims)
 
 
 if __name__ == '__main__':

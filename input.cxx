@@ -927,7 +927,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
          "water load, for the free-surface stress pin that must match it, and for the water "
          "column in the initial stress and in the supports of the reference column "
-         "(control.ref_pressure_option).")
+         "(control.ref_pressure_option), and for the water above the surface in "
+         "mat.phase_change_pressure_option 1.")
         ;
 
     // pore pressure boundary condition
@@ -1426,7 +1427,9 @@ static void declare_parameters(opt::Registry &cfg,
          "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
          "over- and underpressure move the reaction boundaries.\n"
          "1: the reference pressure, ref_pressure() (control.ref_pressure_option), at the marker's depth below "
-         "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one.")
+         "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one. With "
+         "bc.has_water_loading it adds the weight of the water above that surface, unattenuated, as that "
+         "depth is columnar.")
         ("mat.num_materials", opt::value<int>(&p.mat.nmat)->default_value(1),
          "Number of material types")
         ("mat.mattype_ref", opt::value<int>(&p.mat.mattype_ref)->default_value(0),
