@@ -19,7 +19,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
-  runs; its parameters are derived from the model unless set ([#137]).
+  runs; its parameters are derived from the model unless set. The averaging
+  time defaults to ten wave crossings of the smallest extent of the domain,
+  and a value above 1 kyr prints a warning ([#137]).
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic

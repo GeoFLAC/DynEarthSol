@@ -856,7 +856,7 @@ void update_highpass_mean(Variables& var)
 void init_highpass_damping(const Param& param, Variables& var)
 {
     if (!var.vel_highpass_mean) return;
-    double L = 0, c = 0;
+    double L = 0, H = std::numeric_limits<double>::max(), c = 0;
     if (!var.vel_highpass_mean_from_chkpt) {
         // derived values are fixed at the start of a run (a restart reads them back), so they
         // do not drift with the domain
@@ -867,15 +867,23 @@ void init_highpass_damping(const Param& param, Variables& var)
                 hi = std::max(hi, (*var.coord)[i][d]);
             }
             L = std::max(L, hi - lo);
+            H = std::min(H, hi - lo);
         }
         c = var.max_vbc_val * param.control.inertial_scaling;  // find_max_vbc keeps it > 0
         var.highpass_rate = param.control.highpass_damping_rate > 0 ? param.control.highpass_damping_rate : 50 * c / L;
-        var.highpass_averaging_time = param.control.highpass_averaging_time > 0 ? param.control.highpass_averaging_time : 10 * L / c;
+        // T_f from the smallest extent: on an elongated domain, 10 L / c can reach the time over
+        // which a fault localizes, and the running mean then damps the localization itself.
+        var.highpass_averaging_time = param.control.highpass_averaging_time > 0 ? param.control.highpass_averaging_time : 10 * H / c;
         for (int i=0; i<var.nnode; ++i)
             for (int j=0; j<NDIMS; j++)
                 (*var.vel_highpass_mean)[i][j] = (*var.vel)[i][j];
-        std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (c = %.3g m/s, L = %.3g m)\n",
-                    var.highpass_rate, var.highpass_averaging_time, c, L);
+        std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (c = %.3g m/s, L = %.3g m, H = %.3g m)\n",
+                    var.highpass_rate, var.highpass_averaging_time, c, L, H);
+        if (var.highpass_averaging_time > 1e3 * YEAR2SEC)
+            std::printf("  Warning: T_f = %.3g yr is longer than 1 kyr. A running mean that long can slow the\n"
+                        "  localization of faults; set control.highpass_averaging_time shorter than the time\n"
+                        "  over which the slip rates should change, or raise control.inertial_scaling.\n",
+                        var.highpass_averaging_time / YEAR2SEC);
     }
     else
         std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (from the checkpoint)\n",
