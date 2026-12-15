@@ -3341,7 +3341,7 @@ static void test_stress_rotation() {
 }
 
 // The activation volume raises the viscosity under compression: exp(P*V/(n*R*T)),
-// with P = -trace(stress)/NDIMS.
+// with P minus the mean stress (in plane strain, of the three normal stresses).
 static void test_activation_volume() {
     std::printf("[activation volume]\n");
     MaterialFixture f(MatProps::rh_maxwell, 0.);
@@ -3355,7 +3355,15 @@ static void test_activation_volume() {
     for (int k=0; k<2; ++k) {
         for (int d=0; d<NDIMS; ++d) f.m->stress[0][d] = -P[k];
         for (int d=NDIMS; d<NSTR; ++d) f.m->stress[0][d] = 0;
+        (*f.m->var.stressyy)[0] = -P[k];
         visc[k] = f.m->var.mat->visc(0);
+        // Plane strain reads syy: with syy = 0 the mean gives 2P/3, an in-plane pressure P.
+        if (NDIMS == 2 && k == 1) {
+            (*f.m->var.stressyy)[0] = 0;
+            check("plane-strain activation pressure includes syy",
+                  std::fabs(f.m->var.mat->visc(0)/visc[0] - std::exp(2*P[1]*V/(3*R*T))) <=
+                  1e-12*std::exp(2*P[1]*V/(3*R*T)), 1);
+        }
     }
     const double ratio = visc[1] / visc[0], expected = std::exp(P[1] * V / (R * T));
     if (std::fabs(ratio - expected) <= 1e-12 * expected) ++npass;

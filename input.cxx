@@ -1442,7 +1442,7 @@ static void declare_parameters(opt::Registry &cfg,
          "101: custom phase changes (custom_phase_change() in phasechanges.cxx).")
         ("mat.phase_change_pressure_option", opt::value<int>(&p.mat.phase_change_pressure_option)->default_value(0),
          "The pressure the mat.phase_change_option 3 rules read (options 1 and 101 always use ref_pressure()).\n"
-         "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
+         "0: the mean stress of the marker's element, compression positive; in plane strain it includes the out-of-plane stress. Tectonic "
          "over- and underpressure move the reaction boundaries.\n"
          "1: the reference pressure, ref_pressure() (control.ref_pressure_option), at the marker's depth below "
          "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one. With "

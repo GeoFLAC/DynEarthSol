@@ -915,8 +915,8 @@ struct MpiSimulation::Impl {
         geometry_version = version;
     }
 
-    // What phase_changes() reads on root's mesh: coordinates, temperature, stress;
-    // with partial saturation also the pore pressure, which
+    // What phase_changes() reads on root's mesh: coordinates, temperature, stress, the
+    // plane-strain syy; with partial saturation also the pore pressure, which
     // check_saturation_phase_change() reads there afterwards.
     void phase_inputs() {
         if (root_version == version) return;
@@ -926,11 +926,13 @@ struct MpiSimulation::Impl {
         local_node_fields.add(local.temperature);
         if (pressure) local_node_fields.add(local.ppressure);
         local_element_fields.add(local.stress);
+        if (param.mat.is_plane_strain) local_element_fields.add(local.stressyy);
         if (rank == 0) {
             root_node_fields.add(master->coord);
             root_node_fields.add(master->temperature);
             if (pressure) root_node_fields.add(master->ppressure);
             root_element_fields.add(master->stress);
+            if (param.mat.is_plane_strain) root_element_fields.add(master->stressyy);
         }
         gather_rows(true, local_node_fields, root_node_fields);
         gather_rows(false, local_element_fields, root_element_fields);

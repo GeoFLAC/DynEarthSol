@@ -625,7 +625,7 @@ static void maxwell(double bulkm, double shearm, double viscosity, double dt,
 
     const int normal_components = syy ? 3 : NDIMS;
     double dev = trace(de) / normal_components;
-    double s0 = syy ? (trace(s) + *syy)/3 : trace(s)/NDIMS;
+    double s0 = mean_normal_stress(s, syy);
 
     if (syy)
         *syy = ((*syy - s0)*f1 - 2*shearm*dev)*f2 + s0 + bulkm*dv;
