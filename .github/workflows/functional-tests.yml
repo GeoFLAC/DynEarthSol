@@ -167,6 +167,13 @@ jobs:
     - name: test that bad config files are rejected
       run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d
 
+    - name: test 2d hydraulic subcycling
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol2d
+        "$RUNNER_TEMP/hydraulic-multirate-2d" 2
+
     - name: test 2d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe ../../dynearthsol2d
 
@@ -184,6 +191,13 @@ jobs:
       run: >-
         python3 check_plastic_strain_remap.py ../../dynearthsol2d ../../dynearthsol2d
         "$RUNNER_TEMP/scalar-remap-2d" --ndims 2
+
+    - name: test 2d conservative temperature remapping
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 check_temperature_remap.py ../../dynearthsol2d ../../dynearthsol2d
+        "$RUNNER_TEMP/temperature-remap-2d" --ndims 2
 
   tests-3d:
     name: 3D build and tests
@@ -244,6 +258,13 @@ jobs:
     - name: test that bad 3d mesh settings are rejected
       run: python3 bad_input/check_bad_input.py --only-3d --exe3d ../../dynearthsol3d
 
+    - name: test 3d hydraulic subcycling
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol3d
+        "$RUNNER_TEMP/hydraulic-multirate-3d" 3
+
     - name: test 3d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d
 
@@ -261,6 +282,13 @@ jobs:
       run: >-
         python3 check_plastic_strain_remap.py ../../dynearthsol3d ../../dynearthsol3d
         "$RUNNER_TEMP/scalar-remap-3d" --ndims 3
+
+    - name: test 3d conservative temperature remapping
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 check_temperature_remap.py ../../dynearthsol3d ../../dynearthsol3d
+        "$RUNNER_TEMP/temperature-remap-3d" --ndims 3
 
     - name: make 3d opt=-1
       working-directory: .

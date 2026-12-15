@@ -420,7 +420,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     HDF5Input& marker_bin = marker_file ? *marker_file : bin;
     var.markersets.push_back(new MarkerSet(param, var, marker_bin, std::string("markerset")));
 
-    if (param.mesh.conservative_material_remap && bin.has_array("material volume fractions")) {
+    const bool saved_fractions = bin.has_array("material volume fractions");
+    if (saved_fractions && !param.mesh.conservative_material_remap)
+        std::cerr << "Warning: this checkpoint stores material volume fractions. "
+                  << "With mesh.conservative_material_remap disabled, material properties use marker weights.\n";
+    if (saved_fractions && param.mesh.conservative_material_remap) {
         const std::size_t nmat = param.mat.nmat;
         double_vec fractions(std::size_t(var.nelem) * nmat);
         bin.read_array(fractions, "material volume fractions");
@@ -939,6 +943,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         dt_controls_changed = (!param.control.has_PT && bin.has_array("PT output start time")) ||
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
+    int saved_ratio = 1;
+    if (bin.has_array("hydraulic timestep ratio"))
+        bin.read_scalar(saved_ratio, "hydraulic timestep ratio");
+    if (saved_ratio < 1) die(EXIT_IO_RESTART, "Invalid hydraulic timestep ratio in checkpoint.");
+    dt_controls_changed |= saved_ratio != param.control.hydraulic_dt_multiplier;
 
     const bool has_saved_speed = bin.has_array("max_vbc_val");
     if (has_saved_speed) {

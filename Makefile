@@ -53,7 +53,7 @@ endif
 ## Reject a variable this Makefile does not know: make accepts any NAME=VALUE
 ## silently, so `ndim=2` builds 3D and reports success. Command-line names only.
 KNOWN_VARS = ndims opt $(KNOB_VARS) GPU_CC CXX MPI_CXX METIS_INCLUDE_DIR METIS_LIB_DIR \
-             BOOST_ROOT_DIR HDF5_INCLUDE_DIR HDF5_LIB_DIR NVHPC_DIR \
+             BOOST_ROOT_DIR HDF5_INCLUDE_DIR HDF5_LIB_DIR NVHPC_DIR NVHPC_HOST_TARGET \
              OPENMP_ROOT_DIR OPENMP_INCLUDE_DIR OPENMP_LIB_DIR \
              BREW_PREFIX MACPORTS_PREFIX CONDA_PREFIX \
              PYTHON_VERSION PYTHON_INCLUDE_DIR PYTHON_LIB_DIR \
@@ -104,6 +104,7 @@ HDF5_LIB_DIR ?= # /usr/lib/x86_64-linux-gnu/hdf5/serial
 ## NVHPC. Blank takes nvc++ from PATH; naming an SDK uses its compilers/bin/nvc++
 ## for openacc=1 and nprof, and its CUDA toolkit for nprof's NVTX headers.
 NVHPC_DIR ?= # /cluster/nvidia/hpc_sdk/Linux_x86_64/21.2
+NVHPC_HOST_TARGET ?= # blank lets nvc++ select the host CPU target
 
 ## Package-manager prefixes the macOS searches start from. Chosen by host
 ## architecture, never from PATH: a Mac that has run both Homebrews keeps the
@@ -521,6 +522,11 @@ else ifneq (, $(findstring nvc++, $(CXX_BACKEND)))
 	CXXFLAGS = -g -std=c++17 -Minfo=mp,accel --diag_suppress=declared_but_not_referenced
 	LDFLAGS =
 	TETGENFLAGS = 
+
+	ifneq ($(strip $(NVHPC_HOST_TARGET)),)
+		CXXFLAGS += -tp=$(strip $(NVHPC_HOST_TARGET))
+		LDFLAGS += -tp=$(strip $(NVHPC_HOST_TARGET))
+	endif
 
 	ifeq ($(opt), 1)
 		CXXFLAGS += -O1
@@ -1316,6 +1322,7 @@ tetgen/tetgen: tetgen/predicates.cxx tetgen/tetgen.cxx
 $(C3X3_DIR)/lib$(C3X3_LIBNAME).a: FORCE
 	@# CUDA_DIR only with an NVHPC_DIR, else the sub-make got a literal "/cuda".
 	@+$(MAKE) -C $(C3X3_DIR) openacc=$(openacc) nofma=$(nofma) $(C3X3_SUBMAKE) \
+		NVHPC_HOST_TARGET=$(strip $(NVHPC_HOST_TARGET)) \
 		$(if $(strip $(NVHPC_DIR)),CUDA_DIR=$(NVHPC_DIR)/cuda)
 
 clean-submodules:

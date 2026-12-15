@@ -158,7 +158,7 @@ namespace {
 // s1 and s3 of one element: the most compressive and the most tensile principal vector of
 // the deviatoric stress, each scaled by its principal value.
 template <typename T>
-void principal_stress(T s, double s1[VTK_VECTOR_SIZE], double s3[VTK_VECTOR_SIZE])
+void principal_stress(T s, double s1[NDIMS], double s3[NDIMS])
 {
 #ifdef THREED
     // Decompose the deviator: under a large mean stress the solver loses the directions.
@@ -178,18 +178,16 @@ void principal_stress(T s, double s1[VTK_VECTOR_SIZE], double s3[VTK_VECTOR_SIZE
     const double theta = 0.5 * std::atan2(2*s[2], s[0] - s[1]);
     // Tension-positive, z up: theta is the angle from +x toward +z of the most tensile axis,
     // which s3 takes; s1 is at a right angle. Shear with sxz > 0 stretches along (1, 1).
-    s1[0] = mag * std::sin(theta);  s1[1] = -mag * std::cos(theta);  s1[NDIMS] = 0;
-    s3[0] = mag * std::cos(theta);  s3[1] = mag * std::sin(theta);   s3[NDIMS] = 0;
+    s1[0] = mag * std::sin(theta);  s1[1] = -mag * std::cos(theta);
+    s3[0] = mag * std::cos(theta);  s3[1] = mag * std::sin(theta);
 #endif
 }
 
 // The conductive heat flux of each element, -k grad(T).
 void write_heat_flux(HDF5Output& bin, const Variables& var)
 {
-    Array2D<double,VTK_VECTOR_SIZE> flux(var.nelem);
+    Array2D<double,NDIMS> flux(var.nelem);
     for (int e = 0; e < var.nelem; ++e) {
-        // 2D: (x, z, 0), as the velocity
-        for (int d = NDIMS; d < VTK_VECTOR_SIZE; ++d) flux[e][d] = 0;
         ConstConnAccessor conn = (*var.connectivity)[e];
         double shp[NDIMS][NODES_PER_ELEM];
 #ifdef THREED
@@ -204,7 +202,7 @@ void write_heat_flux(HDF5Output& bin, const Variables& var)
             flux[e][d] = -k * gradient;
         }
     }
-    bin.write_cell_array(flux, "heat flux");
+    bin.write_cell_vec_array(flux, "heat flux");
 }
 
 // The groups of fields that sim.derived_fields lists. strain_rate and stress are the tensors
@@ -270,14 +268,14 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
     }
 
     if (selected & derived_principal_stress) {
-        Array2D<double,VTK_VECTOR_SIZE> s1(stress.size()), s3(stress.size());
+        Array2D<double,NDIMS> s1(stress.size()), s3(stress.size());
         for (std::size_t e = 0; e < std::size_t(stress.size()); ++e) {
-            double a[VTK_VECTOR_SIZE], b[VTK_VECTOR_SIZE];
+            double a[NDIMS], b[NDIMS];
             principal_stress(stress[e], a, b);
-            for (int d = 0; d < VTK_VECTOR_SIZE; ++d) { s1[e][d] = a[d]; s3[e][d] = b[d]; }
+            for (int d = 0; d < NDIMS; ++d) { s1[e][d] = a[d]; s3[e][d] = b[d]; }
         }
-        bin.write_cell_array(s1, "s1");
-        bin.write_cell_array(s3, "s3");
+        bin.write_cell_vec_array(s1, "s1");
+        bin.write_cell_vec_array(s3, "s3");
     }
 
     if (selected & derived_heat_flux) write_heat_flux(bin, var);
@@ -783,6 +781,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(*var.fluid_balance, "fluid balance");
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
+    if (param_.control.hydraulic_dt_multiplier > 1)
+        bin.write_scalar(param_.control.hydraulic_dt_multiplier, "hydraulic timestep ratio");
     write_prescribed_slip_checkpoint(param_, var, bin);
     if (param_.control.has_PT) {
         if (param_.control.PT_use_running_scale) {

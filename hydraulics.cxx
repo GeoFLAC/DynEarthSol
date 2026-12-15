@@ -1145,6 +1145,8 @@ void update_pore_pressure(const Param &param, const Variables &var,
     std::fill(dp.begin(), dp.end(), 0.0);
     const int steps = explicit_substeps(var.dt, limit,
         "Hydraulic timestep needs too many explicit substeps; reduce fixed_dt.");
+    if (param.control.hydraulic_dt_multiplier > 1 && param.debug.dt && mpi_reports(var))
+        std::printf("  Hydraulic substeps at step %d: %d\n", var.steps, steps);
     const double dt = var.dt / steps;
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);

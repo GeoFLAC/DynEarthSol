@@ -112,6 +112,11 @@ from Dynearthsol import Dynearthsol, marker_filename, YEAR2SEC
 OPTIONAL_ELEM_FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability',
                         'bulk density', 'shear heating', 'pending shear heat')
 
+# The vectors of a frame, by name: VTK draws only a 3-component array as vectors, and a 2D
+# tensor also has 3 components.
+VECTORS = ('coordinate', 'velocity', 'velocity averaged', 'displacement', 'total displacement',
+           'force', 'PT residual force', 's1', 's3', 'heat flux')
+
 # Save in ASCII or encoded binary.
 # Some old VTK programs cannot read binary VTK files.
 output_in_binary = True
@@ -563,18 +568,24 @@ def process_vtkhdf_update(args):
             # Helper to create dataset and link
             def write_dataset(path, data, name_attr=None):
                 # path e.g. /VTKHDF/grid/CellData/stress II
-                if path in f:
-                    del f[path]
-                dset = f.create_dataset(path, data=data, compression="gzip", compression_opts=9, shuffle=True)
+                link_name = '/' + os.path.basename(path)
+                for p in (path, link_name):
+                    if p in f:
+                        del f[p]
+                if des.ndims == 2 and os.path.basename(path) in VECTORS:
+                    # A 2D vector, stored as DES stores one: its 2 columns at the root, and in the
+                    # group a 3-column virtual dataset of them whose unmapped third column reads 0.
+                    f.create_dataset(link_name, data=data[:, :2], compression="gzip",
+                                     compression_opts=9, shuffle=True)
+                    layout = h5py.VirtualLayout(shape=data.shape, dtype=data.dtype)
+                    layout[:, :2] = h5py.VirtualSource('.', link_name, shape=(data.shape[0], 2))
+                    dset = f.create_virtual_dataset(path, layout, fillvalue=0)
+                else:
+                    dset = f.create_dataset(path, data=data, compression="gzip", compression_opts=9, shuffle=True)
+                    # Soft link at root, e.g. /stress II -> /VTKHDF/grid/CellData/stress II
+                    f[link_name] = h5py.SoftLink(path)
                 if name_attr:
                     dset.attrs['Name'] = np.bytes_(name_attr) # VTK expects string attributes? or just Name?
-                
-                # Create soft link at root
-                # e.g. /stress II -> /VTKHDF/grid/CellData/stress II
-                link_name = '/' + os.path.basename(path)
-                if link_name in f:
-                    del f[link_name]
-                f[link_name] = h5py.SoftLink(path)
 
             # Calculate derived data; a field DES wrote stays unless -o
             point_data, cell_data = calculate_derived_data(des, frame)
@@ -928,12 +939,11 @@ def output_vtp_file(des, frame, filename, markersetname, time_in_yr, step):
 
 def convert_field(des, frame, name, fvtu):
     field = des.read_field(frame, name)
-    if name in ('coordinate', 'velocity', 'velocity averaged', 'force', 'PT residual force'):
+    if name in VECTORS:
         if des.ndims == 2:
             # VTK requires vector field (velocity, coordinate) has 3 components.
             # Allocating a 3-vector tmp array for VTK data output.
-            i = des.frames.index(frame)
-            tmp = np.zeros((des.nnode_list[i], 3), dtype=field.dtype)
+            tmp = np.zeros((field.shape[0], 3), dtype=field.dtype)
             tmp[:,:des.ndims] = field
         else:
             tmp = field

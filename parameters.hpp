@@ -200,8 +200,11 @@ struct Mesh {
     bool conservative_plstrain_remap;
     bool conservative_radiogenic_remap;
     bool conservative_material_remap;
+    bool conservative_temperature_remap;
     bool force_balanced_stress_remap;
     int remesh_bottom_material;
+    double remesh_bottom_temperature;
+    double remesh_bottom_reference_depth;
 
     // MMG freeze rules (FREEZE / REQUIRED POLICY, remeshing.cxx)
     double mmg_remesh_active_plstrain;
@@ -271,6 +274,7 @@ struct Control {
     bool has_darcy_heat_advection;
     bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
+    int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;
@@ -341,6 +345,8 @@ struct BC {
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN(),
         std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::quiet_NaN()};
+    double tbc_reference_depth[nbdrytypes_hydro] = {};
+    bool tbc_adiabatic[nbdrytypes_hydro] = {};
     bool has_nondefault_temperature_boundary = false;
 
 
