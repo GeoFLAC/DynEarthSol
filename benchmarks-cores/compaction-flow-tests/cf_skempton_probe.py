@@ -1,6 +1,6 @@
 """Tier-1 review Stage 0, T-A: Skempton undrained-response test (F2).
 
-benchmarks-cores/benchmark-tier1-review/cf-skem-{pair,legacy}.cfg: weightless SEALED box
+benchmarks-cores/compaction-flow-tests/cf-skem-pair.cfg: weightless SEALED box
 (perm0 = 1e-20), uniform phi = 0.20, rigid-lid uniform compression, viscous drain parked
 at tau_b = 25 kyr >> the 2-kyr run (elastic = undrained window). The per-step probe
 (.probe, with the appended P_t column) samples the domain center; Skempton's coefficient
@@ -13,11 +13,9 @@ Predictions at phi = 0.20, beta_f = 5e-11 1/Pa, K = 1e10 Pa:
                                        -> B = 0.909
     coded pair (review F2):            fluid row carries NO elastic loading term
                                        -> B ~ 0 (+ viscous leak ~ t/tau_b)
-    legacy:                            pf only moves through the pf_target relaxation
-                                       (tau = S_f*zeta = 28 kyr >> run) -> B ~ 0
 Stage-2 acceptance: the pair arm's B reaches the alpha = 1 value within a few %.
 
-Run from the DynEarthSol/ root with the conda python after both arms complete:
+Run from the DynEarthSol/ root with the conda python after the run completes:
     DES_RUN_DIR=run-tier1-stage0/skem \
         python benchmarks-cores/compaction-flow-tests/cf_skempton_probe.py
 DES_JSON=1 writes benchmarks-cores/cf_skempton_probe.json.
@@ -72,7 +70,7 @@ def fit_B(t, pf, pt):
 def main():
     res = {}
     fig, axes = plt.subplots(1, 2, figsize=(12, 5.5))
-    for tag, marker in (('pair', 's'), ('legacy', 'o')):
+    for tag, marker in (('pair', 's'),):
         t, pf, pt = load(tag)
         B = fit_B(t, pf, pt)
         res[tag] = B
@@ -97,7 +95,7 @@ def main():
     axes[1].legend(fontsize=8)
     axes[1].grid(alpha=0.3)
     fig.suptitle('T-A: Skempton undrained test (F2)\n'
-                 f'pair B = {res["pair"]:.3f}, legacy B = {res["legacy"]:.3f}; '
+                 f'pair B = {res["pair"]:.3f}; '
                  f'alpha=1 Gassmann target {B_ALPHA1:.3f} '
                  '(red state: B ~ 0; green: pair on the dashed line)')
     fig.tight_layout()
@@ -107,9 +105,7 @@ def main():
     for tag, B in res.items():
         print(f'{tag:7s}: B = {B:.4f}')
     print(f'alpha=1 target: B = {B_ALPHA1:.4f}')
-    # Verdict on the PAIR arm (the one carrying the Y&P poroelastic response); the legacy
-    # arm has no undrained response BY DESIGN (its pf only moves through the pf_target
-    # relaxation) and stays ~0 in both the red and green states.
+    # Verdict on the pair arm (the Y&P poroelastic response).
     ok = abs(res['pair'] - B_ALPHA1) <= 0.05 * B_ALPHA1
     print('T-A verdict: ' + ('GREEN (pair B within 5% of the alpha=1 Gassmann value)' if ok
                              else 'RED (pair undrained response missing/wrong -- F1+F2)'))

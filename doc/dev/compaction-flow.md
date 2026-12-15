@@ -178,7 +178,7 @@ quasi-static runs with `strain_inert > 0` and without global velocity scaling.
 - Why: the band's drained datum `P_y0` is of order Y_c at Lambda_Y ~ 1. With Y_c far below the
   tensile datum `pe_lo = (1-phi)(tau_II - sigma_T)`, the two clamp branches cover all values. The
   clamp fires on every band element in every substep, and the datum switches between Y_c and pe_lo.
-- `cf-evp-2d.cfg` at Lambda_Y = 0.027: corr(P_e, P_y0) = -0.134 (against +0.749 at Y_c = 0); each
+- An EVP channeling demo cfg (since removed) at Lambda_Y = 0.027: corr(P_e, P_y0) = -0.134 (against +0.749 at Y_c = 0); each
   switch gave a ~7.7x pressure kick.
 - The band kept its overburden support. The symptom was chatter: an 8x rougher free surface (z std
   0.181 m against 0.022 m) and ~2x the near-surface porosity roughness.

@@ -1183,8 +1183,9 @@ static void declare_parameters(opt::Registry &cfg,
          "(1-phi)(ref_pressure_e - pf_pin)), which is 0 for fluid_rho0 > rho0, so the band creeps. "
          "With has_bulk_yield keep Lambda_Y >= 1 or pore_collapse_yield "
          "= 0. Requires rheology_type = maxwell, viscous or elasto-visco-plastic, compaction_pt_sweeps >= 2 (a "
-         "defaulted value becomes 3), an explicit porosity_min and porosity_max < min(1, "
-         "mat.biot_coeff). Default false.\n")
+         "defaulted value becomes 3), an explicit porosity_min and porosity_max < 1. "
+         "Default false: the relaxation path, which needs rheology_type = "
+         "viscous.\n")
         ("control.compaction_viscous_as_maxwell", opt::value<bool>(&p.control.compaction_viscous_as_maxwell)->default_value(false),
          "Under compaction flow, run rheology_type = viscous as the 'maxwell' update, for speed: the "
          "deviatoric stress relaxes to 2*eta*edot over tau = eta/shear_modulus (at least "
@@ -4430,6 +4431,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_viscous_as_maxwell applies to rheology_type = "
                           "viscous only; got ", vm.str("mat.rheology_type"), ".");
             }
+            // Off the pair, compaction flow runs the relaxation update: the solid's volumetric
+            // response stays elastic and pf relaxes toward the reference lithostat. That holds only
+            // for a viscous matrix: rheology_type = viscous, the explicit update or, under
+            // control.compaction_viscous_as_maxwell, the maxwell update in its viscous limit. maxwell and
+            // elasto-visco-plastic by name need the pair; the other rheologies have no compaction-flow
+            // path. Read the string: p.mat.rheol_type fills after this function.
+            if ( !p.control.compaction_yp_pair && vm.str("mat.rheology_type") != "viscous" ) {
+                die_error(EXIT_CONFIG_VALUE, "compaction flow runs with rheology_type = viscous, or "
+                          "with maxwell or elasto-visco-plastic under control.compaction_yp_pair = yes (with an "
+                          "explicit mat.porosity_min > 0); got rheology_type = ",
+                          vm.str("mat.rheology_type"), " without control.compaction_yp_pair.");
+            }
             if ( p.control.compaction_yp_pair ) {
                 // The pair storage S_pair = phi*beta_f is unfloored by design and sits in three
                 // denominators of the pair kernel, so porosity_min = 0 permits S_pair -> 0, a hard
@@ -4763,18 +4776,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               << "the fluid row -- the conjugate pf "
                               << "response will be partially overridden there.\n";
             }
-            // Rheology-aware mode echo: incremental rheology in the default attractor mode is a
-            // valid quasi-steady regime, but the pore fluid is trace-blind (it never sees dynamic
-            // mean stress). Say so once at startup, with the upgrade.
-            if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref ) {
-                const std::string rt = vm.str("mat.rheology_type");
-                if ( rt == "maxwell" || rt == "viscous" || rt == "elasto-visco-plastic"
-                     || rt == "elasto-plastic" )
-                    std::cout << "Note: compaction-flow attractor mode on an incremental rheology -- "
-                              << "the pore fluid is blind to DYNAMIC mean stress ("
-                              << "topographic loading); fine for quasi-steady flow. For dynamic "
-                              << "coupling: compaction_yp_pair = yes (full pair).\n";
-            }
+            // Mode echo: the relaxation path is a valid quasi-steady regime, but the pore fluid is
+            // trace-blind (it never sees dynamic mean stress). Say so once at startup.
+            if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref )
+                std::cout << "Note: compaction-flow relaxation mode (viscous) -- the pore fluid is blind "
+                          << "to DYNAMIC mean stress (topographic loading); fine for "
+                          << "quasi-steady flow. For dynamic coupling: compaction_yp_pair = yes (full pair).\n";
             std::vector<double> eta_s_local;
             get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);
             const int mref = (p.mat.mattype_ref >= 0 && p.mat.mattype_ref < p.mat.nmat)
@@ -4790,8 +4797,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             // Warnings: (i) the RK4 seeder on a variable-viscosity run needs the explicit override,
             // or it seeds a wave sized for the wrong eta_s; (ii) where the melt-weakened viscosity
             // saturates at control.compaction_weakened_viscosity_floor below the seeded peak, the solver's zeta~(f) is
-            // stiffer than the seed and the printed eigenvalue assume (test-solitary-wave.cfg: c
-            // 37% high).
+            // stiffer than the seed and the printed eigenvalue assume (c ran 37% high on the
+            // retired test-solitary-wave.cfg).
             if ( p.ic.has_porosity_blob && !p.ic.porosity_blob_gaussian
                  && p.ic.porosity_blob_eta_s <= 0.0 && eta_s_local[mref] <= 0.0
                  && p.mat.visc_min != p.mat.visc_max )
@@ -5162,21 +5169,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (p.mat.rheol_type & MatProps::rh_plastic) {
                 // The hydrofracture pf cap margin is ten_max = min(max_tension,
                 // cohesion/tan(friction)) (MatProps::plastic_props, used in evolve_pore_pressure).
-                // Zero cohesion puts the one-sided cap on the McKenzie attractor pf = lithostat:
-                // the noise-rectification regime.
+                // Zero cohesion puts the one-sided cap on P_s itself (compaction_flow.cxx, the cap's
+                // note (3)). has_bulk_yield replaces the cap, so it needs no margin.
                 std::vector<double> coh0;
                 get_numbers(vm, "mat.cohesion0", coh0, p.mat.nmat, "mat.num_materials", true);
                 double coh_min = coh0.empty() ? 0.0 : *std::min_element(coh0.begin(), coh0.end());
-                if (coh_min <= 0.0)
+                if (coh_min <= 0.0 && !p.mat.has_bulk_yield)
                     std::cerr << "Warning: porosity_evolution_option = 3 with a plastic rheology and "
                               << "min(mat.cohesion0) <= 0: the hydrofracture cap margin ten_max "
-                              << "collapses to ~0, parking the pf cap on the lithostat attractor "
-                              << "(known noise-rectification artifact). Set a finite cohesion0 / "
-                              << "max_tension.\n";
+                              << "collapses to ~0, so the pf cap sits on the solid mean stress "
+                              << "itself. Set a finite cohesion0 / max_tension.\n";
             }
             else {
                 // The paired 'if' above is the rh_plastic test, so this arm is every non-plastic
-                // rheology (maxwell and elastic have no yield either; maxwell + compaction_yp_pair ships,
+                // rheology (maxwell and viscous have no yield; maxwell + compaction_yp_pair ships,
                 // b2d-maxwell.cfg).
                 std::cout << "  Compaction-flow note: non-plastic rheology -- the effective-stress "
                           << "shift and the hydrofracture pf cap are INACTIVE by design (no "

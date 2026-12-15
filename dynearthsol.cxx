@@ -104,7 +104,7 @@ void init_var(const Param& param, Variables& var)
         // compaction_yp_pair), whose datum P_y0 = (1-phi)(ref_pressure - pf_hyd) is of order Y_c at
         // Lambda_Y ~ 1. With Y_c far below the tensile datum pe_lo = (1-phi)(tau_II - sigma_T), the
         // clamp's two branches tile the real line: it fires every substep and the datum chatters.
-        // DEV(tried, 2026-07-30): cf-evp-2d.cfg at Lambda_Y = 0.027 chattered: an 8x rougher
+        // DEV(tried, 2026-07-30): an EVP channeling demo at Lambda_Y = 0.027 chattered: an 8x rougher
         //   free surface (doc/dev/compaction-flow.md, bulk-yield-band-chatter).
         if (lambda_y < 1.0)
             std::fprintf(stderr, "Warning: mat.has_bulk_yield on the pair's free-surface band: "
