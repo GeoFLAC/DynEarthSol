@@ -1,8 +1,34 @@
 #ifndef DYNEARTHSOL3D_MMG_UTILS_HPP
 #define DYNEARTHSOL3D_MMG_UTILS_HPP
 
+#include <cmath>
 #include <vector>
 #include "parameters.hpp"
+
+// The shortest edge a remesh keeps, smallest_size^(1/NDIMS) * resolution (refine_floors), and
+// MMG's hmin, that raised by mmg_remesh_defensive_tiny_ratio^(1/NDIMS) (mmg_adapt).
+inline double remesh_min_edge(const Mesh &mesh)
+{
+    return std::pow(mesh.smallest_size, 1.0 / NDIMS) * mesh.resolution;
+}
+
+inline double mmg_hmin(const Mesh &mesh)
+{
+    return remesh_min_edge(mesh) * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+}
+
+// MMG's hmax, the longest edge a remesh builds: largest_size^(1/NDIMS) * resolution.
+inline double mmg_hmax(const Mesh &mesh)
+{
+    return std::pow(mesh.largest_size, 1.0 / NDIMS) * mesh.resolution;
+}
+
+// The most by which MMG3D draws an edge longer than its target: sqrt(2) (MMG3D_LOPTL_DEL).
+inline double mmg_edge_stretch() { return std::sqrt(2.0); }
+
+#ifdef THREED
+double sphere_edge_cap(const Mesh &mesh, double radius);
+#endif
 
 // The input of one mmg_adapt pass. Index arrays are 0-based; mmg_adapt never writes them.
 struct MMGInput {
@@ -30,6 +56,7 @@ struct MMGInput {
     // Optional, nnode, 2D only: corners, never moved or removed; a boundary or reference curve
     // runs straight into one.
     const char *corner_node;
+    unsigned int required_boundary = 0; // 3D: flags of boundary facets that MMG must preserve
 };
 
 // Adapted mesh returned by mmg_adapt (0-indexed, flat buffers ready for load_from_buffer).

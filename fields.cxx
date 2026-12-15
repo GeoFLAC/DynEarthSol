@@ -254,7 +254,7 @@ static double temperature_boundary_at_node(const Param &param, const Variables &
         }
     }
     return adiabatic_temperature(reference_temperature, param.bc.tbc_reference_depth[side],
-                                 gradient / measure, (*var.coord)[node][NDIMS-1]);
+                                 gradient / measure, elevation(param, (*var.coord)[node]));
 }
 
 #pragma acc routine seq
@@ -881,17 +881,32 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                     : var.mat->rho(e);
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
-
+            // The body force points against up: +z in a box, so buoy goes to the last row alone;
+            // with geometry_option 1, radial at the element centroid (the one quadrature point).
+            double buoy_up[NDIMS] = {};
+            buoy_up[NDIMS-1] = buoy;
+            if (param.mesh.geometry_option != 0 && buoy != 0) {
+                ConstArrayIndirectAccessor x = var.coord->view_const((*var.connectivity)[e]);
+                double c[NDIMS] = {}, up[NDIMS];
+                for (int i=0; i<NODES_PER_ELEM; ++i)
+                    for (int d=0; d<NDIMS; ++d) c[d] += x[i][d] / NODES_PER_ELEM;
+                up_direction(param, c, up);
+                for (int d=0; d<NDIMS; ++d) buoy_up[d] = buoy * up[d];
+            }
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
 #ifdef THREED
                 tr[i] = (s[0]*shpdx[i] + s[3]*shpdy[i] + s[4]*shpdz[i]) * vol;
                 tr[i+NODES_PER_ELEM] = (s[3]*shpdx[i] + s[1]*shpdy[i] + s[5]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy) * vol;
+                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy_up[2]) * vol;
 #else
                 tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy) * vol;
+                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy_up[1]) * vol;
 #endif
+                // the body force's horizontal rows, nonzero with geometry_option 1 only
+                if (param.mesh.geometry_option != 0)
+                    for (int d=0; d<NDIMS-1; ++d)
+                        tr[i+NODES_PER_ELEM*d] += buoy_up[d] * vol;
             }
         }
 
@@ -1024,7 +1039,7 @@ void update_velocity(const Variables& var, array_t& vel)
 
 }
 
-void update_coordinate(const Variables& var, array_t& coord)
+void update_coordinate(const Param& param, const Variables& var, array_t& coord)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Coordinate, var, 0.0)) return;
@@ -1048,6 +1063,7 @@ void update_coordinate(const Variables& var, array_t& coord)
         }
         
     }
+    keep_held_radii(param, var, coord);
 }
 
 

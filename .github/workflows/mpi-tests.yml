@@ -22,6 +22,8 @@ on:
       - '**.h'
       - 'Makefile'
       - 'tests/functional/mpi/**'
+      - 'tests/functional/sph/sector.cfg'
+      - 'tests/functional/des_test_utils.py'
       - '.github/workflows/mpi-tests.yml'
       - '.github/workflows/ci-image-resolve.yml'
       - 'docker/Dockerfile.ci'

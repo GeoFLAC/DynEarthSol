@@ -103,22 +103,24 @@ void init_var(const Param& param, Variables& var)
     var.vbc_vertical_ratio_x1[2] = param.bc.vbc_val_x1_ratio2;
     var.vbc_vertical_ratio_x1[3] = param.bc.vbc_val_x1_ratio3;
 
-    // for regular mesh
-    var.nx = std::round(param.mesh.xlength/param.mesh.resolution) + 1;
-    var.nz = std::round(param.mesh.zlength/param.mesh.resolution) + 1;
-    var.ncell = (var.nx-1) * (var.nz-1);
-    var.nnode = var.nx * var.nz;
-    var.nelem = 2 * var.ncell;
-    var.nseg = 2 * (var.nx + var.nz - 2);
+    // for regular mesh, which a spherical domain (geometry_option 1) does not use
+    if (param.mesh.geometry_option == 0) {
+        var.nx = std::round(param.mesh.xlength/param.mesh.resolution) + 1;
+        var.nz = std::round(param.mesh.zlength/param.mesh.resolution) + 1;
+        var.ncell = (var.nx-1) * (var.nz-1);
+        var.nnode = var.nx * var.nz;
+        var.nelem = 2 * var.ncell;
+        var.nseg = 2 * (var.nx + var.nz - 2);
 #ifdef THREED
-    var.ny = std::round(param.mesh.ylength/param.mesh.resolution) + 1;
-    var.ncell *= (var.ny-1);
-    var.nnode *= var.ny;
-    var.nelem = 5 * var.ncell;
-    var.nseg = 4 * ( (var.nx-1) * (var.ny-1) + \
-                     (var.ny-1) * (var.nz-1) + \
-                     (var.nz-1) * (var.nx-1) );
+        var.ny = std::round(param.mesh.ylength/param.mesh.resolution) + 1;
+        var.ncell *= (var.ny-1);
+        var.nnode *= var.ny;
+        var.nelem = 5 * var.ncell;
+        var.nseg = 4 * ( (var.nx-1) * (var.ny-1) + \
+                         (var.ny-1) * (var.nz-1) + \
+                         (var.nz-1) * (var.nx-1) );
 #endif
+    }
 
 #ifdef NPROF
     var.log_table = new double_vec(LOG_TABLE_SIZE);
@@ -224,6 +226,15 @@ void init(const Param& param, Variables& var)
 
 }
 
+
+#ifndef THREED
+static void limit_radial_surface_step(const Param& param, Variables& var)
+{
+    const double limit = radial_surface_dt_limit(param, var);
+    if (limit < std::numeric_limits<double>::max())
+        var.dt = std::min(var.dt, limit * param.control.dt_fraction);
+}
+#endif
 
 // Points fixed in the material, as Output::write_checkpoint stores them under "<prefix> point
 // ...". Returns the saved count, 0 without one, and reads the points only when it is `expected`.
@@ -358,6 +369,57 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         die_error(EXIT_IO_RESTART, filename_save, " holds no checkpoint data, so the run cannot "
                   "restart from it. Every frame holds it except the frame written at a fatal "
                   "error.");
+    }
+
+    // The mesh and the fields are in the checkpoint's geometry, a box if it records none.
+    {
+        int geometry = 0;
+        if (bin.has_array("geometry option"))
+            bin.read_scalar(geometry, "geometry option");
+        bool same = geometry == param.mesh.geometry_option;
+        if (same && geometry != 0) {
+            double radius, thickness;
+            bin.read_scalar(radius, "outer radius");
+            bin.read_scalar(thickness, "shell thickness");
+            same = radius == param.mesh.outer_radius && thickness == param.mesh.zlength;
+#ifndef THREED
+            double amin, amax;
+            bin.read_scalar(amin, "angle min");
+            bin.read_scalar(amax, "angle max");
+            same = same && amin == param.mesh.angle_min && amax == param.mesh.angle_max;
+#else
+            int chunk = 0;
+            if (bin.has_array("chunk option"))
+                bin.read_scalar(chunk, "chunk option");
+            same = same && chunk == param.mesh.chunk_option;
+            if (same && chunk == 1) {
+                double lon, lat, az, xl, yl;
+                bin.read_scalar(lon, "chunk center lon");
+                bin.read_scalar(lat, "chunk center lat");
+                bin.read_scalar(az, "chunk azimuth");
+                bin.read_scalar(xl, "chunk xlength");
+                bin.read_scalar(yl, "chunk ylength");
+                same = lon == param.mesh.chunk_center_lon && lat == param.mesh.chunk_center_lat &&
+                       az == param.mesh.chunk_azimuth && xl == param.mesh.xlength &&
+                       yl == param.mesh.ylength;
+            }
+            else if (same && chunk == 0) {
+                double lon0, lon1, lat0, lat1;
+                bin.read_scalar(lon0, "lon min");
+                bin.read_scalar(lon1, "lon max");
+                bin.read_scalar(lat0, "lat min");
+                bin.read_scalar(lat1, "lat max");
+                same = lon0 == param.mesh.lon_min && lon1 == param.mesh.lon_max &&
+                       lat0 == param.mesh.lat_min && lat1 == param.mesh.lat_max;
+            }
+#endif
+        }
+        if (!same)
+            die(EXIT_IO_RESTART, "The restart must keep the checkpoint's mesh.geometry_option "
+                "(and with 1, its mesh.outer_radius and zlength, and mesh.angle_min and angle_max "
+                "in 2D, or in 3D mesh.chunk_option and the chunk's bounds: mesh.lon_min, lon_max, "
+                "lat_min and lat_max, or with chunk_option 1 mesh.chunk_center_lon, "
+                "chunk_center_lat, chunk_azimuth, xlength and ylength; a full shell has none).");
     }
 
     //
@@ -788,7 +850,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         std::cout << "  Restored incoming side profiles from checkpoint:";
         for (int t = 0; t < NSIDEWALL; ++t)
             if (psz[t] > 0 || shifts[t] != 0.)
-                std::cout << " " << SIDEWALL_NAME[t] << " (" << psz[t] << " nodes, "
+                std::cout << " " << side_wall_name(param.mesh, t) << " (" << psz[t] << " nodes, "
                           << psz[NSIDEWALL + t] << " elements, wall shift " << shifts[t]
                           << " m, top rise " << rises[t] << " m)";
         std::cout << ".\n";
@@ -836,6 +898,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(normals, "boundary normals");
         for (int i=0; i<nbdrytypes; ++i)
             for (int d=0; d<NDIMS; ++d) (*var.bnormals)[i][d] = normals[i*NDIMS + d];
+        use_radial_wall_normals(param, *var.bnormals);
         create_boundary_edges(param, var, var.edge_vec, var.edge_slot);
     }
     else
@@ -846,7 +909,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // of an n boundary once more, since its edge map is not a projection, so the restart
     // applies its own only at the nodes where they give that velocity another value than the
     // checkpoint's do; the first step then moves the mesh with them and strains it.
-    // Checkpoints without that record, or with another layout of it (vbc_controls_version),
+    // Checkpoints without that record, or with a layout other than 1 and vbc_controls_version,
     // apply them everywhere. PT checkpoints carry the accepted velocity. After a remesh, the
     // next step starts from the remapped velocity, which no boundary condition has touched yet:
     // unchanged conditions leave it, and the frame after a remesh always holds the record.
@@ -855,7 +918,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         int version = 0;
         if (bin.has_array("boundary condition controls version"))
             bin.read_scalar(version, "boundary condition controls version");
-        if (version == vbc_controls_version) {
+        if (version == 1 || version == vbc_controls_version) {
             int count = 0;
             bin.read_scalar(count, "boundary condition control count");
             if (count <= 0) die(EXIT_IO_RESTART, "Invalid boundary condition control count in checkpoint.");
@@ -863,7 +926,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(saved, "boundary condition controls");
             if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
                 die(EXIT_IO_RESTART, "Invalid boundary condition controls in checkpoint.");
-            velocity_boundary_changed = apply_changed_vbcs(param, var, saved, *var.vel);
+            velocity_boundary_changed = apply_changed_vbcs(param, var, saved, version, *var.vel);
             velocity_boundary_changed |= bin.has_array("rigid top platen") != (param.bc.vbc_z1 == 8);
         }
         else if (version == 0 && bin.has_array("velocity boundary controls") &&
@@ -922,10 +985,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Incomplete timestep controls in checkpoint.");
         int version = 0;
         bin.read_scalar(version, "dt controls version");
-        if (version != 1 && version != dt_controls_version)
+        if (version < 1 || version > dt_controls_version)
             die(EXIT_IO_RESTART, "Unsupported timestep-controls checkpoint version.");
         const double_vec current = dt_controls(param);
-        double_vec saved(version == 1 ? dt_controls_v1_size : current.size());
+        double_vec saved(version == 1 ? dt_controls_v1_size :
+                         version == 2 ? dt_controls_v2_size : current.size());
         bin.read_array(saved, "dt controls");
         saved.resize(current.size(), 0.0);
         if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
@@ -964,6 +1028,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         // The saved interval may have been selected with a different velocity scale.
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
+#ifndef THREED
+    else {
+        // A saved interval must also fit the current radial surface stencil.
+        limit_radial_surface_step(param, var);
+    }
+#endif
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
                  *var.hmass, *var.ymass, *var.tmp_result);
     clear_inactive_pressure_nodes(var);
@@ -994,7 +1064,7 @@ static bool update_mesh(const Param& param, Variables& var)
     PROFILE_RANGE(__FUNCTION__);
 
     var.motion_dt = var.dt;
-    update_coordinate(var, *var.coord);
+    update_coordinate(param, var, *var.coord);
 
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
     double top_before[NSIDEWALL] = {};
@@ -1010,7 +1080,7 @@ static bool update_mesh(const Param& param, Variables& var)
 #endif
             for (int t = 0; t < NSIDEWALL; ++t)
                 if (!var.side_profile[t].empty())
-                    top_before[t] = side_wall_top_z(var, t);
+                    top_before[t] = side_wall_top_z(param, var, t);
         }
         surface_processes(param, var, *var.coord, *var.stress, *var.strain, *var.strain_rate, \
                       *var.plstrain, *var.volume, \
@@ -1021,7 +1091,7 @@ static bool update_mesh(const Param& param, Variables& var)
         for (int t = 0; t < NSIDEWALL; ++t) {
             SideProfile &prof = var.side_profile[t];
             if (!prof.empty())
-                prof.top_rise += side_wall_top_z(var, t) - top_before[t];
+                prof.top_rise += side_wall_top_z(param, var, t) - top_before[t];
         }
     }
 
@@ -1244,7 +1314,7 @@ int main(int argc, const char* argv[])
             const double t_now = var.time / YEAR2SEC;
             uint bits = 0;
             for (int t = 0; t < NSIDEWALL; ++t)
-                if (side_wall_vbc_is_inflow(param.bc, t, t_now)) bits |= SIDEWALL_FLAG[t];
+                if (side_wall_vbc_is_inflow(param, t, t_now)) bits |= side_wall_flag(param.mesh, t);
             if (bits)
                 detect_side_profile(param, var, bits);
         }
@@ -1552,6 +1622,11 @@ int main(int argc, const char* argv[])
             (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
         if ((slow_step || new_ti_limit) && !update_inertia)
             var.dt = compute_dt(param, var);
+#ifndef THREED
+        else if (!param.control.use_global_velocity_scaling)
+            // The surface has moved. Refresh its bound before saving the next interval.
+            limit_radial_surface_step(param, var);
+#endif
 
         #pragma acc wait
 
