@@ -116,7 +116,11 @@ struct SurfaceTopo {
     // zeff() is columnar, z - z_surf(x): the depth below the local surface that the
     // phase-change rules and the serpentinization grid use. The SPR remap needs the
     // attenuated zeff for its mean-stress reference and builds the full table.
-    void build(const Param& param, const Variables& var, bool elev_only = false);
+    // water_depth: profile the depth of the water above the surface instead,
+    // w = max(control.surf_base_level - z_surf, 0), for elev() and heff_at(); zeff() has no
+    // meaning then. A surface with no point below the sea level leaves the instance off.
+    void build(const Param& param, const Variables& var, bool elev_only = false,
+               bool water_depth = false);
     // p is the full coordinate: double[NDIMS] or an array_t row (accessor overloads).
     // The 2-D/3-D branch is compile-time, so call sites are dimension-agnostic.
     #pragma acc routine seq
@@ -137,11 +141,12 @@ struct SurfaceTopo {
 };
 
 // The reference pressure below the current surface: ref_pressure() at the attenuated zeff() of
-// the rock surface. The initial stress (update_ref_pressure_e) and the remesh stress remap read
+// the rock surface and, with bc.has_water_loading, the weight of the water above the surface,
+// attenuated alike. The initial stress (update_ref_pressure_e) and the remesh stress remap read
 // this one rule, so a remap centers the stress on the rule the initial stress used, evaluated
 // on the current surface.
 struct SurfaceReference {
-    SurfaceTopo rock;
+    SurfaceTopo rock, water;      // water: off without water loading or without a wet surface
     void build(const Param& param, const Variables& var);
     #pragma acc routine seq
     double pressure(const Param& param, const double* p) const;   // p: double[NDIMS]

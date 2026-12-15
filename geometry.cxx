@@ -715,8 +715,9 @@ static void spr_fused_fields(const Variables &var,
     }
 }
 
-void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only)
+void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only, bool water_depth)
 {
+    const double sea_level = param.control.surf_base_level;
     on = false;
     atten = false;
     x.clear();
@@ -740,10 +741,18 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     });
     x.resize(ntop);
     z.resize(ntop);
+    bool wet = false;
+    double rock_hmax = 0.0;   // the rock relief, for the depth extent of a water table
     for (int i = 0; i < ntop; ++i) {
         x[i] = (*var.coord)[order[i]][0];
         z[i] = (*var.coord)[order[i]][NDIMS-1];
+        rock_hmax = std::max(rock_hmax, std::abs(z[i]));
+        if (water_depth) {
+            z[i] = std::max(sea_level - z[i], 0.0);
+            wet = wet || z[i] > 0.0;
+        }
     }
+    if (water_depth && !wet) return;
     on = true;
 
     if (elev_only) return;
@@ -824,7 +833,9 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         }
         hmax = std::max(hmax, std::abs(s[i]));
     }
-    dmax = param.mesh.zlength + hmax;           // deepest element depth below any surface
+    // The deepest element depth below any surface. A water table is read at the depth below the
+    // rock surface, so it reaches as deep as the rock relief does, not the water.
+    dmax = param.mesh.zlength + (water_depth ? rock_hmax : hmax);
     mg = M;
     ndg = ND;
     heff.assign((size_t)M * ND, 0.0);
@@ -982,11 +993,14 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         have = false;
         for (int gi = M - 1; gi >= 0; --gi) fill((size_t)gi * M + gj, have, last);
     }
-    double hmax = 0.0;
+    double hmax = 0.0, rock_hmax = 0.0;
     for (std::size_t i = 0; i < gh.size(); ++i) {
         if (!hit[i]) { gh.clear(); return; }   // no surface data at all: stay off
+        rock_hmax = std::max(rock_hmax, std::abs(gh[i]));
+        if (water_depth) gh[i] = std::max(sea_level - gh[i], 0.0);
         hmax = std::max(hmax, std::abs(gh[i]));
     }
+    if (water_depth && hmax == 0.0) { gh.clear(); return; }   // dry: stay off
     on = true;
 
     if (elev_only) return;
@@ -1002,7 +1016,8 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // order of each inner sum, so the table matches a serial build at opt=2,
     // as in the 2-D branch.
     const double pn = M_PI / (M - 1);
-    dmax = param.mesh.zlength + hmax;           // deepest element depth below any surface
+    // deepest element depth below any surface; for a water table, below the rock surface, as in 2-D
+    dmax = param.mesh.zlength + (water_depth ? rock_hmax : hmax);
     const int ND = 65;                          // depth rows, as in the 2-D branch
     ndg = ND;
     double_vec cmi((size_t)M * M);
@@ -1230,11 +1245,22 @@ void SurfaceReference::build(const Param& param, const Variables& var)
     // The relief's load is attenuated with depth: the full (columnar) load at every depth would
     // carry its horizontal gradient rho0 g dh/dx to the base, with no shear stress to balance it.
     rock.build(param, var);
+    // The water that bc.has_water_loading puts on the surface loads it as the relief does.
+    if (param.bc.has_water_loading)
+        water.build(param, var, /*elev_only=*/false, /*water_depth=*/true);
 }
 
 double SurfaceReference::pressure(const Param& param, const double* p) const
 {
-    return ref_pressure(param, rock.zeff(p));
+    double ref = ref_pressure(param, rock.zeff(p));
+    if (water.on) {
+        // The water depth above the surface, attenuated with the depth below it as zeff()
+        // attenuates the relief.
+        const double d = rock.elev(p) - p[NDIMS-1];
+        ref += param.bc.sea_water_density * param.control.gravity
+               * ((water.atten && d > 0.0) ? water.heff_at(p, d) : water.elev(p));
+    }
+    return ref;
 }
 
 void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e)
@@ -1341,7 +1367,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceReference &surface, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Transfer the stress relative to the reference pressure and excess pore load.
+    // Transfer the stress relative to the reference pressure (rock and loading water) and excess
+    // pore load.
     // This removes the depth dependence for nearest-neighbor interpolation
     // and reduces extrapolation error in the SPR fit at the surface.
     const double_vec *pore_excess = remesh_pore_excess(param, var);

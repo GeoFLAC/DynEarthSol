@@ -1147,7 +1147,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                     if (winkler) return var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
                         param.control.gravity * (z + param.mesh.zlength);
                     if (water) return param.bc.sea_water_density * param.control.gravity * (param.control.surf_base_level - z);
-                    return ref_pressure(param, z);
+                    return reference_column_pressure(param, z);
                 };
                 if (n == 0 || (*var.bfacets[i])[n-1].first != e) (*var.etmp_int)[e] = n;
                 ElemCacheAccessor tmp = (*var.tmp_result)[e];

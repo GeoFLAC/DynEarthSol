@@ -30,7 +30,8 @@ same letters must keep the checkpointed velocity; one with x1's value changed ma
 on x1 only, and not where the edge map with n0 leaves no part of that value.
 Cases with facet_loads run one step with z1 carrying the water load and one without it:
 their forces must differ by the load of every z1 facet, even on the triangle that takes both
-sides of the peak of peak-top-2d.poly.
+sides of the peak of peak-top-2d.poly, plus the internal force of the water that the loaded
+run carries in its initial stress.
 Cases marked corner check, at the nodes on n0 and the given sides only, that the velocity
 along the normal of each n boundary there is the value it holds and that the components the
 sides hold keep their values.
@@ -685,10 +686,12 @@ def same_outputs(old, new, model='bc', ignored=()):
     return len(names)
 
 
-def run_again(exe, folder, result, model, bc=None, **sim):
-    """Run the case of result again in folder as model, with bc values and sim settings changed."""
+def run_again(exe, folder, result, model, bc=None, control=None, **sim):
+    """Run the case of result again in folder as model, with bc and control values and sim
+    settings changed."""
     cfg = copy.deepcopy(result.cfg)
     cfg['bc'].update(bc or {})
+    cfg['control'].update(control or {})
     cfg['sim'].update(modelname=model, **sim)
     again = run_des(exe, folder, model, cfg, timeout=600, check=False)
     if again.returncode:
@@ -842,14 +845,22 @@ def edge_restart(exe, result):
 def facet_loads(exe, result):
     """One step with z1 carrying the water load and one without it: their forces differ by the
     load of every z1 facet, p n / 2 on each of its nodes, with p = rho_w g (sea level - z) at its
-    center and n its outward normal times its length, even on a triangle with two such facets."""
+    center and n its outward normal times its length, even on a triangle with two such facets.
+    The loaded run also starts with the water in its stress, so the difference holds that stress's
+    internal force too, -(sigma . grad N) vol of each element on its nodes, as update_force()
+    assembles it, from the stress difference of frame 0 on the mesh of frame 0: the elastic update
+    of the step adds the same increment to both runs, and the stress rotates and the mesh moves
+    after the force. The case has no Winkler foundation, so z0 carries no water.
+    Both runs have no damping: the side walls move from the first step, and damping would scale
+    the force of their nodes."""
     import numpy as np
     from collections import Counter
-    force = {}
+    force, stress = {}, {}
     for model, water in (('loaded', 'yes'), ('dry', 'no')):
-        run_again(exe, result.folder, result, model, dict(has_water_loading=water), max_steps='1',
-                  output_step_interval='1')
+        run_again(exe, result.folder, result, model, dict(has_water_loading=water),
+                  dict(damping_option='0'), max_steps='1', output_step_interval='1')
         force[model] = saved_field(fields(result.folder/(model + '.save.000001')), 'force')
+        stress[model] = saved_field(fields(result.folder/(model + '.save.000000')), 'stress')
     start = fields(result.folder/'loaded.save.000000')
     flag = saved_field(start, 'bcflag')
     xz = saved_field(start, 'coordinate').reshape(flag.size, -1)[:, :2]  # a 2D mesh
@@ -876,7 +887,22 @@ def facet_loads(exe, result):
         double += on > 1
     if not double:
         raise RuntimeError('no triangle has two facets on z1')
-    got = (force['loaded'] - force['dry']).reshape(flag.size, -1)[:, :2]
+    # The internal force of the stress difference, (xx, zz, xz) per element: grad N_i vol is
+    # (z_j - z_k, x_k - x_j) / 2 for the nodes i, j, k in counterclockwise order.
+    ds = (stress['loaded'] - stress['dry']).reshape(len(conn), 3)
+    internal = np.zeros((flag.size, 2))
+    for e, s in zip(conn, ds):
+        p = xz[e]
+        turn = np.sign((p[1, 0] - p[0, 0]) * (p[2, 1] - p[0, 1]) - (p[2, 0] - p[0, 0]) * (p[1, 1] - p[0, 1]))
+        for i in range(3):
+            j, k = (i + 1) % 3, (i + 2) % 3
+            g = 0.5 * turn * np.array([p[j, 1] - p[k, 1], p[k, 0] - p[j, 0]])
+            internal[e[i]] -= (s[0] * g[0] + s[2] * g[1], s[2] * g[0] + s[1] * g[1])
+    # Any fraction well above round-off: internal is exactly 0 without the water in the stress and
+    # of the order of the water load with it.
+    if np.max(np.abs(internal)) < 1e-3 * float(np.max(np.abs(expected))):
+        raise RuntimeError('the loaded run starts without the water in its stress')
+    got = (force['loaded'] - force['dry']).reshape(flag.size, -1)[:, :2] - internal
     worst = float(np.max(np.abs(got - expected)))
     if worst > 1e-12 * float(np.max(np.abs(expected))):
         raise RuntimeError('the z1 load differs from p n / 2 per facet node by up to {:.3g} N'.format(worst))

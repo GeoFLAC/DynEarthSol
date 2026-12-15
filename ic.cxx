@@ -390,7 +390,7 @@ void initial_stress_state(const Param &param, const Variables &var,
     double rho = var.mat->rho(0);
     double ks = var.mat->bulkm(0);
 
-    // The lithostat at each centroid, from update_ref_pressure_e in init().
+    // The reference pressure (rock and loading water) at each centroid, from update_ref_pressure_e.
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e=0; e<var.nelem; ++e) {
         double p = (*var.ref_pressure_e)[e];
@@ -410,7 +410,7 @@ void initial_stress_state(const Param &param, const Variables &var,
             stressyy[e] = -p;
     }
 
-    compensation_pressure = ref_pressure(param, -param.mesh.zlength);
+    compensation_pressure = reference_column_pressure(param, -param.mesh.zlength);
 }
 
 void initial_stress_state_1d_load(const Param &param, const Variables &var,

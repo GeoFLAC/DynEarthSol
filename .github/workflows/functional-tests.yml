@@ -168,7 +168,7 @@ jobs:
     - name: test 2d homogeneous initial stress
       run: python3 initial_stress/check_initial_stress.py --exe ../../dynearthsol2d
 
-    - name: test 2d reference pressure and initial stress under a non-flat surface
+    - name: test 2d reference pressure and initial stress under relief and water loading
       run: python3 initial_stress/check_topo_ref_pressure.py --exe ../../dynearthsol2d --ndims 2
 
     - name: test that bad config files are rejected
@@ -278,7 +278,7 @@ jobs:
     - name: test 3d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d
 
-    - name: test 3d reference pressure and initial stress under a non-flat surface
+    - name: test 3d reference pressure and initial stress under relief and water loading
       run: python3 initial_stress/check_topo_ref_pressure.py --exe ../../dynearthsol3d --ndims 3
 
     - name: test 3d material remapping, deposition and phase change

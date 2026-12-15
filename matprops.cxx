@@ -198,6 +198,24 @@ void initialize_porosity(const Param &param, Variables &var)
 }
 
 
+double loading_water_pressure(const Param& param, double z_surf)
+{
+    if (!param.bc.has_water_loading)
+        return 0.0;
+    return param.bc.sea_water_density * param.control.gravity
+           * std::max(param.control.surf_base_level - z_surf, 0.0);
+}
+
+
+double reference_column_pressure(const Param& param, double z)
+{
+    // No water above the rock surface at z = 0: the dry column.
+    if (loading_water_pressure(param, 0.0) == 0.0)
+        return ref_pressure(param, z);
+    return (z < 0.0 ? ref_pressure(param, z) : 0.0) + loading_water_pressure(param, std::max(z, 0.0));
+}
+
+
 double ref_pressure(const Param& param, double z)
 {
     // Get pressure at this depth
