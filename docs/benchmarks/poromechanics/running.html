@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Running the examples | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/running"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Running the examples | DynEarthSol Documentation"><meta data-rh="true" name="description" content="Build DES"><meta data-rh="true" property="og:description" content="Build DES"><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/running"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/running" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/running" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Benchmarks","item":"https://geoflac.github.io/DynEarthSol/docs/benchmarks"},{"@type":"ListItem","position":2,"name":"Poromechanics","item":"https://geoflac.github.io/DynEarthSol/docs/category/benchmarks-poromechanics"},{"@type":"ListItem","position":3,"name":"Running the examples","item":"https://geoflac.github.io/DynEarthSol/docs/benchmarks/poromechanics/running"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.251707f2.js" defer="defer"></script>
-<script src="/DynEarthSol/assets/js/main.abdd2600.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.2739a9c3.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/main.e7e9e47a.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
 <svg style="display: none;"><defs>
@@ -15,11 +15,11 @@
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="build-des">Build DES<a href="#build-des" class="hash-link" aria-label="Direct link to Build DES" title="Direct link to Build DES" translate="no">​</a></h2>
 <p>From the DES source folder:</p>
 <div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#393A34;--prism-background-color:#f6f8fa"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style="color:#393A34;background-color:#f6f8fa"><code class="codeBlockLines_e6Vv"><span class="token-line" style="color:#393A34"><span class="token plain">make ndims=2      # dynearthsol2d</span><br></span><span class="token-line" style="color:#393A34"><span class="token plain">make ndims=3      # dynearthsol3d</span><br></span></code></pre></div></div>
-<p>Build <a href="https://github.com/GeoFLAC/DynEarthSol" target="_blank" rel="noopener noreferrer" class="">DynEarthSol master</a> for the
-saturated inputs. An input with partial saturation needs the source of
-<a href="https://github.com/GeoFLAC/DynEarthSol/pull/182" target="_blank" rel="noopener noreferrer" class="">DynEarthSol #182</a> until it
-merges. Thermal coupling and nonlinear hydraulic properties are not yet
-merged; build the revision named on those pages.</p>
+<p>Build <a href="https://github.com/GeoFLAC/DynEarthSol" target="_blank" rel="noopener noreferrer" class="">DynEarthSol master</a> for most
+inputs. A few pages still name DynEarthSol <code>3774df0</code>: three inputs use
+finite-density water and evolving porosity, which are not yet merged, and the
+others give different results on master, where they have not been rerun. Build
+the revision named on the page.</p>
 <p>Put the executables on your <code>PATH</code>, or call them with their full path.
 For the Python reader and ParaView converter, set the source-folder path:</p>
 <div class="language-bash codeBlockContainer_Ckt0 theme-code-block" style="--prism-color:#393A34;--prism-background-color:#f6f8fa"><div class="codeBlockContent_QJqH"><pre tabindex="0" class="prism-code language-bash codeBlock_bY9V thin-scrollbar" style="color:#393A34;background-color:#f6f8fa"><code class="codeBlockLines_e6Vv"><span class="token-line" style="color:#393A34"><span class="token plain">export DES_SOURCE=/path/to/DynEarthSol</span><br></span><span class="token-line" style="color:#393A34"><span class="token plain">export PYTHONPATH=&quot;$DES_SOURCE${PYTHONPATH:+:$PYTHONPATH}&quot;</span><br></span></code></pre></div></div>
