@@ -39,6 +39,17 @@ TOLERANCE = 1e-3       # relative L2 error of the shear stress history
 CONVENTION_TOLERANCE = 5e-3
 
 
+def first_yield_step():
+    """The first step at which the trial stress reaches the Mohr-Coulomb surface (any tau)."""
+    sin_phi = np.sin(np.radians(PHI))
+    nphi = (1 + sin_phi) / (1 - sin_phi)
+    for i in range(1, STEPS + 1):
+        trial = i * MU * VELOCITY * DT / HEIGHT
+        if -trial - trial * nphi + 2 * COHESION * np.sqrt(nphi) <= 0:
+            return i
+    raise AssertionError("the benchmark never yields")
+
+
 def recursion(tau, nstep=STEPS):
     """Laghost's simple-shear recursion with psi = 0 (N_psi = 1)."""
     sin_phi = np.sin(np.radians(PHI))
@@ -92,6 +103,18 @@ def main():
         tau = DT / ratio
         name = f"dl_ratio_{ratio:.0e}".replace("+", "")
         times, stress, kappa = run_case(exe, workdir, tau, name)
+        # The run must reach the end and flow plastically after yield, or comparing the
+        # frames it wrote says nothing about the Duvaut-Lions update.
+        expected = np.arange(0, STEPS + 1, OUTPUT_INTERVAL) * DT
+        if len(times) != len(expected) or not np.allclose(times, expected, rtol=0, atol=1e-6 * DT):
+            failures.append(f"dt/tau = {ratio}: frames at {len(times)} times, expected the "
+                            f"{len(expected)} outputs from 0 to {STEPS * DT:g} s")
+            print(f"dt/tau = {ratio:7.0e}  incomplete run: {len(times)} of {len(expected)} frames", flush=True)
+            continue
+        yielded = times >= first_yield_step() * DT
+        if not (np.any(yielded) and kappa[-1] > kappa[np.argmax(yielded)] and kappa[-1] > 0):
+            failures.append(f"dt/tau = {ratio}: no plastic strain accumulates after yield "
+                            f"(kappa {kappa[np.argmax(yielded)]:.3e} -> {kappa[-1]:.3e})")
         reference = recursion(tau)[np.rint(times / DT).astype(int)]
         error = np.linalg.norm(stress[1:] - reference[1:]) / np.linalg.norm(reference[1:])
         # Overstress against 2 mu tau d(kappa)/dt, in the last third where the band flows.

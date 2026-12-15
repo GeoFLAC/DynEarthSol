@@ -9,7 +9,10 @@
 \usepackage[hidelinks]{hyperref}
 \captionsetup{font=small,labelfont=bf}
 \graphicspath{{figs/}}
-\newcommand{\code}[1]{\texttt{#1}}
+% Long option names may break after an underscore or an explicit hyphen.
+\setlength{\emergencystretch}{3em}
+\DeclareRobustCommand{\code}[1]{\begingroup\renewcommand{\_}{\textunderscore\allowbreak}%
+  \texttt{\hyphenchar\font=`\-\relax #1}\endgroup}
 \newcommand{\sig}{\boldsymbol\sigma}
 
 \title{Duvaut--Lions viscoplastic regularization in DynEarthSol:\\
@@ -356,7 +359,7 @@ regularizations act on the flow itself, at every stage.
   weak zone from $t=0$ (\code{mesh.meshing\_option} = 2), plus MMG refinement on plastic strain
   (\code{mesh.mmg\_metric\_refine\_coeff}, e.g.\ 100) to follow faults as they grow.
 \item \emph{Stop refining at $W/5$.} The metric floor is
-  $\sqrt{\code{smallest\_size}}\times\code{mmg\_remesh\_defensive\_tiny\_ratio}\times\code{resolution}$.
+  \[\sqrt{\code{smallest\_size}}\times\code{mmg\_remesh\_defensive\_tiny\_ratio}\times\code{resolution}.\]
 \end{enumerate}
 \code{examples/core-complex-dl.cfg} applies this for $\tau=3.333\times10^8$\,s: resolution
 166.7\,m with \code{smallest\_size} = 0.23, giving a 240\,m floor ($\approx W/5$), a refined zone over
