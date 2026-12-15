@@ -290,6 +290,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   (invariants, tensor components, principal stresses, …) into each frame, so
   ParaView shows them without `2vtk.py`; `2vtk.py -o` calculates them again
   ([#165]).
+- `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
+  flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
+  It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
 - `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
@@ -1263,4 +1266,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
+[#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
