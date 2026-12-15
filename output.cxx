@@ -205,8 +205,8 @@ void write_heat_flux(HDF5Output& bin, const Variables& var)
     bin.write_cell_vec_array(flux, "heat flux");
 }
 
-// The Darcy volume flux of each element at the frame's pressure. One value per element: the P1
-// pressure gradient, and so the flux, is constant there.
+// The Darcy volume flux of each element at the frame's pressure and temperature. One value per
+// element: the P1 pressure gradient, and so the flux, is constant there.
 void write_darcy_flux(HDF5Output& bin, const Param& param, const Variables& var)
 {
     Array2D<double,NDIMS> flux(var.nelem);

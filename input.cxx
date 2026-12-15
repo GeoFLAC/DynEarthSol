@@ -151,9 +151,9 @@ static void declare_parameters(opt::Registry &cfg,
          "tensor-components: each component of strain-rate, strain and stress as a scalar field (\"stress XX\", ...).\n"
          "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
          "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
-         "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element, "
-         "-(k kr/mu_f) grad(p + rho_f g z), with the permeability tensor and the thermal buoyancy head "
-         "where set, in m/s; needs control.has_hydraulic_diffusion.\n"
+         "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element at the frame's state, "
+         "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor, and rho_f of the "
+         "temperature with control.has_darcy_thermal_buoyancy; needs control.has_hydraulic_diffusion.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
