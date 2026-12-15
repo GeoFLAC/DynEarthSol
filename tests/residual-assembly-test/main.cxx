@@ -88,7 +88,7 @@ static const struct { double_vec Mat::* list; double value; } material_defaults[
     {&Mat::hydraulic_perm, 1e-14},
     {&Mat::fluid_rho0, 1000}, {&Mat::fluid_alpha, 2.07e-4},
     {&Mat::fluid_bulk_modulus, 2.17e9}, {&Mat::fluid_visc, 1.002e-3},
-    {&Mat::biot_coeff, 1.0}, {&Mat::frame_yield, 0},
+    {&Mat::biot_coeff, 1.0}, {&Mat::bulk_modulus_s, 37e9}, {&Mat::frame_yield_by_mat, 0},
     {&Mat::direct_a, 0.020}, {&Mat::evolution_b, 0.025},
     {&Mat::characteristic_velocity, 1e-6}, {&Mat::characteristic_distance, 4e-3},
 };
@@ -734,7 +734,6 @@ static void test_body_force() {
     }
     for (bool wet : {false,true}) {
         set_wet(wet);
-        const double rho = wet ? 2200 : 2500;
         update_force(m->param,m->var,m->force,m->force_residual,m->tmp_result,&m->force_undamped);
         double baseline=0;
         for (int n=0;n<m->var.nnode;++n) baseline+=m->force_undamped[n][NDIMS-1];

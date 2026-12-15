@@ -2810,14 +2810,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         for (int i=0; i<NSTR; ++i) {
             de[i] = edot[i] * strain_dt;
         }
-        // Prescribed slip is inelastic: only the remainder loads the stress. The
-        // eigenstrain is traceless, so dv and the plane-strain syy are unaffected.
-        if (slip_fraction != 0.0) {
-            #pragma acc loop seq
-            for (int i=0; i<NSTR; ++i) {
-                de[i] -= slip_fraction * (*var.slip_eigenstrain)[e][i];
-            }
-        }
 
         // delta_plstrain is the plastic-strain increment of THIS step (output as
         // "plastic strain-rate" after /dt, and read by the earthquake-state check). Only the
@@ -2850,6 +2842,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         #pragma acc loop seq
         for (int i=0; i<NSTR; ++i) {
             es[i] += de[i];
+        }
+        // Prescribed slip is inelastic: only the remainder loads the stress. The
+        // eigenstrain is traceless, so dv and the plane-strain syy are unaffected.
+        if (slip_fraction != 0.0) {
+            #pragma acc loop seq
+            for (int i=0; i<NSTR; ++i) {
+                de[i] -= slip_fraction * (*var.slip_eigenstrain)[e][i];
+            }
         }
 
         // Compaction-flow effective-stress coupling for plastic failure: shift the solid stress to the
