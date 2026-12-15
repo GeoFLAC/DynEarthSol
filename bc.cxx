@@ -2203,11 +2203,16 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
             (var.porosity ? (*var.porosity)[e] : 0.);
         if (pore_volume_fractions) {
-            pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
+            const int slot = (var.pore_geometry_strain ? 3 : 2)*i;
+            pore_volume_fractions[slot] = phi0 + (sediment_phi - phi0) * added;
             const double recoverable = var.pore_dilation
                 ? (var.mat->alpha_biot(e) - phi0) * std::expm1((*var.pore_dilation)[e])
                 : 0.;
-            pore_volume_fractions[2*i+1] = recoverable * (1. - added);
+            pore_volume_fractions[slot+1] = recoverable * (1. - added);
+            if (var.pore_geometry_strain) {
+                const double geometry = var.mat->geometric_porosity(e);
+                pore_volume_fractions[slot+2] = geometry + (sediment_phi-geometry)*added;
+            }
         }
         if (rdv > 1 && (mix_porosity || mix_fractions)) {
             if (mix_porosity && !pore_volume_fractions) {

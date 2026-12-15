@@ -329,7 +329,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 static double nmd_pressure_increment(const Variables &var, int e, bool mixed_trace)
 {
     const double dp = (*var.dpressure)[e];
-    return mixed_trace && hydraulic_element(*var.mat, e) ? dp * (double(NDIMS) / (NDIMS + 1)) : dp;
+    return mixed_trace && hydraulic_stress_element(var,e) ? dp * (double(NDIMS) / (NDIMS + 1)) : dp;
 }
 
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
@@ -389,7 +389,7 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
 
         TensorAccessor s = stress[e];
         const double dp_orig = nmd_pressure_increment(var, e, mixed_trace);
-        const bool use_stressyy = stressyy && (!porous_only || hydraulic_element(*var.mat, e));
+        const bool use_stressyy = stressyy && (!porous_only || hydraulic_stress_element(var,e));
         const double ddp = (dp_el - dp_orig) / (stressyy && !mixed_trace ? NDIMS + 1 : NDIMS);
         for (int i=0; i<NDIMS; ++i)
             s[i] += ddp;

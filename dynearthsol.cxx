@@ -385,6 +385,24 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_scalar(content_model,"hydraulic content model");
     if (content_model != param.control.fluid_mass_option)
         die(EXIT_IO_RESTART,"Hydraulic content model differs from its checkpoint; numerical and material histories are not interchangeable.");
+    const bool saved_wetting = bin.has_array("fault opening history version");
+    if (saved_wetting != param.mat.has_vented_flow)
+        die(EXIT_IO_RESTART,"Fault wetting must match the saved pore and water history.");
+    if (saved_wetting) {
+        int version = 0;
+        bin.read_scalar(version, "fault opening history version");
+        if (version != fault_plastic_opening_history_version && version != fault_total_opening_history_version)
+            die(EXIT_IO_RESTART, "Unsupported fault opening checkpoint version.");
+        const int expected = fault_opening_history_version(param);
+        if (version != expected)
+            die(EXIT_IO_RESTART, "Porosity evolution option differs from the vented-flow checkpoint.");
+    } else {
+        int plastic_porosity = 0;
+        if (bin.has_array("plastic porosity evolution"))
+            bin.read_scalar(plastic_porosity,"plastic porosity evolution");
+        if (bool(plastic_porosity) != (param.control.porosity_evolution_option == 2))
+            die(EXIT_IO_RESTART, "Plastic porosity evolution differs from its checkpoint.");
+    }
 
     //
     // Following the same procedure in init()
@@ -468,7 +486,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
-    if (!param.control.porosity_evolution_option && bin.has_array("porosity")) {
+    if (!param.control.porosity_evolution_option && !saved_wetting && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),
@@ -686,13 +704,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
         }
         bin.read_array(*var.ppressure, "pore pressure");
+        const auto finite = [](double value, int) { return std::isfinite(value); };
         if (!var.matrix_pressure && bin.has_array("matrix pressure"))
             die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
         if (param.control.has_hydraulic_diffusion) {
             if (!bin.has_array("pending pore pressure increment"))
                 die(EXIT_IO_RESTART, "Hydraulic checkpoint lacks the pending pressure increment; exact continuation is not recoverable.");
             bin.read_array(*var.dppressure, "pending pore pressure increment");
-            const auto finite = [](double value, int) { return std::isfinite(value); };
             if (var.matrix_pressure)
                 read_required(bin, *var.matrix_pressure, "matrix pressure",
                               "Matrix exchange requires matrix pressure in the checkpoint.",
@@ -737,22 +755,52 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
+            if (var.fault_water_mass) {
+                read_required(bin, *var.fault_water_mass, "fluid mass",
+                              "Fault wetting requires saved water mass.",
+                              "Invalid saved fault water mass.",
+                              [](double value, int) { return value >= 0 && std::isfinite(value); });
+                const auto reference = fault_wetting_reference(param);
+                if (!bin.has_array("fault wetting reference") || bin.rows("fault wetting reference") != reference.size())
+                    die(EXIT_IO_RESTART, "Incomplete fault wetting reference law.");
+                double_vec saved(reference.size());
+                bin.read_array(saved, "fault wetting reference");
+                if (saved != reference)
+                    die(EXIT_IO_RESTART, "Vented wetting requires the saved fluid and permeability reference.");
+                bin.read_array(*var.fluid_balance, "fluid mass balance");
+            }
             if (var.pore_strain)
                 read_required(bin, *var.pore_strain, "pore strain",
                               "Evolving porosity requires pore strain in the checkpoint.",
                               "Invalid porosity checkpoint state.", [&var](double strain, int e) {
-                                  const double phi = var.mat->phi(e);
                                   return std::isfinite(strain) &&
-                                      phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e);
+                                      biot_porosity_valid(*var.mat,e,var.mat->phi(e));
                               });
-            if (var.pore_dilation) {
-                const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
-                read_required(bin, *var.pore_dilation, "pore dilation", missing,
-                              "Invalid recoverable pore dilation checkpoint.",
-                              [](double value, int) { return value >= 0 && std::isfinite(value); });
-                read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
-                              "Invalid plastic pore volume checkpoint.", finite);
-            }
+            if (var.pore_geometry_strain)
+                read_required(bin, *var.pore_geometry_strain, "pore geometry strain",
+                              "Plastic porosity evolution requires its saved geometry strain.",
+                              "Invalid pore geometry strain.", [&var](double strain, int e) {
+                                  return std::isfinite(strain) &&
+                                      biot_porosity_valid(*var.mat,e,var.mat->geometric_porosity(e));
+                              });
+        }
+        if (var.pore_dilation && (var.fault_water_mass || var.pore_recovery ||
+                                 bin.has_array("pore dilation") || bin.has_array("plastic volume increment"))) {
+            const char *missing = var.pore_recovery
+                ? "Pore recovery requires saved recoverable dilation and plastic volume increments."
+                : "Incomplete saved plastic dilation history.";
+            read_required(bin, *var.pore_dilation, "pore dilation", missing,
+                          "Invalid recoverable pore dilation checkpoint.",
+                          [&param,&var](double value, int e) {
+                              return std::isfinite(value) &&
+                                  (value >= 0 || (var.fault_water_mass &&
+                                   (param.control.porosity_evolution_option == 1 || hydraulic_element(*var.mat,e))));
+                          });
+            read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
+                          "Invalid plastic pore volume checkpoint.", finite);
+        } else if (var.pore_dilation && var.steps > 0) {
+            std::cerr << "Warning: checkpoint has no plastic dilation history. "
+                         "The plastic-dilation diagnostic will accumulate from the restart.\n";
         }
         if (param.control.has_PT) {
             // Optional save diagnostic, not a new checkpoint requirement.
@@ -892,6 +940,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    if (var.fault_water_mass) validate_saved_fault_wetting(param,var);
     bool hydraulic_order_changed = false;
     if (param.control.has_hydraulic_diffusion) {
         const bool saved_strain_form = bin.has_array("physical hydraulic step");
@@ -1093,8 +1142,9 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
     double_vec surface_pores;
+    const int surface_pore_stride = var.pore_geometry_strain ? 3 : 2;
     if (var.pore_strain && param.control.surface_process_option != 0)
-        surface_pores.resize(2 * var.ntop_elems);
+        surface_pores.resize(surface_pore_stride * var.ntop_elems);
     {
         // Surface processes are timed whole: under MPI, with the boundary gather below
         // and the op's own gather to rank zero and redistribution.
@@ -1138,13 +1188,19 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
         // Encode the mixed pore fractions against the receiving material, after refreshing it.
         for (int i = 0; i < var.ntop_elems; ++i) {
             const int e = (*var.top_elems)[i];
-            const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
-            const double alpha = var.mat->alpha_biot(e);
+            const int slot = surface_pore_stride*i;
+            const double phi = surface_pores[slot], recoverable = surface_pores[slot+1];
+            const double alpha = var.mat->alpha_biot(e), reference = var.mat->phi0(e);
             if (phi != var.mat->phi(e)) {
-                const double reference = var.mat->phi0(e);
                 if (!(phi > 0. && phi < alpha && reference < alpha))
                     die(EXIT_RUNTIME_NAN, "Deposited pore volume is outside the receiving Biot porosity range.");
                 (*var.pore_strain)[e] = biot_pore_strain(reference,alpha,phi);
+            }
+            if (var.pore_geometry_strain && surface_pores[slot+2] != var.mat->geometric_porosity(e)) {
+                const double geometry = surface_pores[slot+2];
+                if (!(geometry > 0. && geometry < alpha && reference < alpha))
+                    die(EXIT_RUNTIME_NAN,"Deposited pore geometry is outside the receiving Biot range.");
+                (*var.pore_geometry_strain)[e] = biot_pore_strain(reference,alpha,geometry);
             }
             if (var.pore_dilation) {
                 const double gap = alpha-phi;
@@ -1492,8 +1548,10 @@ int main(int argc, const char* argv[])
     var.initial_equilibrium_done = true;
     param.ic.has_body_force_adjustment = false;
 
-    if (!param.sim.is_restarting && param.control.fluid_mass_option == 1)
-        initialize_fluid_content(param,var);
+    if (!param.sim.is_restarting) {
+        if (var.fault_water_mass) initialize_fault_wetting(param,var);
+        else if (var.fluid_split) initialize_fluid_content(param,var);
+    }
 
     int64_t init_time = get_nanoseconds() - var.func_time.start_time;
     // Initiate already holds the surface processes of an isostasy adjustment.
@@ -1533,7 +1591,8 @@ int main(int argc, const char* argv[])
     ShearHeatReport heat_report;
     init_earthquake_state(param, earthquake);
     HydraulicStep hydraulic_step;
-    const bool finite_density = param.control.fluid_mass_option == 1;
+    const bool finite_density = var.fluid_split != nullptr;
+    const bool mass_transport = finite_density || var.fault_water_mass;
 
     std::cout << "Starting simulation...\n";
     std::cout << "  Showing model progress every "
@@ -1561,7 +1620,7 @@ int main(int argc, const char* argv[])
             update_temperature(param, var, *var.temperature, *var.tmp_result);
         prepare_pore_recovery(var);
         hydraulic_step.begin(param,var);
-        const bool current_pressure = finite_density && !param.control.has_PT;
+        const bool current_pressure = mass_transport && !param.control.has_PT;
 
         if (!finite_density && param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
@@ -1610,10 +1669,10 @@ int main(int argc, const char* argv[])
         accumulate_shear_heat(var, heat_report);
         if (!heat_report.reported) heat_report.warn(var.steps);
 
-        if (param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param) && !finite_density)
+        if (param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param) && !mass_transport)
             update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
 
-        if (!finite_density)
+        if (!mass_transport)
             update_porosity(param,var);
 
         // The functions of a slow step are expensive and their inputs change
@@ -1657,7 +1716,7 @@ int main(int argc, const char* argv[])
             surface_material_changed = update_mesh(param, var, !finite_density);
             dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
         }
-        else if (!finite_density && update_inertia) {
+        else if (!mass_transport && update_inertia) {
             // A fixed mesh still needs the accepted velocity's GVS mass and
             // timestep together; changing only dt leaves stale inertia.
             var.dt = compute_dt(param, var);
@@ -1666,7 +1725,7 @@ int main(int argc, const char* argv[])
                          *var.tmp_result, phase_change_step || var.pore_strain);
             dt_chosen = true;
         }
-        else if (!finite_density && (phase_change_step || var.pore_strain)) {
+        else if (!mass_transport && (phase_change_step || var.pore_strain)) {
             // A fixed mesh has no update_mesh() to rebuild them.
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
                          *var.mass, *var.tmass, *var.hmass, *var.ymass,
@@ -1676,7 +1735,7 @@ int main(int argc, const char* argv[])
             var.dt = compute_dt(param, var);
             dt_chosen = true;
         }
-        if (finite_density) {
+        if (mass_transport) {
             hydraulic_step.advance(param,var);
             if (current_pressure) {
                 hydraulic_step.correct_mechanics(param,var);

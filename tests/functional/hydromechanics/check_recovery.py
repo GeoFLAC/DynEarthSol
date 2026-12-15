@@ -28,7 +28,8 @@ from des_test_utils import compare_continuation, simplex_volumes
 
 def configuration(method, psi, *, sealed=False, temperature=T0, energy=0.):
     cfg = plastic.configuration(method, psi)
-    cfg['sim'].update(max_steps='100', has_marker_output='true')
+    cfg['sim'].update(max_steps='100', has_marker_output='true', has_derived_fields='yes',
+                      derived_fields='[plastic-dilation]')
     cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
     cfg['control'].update(fixed_dt='.01', is_using_mixed_stress='false',
                           use_global_velocity_scaling=str(method == 'gvs'))

@@ -61,7 +61,8 @@ struct FluidState {
 #pragma acc routine seq
 inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
 {
-    return phi > 0 && phi < 1 && phi <= mat.alpha_biot(e);
+    const double alpha = mat.alpha_biot(e);
+    return alpha == 0. ? phi == 0. : phi > 0. && phi < 1. && phi <= alpha;
 }
 
 // The saved element porosity anchors pressure/temperature at their element
@@ -103,6 +104,30 @@ inline bool hydraulic_element(const MatProps &mat, int e)
 {
     return mat.phi0(e) > 0;
 }
+
+// Use the same mechanical trace before and after wetting opens a material.
+#pragma acc routine seq
+inline bool hydraulic_stress_element(const Variables &var, int e)
+{
+    return hydraulic_element(*var.mat,e) ||
+        (var.fault_water_mass && var.mat->pore_creation_fraction(e) > 0.);
+}
+
+constexpr int fault_plastic_opening_history_version = 7;
+constexpr int fault_total_opening_history_version = 8;
+
+inline int fault_opening_history_version(const Param &param)
+{
+    return param.control.porosity_evolution_option == 1
+        ? fault_total_opening_history_version : fault_plastic_opening_history_version;
+}
+
+double fault_porosity(const Param &param, const Variables &var, int e);
+double fault_permeability(const Param &param, const Variables &var, int e);
+double fault_output_porosity(const Param &param, const Variables &var, int e);
+void initialize_fault_wetting(const Param &param, Variables &var);
+void validate_saved_fault_wetting(const Param &param, const Variables &var);
+double_vec fault_wetting_reference(const Param &param);
 
 inline int hydraulic_reference_material(const Param &param)
 {
@@ -221,7 +246,8 @@ inline bool hydraulic_explicit_coupling(const Param &param)
 
 inline bool hydraulic_strain_form(const Param &param)
 {
-    return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
+    return !param.mat.has_vented_flow && param.control.fluid_mass_option == 0 &&
+           hydraulic_explicit_coupling(param);
 }
 
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)
@@ -567,8 +593,23 @@ public:
     void advance(const Param &param, Variables &var);
     void correct_mechanics(const Param &param, Variables &var) const;
 private:
+    struct WettingEdge {
+        int a, b;
+        double conductance;
+        std::size_t end;
+    };
+    struct WettingEdgeTerm {
+        int element;
+        double unit_conductance;
+    };
+    std::vector<WettingEdge> wetting_edges;
+    std::vector<WettingEdgeTerm> wetting_edge_terms;
+    double_vec wetting_pressure_increment, wetting_initial_strain;
+    void prepare_wetting_edges(const Variables &var);
+    void advance_wetting(const Param &param, Variables &var);
     double interval = 0;
     elem_cache reference, transport, heat_transport;
+    double_vec initial_geometry_strain;
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
     double_vec candidate, candidate_mass;

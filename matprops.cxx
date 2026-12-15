@@ -588,7 +588,12 @@ void MatProps::refresh_anisotropy(int nelem)
         double min_ratio = std::numeric_limits<double>::infinity();
         int group = -2;  // no material yet
         Matrix<NDIMS> resistance{}, conduction{};
-        const double k_hyd = a.permeability.empty() ? 0 : perm(e);
+        double k_hyd = 0.;
+        if (!a.permeability.empty()) {
+            // Vented elements need a tensor shape before their pores open.
+            k_hyd = !pore_strain && permeability_evolution_option
+                ? harmonic_property(hydraulic_perm,e) : perm(e);
+        }
         const double k_th = a.conductivity.empty() ? 0 : k(e);
         for (int m = 0; m < nmat; ++m) {
             const double w = total ? material_weight(e, m) / total : double(m == 0);
@@ -670,7 +675,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   tan_table(table_or_empty(var.tan_table)),
   sin_table(table_or_empty(var.sin_table)),
   porosity(var.porosity),
-  pore_strain(var.pore_strain)
+  pore_strain(var.pore_strain), pore_geometry_strain(var.pore_geometry_strain)
 {
     rho0 = p.mat.rho0;
     alpha = p.mat.alpha;
@@ -711,6 +716,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     dual_porosity_exchange = p.mat.dual_porosity_exchange;
     hydraulic_perm = p.mat.hydraulic_perm;
     permeability_exponent = p.mat.permeability_exponent;
+    if (p.mat.permeability_reference_porosity != porosity0)
+        permeability_reference_porosity = p.mat.permeability_reference_porosity;
     pore_recovery_time = p.mat.pore_recovery_time;
     pore_recovery_temperature = p.mat.pore_recovery_temperature;
     pore_recovery_energy = p.mat.pore_recovery_energy;
@@ -799,14 +806,24 @@ double MatProps::material_weight(int e, int material) const
 
 double MatProps::material_weight_sum(int e) const
 {
-    if (material_fractions) {
-        const auto &fractions = (*material_fractions)[e];
-        return std::accumulate(fractions.begin(), fractions.end(), 0.);
-    }
-    const auto &counts = elemmarkers[e];
-    return std::accumulate(counts.begin(), counts.end(), 0);
+    double weight = 0.;
+    for (int m = 0; m < nmat; ++m) weight += material_weight(e,m);
+    return weight;
 }
 
+
+double MatProps::pore_creation_fraction(int e) const
+{
+    if (!permeability_evolution_option) return 0.;
+    double total = 0., opening = 0.;
+    for (int m = 0; m < nmat; ++m) {
+        const double weight = material_weight(e,m);
+        total += weight;
+        if (porosity0[m] == 0 && hydraulic_perm[m] > 0)
+            opening += weight;
+    }
+    return total > 0 ? opening/total : double(porosity0[0] == 0 && hydraulic_perm[0] > 0);
+}
 
 double MatProps::arithmetic_property(const double_vec &values, int e,
                                      const double_vec *porosity) const
@@ -889,7 +906,7 @@ MatProps::~MatProps()
 
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
-    #pragma acc exit data delete(permeability_exponent)
+    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
@@ -1557,6 +1574,12 @@ double MatProps::phi(int e) const
     return pore_strain ? biot_porosity(phi0(e), alpha_biot(e), (*pore_strain)[e]) : (porosity ? (*porosity)[e] : 0);
 }
 
+double MatProps::geometric_porosity(int e) const
+{
+    return pore_geometry_strain
+        ? biot_porosity(phi0(e),alpha_biot(e),(*pore_geometry_strain)[e]) : phi(e);
+}
+
 // Reference porosity of the current material mixture for storage and hydraulic activity.
 double MatProps::phi0(int e) const
 {
@@ -1566,11 +1589,12 @@ double MatProps::phi0(int e) const
 double MatProps::perm(int e) const
 {
     const double k0 = harmonic_property(hydraulic_perm,e);
-    if (permeability_evolution_option == 2) {
-        if (k0 == 0) return k0;
-        return k0 * std::pow(phi(e) / phi0(e), arithmetic_property(permeability_exponent,e));
-    }
-    return permeability_evolution_option == 1 ? kozeny_carman(k0, phi0(e), phi(e)) : k0;
+    if (!permeability_evolution_option || k0 == 0.) return k0;
+    const double exponent = permeability_evolution_option == 2
+        ? arithmetic_property(permeability_exponent,e) : 0.;
+    const double reference = permeability_reference_porosity.empty()
+        ? phi0(e) : arithmetic_property(permeability_reference_porosity,e);
+    return porosity_dependent_permeability(permeability_evolution_option,k0,reference,geometric_porosity(e),exponent);
 }
 
 double MatProps::pore_recovery_rate(int e) const

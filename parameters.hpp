@@ -146,7 +146,8 @@ enum DerivedField : unsigned {
     derived_invariants = 2,
     derived_tensor_components = 4,
     derived_principal_stress = 8,
-    derived_heat_flux = 16
+    derived_heat_flux = 16,
+    derived_plastic_dilation = 64
 };
 
 struct Sim {
@@ -550,6 +551,7 @@ struct IC {
     int pore_pressure_option;
     double pore_pressure_value;
     double hydrostatic_head;
+    double_vec water_saturation; // initial water fraction of the pore space in vented flow
     double_vec porosity = {0.0};
     bool has_body_force_adjustment;
     int initial_stress_option;
@@ -584,6 +586,7 @@ struct TIStiffness {
 };
 
 struct Mat {
+    bool has_vented_flow = false;
     int rheol_type;
     int phase_change_option;
     int phase_change_pressure_option;
@@ -657,7 +660,7 @@ struct Mat {
     int permeability_evolution_option;
     double_vec permeability_exponent;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
-    double_vec hydraulic_perm;
+    double_vec hydraulic_perm, permeability_reference_porosity;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
     double_vec fluid_rho0;  // pore fluid density
@@ -1188,9 +1191,11 @@ struct Variables {
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
     double_vec *pore_strain = nullptr; // porosity history; physical steps only
+    double_vec *pore_geometry_strain = nullptr; // plastic-mode porosity for permeability and output
     double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
     double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain
     double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
+    double_vec *fault_water_mass = nullptr; // nodal water mass per out-of-plane length (kg/m)
     double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
     bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress
     double_vec *solid_mass = nullptr; // material mass carried by nodes (kg; kg/m in 2D)

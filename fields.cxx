@@ -41,7 +41,10 @@ void allocate_variables(const Param &param, Variables& var)
     var.edvoldt = new double_vec(e);
 
     allocate_hydraulic_state(var);
-    if (param.control.fluid_mass_option == 1) {
+    if (param.mat.has_vented_flow) {
+        var.fault_water_mass = new double_vec(n, 0.);
+        var.fluid_pressure_consumed = true;
+    } else if (param.control.fluid_mass_option == 1) {
         var.fluid_reference_temperature = param.bc.surface_temperature;
         var.fluid_split = new double_vec(n,0);
         var.solid_mass = new double_vec(n,0);
@@ -66,14 +69,17 @@ void allocate_variables(const Param &param, Variables& var)
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
     }
-    if (param.control.porosity_evolution_option)
+    if (param.control.porosity_evolution_option && !var.fault_water_mass)
         var.pore_strain = new double_vec(e, 0);
-    if (std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
-                    [](double t) { return t > 0; })) {
+    if (var.pore_strain && param.control.porosity_evolution_option == 2)
+        var.pore_geometry_strain = new double_vec(e, 0);
+    const bool pore_recovery = std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
+                                           [](double t) { return t > 0; });
+    if (pore_recovery || var.fault_water_mass || (param.sim.derived_fields & derived_plastic_dilation))
         var.pore_dilation = new double_vec(e,0);
+    if (var.pore_dilation || param.control.porosity_evolution_option == 2)
         var.pore_plastic_increment = new double_vec(e,0);
-        var.pore_recovery = new double_vec(e,0);
-    }
+    if (pore_recovery) var.pore_recovery = new double_vec(e,0);
 
     {
         // these fields are reallocated during remeshing interpolation
