@@ -2995,6 +2995,7 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
         const auto capacity = fault_pore_capacity(param,var);
         old_wetting_pores.resize(var.nelem,0.);
         old_wetting_density.resize(var.nelem,0.);
+        old_wetting_group_density.resize(var.nelem);
         old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
             const double volume = (*var.volume)[e];
@@ -3005,6 +3006,9 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
             old_pore_fraction[e] = fault_output_porosity(param,var,e);
             pores[existing_geometry] = old_pore_fraction[e]-pores[new_geometry];
             const auto cell = fault_cell_capacity(param,var,e,trace((*var.strain)[e]),0.,0.);
+            FaultPoreCapacity opening;
+            opening.at_zero = param.mat.fluid_rho0[0]*volume*pores[new_geometry]/NODES_PER_ELEM;
+            opening.fluid_slope = opening.at_zero/bulk;
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
                 const int n = (*var.connectivity)[e][j];
                 const double mass = (*var.fault_water_mass)[n];
@@ -3016,11 +3020,16 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
                 // Assign the nodal inventory to its pore-bearing cells before projecting it.
                 old_wetting_density[e][j] = mass*(fault_saturated_mass(cell,p,bulk,finite)/full)*
                                              (NODES_PER_ELEM/volume);
+                const double created = std::min(old_wetting_density[e][j],
+                    mass*(fault_saturated_mass(opening,p,bulk,finite)/full)*(NODES_PER_ELEM/volume));
+                old_wetting_group_density[e][opening_pores] += created/NODES_PER_ELEM;
+                old_wetting_group_density[e][host_pores] +=
+                    (old_wetting_density[e][j]-created)/NODES_PER_ELEM;
             }
         }
         old_wetting_mass = std::accumulate(var.fault_water_mass->begin(),var.fault_water_mass->end(),0.0L);
     }
-    if (nonlinear || (var.pore_strain && param.mesh.conservative_material_remap)) {
+    if (nonlinear || (!wetting && var.pore_strain && param.mesh.conservative_material_remap)) {
         old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) old_pore_fraction[e] = var.mat->phi(e);
     }
@@ -3085,6 +3094,45 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
     }
 }
 
+ContentRemap::PoreGroup ContentRemap::pore_group(const Param &param, int m) const
+{
+    if (param.ic.porosity[m] > 0.) return host_pores;
+    return wetting && param.mat.hydraulic_perm[m] > 0. ? opening_pores : no_pores;
+}
+
+double_vec2D ContentRemap::bulk_fractions(const Param &param, const double_vec2D &solid)
+{
+    double_vec2D bulk(solid);
+    old_pore_support.assign(solid.size(),{});
+    for (std::size_t e = 0; e < solid.size(); ++e) {
+        const double phi = old_pore_fraction[e];
+        const double created = wetting ? old_wetting_pores[e][new_geometry] : 0.;
+        const PoreVolumes pore = {phi-created,created};
+        PoreVolumes group_solid = {};
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            const auto group = pore_group(param,m);
+            if (group != no_pores) group_solid[group] += solid[e][m];
+        }
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            const auto group = pore_group(param,m);
+            bulk[e][m] = (1.-phi)*solid[e][m];
+            if (group != no_pores && group_solid[group] > 0.) {
+                bulk[e][m] += pore[group]*(solid[e][m]/group_solid[group]);
+                old_pore_support[e][group] += bulk[e][m];
+            }
+        }
+    }
+    return bulk;
+}
+
+double ContentRemap::pore_fraction(int donor, PoreGroup group) const
+{
+    if (group == no_pores || old_pore_support[donor][group] == 0.) return 0.;
+    const double created = wetting ? old_wetting_pores[donor][new_geometry] : 0.;
+    const double pores = group == host_pores ? old_pore_fraction[donor]-created : created;
+    return pores/old_pore_support[donor][group];
+}
+
 void ContentRemap::transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                             const conn_t &old_connectivity, bool integrate_first_moments,
                             const CellTransfer &transfer_cells)
@@ -3132,6 +3180,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         retained_pore_volume.resize(var.nelem,0.0);
     }
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
+    std::vector<PoreOverlap> pores;
     visit_cell_overlaps(old_coordinate, old_connectivity, *var.coord, *var.connectivity,
                         hydraulic, integrate_first_moments,
                         [&](int e, const std::vector<CellOverlap> &overlaps, double covered_volume) {
@@ -3140,8 +3189,9 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
                                                     : "Overlapping donor cells in field remapping.");
         const double uncovered = std::max(volume - covered_volume, 0.0);
+        pores.clear();
         const auto porosity = transfer_cells ?
-            transfer_cells(e, overlaps, covered_volume, uncovered, porosity_donors) : std::nullopt;
+            transfer_cells(e, overlaps, covered_volume, uncovered, porosity_donors, pores) : std::nullopt;
         if (porosity && !var.pore_strain) {
             (*var.porosity)[e] = *porosity;
         } else if (transfer_porosity) {
@@ -3173,11 +3223,34 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 for (int k = 0; k < inventory_channels; ++k)
                     projected[nodes[i]][k] += volume/NODES_PER_ELEM*inventory[repeated][k*NODES_PER_ELEM+match[i]];
         }
-        for (const auto &[old, overlap] : overlaps) {
-            if (rebuilt_inventory) retained_pore_volume[e][0] += overlap.volume*old_pore_fraction[old];
-            if (wetting)
-                for (int k = 0; k < 3; ++k)
-                    retained_wetting_pores[e][k] += overlap.volume*old_wetting_pores[old][k];
+        for (std::size_t row = 0; row < overlaps.size(); ++row) {
+            const int old = overlaps[row].donor;
+            const auto &overlap = overlaps[row].intersection;
+            const bool partitioned = !pores.empty() && pores[row].reconstructed;
+            double host_fraction = 1., opening_fraction = 1., solid_fraction = 1.;
+            double pore_volume = 0.;
+            if (partitioned) {
+                const auto share = [&](PoreGroup group) {
+                    const double support = old_pore_support[old][group];
+                    return support > 0. ? (pores[row].volume[group]/overlap.volume)/support : 0.;
+                };
+                host_fraction = share(host_pores);
+                opening_fraction = share(opening_pores);
+                if (rebuilt_inventory) {
+                    pore_volume = pores[row].volume[host_pores]*pore_fraction(old,host_pores);
+                    solid_fraction = (1.-pore_volume/overlap.volume)/(1.-old_pore_fraction[old]);
+                }
+            } else if (rebuilt_inventory) {
+                pore_volume = overlap.volume*old_pore_fraction[old];
+            }
+            if (rebuilt_inventory) retained_pore_volume[e][0] += pore_volume;
+            if (wetting) {
+                const auto previous = old_wetting_pores[old];
+                auto retained = retained_wetting_pores[e];
+                retained[existing_storage] += overlap.volume*previous[existing_storage]*host_fraction;
+                retained[existing_geometry] += overlap.volume*previous[existing_geometry]*host_fraction;
+                retained[new_geometry] += overlap.volume*previous[new_geometry]*opening_fraction;
+            }
             if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
             if (transfer_plastic) {
                 plastic_content += overlap.volume * old_plastic[old];
@@ -3186,16 +3259,44 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             if (!hydraulic) continue;
             if (transfer_element_strain && (whole < 0 || old == whole))
                 strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
+            // Lump the cell inventory at reconstructed material interfaces.
+            // Each group's overlap is normalized by its share of the donor.
+            double mean[inventory_channels] = {};
+            if (partitioned && rebuilt_inventory) {
+                const double cf = param.mat.fluid_heat_capacity.front();
+                const auto values = inventory[old];
+                for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                    const double water = values[j];
+                    const double capacity = values[3*NODES_PER_ELEM+j] + cf*water;
+                    const double heat = values[4*NODES_PER_ELEM+j];
+                    const double fluid_heat = capacity > 0. ?
+                        heat*(cf*water/capacity) : 0.;
+                    for (int k : {0,1,6}) mean[k] += host_fraction*values[k*NODES_PER_ELEM+j]/NODES_PER_ELEM;
+                    for (int k : {2,3}) mean[k] += solid_fraction*values[k*NODES_PER_ELEM+j]/NODES_PER_ELEM;
+                    mean[4] += (host_fraction*fluid_heat + solid_fraction*(heat-fluid_heat))/NODES_PER_ELEM;
+                }
+            }
+            const double wetting_mean = partitioned && wetting ?
+                host_fraction*old_wetting_group_density[old][host_pores] +
+                opening_fraction*old_wetting_group_density[old][opening_pores] : 0.;
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                    outside[e][i] -= overlap.product[i][j];
+                    const double weight = overlap.product[i][j];
+                    outside[e][i] -= weight;
                     if (wetting)
-                        projected_wetting_mass[nodes[i]] += overlap.product[i][j]*old_wetting_density[old][j];
+                        projected_wetting_mass[nodes[i]] += weight*
+                            (partitioned ? wetting_mean : old_wetting_density[old][j]);
                     if (fluid)
                         for (int k = 0; k < 3; ++k)
                             mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
-                    if (rebuilt_inventory) {
-                        const double weight = overlap.product[i][j];
+                    if (rebuilt_inventory && partitioned) {
+                        for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k)
+                            retained_cell_inventory[e][k] += weight*mean[physical_inventory_channels[k]];
+                        retained_cell_inventory[e][3] += weight*mean[4];
+                        projected[nodes[i]][1] += weight*mean[1];
+                        projected[nodes[i]][5] += weight*inventory[old][5*NODES_PER_ELEM+j];
+                        projected[nodes[i]][6] += weight*mean[6];
+                    } else if (rebuilt_inventory) {
                         for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k)
                             retained_cell_inventory[e][k] += weight*inventory[old][physical_inventory_channels[k]*NODES_PER_ELEM+j];
                         retained_cell_inventory[e][3] += weight*inventory[old][4*NODES_PER_ELEM+j];

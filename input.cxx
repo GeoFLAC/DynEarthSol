@@ -439,6 +439,8 @@ static void declare_parameters(opt::Registry &cfg,
          "fractions of the cells that share a vertex (LVIRA), so that a contact stays about one cell "
          "wide. Added volume uses the prescribed flat inlet material where available and the replenished "
          "marker fractions elsewhere. Hydraulic runs transfer pore and solid material volumes together. "
+         "Moving meshes with initially pore-free materials require this option for finite-density "
+         "or vented flow. Omit the setting to enable it automatically in those cases. "
          "A phase change moves each converted marker's share of its material's volume in its cell; "
          "volume of a material with no markers in a cell does not convert. Surface deposition adds "
          "mat.mattype_sediment to the solid of the cell it enlarges, and erosion removes a cell's "
@@ -1313,7 +1315,13 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.porosity_option", opt::value<int>()->default_value(0),
          "Porosity initialization: 0 by material type.")
         ("ic.water_saturation_by_mattype", opt::list()->default_value("[1]"),
-         "Initial fraction in [0,1] of the existing pore volume occupied by water in vented flow.")
+         "Initial water-filled fraction in [0,1] of the existing pores in vented flow. "
+         "This continuum model holds underfilled pores at zero gauge pressure and applies Biot storage "
+         "once filled (Biot 1941, doi:10.1063/1.1712886). Opening follows the selected total or plastic "
+         "volumetric strain. For fault-gouge dilatancy and pore-pressure coupling, see Segall and Rice "
+         "(1995, doi:10.1029/95JB02403). Discrete fracturing requires a separate model. "
+         "The serial wetting solver supports fixed and moving isothermal, gravity-free 2D non-MPI CPU "
+         "meshes with sealed or prescribed-pressure faces.")
         ("ic.porosity_by_mattype", opt::list()->default_value("[0.0]"),
          "Initial pore volume fraction, one value for all materials or one per material.")
         ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
@@ -1559,7 +1567,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.permeability_reference_porosity", opt::list()->default_value("[]"),
          "Porosity at which mat.hydraulic_perm is measured. Defaults to initial porosity by material. "
          "For initially pore-free material with positive hydraulic_perm and evolving permeability, "
-         "supply a reference strictly between zero and one. One value applies to all materials.")
+         "supply a reference strictly between zero and one. One value applies to all materials. "
+         "The Kozeny-Carman or power law is normalized at this porosity "
+         "(Costa 2006, doi:10.1029/2005GL025134).")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),
          "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2. "
          "Material exponents use material volume fractions when available and marker counts otherwise.")
@@ -3420,8 +3430,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
                          "interpolates pressure and porosity without conserving fluid content.\n";
         if (p.control.has_moving_mesh && (p.control.fluid_mass_option == 1 || p.mat.has_vented_flow) &&
-            std::find(p.ic.porosity.begin(),p.ic.porosity.end(),0.) != p.ic.porosity.end())
+            p.mat.nmat > 1 && std::find(p.ic.porosity.begin(),p.ic.porosity.end(),0.) != p.ic.porosity.end() &&
+            !p.mesh.conservative_material_remap) {
+            if (!vm.defaulted("mesh.conservative_material_remap"))
+                die(EXIT_CONFIG_VALUE, "Remapping finite-density or vented water with initially pore-free "
+                    "materials requires mesh.conservative_material_remap=true.");
             p.mesh.conservative_material_remap = true;
+            std::cout << "Enabling mesh.conservative_material_remap for water remapping with initially "
+                         "pore-free materials.\n";
+        }
         if (p.control.fluid_mass_option == 1 && !p.mat.has_vented_flow) {
             if (p.mesh.conservative_temperature_remap)
                 die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "

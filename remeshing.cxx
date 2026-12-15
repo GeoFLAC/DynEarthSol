@@ -5859,7 +5859,9 @@ std::optional<double> transfer_material_fractions(
     const Param &param, const Variables &var, int e, const double_vec2D &donors,
     const FractionInterfaces &interfaces, const std::vector<CellOverlap> &overlaps,
     const double_vec &old_porosity, double uncovered,
-    const PrescribedInlet &side, const PrescribedInlet &bottom, const SimplexValues *swept_bottom)
+    const PrescribedInlet &side, const PrescribedInlet &bottom, const SimplexValues *swept_bottom,
+    const double_vec2D &bulk_fractions, const ContentRemap &remap,
+    std::vector<ContentRemap::PoreOverlap> &pores)
 {
     auto &fractions = (*var.material_fractions)[e];
     const int nmat = fractions.size();
@@ -5873,36 +5875,53 @@ std::optional<double> transfer_material_fractions(
         return old_porosity.empty() ? param.ic.porosity.front() : old_porosity[whole];
     }
     double pore_volume = 0.;
+    const bool coupled = !bulk_fractions.empty();
+    double_vec material_volume(coupled ? nmat : 0);
+    if (coupled) pores.resize(overlaps.size());
     HalfSpace half_spaces[MAX_OVERLAP_HALF_SPACES];
     for (std::size_t o = 0; o < overlaps.size(); ++o) {
         const auto &[old, intersection] = overlaps[o];
         // The overlap pass omits the porosity buffer for a uniform seed.
-        const double phi = !hydraulic ? 0. : old_porosity.empty() ?
+        const double phi = coupled || !hydraulic ? 0. : old_porosity.empty() ?
             param.ic.porosity.front() : old_porosity[old];
         const double volume = intersection.volume;
+        const auto &shares = coupled ? bulk_fractions[old] : donors[old];
+        auto &destination = coupled ? material_volume : fractions;
+        if (coupled) std::fill(material_volume.begin(), material_volume.end(), 0.);
         pore_volume += volume * phi;
         for (int m = 0; m < nmat; ++m)
-            fractions[m] += volume * (1. - phi) * donors[old][m];
-        if (interfaces.first.empty()) continue;
-        const int begin = interfaces.first[old];
-        const int end = interfaces.first[old + 1];
-        if (end - begin < 2) continue;
+            destination[m] += volume * (1. - phi) * shares[m];
+        const int begin = interfaces.first.empty() ? 0 : interfaces.first[old];
+        const int end = interfaces.first.empty() ? 0 : interfaces.first[old + 1];
         // Each region but the last gives its material in proportion to the region's part of the
         // overlap, and the last material gives up what that adds to the constant transfer above.
-        const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
-        const int last = interfaces.region[end - 1].material;
-        double moved = 0;
-        for (int k = 0; k + 1 < end - begin; ++k) {
-            const auto &region = interfaces.region[begin + k];
-            half_spaces[k] = region.plane;
-            const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
-            const double donor_share = donors[old][region.material];
-            const double change = (1. - phi) * (region.scale * inside - volume * donor_share);
-            fractions[region.material] += change;
-            moved += change;
-            half_spaces[k] = complement(region.plane);
+        if (end - begin >= 2) {
+            const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
+            const int last = interfaces.region[end - 1].material;
+            double moved = 0;
+            for (int k = 0; k + 1 < end - begin; ++k) {
+                const auto &region = interfaces.region[begin + k];
+                half_spaces[k] = region.plane;
+                const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
+                const double change = (1. - phi) * (region.scale * inside - volume * shares[region.material]);
+                destination[region.material] += change;
+                moved += change;
+                half_spaces[k] = complement(region.plane);
+                if (coupled && remap.pore_group(param,region.material) != remap.pore_group(param,last))
+                    pores[o].reconstructed = true;
+            }
+            destination[last] -= moved;
         }
-        fractions[last] -= moved;
+        if (coupled) {
+            for (int m = 0; m < nmat; ++m) {
+                const double material = std::max(0.,material_volume[m]);
+                const auto group = remap.pore_group(param,m);
+                const double pore = material*remap.pore_fraction(old,group);
+                if (group != ContentRemap::no_pores) pores[o].volume[group] += material;
+                pore_volume += pore;
+                fractions[m] += material-pore;
+            }
+        }
     }
     // The last region of a cell meets its overlap only to roundoff.
     for (double &f : fractions) f = std::max(f, 0.);
@@ -5942,7 +5961,7 @@ std::optional<double> transfer_material_fractions(
         double &largest = *std::max_element(fractions.begin(),fractions.end());
         // Apply the same resolution limit as interface reconstruction. Keep
         // the total solid volume by returning unresolved shares to the largest region.
-        const double unresolved = interfaces.first.empty() ? 0. : interface_fraction_floor*solid_volume;
+        const double unresolved = interfaces.first.empty() || coupled ? 0. : interface_fraction_floor*solid_volume;
         for (double &f : fractions)
             if (&f != &largest && f <= unresolved) {
                 largest += f;
@@ -7139,9 +7158,10 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
         }
         const auto &donors = old_fractions ? *old_fractions : seed_fractions;
-        // Use the donor averages shared by the pore inventory at wet/dry interfaces.
-        const FractionInterfaces interfaces = remap_material && !shared_pore_overlap
-            ? fraction_interfaces(old.coord, old.connectivity, donors,
+        const double_vec2D bulk = remap_material && shared_pore_overlap
+            ? fluid_remap.bulk_fractions(param,donors) : double_vec2D{};
+        const FractionInterfaces interfaces = remap_material
+            ? fraction_interfaces(old.coord, old.connectivity, bulk.empty() ? donors : bulk,
                                   repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity))
             : FractionInterfaces{&old.coord,&old.connectivity,{}, {}};
         ContentRemap::CellTransfer transfer_cells;
@@ -7152,7 +7172,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
-                                 double covered, double uncovered, const double_vec &old_porosity) {
+                                 double covered, double uncovered, const double_vec &old_porosity,
+                                 std::vector<ContentRemap::PoreOverlap> &pores) {
                 if (remap_stress) {
                     stress_rebuilt[e] = matching_cell_donor(overlaps, var.coord->view_const((*var.connectivity)[e]),
                                                         old.coord, old.connectivity) < 0;
@@ -7178,7 +7199,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 if (remap_material)
                     porosity = transfer_material_fractions(
                         param, var, e, donors, interfaces, overlaps, old_porosity,
-                        uncovered, side_inlet, bottom_inlet, swept_bottom.empty() ? nullptr : &swept_bottom[e]);
+                        uncovered, side_inlet, bottom_inlet, swept_bottom.empty() ? nullptr : &swept_bottom[e],
+                        bulk, fluid_remap, pores);
                 if (rs.old_plstrain)
                     (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
                 if (!old_radiogenic_power.empty()) {

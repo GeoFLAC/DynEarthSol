@@ -61,15 +61,21 @@ geometric porosity used for permeability, and the Biot solver also writes
 `storage porosity`. Both Biot porosities include grain compression and
 thermal expansion. `mat.permeability_evolution_option` selects the
 permeability law in the Biot and vented-flow solvers. When porous and
-pore-free materials move and remesh, finite-density transport maps their
-material volumes and water with the same cell overlaps. The pressure
-solve then recovers pressure from the pore-bearing part of the mesh.
+pore-free materials move and remesh, finite-density and vented flow use the
+same reconstructed material regions to transfer solids and pore inventories.
+At a reconstructed interface, each donor's inventory is piecewise constant
+within its pore-bearing and solid regions.
+The pressure solve recovers pressure from the pore-bearing part of the mesh.
+These cases require `mesh.conservative_material_remap=true`. Omitting
+the setting enables it and reports the choice at startup.
 
 Set `mat.hydraulic_perm` in m² at the reference porosity
 `mat.permeability_reference_porosity`. The evolving laws use
 `F(phi) = phi^3/(1-phi)^2` for Kozeny–Carman (option 1) and
 `F(phi) = phi^n` for the power law (option 2), with
 `n = mat.permeability_exponent`. Both use `k = k_ref * F(phi)/F(phi_ref)`.
+The measured or assigned reference pair sets the normalization independently
+of the initial state. [Costa (2006)](https://doi.org/10.1029/2005GL025134)
 
 By default `phi_ref` equals the initial porosity. When an initially
 pore-free material has positive `mat.hydraulic_perm` and evolving
@@ -100,10 +106,18 @@ capacity, geometric pore volume and water using the cell overlaps. [Conservative
 The moving-mesh solver adds symmetric edge diffusion wherever the
 assembled Darcy stencil would otherwise give an anti-diffusive flux. Run `./dynearthsol2d --help` for input details.
 
-Water mass is conserved through opening and Darcy transport. Underfilled
-nodes are at zero gauge pressure. For existing pores the saturated
+The serial solver tracks water in deforming continuum pores, such as
+dilatant fault gouge connected to a water supply. Option 1 also permits
+reversible elastic opening and closure. Tensile cracking and hydraulic
+fractures require a separate fracture model. [Segall and Rice (1995)](https://doi.org/10.1029/95JB02403)
+
+Water mass is conserved through opening and Darcy transport. The model
+uses a zero-capillary-pressure filling law. Underfilled nodes are at zero
+gauge pressure. Once they fill, pressure responds to further water supply
+or compression through saturated Biot storage. For existing pores the saturated
 small-strain limit gives `alpha * eps_v + p/M` per unit reference volume,
 where extension is positive and `1/M = phi0/K_f + (alpha - phi0)/K_s`.
+[Biot (1941)](https://doi.org/10.1063/1.1712886)
 Each Darcy substep advances its share of the accepted Biot strain change.
 The small-strain pore fraction at zero gauge pressure must stay in [0, 1).
 With `control.fluid_mass_option=1`, the exponential water density multiplies

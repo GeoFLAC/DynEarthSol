@@ -2743,7 +2743,7 @@ static void test_heat_remap() {
         int visits = 0;
         if (mode == 1)
             scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered,
-                                  const double_vec&) -> std::optional<double> {
+                                  const double_vec&, std::vector<ContentRemap::PoreOverlap>&) -> std::optional<double> {
                 ++visits;
                 check("pending heat shares covered volume with scalar remapping", covered, m->volume[e]);
                 check("retained target cell has no exterior contribution", uncovered, 0);

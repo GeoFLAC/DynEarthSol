@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_HYDRAULICS_HPP
 #define DYNEARTHSOL3D_HYDRAULICS_HPP
 
+#include <array>
 #include <cmath>
 #include <functional>
 #include <optional>
@@ -632,9 +633,19 @@ struct CellOverlap;
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
+    // Reconstruct bulk shares from solid fractions and the pores each group holds.
+    enum PoreGroup { host_pores, opening_pores, no_pores };
+    using PoreVolumes = std::array<double,2>;
+    struct PoreOverlap {
+        PoreVolumes volume = {};
+        bool reconstructed = false;
+    };
+    PoreGroup pore_group(const Param &param, int m) const;
+    double_vec2D bulk_fractions(const Param &param, const double_vec2D &solid);
+    double pore_fraction(int donor, PoreGroup group) const;
     using CellTransfer = std::function<std::optional<double>(
         int cell, const std::vector<CellOverlap> &overlaps, double covered_volume,
-        double uncovered_volume, const double_vec &old_porosity)>;
+        double uncovered_volume, const double_vec &old_porosity, std::vector<PoreOverlap> &pores)>;
     // Other transfers can share the overlap pass, including the shape products if needed.
     // The callback can supply porosity when pore and solid volumes are transferred together.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
@@ -654,11 +665,13 @@ private:
     Array2D<double,inventory_channels> projected;
     Array2D<double,4> retained_cell_inventory;
     double_vec old_pore_fraction;
+    std::vector<PoreVolumes> old_pore_support;
     Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
     shapefn old_wetting_density;
+    std::vector<PoreVolumes> old_wetting_group_density;
     Array2D<double,3> old_wetting_pores, retained_wetting_pores;
     double_vec projected_wetting_mass;
     long double old_wetting_mass = 0.;
