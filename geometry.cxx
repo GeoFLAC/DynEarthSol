@@ -1895,20 +1895,22 @@ double compute_dt(const Param& param, Variables& var)
     // The step is the smallest of the limits, times dt_fraction.
     const double dt_hydro_diffusion = hydro_diffusivity > 0
         ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
+    const double dt_hydro_global = hydro_diffusivity > 0
+        ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_diffusion, dt_hydro_wave, dt_thermal_advection}) *
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                  << dt_hydro_global << " " << dt_advection << " " << dt_elastic
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_hydro_global << " " << dt_advection << " " << dt_elastic
                       << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
