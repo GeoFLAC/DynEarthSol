@@ -2315,9 +2315,6 @@ static void declare_parameters(opt::Registry &cfg,
          "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
          "shrinks by the smallest ratio of that storage, with the fixed-stress term, to the saturated one.")
 
-        ("mat.n_melt", opt::value<double>(&p.mat.n_melt)->default_value(1.0),
-         "Melt-fraction exponent in the mush relation. "
-         "n=1 -> closed-form solution (only value currently implemented). Default 1.\n")
         ("mat.porosity_weakening", opt::value<double>(&p.mat.porosity_weakening)->default_value(25.0),
          "Two-regime rheology (PDF Sec.4): melt-weakening coefficient alpha_phi in the framework "
          "branch eta = eta_s*exp(-alpha_phi*phi), from olivine-basalt creep (Mei et al. 2002, "
@@ -2446,7 +2443,6 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(1.5),
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 1.5 (basaltic melt); liquid water 0.56.\n")
-
         ("mat.visc_fixed", opt::list()->default_value("[0]"),
          "Fixed viscosity for each material (Pa·s). Use 0 to use the normal rheology calculation.")
         // for rate-and-state friction
@@ -4038,10 +4034,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "sample the same continuum seed. Reduce "
                           << "ic.porosity_blob_perturb_modes or refine.\n";
         }
-        // Retired options: these Param fields have no po binding, so set them unconditionally (no
-        // uninitialized bools on compaction flow-off runs). Their warnings are in the compaction-flow block below.
-        p.control.compaction_ps_from_ref = !p.control.compaction_yp_pair;
-        p.control.compaction_divq_smooth = true;
         // The facet gate defaults to on where it applies: a threshold with the floor below it
         // (mmg_dc_nodes needs phi_min > phi_c). An explicit yes is checked in the compaction-flow block.
         if ( vm.defaulted("control.compaction_facet_gate") ) {
@@ -4766,7 +4758,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             // Mode echo: the relaxation path is a valid quasi-steady regime, but the pore fluid is
             // trace-blind (it never sees dynamic mean stress). Say so once at startup.
-            if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref )
+            if ( !p.control.compaction_yp_pair )
                 std::cout << "Note: compaction-flow relaxation mode (viscous) -- the pore fluid is blind "
                           << "to DYNAMIC mean stress (topographic loading); fine for "
                           << "quasi-steady flow. For dynamic coupling: compaction_yp_pair = yes (full pair).\n";

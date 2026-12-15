@@ -406,9 +406,6 @@ struct Control {
     int    compaction_pressure_solver; // control.compaction_pressure_solver: cf_pf_picard (default) or cf_pf_anderson
     double compaction_aa_max_cfl;   // anderson: cap the BE substep at this multiple of 0.5*h^2/D_h (0 = none)
     int    compaction_aa_maxit;     // anderson: iterations before the substep is redone by the Picard path
-    bool   compaction_ps_from_ref;         // P_s of the fluid coupling: true = var.ref_pressure_e,
-                                    // false = live -trace(stress)/NDIMS; = !compaction_yp_pair (input.cxx)
-    bool   compaction_divq_smooth;         // NMD-smooth div(q) each pass; always true (retired option)
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -918,7 +915,6 @@ struct Mat {
     // phi0/K_f, 1 (experimental) weights it by the saturation S.
     int pore_saturation_storage_option = 0;
 
-    double n_melt;                  // melt-fraction exponent (1 = closed-form)
     // Two-regime melt rheology (PDF §4) + effective density (PDF §5)
     double porosity_weakening;      // melt-weakening coefficient (framework branch)
 

@@ -392,7 +392,7 @@ void compute_compaction(const Param& param, const Variables& var,
     // trace. For pf to follow dynamic mean-stress changes (topography), use the pair.
     // DEV(tried, 2026-07-03): relaxing the maxwell memory instead (bulk_relax) removed the pf
     //   anchor and stalled the magmon (doc/dev/compaction-flow.md, maxwell-trace-anchor).
-    bool ps_from_ref = param.control.compaction_ps_from_ref;
+    bool ps_from_ref = !param.control.compaction_yp_pair;
     // The reference lithostat P_s (hence the attractor pf_target) carries the CURRENT
     // depth-attenuated topographic load. Read from var.ref_pressure_e (update_ref_pressure_e,
     // prebuilt at the top of the step), so no per-element SurfaceTopo lookup is needed here.
@@ -756,10 +756,8 @@ void compute_divq(const Param& param, const Variables& var, double_vec& divq)
     // [0, 1], so it only REMOVES diffusivity (it cannot violate the dt_cf CFL) and improves the
     // analytic-column accuracy; its cost is the source attenuation at the compaction length when
     // under-resolved.
-    // DEV(tried, 2026-07-29): with it off every EVP + pair gate case ran to NaN (doc/dev/compaction-flow.md,
-    //   divq-smooth).
-    if (param.control.compaction_divq_smooth)
-        smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
+    // Off, every EVP + pair gate case ran to NaN.
+    smooth_elem_field(var, *var.divq, *var.ntmp, *var.etmp);
 
     // The one-way (percolation) clip acts on the RAW field only (its cancelled outflow routed to
     // the neighbours, route_lower_clip), so the trap is SOFT: the smoother undoes most of it; only
@@ -1429,8 +1427,6 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     double dt      = var.dt;
     double tau_min = 1.0e-30;
     CfDatum datum = cf_datum_setup(param, var);   // fluid reference column; non-const: gcc 8 rejects const in shared()
-    // K-free P_s basis (see compute_compaction; runtime-selected by control.compaction_ps_from_ref).
-    bool ps_from_ref = param.control.compaction_ps_from_ref;
     // Y&P pair (control.compaction_yp_pair): the pf update becomes the backward-Euler pair: a closed-form
     // solid row for P_e, then the fluid row explicit in P_e (doc/dev/compaction-flow-yp-pair.md section 3).
     bool yp_pair = param.control.compaction_yp_pair;

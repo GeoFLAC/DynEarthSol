@@ -367,9 +367,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
     double bound_eps = 1e-12;
     // This writer re-derives the kernel's clamp/cap criteria and must never drift from it, so it
-    // reads the SAME control.compaction_ps_from_ref flag the kernel uses to pick P_s.
-    const bool ps_from_ref = param.control.compaction_ps_from_ref;
-    const bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
+    // makes the SAME P_s choice as the kernel: the reference lithostat off the pair.
+    bool ps_from_ref = !param.control.compaction_yp_pair;
+    bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
     // The kernel's surface-relative depth rule (its rock surface; no water load).
     SurfaceTopo topo;
