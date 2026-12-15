@@ -2475,9 +2475,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             dpp = pressure.equivalent_increment * alpha;
             const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
             pore_pressure_shift = pressure.equivalent * failure;
-            if (coupled && var.pending_plastic_pore_content &&
-                (!var.fault_water_mass || hydraulic_element(*var.mat, e)))
-                plastic_pore_coefficient = failure - alpha;
+            if (coupled && strength && var.pending_plastic_pore_content)
+                plastic_pore_coefficient = var.fault_water_mass
+                    ? var.mat->existing_pore_plastic_coefficient(e) : failure-alpha;
             if (shear_heating && strength && coupled) {
                 const double coefficient = param.control.has_poroelastic_pressure_feedback &&
                     !var.mat->has_partial_saturation ? failure : alpha;

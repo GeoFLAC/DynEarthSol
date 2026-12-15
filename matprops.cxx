@@ -1681,6 +1681,20 @@ double MatProps::failure_pressure_coeff(int e) const
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_FAILURE_PRESSURE];
 }
 
+// Per unit volume of the whole element, including the pore-free fraction.
+double MatProps::existing_pore_plastic_coefficient(int e) const
+{
+    if (!has_nonporous_material) return failure_pressure_coeff(e)-alpha_biot(e);
+    double total = 0., coefficient = 0.;
+    for (int m = 0; m < nmat; ++m) {
+        const double weight = material_weight(e,m);
+        total += weight;
+        if (porosity0[m] > 0.) coefficient += weight*(failure_pressure_coefficients[m]-biot_coeff[m]);
+    }
+    if (total > 0.) return coefficient/total;
+    return porosity0[0] > 0. ? failure_pressure_coefficients[0]-biot_coeff[0] : 0.;
+}
+
 double MatProps::beta_mineral(int e) const
 {
     return arithmetic_property(grain_compressibility, e, has_nonporous_material ? &porosity0 : nullptr);

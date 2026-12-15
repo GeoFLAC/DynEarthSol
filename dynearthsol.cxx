@@ -1142,7 +1142,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
     double_vec surface_pores;
-    const int surface_pore_stride = var.pore_geometry_strain ? 3 : 2;
+    const std::size_t surface_pore_stride = var.pore_geometry_strain ? 3 : 2;
     if (var.pore_strain && param.control.surface_process_option != 0)
         surface_pores.resize(surface_pore_stride * var.ntop_elems);
     {
@@ -1188,7 +1188,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
         // Encode the mixed pore fractions against the receiving material, after refreshing it.
         for (int i = 0; i < var.ntop_elems; ++i) {
             const int e = (*var.top_elems)[i];
-            const int slot = surface_pore_stride*i;
+            const std::size_t slot = surface_pore_stride*i;
             const double phi = surface_pores[slot], recoverable = surface_pores[slot+1];
             const double alpha = var.mat->alpha_biot(e), reference = var.mat->phi0(e);
             if (phi != var.mat->phi(e)) {

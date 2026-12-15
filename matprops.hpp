@@ -182,6 +182,8 @@ public:
     #pragma acc routine seq
     double failure_pressure_coeff(int e) const;
     #pragma acc routine seq
+    double existing_pore_plastic_coefficient(int e) const;
+    #pragma acc routine seq
     double beta_mineral(int e) const;
     bool has_nonporous_material = false;
     #pragma acc routine seq

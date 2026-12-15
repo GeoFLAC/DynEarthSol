@@ -489,6 +489,36 @@ def check_porous_opening(exe, out, poly, finite_density):
     return results
 
 
+def check_mixed_plastic_content(exe, out, poly):
+    phi0, alpha, failure = .2, .6, 1.
+    cfg = configuration(poly)
+    cfg['sim'].update(max_steps='60', output_step_interval='60')
+    # The material interface cuts across the triangles, giving mixed cells.
+    cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0,1]',
+                     mattype_layer_depths='[.4]', porosity_by_mattype=repr([phi0,0.,0.]))
+    cfg['bc'].update(hbc_x0='0', hbc_val_x0='0')
+    cfg['mat'].update(hydraulic_perm='[1e-9]', permeability_reference_porosity=repr([phi0]),
+                      biot_coeff=repr([alpha]), failure_pressure_coeff=repr([failure]))
+    model = run_model(exe, out, cfg, 'mixed_plastic_content')
+    last = model.frames[-1]
+    fraction = model.read_field(0, 'porosity')/phi0
+    opening = model.read_field(last, 'pore dilation')
+    mixed = (fraction > 0.) & (fraction < 1.) & (opening > 0.)
+    assert mixed.any(), 'the fixture must dilate a mixed cell'
+    fraction, opening = fraction[mixed], opening[mixed]
+    factor = -np.expm1(-opening)
+    extra = (failure-alpha)*opening
+    phi = (fraction*(phi0+(alpha-phi0)*factor+extra) +
+           (1-fraction)*(alpha*factor+extra))
+    np.testing.assert_allclose(model.read_field(last, 'plastic pore content')[mixed],
+                               fraction*extra, rtol=1e-13, atol=0)
+    actual = model.read_field(last, 'porosity')[mixed]
+    np.testing.assert_allclose(actual, phi, rtol=1e-13, atol=0)
+    np.testing.assert_allclose(fsum(model.read_field(last, 'fluid mass')),
+                               fsum(model.read_field(0, 'fluid mass')), rtol=0, atol=1e-10)
+    return float((actual-phi0*fraction).max())
+
+
 def check_biot_plastic_porosity(exe, out, poly, finite_density):
     out = out/'biot_plastic'
     out.mkdir()
@@ -677,6 +707,7 @@ def main():
         result['total_strain'] = check_total_strain(args.executable, out, poly)
         result['elastic_biot_pressure_Pa'] = check_elastic_biot_pressure(args.executable, out, poly)
         result['zero_porosity_limit'] = check_zero_porosity_limit(args.executable, out, poly)
+        result['mixed_plastic_porosity_gain'] = check_mixed_plastic_content(args.executable, out, poly)
         write_json(summary, result)
         print('PASS: drained compression with both water bulk moduli')
         print('PASS: total-strain opening, reversible elastic closure and restart')
