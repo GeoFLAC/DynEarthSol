@@ -225,9 +225,9 @@ restart-cmp:
 #   1. flag-off bit-identity      (non-compaction-flow cfg must be untouched by compaction flow-gated code)
 #   2. Compaction-flow snapshot regression    (solitary-wave family, viscous rheology, tiny; viscous as
 #      maxwell, plus a run to the end of the explicit viscous update, the switch's default)
-#   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits (legacy; ~4.4 digits at the compaction_solid_vel_state default))
+#   3. background-flux invariant  (uniform-phi0 column carries the analytic q0 to ~7 digits (legacy; ~4.4 digits with the solid-velocity state))
 #   4. restart determinism        (the case run -> checkpoint -> restart -> bit-identical)
-#   5. coverage pins (run-3 Stage 0): fixed-stress, undrained, and the pair kitchen sink
+#   5. coverage pins (run-3 Stage 0): the pair kitchen sink
 #      (bulk_yield + decompaction) -- the knobs the Tier-1/2 remediation
 #      changed with zero gate coverage. Field-compare pins also freeze dt/nsub implicitly
 #      (a dt_compaction change shifts the substep sizes and the fields drift).
@@ -235,10 +235,10 @@ restart-cmp:
 #   7. Reservoir base inflow (test-cf-basefeed-tiny): the ONLY case with
 #      fix_bottom_porosity = yes. That branch evaluates the permeability law on its own
 #      line, so before this case a change to it passed the whole gate unseen.
-#   8. Cavitation floor (test-cf-cavit-tiny, -cavit-legacy-tiny): kitchen sink + mat.cavitation with
+#   8. Cavitation floor (test-cf-cavit-tiny, -cavit-relax-tiny): kitchen sink + mat.cavitation with
 #      the floor set above the shallow pf so the clamp/void/writeback path fires; its
-#      restart check proves the 'vapour porosity' state is checkpointed. The legacy twin runs
-#      the pair off with the flag at its default (on under gravity): the non-pair branch binds.
+#      restart check proves the 'vapour porosity' state is checkpointed. cavit-relax-tiny
+#      runs the same floor on the relaxation (non-pair, viscous) row.
 #      test-cf-cavit-n2-tiny = a pulled-apart cavit-tiny with a tension cutoff below the MC apex: the cutoff
 #      fires beside dilation voids, and control.compaction_cavitation_nmd_exclude (N2) keeps the voided elements out of
 #      the NMD averaging; pinned + restart determinism; compaction-flow-tests/cf_nmd_void_check.py: its voids open, tensile
@@ -406,8 +406,6 @@ cf-t0-run:
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_noflow_check.py
 	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny.cfg
 	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny-nmd.cfg
-	${MAKE} cmp CASE=test-cf-fs-tiny.cfg
-	${MAKE} cmp CASE=test-cf-und-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-tiny.cfg FRAME=2
 	rm -rf cf-kitchen-remesh-restart
 	OMP_NUM_THREADS=1 ${PYTHON} ../tests/functional/restart_every_frame.py ${EXE} compaction-flow-tests/test-cf-kitchen-tiny.cfg \
@@ -420,8 +418,8 @@ cf-t0-run:
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-toppin-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-tiny.cfg FRAME=2
-	${MAKE} cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
-	${MAKE} restart-cmp CASE=test-cf-cavit-legacy-tiny.cfg FRAME=2
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-relax-tiny.cfg FRAME=2
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-relax-tiny.cfg FRAME=2
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-cavit-n2-tiny.cfg FRAME=2
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-cavit-n2-tiny.cfg FRAME=2
 	sed -e 's|^compaction_cavitation_nmd_exclude = yes|compaction_cavitation_nmd_exclude = no|' \

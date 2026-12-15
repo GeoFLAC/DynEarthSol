@@ -413,15 +413,6 @@ struct Control {
     bool   compaction_ps_from_ref;         // P_s of the fluid coupling: true = var.ref_pressure_e,
                                     // false = live -trace(stress)/NDIMS; = !compaction_yp_pair (input.cxx)
     bool   compaction_divq_smooth;         // NMD-smooth div(q) each pass; always true (retired option)
-    double compaction_fixed_stress;        // fixed-stress split multiplier c (L = c*alpha^2/K, 0 = off);
-                                    // the rate coupling reads var.cf_ps_old
-    bool   compaction_undrained;           // undrained split: pf co-updates with edvoldt; the pseudo-mass
-                                    // uses K_u = K + alpha^2*M (FLAC's apparent-modulus rule)
-    bool   compaction_pair_fs_form;        // the pair fluid row in fixed-stress identity form, the same
-                                    // row at sweep convergence (evolve_pore_pressure)
-                                    // DEV(tried, 2026-08-10): at compaction_pt_sweeps = 3 it failed the
-                                    //   Skempton check, B = 0.72 vs 0.909; n = 24 passed
-                                    //   (doc/dev/compaction-flow.md, pair-fs-form).
 };
 
 // One side's velocity and stress conditions, from the integer codes or the letters.
@@ -1714,12 +1705,6 @@ struct Variables {
     // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
     // nothing reads it during a step yet. MPI: rank zero's full mesh only.
     double_vec *ref_pressure_e = nullptr;
-    // Lagged element mean stress P_s = -tr(sigma)/NDIMS for the fixed-stress RATE coupling
-    // (control.compaction_fixed_stress): dpf reads (P_s - ps_old) once per step, then ps_old := P_s.
-    // NOT remesh-interpolated: refilled from the freshly remapped stress at the end of every
-    // remesh (first post-remesh increment = 0 by construction); checkpointed when the flag is
-    // on (restart fallback: refill from the restored stress, zero first increment).
-    double_vec *cf_ps_old = nullptr;
     // Frozen substep-start pf for the PT sweeps (control.compaction_pt_sweeps > 1); lives one substep.
     double_vec *cf_pf_start = nullptr;
     double_vec *cf_phi_vap = nullptr;        // mat.cavitation: vapour (void) porosity per element -- the pore

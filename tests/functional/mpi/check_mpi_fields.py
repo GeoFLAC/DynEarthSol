@@ -38,32 +38,6 @@ OUTSIDE = {
     "fluid_balance": "reduced over the ranks",
     "energy_balance": "reduced over the ranks",
     "vel_highpass_mean": "high-pass damping refused under MPI",
-    # Compaction flow, thermal stress and the datum reset have no MPI kernels;
-    # check_mpi_support (input.cxx) rejects them, so their fields stay on rank zero.
-    "compaction": "compaction flow", "darcy_flux": "compaction flow", "divq": "compaction flow",
-    "divq_avg": "compaction flow", "fluid_pressure": "compaction flow", "pf_n": "compaction flow",
-    "pf_target": "compaction flow", "phi_excess_remesh": "compaction flow",
-    "phi_n": "compaction flow", "rock_melt_depl": "compaction flow",
-    "rock_melt_phi_eq": "compaction flow", "rock_melt_rate": "compaction flow",
-    "rock_melt_rate_nmd": "compaction flow", "rock_solid_acc": "compaction flow",
-    "cf_aa_hist": "compaction flow", "cf_aa_pc0": "compaction flow",
-    "cf_aa_phin0": "compaction flow", "cf_aa_x": "compaction flow",
-    "cf_adv_heat_rate": "compaction flow", "cf_damage": "compaction flow",
-    "cf_divq_clip": "compaction flow", "cf_divq_phi": "compaction flow",
-    "cf_divq_raw": "compaction flow", "cf_ev_deps": "compaction flow",
-    "cf_ev_flag": "compaction flow", "cf_face_loc": "compaction flow",
-    "cf_face_nb": "compaction flow", "cf_facet_F": "compaction flow",
-    "cf_gate_e": "compaction flow", "cf_msrc_e": "compaction flow",
-    "cf_pf_prev": "compaction flow", "cf_pf_start": "compaction flow",
-    "cf_phi_vap": "compaction flow", "cf_phi_vap_start": "compaction flow",
-    "cf_pj_it": "compaction flow", "cf_ps_old": "compaction flow", "cf_ps_prev": "compaction flow",
-    "cf_psi_e": "compaction flow", "cf_psi_n": "compaction flow",
-    "cf_psi_ref_n": "compaction flow", "cf_q_e": "compaction flow", "cf_shpd": "compaction flow",
-    "cf_solid_row": "compaction flow", "cf_stress_start": "compaction flow",
-    "cf_ten_max": "compaction flow", "vel_d": "compaction flow", "vel_s": "compaction flow",
-    "zeta": "compaction flow",
-    "temperature_old": "thermal stress",
-    "datum_base_node": "datum reset",
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"

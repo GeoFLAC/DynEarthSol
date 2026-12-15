@@ -1196,7 +1196,7 @@ static void declare_parameters(opt::Registry &cfg,
          "With has_bulk_yield keep Lambda_Y >= 1 or pore_collapse_yield "
          "= 0. Requires rheology_type = maxwell, viscous or elasto-visco-plastic, compaction_pt_sweeps >= 2 (a "
          "defaulted value becomes 3), an explicit porosity_min and porosity_max < min(1, "
-         "mat.biot_coeff); excludes compaction_fixed_stress and compaction_undrained. Default false.\n")
+         "mat.biot_coeff). Default false.\n")
         ("control.compaction_viscous_as_maxwell", opt::value<bool>(&p.control.compaction_viscous_as_maxwell)->default_value(false),
          "Under compaction flow, run rheology_type = viscous as the 'maxwell' update, for speed: the "
          "deviatoric stress relaxes to 2*eta*edot over tau = eta/shear_modulus (at least "
@@ -1219,7 +1219,7 @@ static void declare_parameters(opt::Registry &cfg,
          "tets, so one M differs between 2-D and 3-D). It vanishes in a steady state and drains "
          "nothing. Needs the Anderson pf solver with compaction_aa_maxit high enough that .compaction "
          "sol_aa_fallback_fcount stays 0 after the first frame (a run that starts with the term "
-         "on falls back once there). Requires compaction_yp_pair, compaction_pair_fs_form = no, "
+         "on falls back once there). Requires compaction_yp_pair, "
          "compaction_pressure_solver = anderson and compaction_aa_maxit >= 2.\n")
         ("control.compaction_dphi_frac", opt::value<double>(&p.control.compaction_dphi_frac)->default_value(0.0),
          "Porosity-rate adaptive dt (YPW-code rule): cap the per-(sub)step porosity change at "
@@ -1276,7 +1276,7 @@ static void declare_parameters(opt::Registry &cfg,
          "sweep map and stopped at compaction_pt_tol/4 of the pf increment, substeps capped by "
          "control.compaction_aa_max_cfl and the porosity-rate caps; a substep that misses control.compaction_aa_maxit "
          "is redone by Picard (.compaction sol_aa_fallback_fcount). anderson requires compaction_yp_pair, "
-         "compaction_pt_tol > 0, compaction_pair_fs_form = no, and compaction_aa_max_cfl > 0 or compaction_dphi_frac > 0.\n")
+         "compaction_pt_tol > 0, and compaction_aa_max_cfl > 0 or compaction_dphi_frac > 0.\n")
         ("control.compaction_aa_max_cfl", opt::value<double>(&p.control.compaction_aa_max_cfl)->default_value(4.0),
          "Anderson path: cap each backward-Euler substep at this multiple of the pointwise "
          "diffusion bound 0.5*h^2/D_h. Longer steps lag fast pf transients and need more "
@@ -2342,7 +2342,7 @@ static void declare_parameters(opt::Registry &cfg,
          ".compaction lim_cavit / st_vap_total) and must close before pf rises. Without it a sealed "
          "dilating element reaches pf = -1/(phi*beta_f) x strain (Neuzil & Pollock 1983; real "
          "fluids vaporise near 0, Brantut 2020). Default yes; left at the default it is off for "
-         "gravity-free runs, control.compaction_pair_fs_form and runs without compaction flow.\n")
+         "gravity-free runs and runs without compaction flow.\n")
         ("mat.fluid_pressure_floor", opt::value<double>(&p.mat.fluid_pressure_floor)->default_value(0.0),
          "Cavitation floor [Pa] for mat.cavitation: the fluid vapour pressure (0 for silicate "
          "melt; ~2e3 for water at 20 C).\n")
@@ -2381,31 +2381,16 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.porosity_min", opt::value<double>(&p.mat.porosity_min)->default_value(0.0),
          "Compaction-flow porosity lower clamp on melt transport. Above 0 it is not a positivity guard: "
          "the clamp and its div(q) clip can create melt at the floor (.compaction led_clip, "
-         "led_clamped). DEV(open, 2026-08-09): the clip ledger is null on c1c2-smoke; "
-         "chimney-class runs are unchecked (doc/dev/compaction-flow.md, phi-min-clip). "
-         "Freezing under fluid_source.melting_law "
-         "may take phi below it, to fluid_source.melt_porosity_floor; the pair and undrained storage then "
-         "keep this floor's phi*beta_f. Default 0, but compaction_yp_pair and compaction_undrained stop the "
+         "led_clamped). Freezing under fluid_source.melting_law "
+         "may take phi below it, to fluid_source.melt_porosity_floor; the pair storage then "
+         "keeps this floor's phi*beta_f. Default 0, but compaction_yp_pair stops the "
          "run if it is left at the default: set a positive floor, or write 0.0 explicitly to "
-         "accept the NaN hazard.\n")
+         "accept the NaN hazard. DEV(open, 2026-08-09): the clip ledger was null on c1c2-smoke; "
+         "chimney-class runs are unchecked (doc/dev/compaction-flow.md, phi-min-clip).\n")
         ("mat.porosity_max", opt::value<double>(&p.mat.porosity_max)->default_value(1.0),
          "Compaction-flow porosity upper clamp on melt TRANSPORT in the porosity-evolution update. Melting "
          "under fluid_source.melting_law may take phi above it, toward the law's equilibrium, up to "
          "fluid_source.melt_porosity_ceiling. Default 1.\n")
-        ("control.compaction_fixed_stress", opt::value<double>(&p.control.compaction_fixed_stress)->default_value(0.0),
-         "Fixed-stress split coupling of pf to the solid stress "
-         "(doc/dev/compaction-flow-yp-pair.md): c > 0 adds c*alpha^2/K to the pf "
-         "storage and the rate coupling dpf = (alpha/(K*S_eff))*(P_s - ps_old) once per step, "
-         "never the trace level: the contractive fixed-stress scheme (Kim et al. 2011; "
-         "Mikelic-Wheeler 2013) for c >= 0.5, so c must be 0 or >= 0.5; c = 1 recommended. "
-         "Default 0 (off). Excludes "
-         "compaction_yp_pair and compaction_undrained.\n")
-        ("control.compaction_pair_fs_form", opt::value<bool>(&p.control.compaction_pair_fs_form)->default_value(false),
-         "The pair's fluid row in its fixed-stress identity form: the same physics at sweep "
-         "convergence, with the divq denominator S_pair + (1+r_b/g)/K, which relaxes the pf "
-         "diffusion CFL by ~1 + 1/(K*S_pair). It contracts by ~1/(1+K*S_pair) per sweep, so size "
-         "compaction_pt_sweeps to that (3 leave it unconverged). Requires compaction_yp_pair; excludes "
-         "mat.cavitation, compaction_pressure_solver = anderson and compaction_pressure_jump_rate. Default no.\n")
         ("mat.has_bulk_yield", opt::value<bool>(&p.mat.has_bulk_yield)->default_value(false),
          "Bulk yield / viscoplastic compaction cap on the Y&P pair (Keller, May & Kaus 2013, "
          "Eqs. 37-43; doc/dev/compaction-flow-yp-pair.md), Bingham overstress: when the trial P_e "
@@ -2472,13 +2457,6 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.fluid_conductivity", opt::value<double>(&p.mat.fluid_conductivity)->default_value(1.5),
          "Fluid (melt) thermal conductivity [W/m/K] for the mixture k of the melt-borne heat transport. "
          "Default 1.5 (basaltic melt); liquid water 0.56.\n")
-        ("control.compaction_undrained", opt::value<bool>(&p.control.compaction_undrained)->default_value(false),
-         "Undrained split of the compaction-flow coupling (the explicit-FLAC architecture): pf "
-         "co-updates with the volumetric strain once per step (dpf = -M*edvoldt*dt, M = 1/S_f) "
-         "and the pseudo-mass uses the undrained modulus K_u = K + M, keeping the explicit "
-         "mechanics CFL-stable (Kim et al. 2011; FLAC's apparent-modulus rule). A porosity_min "
-         "left at its default stops the run (M diverges as phi -> 0). Excludes compaction_fixed_stress "
-         "and compaction_yp_pair. Default false.\n")
 
         ("mat.visc_fixed", opt::list()->default_value("[0]"),
          "Fixed viscosity for each material (Pa·s). Use 0 to use the normal rheology calculation.")
@@ -4088,10 +4066,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         // The vapour floor is an ABSOLUTE-pressure law: under gravity pf carries the lithostat and a
         // liquid cannot hold tension (freezing shrinkage detonates the pair without it). Gravity-free
-        // benchmarks read pf as a perturbation from 0, and the fs form has no void conversion.
+        // benchmarks read pf as a perturbation from 0.
         if ( vm.defaulted("mat.cavitation") ) {
-            p.mat.cavitation = p.control.is_compaction_flow() && p.control.gravity > 0.0
-                                   && !p.control.compaction_pair_fs_form;
+            p.mat.cavitation = p.control.is_compaction_flow()
+                                   && p.control.gravity > 0.0;
             if ( p.mat.cavitation )
                 std::cerr << "Note: mat.cavitation is on by default (compaction flow under gravity). "
                           << "Runs of this cfg on binaries from before the default changed had no vapour "
@@ -4381,15 +4359,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           "the melt-weakened matrix viscosity; default 1e17). Got ", p.control.compaction_weakened_viscosity_floor,
                           ".");
             }
-            if ( p.control.compaction_fixed_stress < 0.0 ) {
-                die_error(EXIT_CONFIG_VALUE, "control.compaction_fixed_stress must be >= 0 (0 = off; contraction "
-                          "window c >= 0.5); got ", p.control.compaction_fixed_stress, ".");
-            }
-            if ( p.control.compaction_fixed_stress > 0.0 && p.control.compaction_fixed_stress < 0.5 ) {
-                die_error(EXIT_CONFIG_VALUE, "control.compaction_fixed_stress in (0, 0.5) is below the "
-                          "Mikelic-Wheeler contraction threshold (L >= alpha^2/(2K)); use c >= 0.5 "
-                          "(physical: 1). Got ", p.control.compaction_fixed_stress, ".");
-            }
             if ( p.control.compaction_eigenstrain_max <= 0.0 ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_eigenstrain_max must be > 0 (per-step eigenstrain clamp); "
                           "got ", p.control.compaction_eigenstrain_max, ".");
@@ -4424,14 +4393,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           cf_phi_c(p), " (mat.percolation_threshold, the permeability "
                           "percolation threshold): at or below it k(phi_min) = 0 and the delta_c metric "
                           "loses the drained band.");
-            }
-            // The same floor guard for compaction_undrained: its Biot modulus M = 1/S_pair diverges at the
-            // phi floor like the pair storage.
-            if ( p.control.compaction_undrained && p.mat.porosity_min <= 0.0
-                 && vm.defaulted("mat.porosity_min") ) {
-                die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained with mat.porosity_min left at its default 0 "
-                          "-- the undrained Biot modulus M = 1/(phi*beta_f) diverges as phi -> 0; set a "
-                          "positive transport floor.");
             }
             if ( p.bc.surface_extrusion ) {
                 if ( p.bc.fix_top_porosity )
@@ -4476,18 +4437,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "nothing else drives, and before tmass was built under compaction flow it was "
                               "discarded outright while the .compaction heat_extruded column still reported it.");
                 }
-            }
-            if ( p.control.compaction_pair_fs_form && p.mat.cavitation ) {
-                // The fs identity divides the fluid row by S_f + a (a = (1 + r_b/g)/K), which scales
-                // the increment relative to the sweep iterate, not the level: the void conversion
-                // S_eff*(pf - floor) would under-book cavitation onset by a*(pf0 - floor). Not derived.
-                die_error(EXIT_CONFIG_VALUE, "mat.cavitation is not implemented for "
-                          "control.compaction_pair_fs_form (void conversion of the fixed-stress identity row not "
-                          "derived).");
-            }
-            if ( p.control.compaction_pair_fs_form && !p.control.compaction_yp_pair ) {
-                die_error(EXIT_CONFIG_VALUE, "control.compaction_pair_fs_form is a form of the PAIR's fluid row and "
-                          "requires control.compaction_yp_pair.");
             }
             if ( p.control.compaction_viscous_as_maxwell && vm.str("mat.rheology_type") != "viscous" ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_viscous_as_maxwell applies to rheology_type = "
@@ -4541,11 +4490,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                               "elastic matrix, and the explicit viscous update rebuilds the mean stress from the "
                               "strain in every step.");
                 }
-                if ( p.control.compaction_fixed_stress > 0.0 || p.control.compaction_undrained ) {
-                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair is mutually exclusive with "
-                              "control.compaction_fixed_stress and control.compaction_undrained (v1; composability deferred "
-                              "until the pair is validated).");
-                }
                 // The pair's intrinsic-solid writeback P_s = pf + P_e/(1-phi) is singular at phi =
                 // 1, and melting may pass the transport bound porosity_max, so the pair requires
                 // phi_max < 1. The pair storage (alpha - phi)*beta_s goes negative where phi >
@@ -4576,21 +4520,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           p.control.compaction_pt_sweeps_max, " with compaction_pt_sweeps ", p.control.compaction_pt_sweeps, ".");
             }
             // Anderson iterates the PAIR's sweep map (pf the only iterate, the solid row frozen) and
-            // stops on compaction_pt_tol; the fs-form row reads the previous iterate inside the row.
+            // stops on compaction_pt_tol.
             // With neither cap nothing bounds the BE substep (convergence and the explicit porosity step).
             if ( p.control.compaction_pressure_solver == cf_pf_anderson
-                 && (!p.control.compaction_yp_pair || p.control.compaction_pt_tol <= 0.0 || p.control.compaction_pair_fs_form
+                 && (!p.control.compaction_yp_pair || p.control.compaction_pt_tol <= 0.0
                      || (p.control.compaction_aa_max_cfl == 0.0 && p.control.compaction_dphi_frac <= 0.0)) ) {
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_pressure_solver = anderson requires control.compaction_yp_pair = yes, "
-                          "compaction_pt_tol > 0, compaction_pair_fs_form = no, and compaction_aa_max_cfl > 0 or compaction_dphi_frac "
-                          "> 0.");
+                          "compaction_pt_tol > 0, and compaction_aa_max_cfl > 0 or compaction_dphi_frac > 0.");
             }
             if ( p.control.compaction_pressure_jump_rate < 0.0
-                 || (p.control.compaction_pressure_jump_rate > 0.0 && (!p.control.compaction_yp_pair || p.control.compaction_pair_fs_form
+                 || (p.control.compaction_pressure_jump_rate > 0.0 && (!p.control.compaction_yp_pair
                                                             || p.control.compaction_pressure_solver != cf_pf_anderson
                                                             || p.control.compaction_aa_maxit < 2)) )
                 die(EXIT_CONFIG_VALUE, "control.compaction_pressure_jump_rate must be >= 0, and > 0 requires control.compaction_yp_pair = "
-                    "yes, control.compaction_pair_fs_form = no, control.compaction_pressure_solver = anderson and control.compaction_aa_maxit >= 2 (2000 on "
+                    "yes, control.compaction_pressure_solver = anderson and control.compaction_aa_maxit >= 2 (2000 on "
                     "a 50-km layer: the term couples each element to its neighbours' increments; fixed sweeps "
                     "-- also Anderson's fallback -- leave that unconverged).");
             if ( p.control.compaction_cavitation_finite_strain && (!p.mat.cavitation || !p.control.compaction_yp_pair) ) {
@@ -4737,11 +4680,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                           << "step, where the field used to stay at its IC; and the radiogenic "
                           << "source is not assembled either.\n";
             }
-            if ( p.control.compaction_undrained && p.control.compaction_fixed_stress > 0.0 ) {
-                die_error(EXIT_CONFIG_VALUE, "control.compaction_undrained and control.compaction_fixed_stress are mutually "
-                          "exclusive (alternative canonical splits of the same coupling; enabling both "
-                          "double-counts the mechanical-strain transfer).");
-            }
             if ( p.bc.melting_law != cf_melting_off ) {
                 if ( p.bc.melt_time_in_yr <= 0.0 ) {
                     die_error(EXIT_CONFIG_VALUE, "fluid_source.melt_time_in_yr must be > 0; got ",
@@ -4848,17 +4786,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             // Rheology-aware mode echo: incremental rheology in the default attractor mode is a
             // valid quasi-steady regime, but the pore fluid is trace-blind (it never sees dynamic
-            // mean stress). Say so once at startup, with the two validated upgrades.
-            if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref
-                 && p.control.compaction_fixed_stress == 0.0 && !p.control.compaction_undrained ) {
+            // mean stress). Say so once at startup, with the upgrade.
+            if ( !p.control.compaction_yp_pair && p.control.compaction_ps_from_ref ) {
                 const std::string rt = vm.str("mat.rheology_type");
                 if ( rt == "maxwell" || rt == "viscous" || rt == "elasto-visco-plastic"
                      || rt == "elasto-plastic" )
                     std::cout << "Note: compaction-flow attractor mode on an incremental rheology -- "
                               << "the pore fluid is blind to DYNAMIC mean stress ("
                               << "topographic loading); fine for quasi-steady flow. For dynamic "
-                              << "coupling: compaction_fixed_stress = 1.0 (rate form) or "
-                              << "compaction_yp_pair = yes (full pair).\n";
+                              << "coupling: compaction_yp_pair = yes (full pair).\n";
             }
             std::vector<double> eta_s_local;
             get_numbers(vm, "mat.visc_fixed", eta_s_local, p.mat.nmat, "mat.num_materials", true);

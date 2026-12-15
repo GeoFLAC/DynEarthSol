@@ -74,8 +74,8 @@ static inline double mass_scaling_modulus(
 }
 
 // Bulk modulus of the inertial pseudo-density, read by compute_mass and compute_dt's Reynolds-cap
-// bound, so dt stays the Courant dt of the assembled mass. The pair and the undrained split respond
-// undrained within a mechanical step, so there it is K_u = K + 1/S_pair (FLAC's apparent modulus,
+// bound, so dt stays the Courant dt of the assembled mass. The pair responds undrained within a
+// mechanical step, so there it is K_u = K + 1/S_pair (FLAC's apparent modulus,
 // Itasca FLAC3D theory, fluid-mechanical interaction); with alpha = 1, K_u - K =
 // 1/(max(phi, phi_st) beta_f) has no fixed bound; phi_st = cf_storage_phi_floor(.., CF_PHI_EPS).
 #pragma acc routine seq
@@ -83,7 +83,8 @@ static inline double inertial_bulkm(const Param& param, const Variables& var, in
 {
     double k, shear;
     var.mat->elastic_moduli(e, k, shear);   // the drained frame's modulus where it evolves
-    if (param.control.is_compaction_flow() && (param.control.compaction_yp_pair || param.control.compaction_undrained)) {
+    if (param.control.is_compaction_flow() &&
+        param.control.compaction_yp_pair) {
         const double phi_u = std::max((*var.porosity)[e], phi_st);
         k += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param), var.mat->alpha_biot(e),
                                     var.mat->beta_mineral(e));
@@ -2373,25 +2374,10 @@ double compute_dt(const Param& param, Variables& var)
                     S_f = cf_storage_pair(std::max(phi, phi_st), cf_beta_f(param),
                                            var.mat->alpha_biot(e),
                                            var.mat->beta_mineral(e));
-                    // Fixed-stress form (control.compaction_pair_fs_form): divq divides by
-                    // S_pair + a in the kernel, a = (1 + r_b/g)/K >= 1/K -- bound with
-                    // the CONSERVATIVE a = alpha^2/K (r_b = 0), the smallest stabilized
-                    // storage any element sees. Change it with the kernel row.
-                    if (param.control.compaction_pair_fs_form)
-                        S_f += var.mat->alpha_biot(e) * var.mat->alpha_biot(e)
-                               / var.mat->bulkm(e);
                     // No legacy-storage under-bound for the band: input.cxx rejects compaction-flow with
                     // biot_coeff != 1, where S_legacy = S_pair + 1/K > S_pair.
                 } else {
-                    // Fixed-stress split (control.compaction_fixed_stress): the stabilized storage
-                    // (cf_storage_fixed_stress) replaces S_sigma. The pair never arms it.
-                    S_f = (param.control.compaction_fixed_stress > 0.0)
-                        ? cf_storage_fixed_stress(phi, cf_beta_f(param),
-                                                   var.mat->alpha_biot(e),
-                                                   var.mat->beta_mineral(e),
-                                                   var.mat->bulkm(e),
-                                                   param.control.compaction_fixed_stress)
-                        : cf_storage_legacy(phi, cf_beta_f(param),
+                    S_f = cf_storage_legacy(phi, cf_beta_f(param),
                                              var.mat->alpha_biot(e),
                                              var.mat->bulkm(e));
                 }
@@ -2649,12 +2635,13 @@ double compute_dt(const Param& param, Variables& var)
             double vel_sound2 = std::sqrt(pwave_ref / scaling.rho_cap);
             dt_elastic = std::min(dt_elastic, 0.5 * minl / vel_sound2);
         }
-        // Under the pair and the undrained split the mass is built from K_u (inertial_bulkm), so a
+        // Under the pair the mass is built from K_u (inertial_bulkm), so a
         // capped element's pseudo wave speed is sqrt(pwave_u/rho_cap): the drained mirror above
         // leaves a CFL excess of up to sqrt(pwave_u/pwave_ref), which grows an element pressure
         // checkerboard. On the strain_inert path this bound is exact; on uncapped paths it only
         // shrinks dt.
-        if (param.control.is_compaction_flow() && (param.control.compaction_yp_pair || param.control.compaction_undrained))
+        if (param.control.is_compaction_flow() &&
+            param.control.compaction_yp_pair)
             dt_elastic = std::min(dt_elastic, 0.5 * std::sqrt(scaling.rho_cap) * minh_pw);
     }
 
@@ -2790,9 +2777,8 @@ void compute_mass(const Param &param, const Variables &var,
             var.mat->elastic_moduli(e,bulk,shear);
             double rho;
 
-            // The inertial modulus (inertial_bulkm), the physical Biot modulus of
-            // apply_undrained_split's M_e. Only the inertial pseudo-density uses it; the thermal,
-            // hydraulic and Young masses keep the drained K.
+            // The inertial modulus (inertial_bulkm). Only the inertial pseudo-density uses it; the
+            // thermal, hydraulic and Young masses keep the drained K.
             const double bulkm_u = inertial_bulkm(param, var, e, phi_st);
 
             if (param.control.is_quasi_static) {

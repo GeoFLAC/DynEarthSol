@@ -129,17 +129,6 @@ inline double cf_storage_legacy(double phi, double beta_f, double alpha, double 
     return phi * beta_f + alpha * alpha / bulkm_e;
 }
 
-// Fixed-stress stabilized storage: the CONSTANT-STRAIN Biot storage plus exactly ONE stabilizer
-// c*alpha^2/K_d (Mikelic & Wheeler's beta_FS). Not cf_storage_legacy + c/K: S_sigma already holds
-// an alpha^2/K term, and a second one overdamps the split's pf response by (1+c)/c.
-#pragma acc routine seq
-inline double cf_storage_fixed_stress(double phi, double beta_f, double alpha,
-                                       double beta_s, double bulkm_e, double c_fs)
-{
-    return cf_storage_pair(phi, beta_f, alpha, beta_s)
-           + c_fs * alpha * alpha / bulkm_e;
-}
-
 // Background matrix shear viscosity eta_s for delta_c estimates and the RK4 magmon seeder, the one
 // priority rule: eta_override (ic.porosity_blob_eta_s) when > 0, else visc_fixed[mattype_ref] when > 0,
 // else visc_min. Arguments, as validate_parameters calls it before p.mat.visc_fixed fills.
@@ -398,17 +387,6 @@ void compute_compaction(const Param& param, const Variables& var,
 // row), cf_divq_raw/clip (the applied divergence), surfinfo.cf_qtop and cf_gate_e.
 void compute_divq(const Param& param, const Variables& var, double_vec& divq);
 
-
-// Fixed-stress RATE-form coupling (control.compaction_fixed_stress; Kim, Tchelepi & Juanes 2011; Mikelic &
-// Wheeler 2013): its S_eff must match evolve_pore_pressure's and the dt_cf CFL's. Call once per
-// mechanical step, full dt, above the compaction-flow subcycle, after update_stress/NMD. ps_old is
-// checkpointed; it refills at init, after a remesh, and on a restart whose frame lacks it.
-void apply_fixed_stress_rate(const Param& param, const Variables& var,
-                             double_vec& fluid_pressure, double_vec& ps_old);
-
-// Undrained-split pf co-update (control.compaction_undrained, exclusive with compaction_fixed_stress):
-// dpf = -M*edvoldt*dt. Call once per mechanical step, full dt, above the compaction-flow subcycle branch.
-void apply_undrained_split(const Param& param, const Variables& var, double_vec& fluid_pressure);
 
 
 

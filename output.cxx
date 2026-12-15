@@ -827,10 +827,6 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             if (param_.bc.melting_law == cf_melting_katz && param_.mat.mattype_solidified_melt >= 0)
                 bin.write_cell_array(*var.rock_solid_acc, "rock solid acc");
         }
-        // Fixed-stress lagged trace (control.compaction_fixed_stress): lagged state like compaction --
-        // written when the flag is on so restart resumes bit-deterministically.
-        if (param_.control.compaction_fixed_stress > 0.0)
-            bin.write_cell_array(*var.cf_ps_old, "fixed stress ps_old");
         // Cavitation void porosity (mat.cavitation): persistent state, restored on restart.
         if (param_.mat.cavitation)
             bin.write_cell_array(*var.cf_phi_vap, "vapour porosity");

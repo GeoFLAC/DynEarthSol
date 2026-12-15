@@ -309,11 +309,6 @@ static void init_fields(const Param& param, Variables& var)
     }
     if(param.control.is_compaction_flow()) {
         initial_compaction_flow_state(param, var, *var.fluid_pressure);
-        // Fixed-stress rate coupling: seed the lagged trace from the initial (lithostatic)
-        // stress so the first step's rate increment is exactly zero.
-        #pragma omp parallel for default(none) shared(var)
-        for (int e = 0; e < var.nelem; ++e)
-            (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
         // Sequential-coupling strength (Kim, Tchelepi & Juanes 2011, CMAME 200:2094-2116 and
         // 200:1591-1606): a drained-type split is stable only where tau_c = alpha^2*M/K_c <= 1,
         // independent of dt. Printed at alpha = 1 with the legacy storage
@@ -1219,17 +1214,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.vel_s, "velocity solid");
             bin.read_array(*var.vel_d, "velocity segregation");
             bin.read_array(*var.darcy_flux, "darcy flux");
-            // Fixed-stress lagged trace: restore for bit-deterministic restart; fallback
-            // (older saves) = refill from the restored stress -> zero first rate increment.
-            if (param.control.compaction_fixed_stress > 0.0) {
-                if (bin.has_array("fixed stress ps_old"))
-                    bin.read_array(*var.cf_ps_old, "fixed stress ps_old");
-                else {
-                    #pragma omp parallel for default(none) shared(var)
-                    for (int e = 0; e < var.nelem; ++e)
-                        (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
-                }
-            }
             // Cavitation void porosity: persistent state. A frame without it (the floor was off) starts
             // the floor here, with no void, which a run that had it all along would not.
             if (param.mat.cavitation) {
@@ -2347,13 +2331,6 @@ int main(int argc, const char* argv[])
                         tmx[e] = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
                     }
                 }
-                // Fixed-stress RATE coupling (control.compaction_fixed_stress): reads this step's post-NMD
-                // stress-trace CHANGE into pf with the stabilized storage. Once per mechanical
-                // step, above the subcycle branch. See compaction_flow.hpp.
-                apply_fixed_stress_rate(param, var, *var.fluid_pressure, *var.cf_ps_old);
-                // Undrained split (control.compaction_undrained, mutually exclusive with the above): pf
-                // co-updates with the mechanical volumetric strain at the full Biot modulus.
-                apply_undrained_split(param, var, *var.fluid_pressure);
                 // Substep count from the configured pf solver's bound (cf_substep_limit, compaction_flow.hpp):
                 // the Picard sweeps' pointwise pf CFL, or the Anderson solve's porosity-rate cap.
                 double dt_sub_lim = cf_substep_limit(param, var);

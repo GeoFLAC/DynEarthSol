@@ -8375,14 +8375,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         // re-apply it here. (vel is left as interpolated; adjust_mixture_velocity is a reconstruction,
         // not a BC, and needs phi_n/vel_d, which are zeroed here and rebuilt next step.)
         apply_vbcs(param, var, *var.vel_s);
-
-        // (4) Fixed-stress lagged trace (control.compaction_fixed_stress): refill from the freshly
-        // remapped (SPR) stress so the first post-remesh rate increment is exactly zero --
-        // ps_old is deliberately NOT interpolated (a remap mismatch between stress and
-        // ps_old would inject a spurious one-step pf kick over the whole domain).
-        #pragma omp parallel for default(none) shared(var)
-        for (int e = 0; e < var.nelem; ++e)
-            (*var.cf_ps_old)[e] = -trace((*var.stress)[e]) / NDIMS;
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.

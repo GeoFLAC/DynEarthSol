@@ -1272,81 +1272,6 @@ void cf_subcycle(const Param& param, Variables& var, int nsub)
 }
 
 
-void apply_undrained_split(const Param& param, const Variables& var, double_vec& fluid_pressure)
-{
-    // Undrained-split pf co-update (control.compaction_undrained;
-    // doc/dev/compaction-flow-yp-pair.md): once per MECHANICAL step, full dt, above the
-    // compaction-flow subcycle branch:
-    //   dpf = -alpha * M * edvoldt * dt,   M = 1/S_f (Biot modulus),  alpha = 1.
-    // The fluid content is frozen during the mechanics substep, so any mechanical volumetric
-    // strain transfers to pf at the full undrained modulus (squeeze -> pressurize) -- the FLAC
-    // co-update Delta_p = -alpha*M*Delta_eps_v (Itasca FLAC3D theory documentation, fluid-
-    // mechanical interaction), B-stable per Kim, Tchelepi & Juanes (2011, Comput. Methods Appl.
-    // Mech. Eng. 200:2094-2116). The
-    // companion piece is the UNDRAINED pseudo-mass K_u = K + alpha^2*M in compute_mass
-    // (geometry.cxx), which keeps the explicit mechanics CFL-stable against the stiffened
-    // volumetric response. The source is edvoldt = div(v_s) -- the mesh deformation, never the
-    // stress trace -- so the melt eigenstrain's elastic imprints cannot enter pf here.
-    // Excludes apply_fixed_stress_rate (input.cxx). Top row skipped: the Dirichlet pf pin owns it.
-    if (!param.control.compaction_undrained) return;
-    PROFILE_RANGE(__FUNCTION__);
-    double beta_f = cf_beta_f(param);
-    double dt = var.dt;
-    double phi_st = cf_storage_phi_floor(param, CF_PHI_EPS);   // non-const: named in shared() (gcc-8)
-    #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, beta_f, dt, phi_st)
-    #endif
-    #pragma acc parallel loop gang vector async
-    for (int e = 0; e < var.nelem; ++e) {
-        if ((*var.is_top_elem)[e]) continue;
-        // M is the PHYSICAL Biot modulus = 1/(constant-strain storage); an alpha^2/K term does
-        // not belong in M. Raw phi, pair storage, floored by cf_storage_phi_floor -- the same
-        // convention as compute_mass's K_u companion.
-        const double phi = std::max((*var.porosity)[e], phi_st);
-        const double M_e = 1.0 / cf_storage_pair(phi, beta_f,
-                                                  var.mat->alpha_biot(e),
-                                                  var.mat->beta_mineral(e));
-        fluid_pressure[e] += -M_e * (*var.edvoldt)[e] * dt;
-    }
-}
-
-
-void apply_fixed_stress_rate(const Param& param, const Variables& var,
-                             double_vec& fluid_pressure, double_vec& ps_old)
-{
-    // Fixed-stress RATE-form coupling (control.compaction_fixed_stress = c > 0;
-    // doc/dev/compaction-flow-yp-pair.md). Once per MECHANICAL step, full dt:
-    //   dpf = (alpha/(K*S_eff)) * (P_s - ps_old),   S_eff = S_f + c*alpha^2/K,  alpha = 1,
-    // then ps_old := P_s. The classic fixed-stress split (Kim, Tchelepi & Juanes 2011, CMAME
-    // 200:1591-1606; contraction for c >= 1/2: Mikelic & Wheeler 2013, Comput. Geosci. 17:455-461).
-    // The fluid sees only the CHANGE of the mean stress -- genuine dynamic loading (topography,
-    // tides, the wave's own pressure) passes through; standing elastic imprints are invisible; the
-    // split is unconditionally contractive (lambda = (1-g/2)/(1+g/2)). evolve_pore_pressure and the
-    // dt_cf CFL (geometry.cxx) use the same S_eff. Reads the post-NMD stress of THIS step; ps_old
-    // is checkpointed, and refilled at init, after every remesh and on a restart whose frame
-    // lacks it. Top row skipped: the pf pin owns it.
-    double c_fs = param.control.compaction_fixed_stress;
-    if (c_fs <= 0.0) return;
-    PROFILE_RANGE(__FUNCTION__);
-    double beta_f = cf_beta_f(param);
-    #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, fluid_pressure, ps_old, c_fs, beta_f)
-    #endif
-    #pragma acc parallel loop gang vector async
-    for (int e = 0; e < var.nelem; ++e) {
-        const double P_s = -trace((*var.stress)[e]) / NDIMS;
-        if ((*var.is_top_elem)[e]) { ps_old[e] = P_s; continue; }
-        const double K_e = var.mat->bulkm(e);
-        const double phi = (*var.porosity)[e];
-        // Constant-strain storage + ONE stabilizer (the 1/K-class term once).
-        const double S_eff = cf_storage_fixed_stress(phi, beta_f, var.mat->alpha_biot(e),
-                                                      var.mat->beta_mineral(e), K_e, c_fs);
-        fluid_pressure[e] += (P_s - ps_old[e]) / (K_e * S_eff);
-        ps_old[e] = P_s;
-    }
-}
-
-
 // Plastic damage D (mat.damage_strain_scale; doc/dev/compaction-flow-transport.md):
 //   D <- 1 - (1 - D * exp(-dt/tau_h)) * exp(-delta_plstrain/eps_D)
 // heals over tau_h, then grows with this step's plastic strain increment. Each factor is exact,
@@ -1505,7 +1430,6 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                                       const double_vec* pf_base, double omega, bool reuse_solid)
 {
     double beta_f  = cf_beta_f(param);
-    bool fs_form = param.control.compaction_pair_fs_form;   // the pair fluid row's fixed-stress identity form
     double dt      = var.dt;
     double tau_min = 1.0e-30;
     CfDatum datum = cf_datum_setup(param, var);   // fluid reference column; non-const: gcc 8 rejects const in shared()
@@ -1607,7 +1531,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, ps_from_ref, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
-               msrc, rock, src_fac, fs_form, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
+               msrc, rock, src_fac, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
                rock_rate, rate_pj)
     #endif
     #pragma acc parallel loop gang vector async firstprivate(datum)   // firstprivate: see apply_pf_top_bc
@@ -1630,8 +1554,8 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             divq -= src_fac * (*var.cf_msrc_e)[e];   // per-step cache
         if (rock)
             divq -= src_fac * rock_rate[e];
-        // Fluid storage is per mode (cf_storage_pair / _legacy / _fixed_stress), computed inside
-        // each branch below.
+        // Fluid storage is per mode (hydraulic_inverse_biot_modulus / cf_storage_legacy),
+        // computed inside each branch below.
         // pf_base (PT sweeps, control.compaction_pt_sweeps > 1): the update always advances FROM the frozen
         // substep-start pf, so re-sweeping refines the same time step instead of advancing time.
         // pf_it = the PREVIOUS SWEEP's iterate, for the omega damping blend; with pf_base null the
@@ -1844,7 +1768,6 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             // r_b-carrying terms of the fluid row vanish too (single-state rule: both rows
             // switch together). The elastic exchange inv_KSf*(P_e - P_e_old) stays -- that is
             // the poroelastic (undrained) response of the held frame.
-            const double r_b_eff = held ? 0.0 : r_b;
             const double s_c_eff = held ? 0.0 : (decomp ? s_c / g_eff : s_c);
             // FLUID ROW. On a pinned band element the hydrostatic pin IS the row: pf is
             // prescribed, so the diffusion + conjugate-exchange update is replaced outright. So
@@ -1854,22 +1777,6 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             double pf_new;
             if (pinned_e) {
                 pf_new = pf_pin;
-            } else if (fs_form) {
-                // FIXED-STRESS identity form (control.compaction_pair_fs_form). Algebraically the SAME row:
-                // adding a*(pf_new - pf0) to both sides of the standard form with
-                // a = (1 + r_b/g_eff)/K_e collapses the exchange terms into
-                // a*(P_t - P_t0) + (r_b/(g*K))*(P_e_old - P_y) exactly (the a-difference
-                // (a - 1/K)(P_e - P_e_old) cancels s_c_eff's (P_e - P_e_old) shift). P_t's pf is
-                // the PREVIOUS SWEEP's iterate pf_it -- exact at sweep convergence, a classical
-                // fixed-stress split between sweeps. The payoff is the denominator: divq divides by
-                // S_f + a, so the explicit-diffusion CFL relaxes by 1 + a/S_f
-                // (~1 + 1/(K*S_pair) = 41x at phi = 0.01); the paired dt_cf bound in
-                // geometry.cxx switches with this knob.
-                const double a = (1.0 + r_b_eff / g_eff) / K_e;
-                pf_new = pf0 + (-dt * divq
-                                + a * ((P_e + pf_it) - P_t0)
-                                + (r_b_eff / (g_eff * K_e)) * (P_e_old - P_y))
-                             / (S_f + a);
             } else {
                 pf_new = pf0 + dt * (-divq / S_f)
                        + inv_KSf * (P_e - P_e_old)
@@ -1921,7 +1828,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                 const double pf_unc = pf_new;
                 const double head = pf_unc - pf_floor;               // >0: fluid above the floor
                 const double vap0 = vap_start[e];
-                double vap = vap0 - S_row * head;                    // void after this substep (fs_form rejected by validation)
+                double vap = vap0 - S_row * head;                    // void after this substep
                 if (vfs && vap0 > 0.0) {
                     // Finite strain: an open void gains what the solid fraction loses to the dilation, (1 - phi
                     // - vap0)*dvol/(1 + dvol), not dvol, so phi + vap < 1 (update_porosity checks). An opening substep
@@ -1954,20 +1861,13 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             //   (doc/dev/compaction-flow.md, pair-writeback-relax).
             for (int d = 0; d < NDIMS; ++d) s[d] += ds_mean;
         } else {
-        // LEGACY relaxation path: constant-total-stress storage S_sigma (cf_storage_legacy); under
-        // the fixed-stress split (apply_fixed_stress_rate) the stabilized storage, constant-strain
-        // + one stabilizer, REPLACES it -- the element-local Schur-complement approximation that
-        // makes the sequential coupling contractive. The diffusion term and tau use the same S_f.
+        // LEGACY relaxation path: constant-total-stress storage S_sigma (cf_storage_legacy), in
+        // the diffusion term and tau alike.
         // The RELAXATION term is IMPLICIT: tau = S_f*zeta uses the MELT-WEAKENED matrix viscosity,
         // so in melt-rich surface elements tau can fall to ~1e-4 s << dt, where an explicit term
         // would overshoot ~1e9x and detonate pf; the implicit form gives pf -> pf_target as
         // tau -> 0 and the explicit limit as tau -> inf.
-        double S_f = (param.control.compaction_fixed_stress > 0.0)
-                   ? cf_storage_fixed_stress(phi, beta_f, var.mat->alpha_biot(e),
-                                              var.mat->beta_mineral(e), var.mat->bulkm(e),
-                                              param.control.compaction_fixed_stress)
-                   : cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e),
-                                        var.mat->bulkm(e));
+        double S_f = cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e), var.mat->bulkm(e));
         double tau = S_f * (*var.zeta)[e];                               // relaxation time
         if (tau < tau_min) tau = tau_min;
         const double r = dt / tau;
@@ -2032,9 +1932,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         // follows through rheology's sigma + pf). Same void bookkeeping as the pair branch,
         // on the raw row value before the omega blend.
         // Top-row elements are Dirichlet-pinned by apply_pf_top_bc below and never cavitate
-        // (clamping them would grow a fake void against the pin every substep). Under
-        // compaction_fixed_stress the row divides by the stabilized storage; the physical storage is
-        // used for the void level, the increment part is split-damped and converges over steps.
+        // (clamping them would grow a fake void against the pin every substep).
         if (cavit && !yp_pair && !is_top_e) {
             const double S_l = cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e), var.mat->bulkm(e));
             const double head = fluid_pressure[e] - pf_floor;

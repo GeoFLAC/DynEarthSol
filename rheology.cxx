@@ -2955,7 +2955,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 // gravity compacts it; with the lithostatic pf IC pf_target -> pf - P_c is
                 // self-referential, without an external anchor (P_s note, compute_compaction).
                 // pf seeing genuine dynamic mean stress (topographic loading) needs the
-                // Biot storage coupling (alpha*dP_s/dt): control.compaction_fixed_stress.
+                // pair (control.compaction_yp_pair).
                 maxwell(bulkm, shearm, viscosity[e], var.mat->visc_cut, strain_dt, dv, de, s,
                         plane_strain ? &syy : nullptr, dpp);
                 (*var.deform_type)[e] = 1;

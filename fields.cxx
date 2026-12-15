@@ -125,10 +125,6 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_aa_iters_pending_max = 0;
     var.cf_nsolve_noconv = 0;    // decomp-solve non-convergence counter
     var.cf_nsolve_nonmono = 0;   // decomp-solve non-monotone-root counter
-    // Lagged mean stress for the fixed-stress RATE coupling (control.compaction_fixed_stress). Allocated
-    // unconditionally; NOT remesh-interpolated -- refilled from the remapped stress at the end
-    // of every remesh (see remeshing.cxx) and reallocated in reset (below).
-    var.cf_ps_old = new double_vec(e, 0.0);
     // PT-sweep scratch (control.compaction_pt_sweeps > 1): frozen substep-start pf/P_c.
     var.cf_pf_start = new double_vec(e, 0.0);
     var.cf_phi_vap       = new double_vec(e, 0.0);   // cavitation void porosity (persistent)
@@ -328,11 +324,6 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.pf_target, var.nelem, 0.0);
 
     renew(var.divq_avg, e, 0.0);
-
-    // Fixed-stress lagged trace: sized to the new mesh here, REFILLED from the remapped
-    // stress at the end of the remesh flow (remeshing.cxx), so the first post-remesh
-    // rate increment is exactly zero.
-    renew(var.cf_ps_old, var.nelem, 0.0);
 
     // PT-sweep scratch: contents live only within one substep, plain resize.
     renew(var.cf_pf_start, var.nelem, 0.0);
