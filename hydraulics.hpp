@@ -40,21 +40,24 @@ inline int hydraulic_reference_material(const Param &param)
     return ref;
 }
 
-// Biot fluid content is zeta = alpha*eps_v + p/M, with tension-positive strain.
-// Linear storage uses the reference porosity of the same material mixture as alpha.
+// Biot fluid content is zeta = alpha*eps_v + p/M, with tension-positive strain,
+// and 1/M = phi/K_f + (alpha - phi)/K_s at porosity phi. The linear Biot model
+// passes the reference porosity phi0(e) of the same material mixture as alpha,
+// so that phi <= alpha holds after a remesh changes phi(e); at alpha = 1 the
+// grain term is zero for any phi.
 #pragma acc routine seq
-inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e)
+inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e, double phi)
 {
-    return pore_weighted(mat.phi0(e), mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
+    return pore_weighted(phi, mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
 }
 
-// Fluid part phi0/K_f of the inverse Biot modulus. With
+// Fluid part phi/K_f of the inverse Biot modulus. With
 // MatProps::saturation_weighted_storage, partly saturated pores keep only
 // S times it.
 #pragma acc routine seq
-inline double hydraulic_fluid_storage(const MatProps &mat, int e)
+inline double hydraulic_fluid_storage(const MatProps &mat, int e, double phi)
 {
-    return mat.phi0(e) * mat.beta_fluid(e);
+    return phi * mat.beta_fluid(e);
 }
 
 // Temperature baseline belongs to the physical step, not to constitutive trials.
@@ -173,7 +176,7 @@ inline double hydraulic_storage(const Param &param, const MatProps &mat, int e, 
 #pragma acc routine seq
 inline double hydraulic_storage(const Param &param, const MatProps &mat, int e)
 {
-    return hydraulic_storage(param, mat, e, hydraulic_inverse_biot_modulus(mat, e));
+    return hydraulic_storage(param, mat, e, hydraulic_inverse_biot_modulus(mat, e, mat.phi0(e)));
 }
 
 #pragma acc routine seq
@@ -323,7 +326,7 @@ inline double hydraulic_storage_floor_ratio(const Param &param, const MatProps &
 {
     if (!mat.saturation_weighted_storage) return 1;
     const double storage = hydraulic_storage(param, mat, e);
-    return 1 - hydraulic_fluid_storage(mat, e) * (1 - element_residual_saturation(mat, e)) / storage;
+    return 1 - hydraulic_fluid_storage(mat, e, mat.phi0(e)) * (1 - element_residual_saturation(mat, e)) / storage;
 }
 
 // Element means of the nodal saturation S and effective saturation Se

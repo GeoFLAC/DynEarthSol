@@ -2334,7 +2334,7 @@ static void test_darcy_gravity_limit() {
         m->pressure.assign(nn,1e5); m->pressure_increment.assign(nn,-100);
         for(int e=0;e<ne;++e) strain[e][0]=.001;
         reset_material(*m);
-        const double storage=hydraulic_inverse_biot_modulus(*m->var.mat,0);
+        const double storage=hydraulic_inverse_biot_modulus(*m->var.mat,0,m->var.mat->phi0(0));
         ContentRemap remap(m->param,m->var);
         remap.transfer(m->param,m->var,m->coord,m->connectivity);
         m->pressure.assign(nn,2e5); m->pressure_increment.assign(nn,-500);

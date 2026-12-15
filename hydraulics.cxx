@@ -824,7 +824,7 @@ static void pressure_element(const Param &param, const Variables &var, int e,
             pores += var.mat->pore_weight(e, m);
         tr[pore_slot] = pores > 0 ? volume * var.mat->phi(e) / (NODES_PER_ELEM * pores) : 0;
         if (var.mat->saturation_weighted_storage)
-            tr[fluid_slot] = pores > 0 ? volume * hydraulic_fluid_storage(*var.mat, e) / (NODES_PER_ELEM * pores) : 0;
+            tr[fluid_slot] = pores > 0 ? volume * hydraulic_fluid_storage(*var.mat, e, var.mat->phi0(e)) / (NODES_PER_ELEM * pores) : 0;
     }
     coef.head = hydraulic_head(param, var, e);
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
@@ -1220,11 +1220,11 @@ RemapCoefficients remap_coefficients(const Param &param, const Variables &var, i
     const double volumetric_strain = feedback ? trace((*var.strain)[e]) : 0;
     double strain_content = feedback ? var.mat->alpha_biot(e)*volumetric_strain : 0;
     if (var.plastic_pore_content) strain_content += (*var.plastic_pore_content)[e];
-    return {feedback ? hydraulic_inverse_biot_modulus(*var.mat,e) : hydraulic_storage(param,*var.mat,e),
+    return {feedback ? hydraulic_inverse_biot_modulus(*var.mat,e,var.mat->phi0(e)) : hydraulic_storage(param,*var.mat,e),
             feedback && !hydraulic_strain_form(param) ? hydraulic_fixed_stress_lag(*var.mat,e) : 0,
             strain_content,
             volumetric_strain, var.mat->has_partial_saturation && hydraulic_element(*var.mat,e) ? var.mat->phi(e) : 0,
-            var.mat->saturation_weighted_storage && hydraulic_element(*var.mat,e) ? hydraulic_fluid_storage(*var.mat,e) : 0,
+            var.mat->saturation_weighted_storage && hydraulic_element(*var.mat,e) ? hydraulic_fluid_storage(*var.mat,e,var.mat->phi0(e)) : 0,
             param.control.has_thermal_pressurization && hydraulic_element(*var.mat,e)
                 ? thermal_content_coefficient(*var.mat,e,!feedback) : 0};
 }
@@ -1326,7 +1326,7 @@ double unsaturated_remap_offset(const Variables &var, PressureFaces faces, const
         if (!hydraulic_element(*var.mat, e)) continue;
         const double pores = (*var.volume)[e]*var.mat->phi(e)/NODES_PER_ELEM;
         const double fluid = var.mat->saturation_weighted_storage
-            ? (*var.volume)[e]*hydraulic_fluid_storage(*var.mat,e)/NODES_PER_ELEM : 0;
+            ? (*var.volume)[e]*hydraulic_fluid_storage(*var.mat,e,var.mat->phi0(e))/NODES_PER_ELEM : 0;
         const double residual = fluid != 0 ? element_residual_saturation(*var.mat,e) : 1;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             const int n = (*var.connectivity)[e][j];

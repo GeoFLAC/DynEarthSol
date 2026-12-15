@@ -146,7 +146,8 @@ enum DerivedField : unsigned {
     derived_invariants = 2,
     derived_tensor_components = 4,
     derived_principal_stress = 8,
-    derived_heat_flux = 16
+    derived_heat_flux = 16,
+    derived_darcy_flux = 32
 };
 
 struct Sim {
@@ -661,7 +662,9 @@ struct Mat {
     double_vec fluid_visc;  // pore fluid dynamic viscosity
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
-    double_vec grain_compressibility = {0.0};  // Inverse solid grain bulk modulus, in 1/Pa.
+    // Inverse solid grain bulk modulus, in 1/Pa: one per material with hydraulic
+    // diffusion (input.cxx), else this single zero, incompressible grains for all.
+    double_vec grain_compressibility = {0.0};
     // Pore saturation law: 0 saturated, 1 van Genuchten-Mualem,
     // 2 Brooks-Corey-Burdine, 3 Gardner
     int_vec pore_saturation_option;
