@@ -7,6 +7,7 @@ comparator pt_initial_checkpoint.py.
 """
 
 import argparse
+import copy
 import json
 from pathlib import Path
 import sys
@@ -15,10 +16,90 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
-from Dynearthsol import Dynearthsol
+from Dynearthsol import Dynearthsol, scan_frames
+from des_case import expect_exit, material_properties, read_config, restart_check, write_json
+from des_test_utils import edit_checkpoint, run_des, simplex_volumes
 
 
-from des_case import material_properties, read_config, restart_check, write_json
+def check_sediment(exe, folder, use_fractions):
+    """Deposit new pores and preserve the retained recoverable and solid volumes."""
+    sediment_phi = .12
+    biot = np.array([.8, .95 if use_fractions else .8])
+    cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='0', max_time_in_yr='1')
+    cfg['mesh'].update(zlength='1', resolution='.25', min_quality='.01', smallest_size='.025',
+                       conservative_material_remap=str(use_fractions).lower())
+    cfg['control'].update(gravity='0', fixed_dt='.0001', has_PT='false', has_moving_mesh='true',
+                          has_thermal_diffusion='false', porosity_evolution_option='1',
+                          surface_diffusivity='5')
+    cfg['ic'].update(weakzone_option='0', porosity_by_mattype=repr([.3, sediment_phi]), pore_pressure_option='2',
+                     pore_pressure_value='0')
+    # Keep the constitutive history active without appreciable recovery or yielding in one step.
+    cfg['mat'].update(num_materials='2', mattype_sediment='1', hydraulic_perm='[0]',
+                      rheology_type='elasto-plastic', cohesion0='[1e14]', cohesion1='[1e14]',
+                      biot_coeff=repr(biot.tolist()), failure_pressure_coeff=repr(biot.tolist()),
+                      pore_recovery_time='[1e30]')
+    cfg['bc'].update(stress_bc_z1='0', hbc_z1='0')
+    run_des(exe, folder, 'seed', cfg)
+
+    def relief(coords):
+        coords = coords.copy()
+        top = np.isclose(coords[:, -1], 0.)
+        coords[top, -1] = .05 * np.prod(np.cos(2*np.pi*coords[top, :-1]), axis=1)
+        return coords
+
+    fields = {}
+    if use_fractions:
+        seed = Dynearthsol(str(folder/'seed'))
+        elements = len(seed.read_field(0, 'connectivity'))
+        fields['material volume fractions'] = np.tile([.7, .3], elements)
+    edit_checkpoint(folder/'seed.save.000000',
+                    replace={'coordinate': relief, 'pore strain': -.08, 'pore dilation': .05},
+                    add=fields)
+    cfg['control']['surface_process_option'] = '1'
+    cfg['sim'].update(modelname='deposited', max_steps='1', is_restarting='true',
+                      restarting_from_modelname='seed', restarting_from_frame='0')
+    run_des(exe, folder, 'deposited', cfg)
+    model = Dynearthsol(str(folder/'deposited'))
+    before, after = scan_frames(model.modelname)
+    i, j = before['frame'], after['frame']
+    cells = model.read_field(i, 'connectivity')
+    np.testing.assert_array_equal(cells, model.read_field(j, 'connectivity'))
+    old_volume = simplex_volumes(model.read_field(i, 'coordinate'), cells)
+    new_volume = simplex_volumes(model.read_field(j, 'coordinate'), cells)
+    grew = new_volume > old_volume*(1. + 1e-10)
+    assert grew.any()
+    old_volume, new_volume = old_volume[grew], new_volume[grew]
+    added = new_volume - old_volume
+    old_phi = model.read_field(i, 'porosity').ravel()[grew]
+    new_phi = model.read_field(j, 'porosity').ravel()[grew]
+    expected = (old_volume*old_phi + added*sediment_phi)/new_volume
+    np.testing.assert_allclose(new_phi, expected, rtol=0., atol=5e-14)
+
+    old_biot = new_biot = biot[0]
+    solid_error = None
+    if use_fractions:
+        old_fractions = model.read_field(i, 'material volume fractions').reshape(-1, 2)[grew]
+        new_fractions = model.read_field(j, 'material volume fractions').reshape(-1, 2)[grew]
+        assert np.all(new_fractions[:, 1] > old_fractions[:, 1])
+        old_biot, new_biot = old_fractions @ biot, new_fractions @ biot
+        expected_solid = (old_volume*(1. - old_phi))[:, None]*old_fractions
+        expected_solid[:, 1] += added*(1. - sediment_phi)
+        solid = (new_volume*(1. - new_phi))[:, None]*new_fractions
+        np.testing.assert_allclose(solid, expected_solid, rtol=5e-13, atol=0.)
+        solid_error = float(np.abs(solid - expected_solid).max())
+
+    # Inverting the Biot law gives the pore volume recovered by removing the stored dilation.
+    old_dilation = model.read_field(i, 'pore dilation').ravel()[grew]
+    new_dilation = model.read_field(j, 'pore dilation').ravel()[grew]
+    old_recoverable = old_volume*(old_biot - old_phi)*np.expm1(old_dilation)
+    new_recoverable = new_volume*(new_biot - new_phi)*np.expm1(new_dilation)
+    assert np.all(old_recoverable > 0.)
+    np.testing.assert_allclose(new_recoverable, old_recoverable, rtol=5e-13, atol=0.)
+    return dict(deposited_cells=int(grew.sum()), max_porosity_error=float(np.abs(new_phi - expected).max()),
+                max_recoverable_volume_error=float(np.abs(new_recoverable - old_recoverable).max()),
+                max_solid_volume_error=solid_error)
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -83,6 +164,13 @@ def main():
                 np.testing.assert_allclose(phi, expected_phi, atol=5e-13, rtol=0)
         if mode == 'thermal-matrix':
             assert np.isfinite(model.read_field(model.frames[-1], 'matrix pressure')).all()
+            assert np.any(model.read_field(1, 'matrix pressure'))
+            without_exchange = copy.deepcopy(cfg)
+            without_exchange['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
+                                           restarting_from_frame='1', max_steps='2')
+            without_exchange['mat']['dual_porosity_exchange'] = '[0]'
+            expect_exit(exe, case, 'disable-matrix-exchange', without_exchange, 22,
+                        message='Cannot disable matrix exchange on restart with saved matrix pressure.')
         if mode == 'thermal-only':
             assert max_temperature_change > 1e-8
         assert np.max(np.abs(phi - phi0)) > 1e-8, 'Loaded porosity did not evolve'
@@ -90,6 +178,24 @@ def main():
                              phi_min=float(phi.min()), phi_max=float(phi.max()),
                              max_phi_error=max_phi_error if mode in ('fixed', 'thermal-only') else None,
                              exact_restart=True, changed_mesh=mode == 'remesh')
+    mixed = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
+    mixed['control'].update(porosity_evolution_option='1', PT_absolute_tolerance='1e-8')
+    mixed['mesh']['conservative_material_remap'] = 'true'
+    mixed['ic'].update(mattype_option='1', num_mattype_layers='2',
+                       layer_mattypes='[0, 1]', mattype_layer_depths='[.5]')
+    mixed['mat'].update(num_materials='2', hydraulic_perm='[1.03e-12, 2e-13]',
+                        permeability_evolution_option=str(args.permeability_model))
+    if args.permeability_model == 2:
+        mixed['mat']['permeability_exponent'] = repr([args.exponent])
+    restart_check(exe, mixed, output / 'mixed-material-remesh', 4, 1, require_remesh=True)
+    fresh = Dynearthsol(str(output / 'mixed-material-remesh' / 'fresh'))
+    f = fresh.read_field(fresh.frames[-1], 'material volume fractions').reshape(-1, 2)
+    assert (f > 0.).any(axis=0).all()
+    summary['mixed-material-remesh'] = dict(exact_restart=True, changed_mesh=True)
+    summary['sediment'] = {
+        mode: check_sediment(exe, output / ('sediment-' + mode), mode == 'fractions')
+        for mode in ('markers', 'fractions')
+    }
     write_json(output / 'summary.json', summary)
     print('PASS: Biot porosity, permeability law', args.permeability_model,
           'exact restart and remeshing')

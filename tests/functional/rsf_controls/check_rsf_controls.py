@@ -180,6 +180,42 @@ def check_invariant_rate(exe: Path, root: Path) -> None:
     print("[ok] option 1 uses the total-strain invariant in both elements")
 
 
+def check_slip_state_large_step(exe: Path, root: Path) -> None:
+    dt, dc, v0 = 0.1, 1.0e-6, 1.0e-6
+    rate = VX_TOP / math.sqrt(2.0)
+    theta0 = dc / v0
+    theta_ss = dc / rate
+    theta = theta_ss * (theta0 / theta_ss) ** math.exp(-rate * dt / dc)
+    mu = math.tan(math.radians(30.0)) + 0.2 * math.log(rate / v0) + 0.3 * math.log(v0 * theta / dc)
+    run_dir, _ = run_cfg(
+        exe, root, "slip_state_large_step",
+        make_cfg(fixed_dt=dt, dc=dc, state_model=2, characteristic_velocity=v0, moving_mesh=False),
+    )
+    # After one step, the state still exceeds its new steady value.
+    for index, point_rows in enumerate(monitor_rows(run_dir)):
+        assert_close(f"point {index} slip state", float(point_rows[1]["state_variable"]), theta)
+        assert_close(f"point {index} slip friction", float(point_rows[1]["dynamic_friction"]), mu)
+    print("[ok] a large explicit slip-law step retains the state transient")
+
+
+def check_slip_state_at_rest(exe: Path, root: Path) -> None:
+    dt, dc, v0 = 100.0, 1.0e-3, 1.0e-4
+    run_dir, _ = run_cfg(
+        exe, root, "slip_state_at_rest",
+        make_cfg(fixed_dt=dt, dc=dc, state_model=2, characteristic_velocity=v0,
+                 top_velocity=0.0, moving_mesh=False),
+    )
+    for index, point_rows in enumerate(monitor_rows(run_dir)):
+        initial, final = point_rows
+        theta0 = float(initial["state_variable"])
+        theta1 = float(final["state_variable"])
+        assert_close(f"point {index} initial state", theta0, dc / v0)
+        assert_close(f"point {index} hold duration", float(final["time_s"]), dt)
+        if theta1 != theta0:
+            raise AssertionError(f"point {index}: slip state changed at rest from {theta0!r} to {theta1!r}")
+    print("[ok] slip-law state is exactly constant at rest")
+
+
 def check_invariant_restart_refresh(exe: Path, root: Path) -> None:
     seed_cfg = make_cfg(
         fixed_dt=1.0e-2,
@@ -823,6 +859,8 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="des_rsf_controls_") as temp:
         root = Path(temp)
         check_invariant_rate(exe, root)
+        check_slip_state_large_step(exe, root)
+        check_slip_state_at_rest(exe, root)
         check_invariant_restart_refresh(exe, root)
         check_maximum_shear_default(exe, root)
         check_adaptive_state_limit_disabled(exe, root)
