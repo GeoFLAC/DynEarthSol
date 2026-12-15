@@ -2902,31 +2902,49 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale,integrate_shape_products,
                 integrate_first_moments);
 #else
-    // Sutherland–Hodgman clipping retains the cyclic order of the polygon.
-    // A line can add at most one vertex to a convex polygon, so the buffers hold
-    // every exact result; a polygon that roundoff bends can add more.
-    Point vertices[2][N + MAX_PLANE];
+    // One pass retains k of n vertices and adds at most 2*min(k,n-k)
+    // crossings, even if roundoff splits the inside arc. Allow all LVIRA cuts.
+    constexpr int capacity = [] {
+        int bound = N;
+        for (int p = 0; p < N + MAX_OVERLAP_HALF_SPACES; ++p) bound += bound / 2;
+        return bound;
+    }();
+    Point vertices[2][capacity];
     std::copy(old.begin(), old.end(), vertices[0]);
     int count = N, active = 0;
+    const Real dx = current[1][0]-current[0][0], dy = current[1][1]-current[0][1];
+    const Real sense = std::copysign(Real{1},dx*(current[2][1]-current[0][1]) - dy*(current[2][0]-current[0][0]));
+    const auto same_point = [](const Point &a, const Point &b) {
+        for (int d = 0; d < NDIMS; ++d)
+            if (std::fabs(a[d]-b[d]) > 4*std::numeric_limits<Real>::epsilon()*
+                std::max(std::fabs(a[d]),std::fabs(b[d]))) return false;
+        return true;
+    };
     for (int p = 0; p < N + half_space_count; ++p) {
-        Plane plane;
-        if (p < N)
-            std::copy_n(current_shape.coefficient[p], N, plane.begin());
-        else
-            plane = scaled_plane(half_spaces[p - N], source, scale);
+        const Point &start = current[(p+1)%N], &end = current[(p+2)%N];
+        const Real ex = end[0]-start[0], ey = end[1]-start[1];
+        Plane plane{};
+        if (p >= N) plane = scaled_plane(half_spaces[p - N], source, scale);
+        const auto side = [&](const Point &q) {
+            if (p >= N) return evaluate(plane,q);
+            const Real lhs = ex*(q[1]-start[1]), rhs = ey*(q[0]-start[0]);
+            const Real det = lhs - rhs;
+            const Real roundoff = 4*std::numeric_limits<Real>::epsilon()*(std::fabs(lhs)+std::fabs(rhs));
+            return std::fabs(det) <= roundoff ? Real{0} : sense*det;
+        };
         const Point *in = vertices[active];
         Point *out = vertices[1 - active];
         int kept = 0;
-        auto keep = [&](const Point &q) {
-            if (kept == N + MAX_PLANE)
-                die(EXIT_INTERNAL_ASSERT, "Triangle clip exceeds its vertex bound.");
+        const auto keep = [&](const Point &q) {
+            if (kept && same_point(q,out[kept-1])) return;
+            if (kept == capacity) die(EXIT_INTERNAL_ASSERT, "Triangle clip exceeds its vertex bound.");
             out[kept++] = q;
         };
         Point a = in[count - 1];
-        Real av = evaluate(plane, a);
+        Real av = side(a);
         for (int k = 0; k < count; ++k) {
             const Point &b = in[k];
-            const Real bv = evaluate(plane, b);
+            const Real bv = side(b);
             if ((av < 0 && bv > 0) || (av > 0 && bv < 0)) {
                 const Real t = av / (av - bv);
                 keep({a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])});
@@ -2935,6 +2953,7 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
             a = b;
             av = bv;
         }
+        if (kept > 1 && same_point(out[0],out[kept-1])) --kept;
         if (kept < N) return result;
         count = kept;
         active = 1 - active;
@@ -3097,6 +3116,17 @@ bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAc
     }
     if (current_to_old) std::copy_n(permutation,NODES_PER_ELEM,current_to_old);
     return true;
+}
+
+int matching_cell_donor(const std::vector<CellOverlap> &overlaps, ConstArrayIndirectAccessor cell,
+                        const array_t &old_coord, const conn_t &old_connectivity,
+                        int *current_to_old)
+{
+    const auto largest = std::max_element(overlaps.begin(),overlaps.end(),
+        [](const auto &a, const auto &b) { return a.intersection.volume < b.intersection.volume; });
+    if (largest == overlaps.end()) return -1;
+    const int old = largest->donor;
+    return match_simplex_vertices(old_coord.view_const(old_connectivity[old]),cell,current_to_old) ? old : -1;
 }
 
 int covering_donor(const std::vector<CellOverlap> &overlaps, double volume)

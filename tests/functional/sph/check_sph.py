@@ -595,22 +595,25 @@ def check_free_slip_support(tmp):
                               'poly_filename': 'uneven.poly'})]
     if exe3d:
         runs.append(('shell', exe3d, {'chunk_option': 2, 'resolution': 100e3}))
-    for label, program, mesh in runs:
-        cfg = case(mesh=dict(mesh, zlength=300e3), control={'gravity': 10},
-                   bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0},
-                   mat={'rheology_type': 'elastic'})
-        if not ran('free slip under pressure, %s' % label,
-                   run(folder, label, cfg, program)):
-            continue
-        d = Dynearthsol(str(folder / label))
-        x, F = d.read_field(1, 'coordinate'), d.read_field(1, 'force')
-        f = d.read_field(1, 'bcflag').astype(int)
-        up = x / np.linalg.norm(x, axis=1)[:, None]
-        ft = np.linalg.norm(F - np.einsum('ij,ij->i', F, up)[:, None] * up, axis=1)[(f & 16) != 0]
-        inside = np.sqrt((F[f == 0] ** 2).sum(axis=1).mean())
-        expect('free slip under pressure, %s: no tangential push on the bottom beyond the '
-               'discretization inside' % label, ft.max() < 2 * inside,
-               'largest %.3g N, %.3g times the inner nodes\' rms force' % (ft.max(), ft.max() / inside))
+    for geometry, program, mesh in runs:
+        for consistent in (False, True):
+            label = geometry + ('-consistent' if consistent else '')
+            cfg = case(mesh=dict(mesh, zlength=300e3), control={'gravity': 10},
+                       bc={'vbc_z0': 1, 'vbc_val_z0': 0, 'vbc_z1': 1, 'vbc_val_z1': 0,
+                           'consistent_pressure_load': str(consistent).lower()},
+                       mat={'rheology_type': 'elastic'})
+            if not ran('free slip under pressure, %s' % label,
+                       run(folder, label, cfg, program)):
+                continue
+            d = Dynearthsol(str(folder / label))
+            x, F = d.read_field(1, 'coordinate'), d.read_field(1, 'force')
+            f = d.read_field(1, 'bcflag').astype(int)
+            up = x / np.linalg.norm(x, axis=1)[:, None]
+            ft = np.linalg.norm(F - np.einsum('ij,ij->i', F, up)[:, None] * up, axis=1)[(f & 16) != 0]
+            inside = np.sqrt((F[f == 0] ** 2).sum(axis=1).mean())
+            expect('free slip under pressure, %s: no tangential push on the bottom beyond the '
+                   'discretization inside' % label, ft.max() < 2 * inside,
+                   'largest %.3g N, %.3g times the inner nodes\' rms force' % (ft.max(), ft.max() / inside))
     # released before the first step (bc.vbc_val_z1_loading_period 0), a top that held its radial
     # velocity carries no support: its PT step is a free top's
     vel = {}
@@ -1583,6 +1586,35 @@ def check_bottom_temperature(tmp):
                'with %d remeshes under option %d' % (len(after_remesh(d)), option),
                len(after_remesh(d)) > 0 and max(off) == 0,
                'off by up to %.3g K (frame 0 %.3g K)' % (max(off), off[0]))
+
+
+def check_radial_adiabat(tmp, ndims):
+    """The prescribed temperature uses radius both at startup and after heat remapping."""
+    program = exe if ndims == 2 else exe3d
+    mesh = dict(CHUNK) if ndims == 3 else {'outer_radius': 1e6}
+    mesh.update(conservative_temperature_remap='yes', remeshing_option=1, min_quality=0.99)
+    temperature, depth, alpha, gravity, heat_capacity = 1200., 40e3, 3e-5, 10., 1000.
+    cfg = case(sim={'max_steps': 2, 'has_output_during_remeshing': 'yes'}, mesh=mesh,
+               control={'gravity': gravity, 'has_moving_mesh': 'yes', 'has_thermal_diffusion': 'yes'},
+               bc={'vbc_n2': 1, 'vbc_n3': 1, 'tbc_z0': 1, 'tbc_adiabatic_z0': 'yes',
+                   'tbc_reference_depth_z0': depth, 'mantle_temperature': temperature},
+               mat={'alpha': repr([alpha]), 'heat_capacity': repr([heat_capacity])})
+    name = f'radial-adiabat-{ndims}d'
+    if not ran(name, run(tmp / name, name, cfg, program)):
+        return
+    model = Dynearthsol(str(tmp / name / name))
+    frames = after_remesh(model)
+    expect(f'{name}: remeshes with conservative temperature remapping', bool(frames))
+    error = 0.
+    for frame in [0] + frames:
+        flags = model.read_field(frame, 'bcflag').astype(int)
+        bottom = (flags & 16) != 0
+        x = model.read_field(frame, 'coordinate')[bottom]
+        radius = np.linalg.norm(x, axis=1)
+        expected = temperature * np.exp(alpha * gravity / heat_capacity * (mesh['outer_radius'] - radius - depth))
+        observed = model.read_field(frame, 'temperature')[bottom]
+        error = max(error, np.max(np.abs(observed - expected)) if bottom.any() else np.inf)
+    expect(f'{name}: prescribed temperature follows radial depth', error < 5e-12, f'{error:.3g} K')
 
 
 def explicit_heat_step(x, conn, t, dt):
@@ -3688,6 +3720,7 @@ try:
     check_option13(tmp)
     check_option13_taper(tmp)
     check_bottom_temperature(tmp)
+    check_radial_adiabat(tmp, 2)
     check_restarted_bottom_temperature(tmp / 'bottom-restart')
     check_remesh_heat_capacity(tmp / 'capacity')
     check_external_temperature(tmp)
@@ -3707,6 +3740,7 @@ try:
     check_prem_depth(tmp / 'prem')
     check_held_spheres(tmp)
     if exe3d:
+        check_radial_adiabat(tmp, 3)
         check_held_surface_diffusion(tmp / 'held-surface-3d', 3)
         check_surface_relief_remesh(tmp / 'held-relief-3d', 3)
         check_surface_relief_remesh(tmp / 'held-relief-lonlat', 3, lonlat=True)

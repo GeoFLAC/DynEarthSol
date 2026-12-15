@@ -147,6 +147,7 @@ void init(const Param& param, Variables& var)
     create_new_mesh(param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
     // create_neighbor(var);
@@ -440,6 +441,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_boundary_flags(var);
     create_boundary_nodes(var);
+    validate_stress_remap_boundaries(param, var);
     create_boundary_facets(var);
     create_support(var);
     // create_neighbor(var);
@@ -480,7 +482,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     HDF5Input& marker_bin = marker_file ? *marker_file : bin;
     var.markersets.push_back(new MarkerSet(param, var, marker_bin, std::string("markerset")));
 
-    if (param.mesh.conservative_material_remap && bin.has_array("material volume fractions")) {
+    const bool saved_fractions = bin.has_array("material volume fractions");
+    if (saved_fractions && !param.mesh.conservative_material_remap)
+        std::cerr << "Warning: this checkpoint stores material volume fractions. "
+                  << "With mesh.conservative_material_remap disabled, material properties use marker weights.\n";
+    if (saved_fractions && param.mesh.conservative_material_remap) {
         const std::size_t nmat = param.mat.nmat;
         double_vec fractions(std::size_t(var.nelem) * nmat);
         bin.read_array(fractions, "material volume fractions");

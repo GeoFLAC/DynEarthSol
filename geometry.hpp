@@ -215,11 +215,17 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                          bool integrate_shape_products, bool integrate_first_moments,
                          const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit);
 
-// The donor that covers a new cell of the given volume but for rounding at shared faces, as an
-// old cell covers the same cell after a remesh, or -1.
 // Match the same simplex regardless of local vertex numbering.
 bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
                             int *current_to_old = nullptr);
+
+// Return the largest overlap donor if its vertices match the new cell, or -1.
+int matching_cell_donor(const std::vector<CellOverlap> &overlaps, ConstArrayIndirectAccessor cell,
+                        const array_t &old_coord, const conn_t &old_connectivity,
+                        int *current_to_old = nullptr);
+
+// Return the donor covering a cell up to shared-face roundoff, including
+// a contained child of a larger donor, or -1.
 int covering_donor(const std::vector<CellOverlap> &overlaps, double volume);
 
 // Volume-weighted P0 projection with a prescribed value on uncovered volume. A cell that one

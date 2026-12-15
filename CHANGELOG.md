@@ -58,6 +58,31 @@ For a release, the full auto-generated list of merged pull requests is in its
   added beneath a restored bottom. A phase change moves each converted marker's
   share of its material's volume in its cell, and surface deposition adds
   `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_temperature_remap` corrects sensible heat
+  near changed cells and reports residuals left by local bounds. Nodes
+  supported entirely by unchanged cells keep their interpolated temperature.
+  Set `mesh.remesh_bottom_temperature` and optionally
+  `mesh.remesh_bottom_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
+  temperature face uses the adjacent materials to evaluate its profile at the
+  current depth. Adiabatic faces meeting at a node share one facet-weighted
+  material gradient. For `ic.temperature_option = 3`, enabling
+  `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
+  properties to the initial mantle adiabat and can move the initial
+  asthenosphere material boundary ([#188]).
+- Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
+  correction starts from the overlap-weighted stress and uses the default
+  stress remap outside the old mesh. It matches the force target on free
+  velocity components after removing the force residual along allowed rigid
+  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
+  The correction starts on patches of rebuilt cells and adds up to three
+  layers of neighboring cells where needed. The log reports unresolved
+  force mismatch, the residual along allowed rigid motions and the platen
+  resultant. The Frobenius metric matches the yield projection and is
+  independent of the local constitutive stiffness.
+- `bc.consistent_pressure_load` integrates water, Winkler and side-support
+  pressure against nodal shape functions at every timestep, including across
+  remeshing. Water loads are clipped at the waterline.
 - Material-following monitor points use `monitor.point_type` (`particle` or
   `grid`), retain their exact checkpoint location, and preserve CSV histories
   through restart. `monitor.remesh_output` selects before/both remesh rows;
@@ -606,6 +631,21 @@ For a release, the full auto-generated list of merged pull requests is in its
   (`surface_process_option` 1 and 102), so a high surface diffusivity no
   longer makes the top blow up; at the default diffusivity the bound is far
   above the usual time step.
+- Keep 2D conservative remapping stable when nearly coincident triangle edges
+  meet at a shared vertex. The shared overlap clipping also applies to
+  hydraulic remapping ([#188]).
+- Material remapping folds fractions at or below `1e-9` of the solid volume
+  into the dominant material to preserve total solid volume ([#188]).
+- Restarting a checkpoint that stores material volume fractions warns when
+  conservative material remapping is disabled and properties use marker
+  weights ([#188]).
+- Conservative material remapping reports the percentage of domain volume
+  where markers and volume fractions identify different dominant materials
+  after each remesh ([#188]).
+- The rate-and-state slip law (`mat.state_var_model = 2`) preserves the
+  transient after rapid reloads and holds the state fixed at zero slip rate
+  in explicit and PT runs. Steady-state and aging runs (`0` and `1`) are
+  unaffected ([#198]).
 - An oblique (`n`) boundary that holds its normal velocity now sets it where
   it meets a side that holds components other than its normal, by the
   smallest change that keeps what the sides at the node hold (the other
@@ -1024,6 +1064,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   startup with `0-th segment is not on any element`, exit 61 ([#181]).
 - `2vtk.py` writes the time of a `.vtu` in years of 365.2422 days, as DES
   does; it used 365.2425 days, which is 0.1 yr off at 126 kyr ([#181]).
+- A GPU build with nvc++ 26.5 no longer hangs at the first step of a run with
+  `control.has_hydraulic_diffusion` ([#200]).
 
 ### Removed
 
@@ -1235,3 +1277,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+[#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
+[#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
+[#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

@@ -140,6 +140,9 @@ global axes: they do not turn with the radius. The conservative remaps of plasti
 radiogenic heat and material take material that enters through a wall or the restored
 bottom as uncovered volume, which the material remap fills with the receiving cell's
 marker fractions.
+With `mesh.conservative_temperature_remap`, uncovered volume uses the
+temperature after boundary restoration. An adiabatic fixed-temperature face
+uses depth below the reference sphere, measured along the radius.
 
 Refused, with a message at startup: water loading, isostasy adjustment, hydraulic
 diffusion, prescribed slip (`slip_source.slip_option`), the rigid top platen

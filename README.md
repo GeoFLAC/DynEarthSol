@@ -361,7 +361,8 @@ Nothing else to configure: `make` locates the header and the library itself.
   inside it; see `gospl_driver/README.md`. Miniforge, `gospl` and
   `gospl_extensions` are pinned in the `Dockerfile`
   (`--build-arg GOSPL_VERSION=...` and the like override them).
-* `docker/Dockerfile.cuda` is the NVHPC image the GPU CI builds in.
+* `docker/Dockerfile.cuda` builds the NVHPC images (nvc++ 25.7 and 26.5) the
+  GPU CI builds in.
 
 ### Common make invocations
 

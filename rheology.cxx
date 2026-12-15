@@ -129,6 +129,225 @@ static void principal_stresses2(T s, double p[2],
     }
 }
 
+// Moves the n ascending principal stresses p (n = 2 or 3) to the closest point, in the
+// Euclidean norm, of p_min - p_max N_phi + amc >= 0, p_max <= ten_max, keeping them ascending,
+// and writes the derivative of that map to jacobian. Every constraint is linear, a.p <= b: the
+// closest point solves the equalities of some independent subset S of them, so the nearest such
+// solution that meets all constraints is it, and the derivative is the projector
+// I - A_S^T (A_S A_S^T)^-1 A_S onto the plane of S. Returns false if p was inside.
+static bool project_principal_to_yield(const MatProps::Strength &st, int n, double *p,
+                                       double (&jacobian)[3][3])
+{
+    constexpr int max_constraints = 4;
+    double a[max_constraints][3] = {}, b[max_constraints] = {};
+    a[0][0] = -1.; a[0][n-1] = st.anphi; b[0] = st.amc;      // shear
+    a[1][n-1] = 1.; b[1] = st.ten_max;                          // tension
+    for (int i = 0; i + 1 < n; ++i) { a[2+i][i] = 1.; a[2+i][i+1] = -1.; }   // ascending
+    const int m = n + 1;
+    double scale = std::fabs(st.amc);
+    for (int i = 0; i < n; ++i) scale += (1 + st.anphi) * std::fabs(p[i]);
+    const double eps = 1e-12 * scale;
+    auto feasible = [&](const double *x, int only_active = -1) {
+        for (int c = 0; c < m; ++c) {
+            double ax = 0.;
+            for (int i = 0; i < n; ++i) ax += a[c][i] * x[i];
+            const double margin = only_active < 0 || c == only_active ? eps : -eps;
+            if (ax > b[c] + margin) return false;
+        }
+        return true;
+    };
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) jacobian[i][j] = i == j;
+    if (feasible(p)) return false;
+
+    double best[3] = {}, best_distance = std::numeric_limits<double>::infinity();
+    for (int set = 1; set < (1 << m); ++set) {
+        int rows[max_constraints], k = 0;
+        for (int c = 0; c < m; ++c)
+            if (set & (1 << c)) rows[k++] = c;
+        if (k > n) continue;
+        // (A A^T) [Y | y] = [A | A p - b] by Gauss-Jordan elimination with partial pivoting;
+        // then x = p - A^T y and the projector is I - A^T Y.
+        double g[3][3 + 4];
+        const int cols = k + n + 1;
+        for (int r = 0; r < k; ++r) {
+            for (int s = 0; s < k; ++s) {
+                g[r][s] = 0.;
+                for (int i = 0; i < n; ++i) g[r][s] += a[rows[r]][i] * a[rows[s]][i];
+            }
+            for (int i = 0; i < n; ++i) g[r][k+i] = a[rows[r]][i];
+            g[r][k+n] = -b[rows[r]];
+            for (int i = 0; i < n; ++i) g[r][k+n] += a[rows[r]][i] * p[i];
+        }
+        bool singular = false;
+        for (int c = 0; c < k && !singular; ++c) {
+            int pivot = c;
+            for (int r = c + 1; r < k; ++r)
+                if (std::fabs(g[r][c]) > std::fabs(g[pivot][c])) pivot = r;
+            if (std::fabs(g[pivot][c]) < 1e-12) { singular = true; break; }
+            for (int s = 0; s < cols; ++s) std::swap(g[c][s], g[pivot][s]);
+            for (int s = cols - 1; s >= c; --s) g[c][s] /= g[c][c];
+            for (int r = 0; r < k; ++r) {
+                if (r == c) continue;
+                const double f = g[r][c];
+                for (int s = c; s < cols; ++s) g[r][s] -= f * g[c][s];
+            }
+        }
+        if (singular) continue;
+        double x[3];
+        for (int i = 0; i < n; ++i) x[i] = p[i];
+        for (int r = 0; r < k; ++r)
+            for (int i = 0; i < n; ++i) x[i] -= a[rows[r]][i] * g[r][k+n];
+        if (!feasible(x)) continue;
+        double distance = 0.;
+        for (int i = 0; i < n; ++i) distance += (x[i] - p[i]) * (x[i] - p[i]);
+        if (distance < best_distance) {
+            best_distance = distance;
+            for (int i = 0; i < n; ++i) best[i] = x[i];
+            for (int i = 0; i < n; ++i)
+                for (int j = 0; j < n; ++j) {
+                    jacobian[i][j] = i == j;
+                    for (int r = 0; r < k; ++r) jacobian[i][j] -= a[rows[r]][i] * g[r][k+j];
+                }
+            // A positive multiplier and a feasible single-face projection satisfy
+            // optimality. Keep the full search near intersections of constraints.
+            if (k == 1 && g[0][k+n] > 0. && feasible(x, rows[0])) break;
+        }
+    }
+    if (!std::isfinite(best_distance)) return false;
+    for (int i = 0; i < n; ++i) p[i] = best[i];
+    return true;
+}
+
+double project_to_yield(const MatProps::Strength &st, double *s, double *syy, YieldProjection *lin)
+{
+    YieldProjection local;
+    YieldProjection &y = lin ? *lin : local;
+    y.moved = false;
+    double *p = y.before;
+    int n = NDIMS;
+#ifdef THREED
+    principal_stresses3(s, p, y.axes);
+#else
+    double cos2t, sin2t;
+    principal_stresses2(s, p, cos2t, sin2t);
+    y.axes[0][0] = cos2t;
+    y.axes[0][1] = sin2t;
+    // In plane strain the out-of-plane stress is the third principal stress; order holds the
+    // unsorted index (0, 1 in plane, 2 out of plane) of each sorted one.
+    for (int i = 0; i < 3; ++i) y.order[i] = i;
+    if (syy) {
+        p[2] = *syy;
+        n = 3;
+        std::sort(y.order, y.order + 3, [&](int i, int j) { return p[i] < p[j]; });
+        const double unsorted[3] = {p[0], p[1], p[2]};
+        for (int i = 0; i < 3; ++i) p[i] = unsorted[y.order[i]];
+    }
+#endif
+    y.n = n;
+    const double fs = p[0] - p[n-1] * st.anphi + st.amc;
+    const double ft = p[n-1] - st.ten_max;
+    // The shear strength, as the radius of the Mohr circle, at the circle's centre.
+    const double centre = .5 * (p[0] + p[n-1]);
+    double strength = std::max((st.amc + (1 - st.anphi) * centre) / (1 + st.anphi),
+                               st.amc / (1 + st.anphi));
+    if (!(strength > 0.)) strength = std::fabs(centre) > 0. ? std::fabs(centre) : 1.;
+    const double excess = std::max(-fs / (1 + st.anphi), ft) / strength;
+    for (int i = 0; i < n; ++i) y.after[i] = p[i];
+    if (excess <= 0.) return excess;
+
+    y.moved = project_principal_to_yield(st, n, y.after, y.jacobian);
+    if (!y.moved) return excess;
+    const double *q = y.after;
+#ifdef THREED
+    double t[3][3] = {};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) t[i][j] += y.axes[i][k] * q[k] * y.axes[j][k];
+    s[0] = t[0][0];
+    s[1] = t[1][1];
+    s[2] = t[2][2];
+    s[3] = t[0][1];
+    s[4] = t[0][2];
+    s[5] = t[1][2];
+#else
+    double r[3];
+    for (int i = 0; i < n; ++i) r[y.order[i]] = q[i];
+    if (syy) *syy = r[2];
+    // principal_stresses2 gives s = centre - radius (cos2t, -cos2t, sin2t) in (XX, ZZ, XZ).
+    const double mean = .5 * (r[0] + r[1]), radius = .5 * (r[1] - r[0]);
+    s[0] = mean - radius * cos2t;
+    s[1] = mean + radius * cos2t;
+    s[2] = -radius * sin2t;
+#endif
+    return excess;
+}
+
+void apply_yield_derivative(const YieldProjection &y, double *h, double *hyy)
+{
+    if (!y.moved) return;
+    const int n = y.n;
+    // The rotation of the principal axes between principal stresses i and j changes the
+    // projection by (after_i - after_j) / (before_i - before_j), whose limit at equal stresses
+    // is J_ii - J_ij.
+    auto rotation = [&](int i, int j) {
+        const double gap = y.before[i] - y.before[j];
+        const double tiny = 1e-12 * (std::fabs(y.before[i]) + std::fabs(y.before[j]));
+        return std::fabs(gap) > tiny ? (y.after[i] - y.after[j]) / gap
+                                     : y.jacobian[i][i] - y.jacobian[i][j];
+    };
+    auto principal = [&](const double *d, double *out) {
+        for (int i = 0; i < n; ++i) {
+            out[i] = 0.;
+            for (int j = 0; j < n; ++j) out[i] += y.jacobian[i][j] * d[j];
+        }
+    };
+#ifdef THREED
+    const auto &v = y.axes;
+    const double hm[3][3] = {{h[0], h[3], h[4]}, {h[3], h[1], h[5]}, {h[4], h[5], h[2]}};
+    double hv[3][3] = {}, t[3][3] = {}, u[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) hv[i][j] += hm[i][k] * v[k][j];
+    for (int i = 0; i < 3; ++i)
+        for (int j = i; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) t[i][j] += v[k][i] * hv[k][j];
+    double d[3] = {t[0][0], t[1][1], t[2][2]}, dp[3];
+    principal(d, dp);
+    for (int i = 0; i < 3; ++i) {
+        u[i][i] = dp[i];
+        for (int j = i + 1; j < 3; ++j) u[i][j] = u[j][i] = rotation(i, j) * t[i][j];
+    }
+    double vu[3][3] = {};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) vu[i][j] += v[i][k] * u[k][j];
+    for (int i = 0; i < 3; ++i) h[i] = vu[i][0] * v[i][0] + vu[i][1] * v[i][1] + vu[i][2] * v[i][2];
+    h[3] = vu[0][0] * v[1][0] + vu[0][1] * v[1][1] + vu[0][2] * v[1][2];
+    h[4] = vu[0][0] * v[2][0] + vu[0][1] * v[2][1] + vu[0][2] * v[2][2];
+    h[5] = vu[1][0] * v[2][0] + vu[1][1] * v[2][1] + vu[1][2] * v[2][2];
+#else
+    // In (XX, ZZ, XZ), the deviator of the stress points along u = (-cos2t, -sin2t) in
+    // ((XX - ZZ) / 2, XZ); w = (sin2t, -cos2t) turns the principal axes.
+    const double c2 = y.axes[0][0], s2 = y.axes[0][1];
+    const double mean = .5 * (h[0] + h[1]), d1 = .5 * (h[0] - h[1]), d2 = h[2];
+    const double radial = -c2 * d1 - s2 * d2, turn = s2 * d1 - c2 * d2;
+    const double unsorted[3] = {mean - radial, mean + radial, hyy ? *hyy : 0.};
+    double d[3], dp[3], r[3];
+    for (int i = 0; i < n; ++i) d[i] = unsorted[y.order[i]];
+    principal(d, dp);
+    int position[3] = {0, 1, 2};
+    for (int i = 0; i < n; ++i) { r[y.order[i]] = dp[i]; position[y.order[i]] = i; }
+    const double mean2 = .5 * (r[0] + r[1]), radial2 = .5 * (r[1] - r[0]);
+    const double turn2 = rotation(position[1], position[0]) * turn;
+    const double e1 = -c2 * radial2 + s2 * turn2, e2 = -s2 * radial2 - c2 * turn2;
+    h[0] = mean2 + e1;
+    h[1] = mean2 - e1;
+    h[2] = e2;
+    if (hyy) *hyy = n == 3 ? r[2] : *hyy;
+#endif
+}
+
 #pragma acc routine seq
 static void compute_slip_rate2(ConstTensorAccessor s, double& vx, double& vz, double& slip_rate)
 {

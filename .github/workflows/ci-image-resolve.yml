@@ -42,10 +42,12 @@ env:
   NAME: ${{ inputs.name || 'ci-env' }}
   # Per image: its name, the Dockerfile, then every file the Dockerfile COPYs.
   # The tag hashes them all, and the build context holds only the files after
-  # the Dockerfile.
+  # the Dockerfile. The build passes the name as the build ARG CI_IMAGE, so
+  # rows that share a Dockerfile can pick their part of it.
   IMAGES: |
     ci-env docker/Dockerfile.ci
     nvhpc-build-env docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
+    nvhpc26-build-env docker/Dockerfile.cuda docker/acc_check.cxx docker/nvcc_check.cu
 
 jobs:
   resolve:
@@ -109,7 +111,7 @@ jobs:
             # builds.
             echo "::error::The image $image of this pull request's $FILES does not exist, and a pull request from a fork cannot push it. A maintainer can push this branch to $GITHUB_REPOSITORY and open a draft pull request from it, whose run builds the image; then start a new run of this pull request (close and reopen it), not a re-run."
             echo "To run the jobs on this image locally, build it in the repository's root and run their steps in it (amd64: the Dockerfiles pin amd64 paths and packages):"
-            echo "  docker build --platform linux/amd64 -t $image -f ${FILES%% *} ."
+            echo "  docker build --platform linux/amd64 --build-arg CI_IMAGE=$NAME -t $image -f ${FILES%% *} ."
             exit 1
           fi
           # A change of an image's files starts ci-image-build.yml and the
@@ -190,6 +192,8 @@ jobs:
           context: ${{ steps.names.outputs.context }}
           file: ${{ steps.names.outputs.file }}
           tags: ${{ env.IMAGE }}
+          # Dockerfile.cuda picks its SDK by this name; the others ignore it.
+          build-args: CI_IMAGE=${{ env.NAME }}
 
           # zstd layers decompress far faster than gzip, which is most of what
           # "Initialize containers" spends its time on. It needs OCI media

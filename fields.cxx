@@ -7,8 +7,8 @@
 #include "bc.hpp"
 #include "matprops.hpp"
 #include "fields.hpp"
-#include "mpi_simulation.hpp"
 #include "geometry.hpp"
+#include "mpi_simulation.hpp"
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
@@ -205,6 +205,59 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
 } // namespace
 
 #pragma acc routine seq
+static double temperature_boundary_at_node(const Param &param, const Variables &var, int side, int node)
+{
+    const double reference_temperature = thermal_boundary_value(param, side);
+    if (!param.bc.tbc_adiabatic[side] || param.control.gravity == 0.) return reference_temperature;
+
+    // A shared boundary node has one material adiabat across its incident fixed faces.
+    uint face_flag = 0;
+    for (int i = 0; i < nbdrytypes_hydro; ++i)
+        if (param.bc.tbc[i] == 1 && param.bc.tbc_adiabatic[i]) face_flag |= 1u << i;
+    face_flag &= (*var.bcflag)[node];
+    const int count = var.support.size(node);
+    const int *elements = var.support.patch(node);
+    const int *corners = var.support.local(node);
+    double measure = 0., gradient = 0.;
+    // Use the exterior facets touching this node, with the same facet measure
+    // as the lumped P1 boundary mass. A facet shared by two cells is interior
+    // even when all its corners lie on a curved boundary.
+    for (int k = 0; k < count; ++k) {
+        const int e = elements[k];
+        const auto cell = (*var.connectivity)[e];
+        for (int f = 0; f < FACETS_PER_ELEM; ++f) {
+            int nodes[NODES_PER_FACET];
+            uint flags = face_flag;
+            bool includes_node = false;
+            for (int j = 0; j < NODES_PER_FACET; ++j) {
+                const int corner = j + (j >= f); // facet f omits corner f
+                includes_node |= corner == corners[k];
+                nodes[j] = cell[corner];
+                flags &= (*var.bcflag)[nodes[j]];
+            }
+            if (!includes_node || !flags) continue;
+            bool exterior = true;
+            for (int q = 0; q < count && exterior; ++q) {
+                if (q == k) continue;
+                const auto other = (*var.connectivity)[elements[q]];
+                int common = 0;
+                for (int j = 0; j < NODES_PER_FACET; ++j)
+                    for (int i = 0; i < NODES_PER_ELEM; ++i)
+                        common += other[i] == nodes[j];
+                exterior = common != NODES_PER_FACET;
+            }
+            if (!exterior) continue;
+            const double area = compute_facet_measure(var.coord->view_const(nodes));
+            measure += area;
+            gradient += area * adiabatic_gradient(var.mat->alpha_solid(e), param.control.gravity,
+                                                   var.mat->specific_heat(e));
+        }
+    }
+    return adiabatic_temperature(reference_temperature, param.bc.tbc_reference_depth[side],
+                                 gradient / measure, elevation(param, (*var.coord)[node]));
+}
+
+#pragma acc routine seq
 bool prescribed_temperature(const Param &param, const Variables &var, int n, double &value)
 {
     if (!param.bc.has_nondefault_temperature_boundary && !param.control.has_thermal_diffusion &&
@@ -212,7 +265,7 @@ bool prescribed_temperature(const Param &param, const Variables &var, int n, dou
     const uint flags = (*var.bcflag)[n];
     for (int i = 0; i < nbdrytypes_hydro; ++i)
         if (param.bc.tbc[i] == 1 && (flags & (1u << i))) {
-            value = thermal_boundary_value(param, i);
+            value = temperature_boundary_at_node(param, var, i, n);
             return true;
         }
     return false;
@@ -227,7 +280,7 @@ void validate_temperature_bcs(const Param &param, const Variables &var, double_v
         double value = 0;
         for (int i = 0; i < nbdrytypes_hydro; ++i) {
             if (param.bc.tbc[i] != 1 || !(flags & (1u << i))) continue;
-            const double next = thermal_boundary_value(param, i);
+            const double next = temperature_boundary_at_node(param, var, i, n);
             if (!std::isfinite(next) || (fixed && std::abs(next-value) > 1e-12*std::max(1.0, std::abs(value))))
                 die(EXIT_CONFIG_VALUE, "Intersecting temperature boundaries require equal finite values.");
             fixed = true; value = next;
