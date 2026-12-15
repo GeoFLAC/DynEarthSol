@@ -184,7 +184,12 @@ def main():
         cfg['mat']['pore_saturation_option'] = '[1]'
         cfg['ic']['porosity_by_mattype'] = '[0]'
         expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10)
-        print(f'PASS: {len(cases) + len(extra) + len(invalid_keys) + 8} invalid hydraulic inputs rejected before initialization')
+        cfg = read_config(base)
+        cfg['control']['has_hydraulic_diffusion'] = 'false'
+        cfg['sim'].update(has_derived_fields='yes', derived_fields='[darcy-flux]')
+        expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10,
+                    message='sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true.')
+        print(f'PASS: {len(cases) + len(extra) + len(invalid_keys) + 9} invalid hydraulic inputs rejected before initialization')
         check_biot_inputs(exe, Path(tmp), base)
         check_saturation_inputs(exe, Path(tmp), base)
 

@@ -1744,7 +1744,7 @@ double compute_dt(const Param& param, Variables& var)
                 0.5 * minh * minh / (var.mat->therm_diff_max * var.mat->conductivity_shape_at(e).bound));
         
         const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
-        const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e) : 0;
+        const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e, var.mat->phi0(e)) : 0;
         const double diffusivity = hydraulic
             ? var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) /
               hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;

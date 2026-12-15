@@ -335,6 +335,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   (invariants, tensor components, principal stresses, …) into each frame, so
   ParaView shows them without `2vtk.py`; `2vtk.py -o` calculates them again
   ([#165]).
+- `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
+  flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
+  It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
 - `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
@@ -357,6 +360,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** In 2D the root arrays `s1`, `s3` and `heat flux` hold two
+  columns, as `velocity` does, and so do the 2D vectors that `2vtk.py -u`
+  writes; ParaView's arrays keep three, the third a virtual 0 ([#204]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
@@ -1305,3 +1311,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
+[#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
+[#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204

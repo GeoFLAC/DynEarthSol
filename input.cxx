@@ -151,6 +151,9 @@ static void declare_parameters(opt::Registry &cfg,
          "tensor-components: each component of strain-rate, strain and stress as a scalar field (\"stress XX\", ...).\n"
          "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
          "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
+         "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element at the frame's state, "
+         "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor, and rho_f of the "
+         "temperature with control.has_darcy_thermal_buoyancy; needs control.has_hydraulic_diffusion.\n"
          "plastic-dilation: accumulated plastic dilation and the signed plastic volume increment. "
          "The history follows the active plastic opening or recovery law. "
          "For diagnostic-only use, positive increments accumulate. "
@@ -2197,6 +2200,7 @@ static void check_mpi_support(const Param& p)
         {"mat.pore_recovery_time", any_positive(p.mat.pore_recovery_time)},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
+        {"sim.derived_fields = darcy-flux", (p.sim.derived_fields & derived_darcy_flux) != 0},
     };
     for (const Feature& feature : features) {
         if (feature.used) {
@@ -2309,6 +2313,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {"tensor-components", derived_tensor_components},
             {"principal-stress", derived_principal_stress},
             {"heat-flux", derived_heat_flux},
+            {"darcy-flux", derived_darcy_flux},
+
             {"plastic-dilation", derived_plastic_dilation}};
         p.sim.derived_fields = 0;
         for (const std::string& name : vm.tokens("sim.derived_fields")) {
@@ -2325,6 +2331,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // The list is checked also with the switch off, so a wrong name fails before the run
         // that turns the switch on.
         if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
+        if ((p.sim.derived_fields & derived_darcy_flux) && ! p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true.");
     }
 
     //

@@ -13,6 +13,9 @@ endif
 
 ifneq (, $(findstring nvc++, $(CC)))
 	CFLAGS = -Wall -O3
+	ifneq ($(strip $(NVHPC_HOST_TARGET)),)
+		CFLAGS += -tp=$(strip $(NVHPC_HOST_TARGET))
+	endif
 	ifeq ($(nofma), 1)
 		CFLAGS += -mno-fma
 	endif
