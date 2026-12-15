@@ -12,6 +12,13 @@ inline double biot_porosity(double phi0, double alpha, double eps)
     return alpha == phi0 ? phi0 : phi0 - (alpha - phi0) * std::expm1(-eps);
 }
 
+inline double biot_pore_strain(double phi0, double alpha, double phi)
+{
+    const double reference_gap = alpha-phi0;
+    const double change = (phi0-phi)/reference_gap;
+    return change > -.5 ? -std::log1p(change) : std::log(reference_gap/(alpha-phi));
+}
+
 #pragma acc routine seq
 inline double kozeny_carman(double k0, double phi0, double phi)
 {

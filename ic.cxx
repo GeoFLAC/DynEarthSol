@@ -748,10 +748,11 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
     // After HasterokChapman 2011
     const double F = 0.74; // Partition coefficient
 
-    const int mantle = param.mat.mattype_asthenosphere;
-    const double mantle_gradient = adiabatic_gradient(param.mat.alpha[mantle], param.control.gravity,
-                                                        param.mat.heat_capacity[mantle]);
     const bool fixed_adiabat = param.bc.tbc_adiabatic[iboundz0];
+    const int mantle = param.mat.mattype_asthenosphere;
+    const double mantle_gradient = fixed_adiabat
+        ? adiabatic_gradient(param.mat.alpha[mantle], param.control.gravity, param.mat.heat_capacity[mantle])
+        : 0.;
     const double mantle_temperature = fixed_adiabat ? thermal_boundary_value(param, iboundz0) : param.bc.mantle_temperature;
     const double mantle_reference_depth = fixed_adiabat ? param.bc.tbc_reference_depth[iboundz0] : 0.;
     const int nlayer = param.ic.nhlayer;
@@ -789,7 +790,10 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
     for (int n=0;n<var.nnode;n++) {
         ConstArrayAccessor p = (*var.coord)[n];
         const double z = -p[NDIMS-1];
-        const double zPotT = adiabatic_temperature(mantle_temperature, mantle_reference_depth, mantle_gradient, -z);
+        // The continental reference profile uses alpha/c_p = 4e-8 kg/J.
+        const double zPotT = fixed_adiabat
+            ? adiabatic_temperature(mantle_temperature, mantle_reference_depth, mantle_gradient, -z)
+            : mantle_temperature * std::exp(param.control.gravity * z * 4e-8);
 
         double radius_sq;
         double dx = p[0] - param.ic.radiogenic_heat_dome_center_x * param.mesh.xlength;
