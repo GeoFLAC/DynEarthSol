@@ -64,6 +64,21 @@ def main():
                         '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections',
                         '-o', str(exe)])
         run_solver(command, log=output / f'build-{dimension}d.log', check=True, timeout=120)
+        if dimension == 2:
+            # Two adjacent triangles whose shared endpoint differs by four ULPs.
+            # Exact rational clipping of the binary coordinates gives the area below.
+            a = np.array([float.fromhex(v) for v in (
+                '0x1.c1c6f6d91db99p+18', '-0x1.2a32870af1dc4p+14',
+                '0x1.c680f2cf4b161p+18', '-0x1.78639ae0fa36cp+14',
+                '0x1.c6fd39a94c1acp+18', '-0x1.2d35ce698955cp+14')]).reshape(3, 2)
+            b = np.array([float.fromhex(v) for v in (
+                '0x1.c1c6f6d91db99p+18', '-0x1.2a32870af1dc8p+14',
+                '0x1.c6fd39a94c1acp+18', '-0x1.2d35ce698955cp+14',
+                '0x1.c52f2293547c4p+18', '-0x1.c589063bbf28p+13')]).reshape(3, 2)
+            v, m = calculate(exe, [(a, b), (b, a)])
+            tol = 4*np.finfo(float).eps*np.ptp(a, axis=0).max()**2
+            np.testing.assert_allclose(v, 3.8832105611583745e-8, rtol=0, atol=tol)
+            np.testing.assert_allclose(m.sum(axis=(1, 2)), v, rtol=1e-12, atol=0)
         unit = np.r_[np.zeros((1, dimension)), np.eye(dimension)]
         pairs = [(unit, unit), (unit, unit+2), (unit, unit*.5),
                  (unit, unit+np.eye(dimension)[0])]

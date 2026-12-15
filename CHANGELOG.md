@@ -54,6 +54,18 @@ For a release, the full auto-generated list of merged pull requests is in its
   added beneath a restored bottom. A phase change moves each converted marker's
   share of its material's volume in its cell, and surface deposition adds
   `mattype_sediment` to the cell it enlarges.
+- Experimental `mesh.conservative_temperature_remap` corrects sensible heat
+  near changed cells and reports residuals left by local bounds. Nodes
+  supported entirely by unchanged cells keep their interpolated temperature.
+  Set `mesh.remesh_bottom_temperature` and optionally
+  `mesh.remesh_bottom_reference_depth` to prescribe the basal
+  inlet temperature and its adiabat. With `bc.tbc_adiabatic_*`, a fixed
+  temperature face uses the adjacent materials to evaluate its profile at the
+  current depth. Adiabatic faces meeting at a node share one facet-weighted
+  material gradient. For `ic.temperature_option = 3`, enabling
+  `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
+  properties to the initial mantle adiabat and can move the initial
+  asthenosphere material boundary ([#188]).
 - Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
@@ -598,6 +610,17 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Keep 2D conservative remapping stable when nearly coincident triangle edges
+  meet at a shared vertex. The shared overlap clipping also applies to
+  hydraulic remapping ([#188]).
+- Material remapping folds fractions at or below `1e-9` of the solid volume
+  into the dominant material to preserve total solid volume ([#188]).
+- Restarting a checkpoint that stores material volume fractions warns when
+  conservative material remapping is disabled and properties use marker
+  weights ([#188]).
+- Conservative material remapping reports the percentage of domain volume
+  where markers and volume fractions identify different dominant materials
+  after each remesh ([#188]).
 - The rate-and-state slip law (`mat.state_var_model = 2`) preserves the
   transient after rapid reloads and holds the state fixed at zero slip rate
   in explicit and PT runs. Steady-state and aging runs (`0` and `1`) are
@@ -1233,6 +1256,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#177]: https://github.com/GeoFLAC/DynEarthSol/pull/177
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
+[#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
