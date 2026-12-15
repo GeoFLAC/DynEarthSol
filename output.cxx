@@ -762,6 +762,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(param_.control.fluid_mass_option, "hydraulic content model");
         bin.write_scalar(fault_opening_history_version(param_), "fault opening history version");
         bin.write_aux_array(fault_wetting_reference(param_), "fault wetting reference");
+        if (var.fault_host_pore_volume) {
+            bin.write_cell_array(*var.fault_host_pore_volume,"vented host pore volume");
+            bin.write_cell_array(*var.fault_host_geometry_offset,"vented host geometry offset");
+            bin.write_cell_array(*var.fault_new_geometry_offset,"vented new geometry offset");
+        }
     }
     if (var.pore_dilation && !(param_.sim.derived_fields & derived_plastic_dilation)) {
         bin.write_cell_array(*var.pore_dilation, "pore dilation");

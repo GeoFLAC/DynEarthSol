@@ -1196,6 +1196,9 @@ struct Variables {
     double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain
     double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
     double_vec *fault_water_mass = nullptr; // nodal water mass per out-of-plane length (kg/m)
+    double_vec *fault_host_pore_volume = nullptr; // existing pore volume at zero pressure on a moving mesh
+    double_vec *fault_host_geometry_offset = nullptr; // remapped porosity of initially porous material
+    double_vec *fault_new_geometry_offset = nullptr; // remapped porosity created in initially pore-free material
     double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
     bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress
     double_vec *solid_mass = nullptr; // material mass carried by nodes (kg; kg/m in 2D)

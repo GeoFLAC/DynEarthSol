@@ -180,7 +180,9 @@ inline void update_pore_dilation(const Param &param, const Variables &var, int e
     double &opening = (*var.pore_dilation)[e];
     const double increment = (*var.pore_plastic_increment)[e];
     const bool vented = var.fault_water_mass != nullptr;
-    if (vented && (param.control.porosity_evolution_option == 1 || hydraulic_element(*var.mat,e)))
+    const bool transferred_opening = var.fault_new_geometry_offset && (*var.fault_new_geometry_offset)[e] != 0.;
+    if (vented && (param.control.porosity_evolution_option == 1 || hydraulic_element(*var.mat,e) ||
+                   transferred_opening))
         opening += increment;
     else if (var.pore_recovery || (vented && var.mat->pore_creation_fraction(e) > 0.))
         opening = std::max(0., opening-recovery+increment);
@@ -979,6 +981,8 @@ struct VentedPoreState {
     double strain_factor;
     double plastic_strain;
     double porous_correction;
+    double host_offset;
+    double new_offset;
 };
 
 double fault_material_fraction(const Variables &var, int e, int m, double total)
@@ -999,7 +1003,9 @@ VentedPoreState vented_pore_state(const Param &param, const Variables &var, int 
         // initially porous material so its volume average stays unchanged.
         correction /= porous_fraction;
     }
-    return {factor,plastic_strain,correction};
+    return {factor,plastic_strain,correction,
+            var.fault_host_geometry_offset ? (*var.fault_host_geometry_offset)[e] : 0.,
+            var.fault_new_geometry_offset ? (*var.fault_new_geometry_offset)[e] : 0.};
 }
 
 VentedPoreState vented_pore_state(const Param &param, const Variables &var, int e)
@@ -1007,13 +1013,20 @@ VentedPoreState vented_pore_state(const Param &param, const Variables &var, int 
     return vented_pore_state(param,var,e,vented_pore_strain_factor(param,var,e));
 }
 
-double vented_material_porosity(const Param &param, int m, const VentedPoreState &state)
+double vented_material_porosity_unbounded(const Param &param, int m, const VentedPoreState &state)
 {
     const double phi0 = param.ic.porosity[m], alpha = param.mat.biot_coeff[m];
     const double plastic = phi0 > 0. ? state.porous_correction
         : (param.mat.failure_pressure_coeff[m]-alpha)*state.plastic_strain;
     const double correction = param.control.porosity_evolution_option ? plastic : 0.;
-    const double phi = phi0+(alpha-phi0)*state.strain_factor+correction;
+    const double offset = phi0 > 0. ? state.host_offset : state.new_offset;
+    return phi0+(alpha-phi0)*state.strain_factor+correction+
+        (phi0 > 0. || param.mat.hydraulic_perm[m] > 0. ? offset : 0.);
+}
+
+double vented_material_porosity(const Param &param, int m, const VentedPoreState &state)
+{
+    const double phi = vented_material_porosity_unbounded(param,m,state);
     if (!std::isfinite(phi) || phi >= 1.)
         die(EXIT_RUNTIME_NAN,"Fault porosity leaves the range of the permeability law.");
     return std::max(0.,phi);
@@ -1044,46 +1057,69 @@ struct FaultPoreCapacity {
     }
 };
 
+double fault_host_biot_coefficient(const Param &param, const Variables &var, int e, double *grain_storage = nullptr)
+{
+    double alpha = 0.;
+    if (grain_storage) *grain_storage = 0.;
+    if (!hydraulic_element(*var.mat,e)) return alpha;
+    const double total = var.mat->material_weight_sum(e);
+    for (int m = 0; m < param.mat.nmat; ++m) {
+        const double phi0 = param.ic.porosity[m];
+        if (phi0 == 0.) continue;
+        const double weight = fault_material_fraction(var,e,m,total);
+        const double biot = param.mat.biot_coeff[m];
+        alpha += weight*biot;
+        if (grain_storage)
+            *grain_storage += weight*(biot-phi0)*param.mat.grain_compressibility[m];
+    }
+    return alpha;
+}
+
+// Capacity apportioned to one vertex, in mass units at the reference density.
+FaultPoreCapacity fault_cell_capacity(const Param &param, const Variables &var, int e,
+                                     double initial_strain, double closing_porosity,
+                                     double moving_host_change)
+{
+    const double phi = fault_porosity(param,var,e);
+    if (!(phi >= 0. && phi < 1.))
+        die(EXIT_RUNTIME_NAN, "Fault wetting leaves the range of the pore-volume law.");
+    double grain_storage;
+    const double host_alpha = fault_host_biot_coefficient(param,var,e,&grain_storage);
+    const double volume = (*var.volume)[e];
+    const double strain = trace((*var.strain)[e]);
+    const double fraction = var.fault_host_pore_volume ? phi : phi+host_alpha*strain;
+    const double strain_change = var.fault_host_pore_volume
+        ? moving_host_change/volume : host_alpha*(strain-initial_strain);
+    const double change = strain_change-closing_porosity;
+    if (!(fraction >= 0. && fraction < 1. && fraction-change >= 0. && fraction-change < 1.))
+        die(EXIT_RUNTIME_NAN, "Fault wetting exceeds the small-strain Biot pore-volume range.");
+    const double extra = var.plastic_pore_content ? (*var.plastic_pore_content)[e] : 0.;
+    const double fluid_fraction = var.fault_host_pore_volume
+        ? var.mat->phi0(e)+fault_created_porosity(param,var,e,vented_pore_state(param,var,e))
+        : phi-extra;
+    const double share = param.mat.fluid_rho0[0]*volume/NODES_PER_ELEM;
+    return {share*fraction, share*change, share*closing_porosity,
+            share*fluid_fraction/param.mat.fluid_bulk_modulus[0], share*grain_storage};
+}
+
 std::vector<FaultPoreCapacity> fault_pore_capacity(const Param &param, const Variables &var,
                                                  const double_vec *initial_strain = nullptr,
-                                                 const double_vec *closing_porosity = nullptr)
+                                                 const double_vec *closing_porosity = nullptr,
+                                                 const double_vec *moving_host_change = nullptr)
 {
     std::vector<FaultPoreCapacity> capacity(var.nnode);
-    const double rho = param.mat.fluid_rho0[0], bulk = param.mat.fluid_bulk_modulus[0];
     for (int e = 0; e < var.nelem; ++e) {
-        const double phi = fault_porosity(param,var,e);
-        if (!(phi >= 0 && phi < 1))
-            die(EXIT_RUNTIME_NAN, "Fault wetting leaves the range of the pore-volume law.");
-        const double total = var.mat->material_weight_sum(e);
-        double host_alpha = 0, grain_storage = 0;
-        if (hydraulic_element(*var.mat,e)) {
-            for (int m = 0; m < param.mat.nmat; ++m) {
-                const double phi0 = param.ic.porosity[m];
-                if (phi0 == 0) continue;
-                const double weight = total > 0 ? var.mat->material_weight(e,m)/total : double(m == 0);
-                const double alpha = param.mat.biot_coeff[m];
-                host_alpha += weight*alpha;
-                grain_storage += weight*(alpha-phi0)*param.mat.grain_compressibility[m];
-            }
-        }
-        // Existing pores follow small-strain Biot content. The separate
-        // closure term applies to pore space created in pore-free material.
-        const double strain = trace((*var.strain)[e]);
-        const double fraction = phi + host_alpha*strain;
-        const double strain_change = initial_strain ? host_alpha*(strain-(*initial_strain)[e]) : 0.;
-        const double closure = closing_porosity ? (*closing_porosity)[e] : 0.;
-        const double change = strain_change-closure;
-        if (!(fraction >= 0 && fraction < 1 && fraction-change >= 0 && fraction-change < 1))
-            die(EXIT_RUNTIME_NAN, "Fault wetting exceeds the small-strain Biot pore-volume range.");
-        const double extra = var.plastic_pore_content ? (*var.plastic_pore_content)[e] : 0.;
-        const double share = rho*(*var.volume)[e]/NODES_PER_ELEM;
+        const auto cell = fault_cell_capacity(param,var,e,
+            initial_strain ? (*initial_strain)[e] : trace((*var.strain)[e]),
+            closing_porosity ? (*closing_porosity)[e] : 0.,
+            moving_host_change ? (*moving_host_change)[e] : 0.);
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             auto &node = capacity[(*var.connectivity)[e][j]];
-            node.at_zero += share*fraction;
-            node.volume_change += share*change;
-            node.closing_mass += share*closure;
-            node.fluid_slope += share*(phi-extra)/bulk;
-            node.grain_slope += share*grain_storage;
+            node.at_zero += cell.at_zero;
+            node.volume_change += cell.volume_change;
+            node.closing_mass += cell.closing_mass;
+            node.fluid_slope += cell.fluid_slope;
+            node.grain_slope += cell.grain_slope;
         }
     }
     return capacity;
@@ -1160,7 +1196,9 @@ double fault_permeability_at(const Param &param, const Variables &var, int e, co
 double fault_porosity(const Param &param, const Variables &var, int e)
 {
     const double extra = var.plastic_pore_content ? (*var.plastic_pore_content)[e] : 0.;
-    return var.mat->phi0(e)+extra+fault_created_porosity(param,var,e,vented_pore_state(param,var,e));
+    const double existing = var.fault_host_pore_volume
+        ? (*var.fault_host_pore_volume)[e]/(*var.volume)[e] : var.mat->phi0(e)+extra;
+    return existing+fault_created_porosity(param,var,e,vented_pore_state(param,var,e));
 }
 
 double fault_permeability(const Param &param, const Variables &var, int e)
@@ -1180,8 +1218,34 @@ double fault_output_porosity(const Param &param, const Variables &var, int e)
     return phi;
 }
 
+namespace {
+
+uint_vec wetting_boundary_tags(const Param &param, const Variables &var, const double_vec &permeability)
+{
+    const auto faces = pressure_faces(param.bc);
+    uint_vec tags(var.nnode,0);
+    for (int side = 0; side < nbdrytypes_hydro; ++side) {
+        const uint flag = 1U << side;
+        if (!(faces.prescribed & flag)) continue;
+        for (const auto &face : *var.bfacets[side]) {
+            if (permeability[face.first] == 0.) continue;
+            const auto conn = (*var.connectivity)[face.first];
+            for (int j = 0; j < NODES_PER_FACET; ++j)
+                tags[conn[NODE_OF_FACET[face.second][j]]] |= flag;
+        }
+    }
+    return tags;
+}
+
+enum WettingPores { existing_storage, existing_geometry, new_geometry };
+
+} // namespace
+
 void initialize_fault_wetting(const Param &param, Variables &var)
 {
+    if (var.fault_host_pore_volume)
+        for (int e = 0; e < var.nelem; ++e)
+            (*var.fault_host_pore_volume)[e] = var.mat->phi0(e)*(*var.volume)[e];
     const auto capacity = fault_pore_capacity(param,var);
     const double bulk = param.mat.fluid_bulk_modulus[0];
     const double rho = param.mat.fluid_rho0[0];
@@ -1230,6 +1294,8 @@ void validate_saved_fault_wetting(const Param &param, const Variables &var)
 // material composition let each step reuse the unit-permeability stencil.
 void HydraulicStep::prepare_wetting_edges(const Variables &var)
 {
+    wetting_edges.clear();
+    wetting_edge_terms.clear();
     std::map<std::pair<int,int>,std::vector<WettingEdgeTerm>> stiffness;
     for (int e = 0; e < var.nelem; ++e) {
         double g[NDIMS][NODES_PER_ELEM];
@@ -1259,7 +1325,8 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
 {
     int_vec previously_open(var.nelem);
     std::vector<VentedPoreState> initial(var.nelem), final(var.nelem);
-    double_vec closing_porosity(var.nelem), permeability(var.nelem);
+    double_vec closing_porosity(var.nelem), permeability(var.nelem), host_change;
+    if (var.fault_host_pore_volume) host_change.resize(var.nelem);
     for (int e = 0; e < var.nelem; ++e) {
         const double factor = param.control.porosity_evolution_option == 1
             ? vented_pore_strain_factor(wetting_initial_strain[e])
@@ -1267,14 +1334,36 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
         initial[e] = vented_pore_state(param,var,e,factor);
         closing_porosity[e] = fault_created_porosity(param,var,e,initial[e]);
         const double extra = var.plastic_pore_content ? (*var.plastic_pore_content)[e] : 0.;
-        previously_open[e] = var.mat->phi0(e)+extra+closing_porosity[e] > 0.;
+        const double existing = var.fault_host_pore_volume
+            ? (*var.fault_host_pore_volume)[e]/wetting_initial_volume[e] : var.mat->phi0(e)+extra;
+        previously_open[e] = existing+closing_porosity[e] > 0.;
+        if (var.fault_host_pore_volume) host_change[e] = extra;
     }
     update_porosity(param,var);
     int_vec closing_elements;
     for (int e = 0; e < var.nelem; ++e) {
         final[e] = vented_pore_state(param,var,e);
-        const double loss = closing_porosity[e]-fault_created_porosity(param,var,e,final[e]);
-        closing_porosity[e] = std::max(0.,loss);
+        const double current_created = fault_created_porosity(param,var,e,final[e]);
+        if (var.fault_new_geometry_offset && param.control.porosity_evolution_option == 2 &&
+            !hydraulic_element(*var.mat,e) && current_created == 0. &&
+            (*var.pore_plastic_increment)[e] < 0.) {
+            (*var.pore_dilation)[e] = 0.;
+            (*var.fault_new_geometry_offset)[e] = 0.;
+            final[e] = vented_pore_state(param,var,e);
+        }
+        if (var.fault_host_pore_volume) {
+            const double old_volume = wetting_initial_volume[e];
+            const double new_volume = (*var.volume)[e];
+            const double extra = var.plastic_pore_content ? (*var.plastic_pore_content)[e] : 0.;
+            const double strain = trace((*var.strain)[e])-wetting_initial_strain[e];
+            double &host = (*var.fault_host_pore_volume)[e];
+            const double next = host+old_volume*(fault_host_biot_coefficient(param,var,e)*strain+
+                                                 (extra-host_change[e]));
+            host_change[e] = next-host;
+            host = next;
+            closing_porosity[e] *= old_volume/new_volume;
+        }
+        closing_porosity[e] = std::max(0.,closing_porosity[e]-current_created);
         permeability[e] = fault_permeability_at(param,var,e,final[e]);
         if (fault_permeability_at(param,var,e,initial[e]) > permeability[e]) closing_elements.push_back(e);
     }
@@ -1282,13 +1371,14 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
     auto &pressure = *var.ppressure;
     auto &pending = *var.dppressure;
     pending = pressure;
-    const auto capacity = fault_pore_capacity(param,var,&wetting_initial_strain,&closing_porosity);
+    const auto capacity = fault_pore_capacity(param,var,&wetting_initial_strain,&closing_porosity,
+                                             var.fault_host_pore_volume ? &host_change : nullptr);
     const double bulk = param.mat.fluid_bulk_modulus[0];
     const bool finite_density = param.control.fluid_mass_option == 1;
     const double rho = param.mat.fluid_rho0[0], mu = param.mat.fluid_visc[0];
     const long double initial_mass = std::accumulate(mass.begin(),mass.end(),0.0L);
 
-    if (wetting_edges.empty()) prepare_wetting_edges(var);
+    if (wetting_edges.empty() || param.control.has_moving_mesh) prepare_wetting_edges(var);
     const auto update_conductance = [&](double remaining_fraction) {
         for (int e : closing_elements) {
             const auto interpolate = [remaining_fraction](double a, double b) {
@@ -1297,7 +1387,8 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
             const auto &a = initial[e], &b = final[e];
             const VentedPoreState state = {interpolate(a.strain_factor,b.strain_factor),
                                            interpolate(a.plastic_strain,b.plastic_strain),
-                                           interpolate(a.porous_correction,b.porous_correction)};
+                                           interpolate(a.porous_correction,b.porous_correction),
+                                           b.host_offset,b.new_offset};
             permeability[e] = fault_permeability_at(param,var,e,state);
         }
         std::size_t k = 0;
@@ -1309,25 +1400,17 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
                 conductance += value;
                 norm += std::fabs(value);
             }
-            // A monotone front requires nonnegative assembled edge conductances.
-            if (!(conductance >= -32*std::numeric_limits<double>::epsilon()*norm && std::isfinite(conductance)))
-                die(EXIT_CONFIG_VALUE,"Fault wetting requires nonnegative assembled Darcy edge conductances.");
+            // Symmetric edge diffusion gives a monotone low-order flux on a moving mesh.
+            if (!std::isfinite(conductance) ||
+                (!param.control.has_moving_mesh && conductance < -32*std::numeric_limits<double>::epsilon()*norm))
+                die(EXIT_CONFIG_VALUE,"Fault wetting requires finite, monotone Darcy edge conductances.");
             edge.conductance = std::max(0.,conductance);
         }
     };
     update_conductance(1.);
     const auto faces = pressure_faces(param.bc);
-    uint_vec tags(var.nnode,0);
-    for (int side = 0; side < nbdrytypes_hydro; ++side) {
-        const uint flag = 1U << side;
-        if (!(faces.prescribed & flag)) continue;
-        for (const auto &face : *var.bfacets[side]) {
-            if (permeability[face.first] == 0) continue;
-            const auto conn = (*var.connectivity)[face.first];
-            for (int j = 0; j < NODES_PER_FACET; ++j)
-                tags[conn[NODE_OF_FACET[face.second][j]]] |= flag;
-        }
-    }
+    const auto tags = wetting_boundary_tags(param,var,permeability);
+    double_vec mass_roundoff(param.control.has_moving_mesh ? var.nnode : 0,0.);
 
     // Newly opened pores enter at the start of transport. Existing pores
     // deform and shrinking openings lose capacity throughout the interval.
@@ -1362,6 +1445,7 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
                     die(EXIT_CONFIG_VALUE,"Fault wetting requires finite, nonnegative prescribed water pressure.");
                 supplied += static_cast<long double>(fixed_mass)-mass[n];
                 mass[n] = fixed_mass;
+                if (!mass_roundoff.empty()) mass_roundoff[n] = 0.;
                 if (current.storage(bulk,finite_density) == 0.) p = 0.;
             } else {
                 p = fault_pressure(mass[n],current,bulk,finite_density);
@@ -1371,13 +1455,16 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
     };
 
     double_vec rate(var.nnode), row(var.nnode);
+    double_vec edge_flux(param.control.has_moving_mesh ? wetting_edges.size() : 0,0.);
     double elapsed = 0;
     std::uint64_t substeps = 0;
     equilibrate(-interval);
     while (elapsed < interval) {
         std::fill(rate.begin(),rate.end(),0);
         std::fill(row.begin(),row.end(),0);
-        for (const auto &edge : wetting_edges) {
+        std::fill(edge_flux.begin(),edge_flux.end(),0.);
+        for (std::size_t k = 0; k < wetting_edges.size(); ++k) {
+            const auto &edge = wetting_edges[k];
             if (edge.conductance == 0) continue;
             const int a = edge.a, b = edge.b;
             const double dp = pressure[a]-pressure[b];
@@ -1386,8 +1473,12 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
             const double concentration = fault_density_ratio(std::max(pressure[a],pressure[b]),bulk,finite_density);
             const double mobility = rho*edge.conductance/mu;
             const double flux = mobility*concentration*dp;
-            rate[a] -= flux;
-            rate[b] += flux;
+            if (!edge_flux.empty()) {
+                edge_flux[k] = flux;
+            } else {
+                rate[a] -= flux;
+                rate[b] += flux;
+            }
             const double tangent = mobility*concentration*(1+std::fabs(dp)/bulk);
             row[a] += tangent;
             row[b] += tangent;
@@ -1398,7 +1489,23 @@ void HydraulicStep::advance_wetting(const Param &param, Variables &var)
             if (row[n] > 0) dt = std::min(dt,0.45*storage_lower_bound[n]/row[n]);
         if (!(dt > 0 && elapsed+dt > elapsed))
             die(EXIT_RUNTIME_NAN,"Fault wetting substep is too small to advance time.");
-        for (int n = 0; n < var.nnode; ++n) mass[n] += dt*rate[n];
+        if (!edge_flux.empty()) {
+            const auto add_mass = [&](int n, double amount) {
+                const double change = amount-mass_roundoff[n];
+                const double updated = mass[n]+change;
+                mass_roundoff[n] = (updated-mass[n])-change;
+                mass[n] = updated;
+            };
+            // Use the same rounded mass transfer on both sides of each edge.
+            for (std::size_t k = 0; k < wetting_edges.size(); ++k) {
+                const double amount = dt*edge_flux[k];
+                if (amount == 0.) continue;
+                add_mass(wetting_edges[k].a,-amount);
+                add_mass(wetting_edges[k].b, amount);
+            }
+        } else {
+            for (int n = 0; n < var.nnode; ++n) mass[n] += dt*rate[n];
+        }
         elapsed = dt == remaining ? interval : elapsed+dt;
         equilibrate(elapsed-interval);
         if (!closing_elements.empty() && elapsed < interval)
@@ -1906,6 +2013,7 @@ double effective_fluid_volume(const Param &param, const Variables &var, int e)
 #pragma acc routine seq
 bool valid_fluid(const MatProps &mat, int e, const FluidState &state)
 {
+    if (!hydraulic_element(mat,e)) return state.porosity == 0. && state.water_fraction == 0.;
     return biot_porosity_valid(mat,e,state.porosity) &&
            state.water_fraction >= 0 && std::isfinite(state.water_fraction) &&
            state.density > 0 && std::isfinite(state.density) && state.pressure_slope >= 0 &&
@@ -1964,6 +2072,7 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
     const int *patch = var.support.patch(n);
     for (int k = 0; k < var.support.size(n); ++k) {
         const int e = patch[k];
+        if (!hydraulic_element(*var.mat,e)) continue;
         const auto r = reference[e];
         const auto state = fluid_state(*var.mat,e,p,t,var.fluid_reference_temperature,r[fluid_phi],
             r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery]);
@@ -2001,7 +2110,11 @@ double invert_patch_fluid_mass(const Variables &var, const Reference &reference,
                                double reference_mass, double lag)
 {
     const int *patch = var.support.patch(n);
-    const int first = patch[0];
+    int first = -1;
+    for (int k = 0; k < var.support.size(n) && first < 0; ++k)
+        if (hydraulic_element(*var.mat,patch[k])) first = patch[k];
+    if (first < 0)
+        return value == 0. ? 0. : std::numeric_limits<double>::quiet_NaN();
     const double beta = var.mat->beta_fluid(first);
     // Keep exp itself normal as well as the resulting density. Some math
     // runtimes flush a subnormal exponential before multiplication by rho0.
@@ -2128,6 +2241,11 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         wetting_initial_strain.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e)
             wetting_initial_strain[e] = trace((*var.strain)[e]);
+        if (param.control.has_moving_mesh) {
+            wetting_initial_volume = *var.volume;
+            initial_velocity.resize(var.nnode,false);
+            std::copy(var.vel->begin(),var.vel->end(),initial_velocity.begin());
+        }
         return;
     }
     if (!var.fluid_split) return;
@@ -2314,8 +2432,9 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             auto heat = step->heat_transport[e];
             work = 0.;
             if (thermal) heat = 0.;
+            const bool porous = hydraulic_element(*var.mat,e);
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                rho[i] = nodal_fluid_density(var,e,conn[i]);
+                rho[i] = porous ? nodal_fluid_density(var,e,conn[i]) : 0.;
                 max_rho = std::max(max_rho,rho[i]);
                 mean_rho += rho[i]/NODES_PER_ELEM;
             }
@@ -2858,8 +2977,8 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 }
 
 ContentRemap::ContentRemap(const Param &param, const Variables &var) :
-    fluid(param.control.has_hydraulic_diffusion && !param.control.porosity_evolution_option),
-    nonlinear(param.control.fluid_mass_option == 1)
+    fluid(param.control.has_hydraulic_diffusion && !param.control.porosity_evolution_option && !var.fault_water_mass),
+    nonlinear(var.fluid_split != nullptr), wetting(var.fault_host_pore_volume != nullptr)
 {
     if (!param.control.has_hydraulic_diffusion && !var.pending_shear_heat) return;
     #pragma acc wait
@@ -2870,12 +2989,56 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
             heat_total += (*var.pending_shear_heat)[e];
         }
     }
+    if (wetting) {
+        const double bulk = param.mat.fluid_bulk_modulus[0];
+        const bool finite = param.control.fluid_mass_option == 1;
+        const auto capacity = fault_pore_capacity(param,var);
+        old_wetting_pores.resize(var.nelem,0.);
+        old_wetting_density.resize(var.nelem,0.);
+        old_pore_fraction.resize(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) {
+            const double volume = (*var.volume)[e];
+            const auto state = vented_pore_state(param,var,e);
+            auto pores = old_wetting_pores[e];
+            pores[existing_storage] = (*var.fault_host_pore_volume)[e]/volume;
+            pores[new_geometry] = fault_created_porosity(param,var,e,state);
+            old_pore_fraction[e] = fault_output_porosity(param,var,e);
+            pores[existing_geometry] = old_pore_fraction[e]-pores[new_geometry];
+            const auto cell = fault_cell_capacity(param,var,e,trace((*var.strain)[e]),0.,0.);
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int n = (*var.connectivity)[e][j];
+                const double mass = (*var.fault_water_mass)[n];
+                if (mass == 0. || cell.storage(bulk,finite) == 0.) continue;
+                const double p = (*var.ppressure)[n];
+                const double full = fault_saturated_mass(capacity[n],p,bulk,finite);
+                if (!(full > 0. && std::isfinite(full)))
+                    die(EXIT_RUNTIME_NAN,"Vented remapping requires pore volume for retained water.");
+                // Assign the nodal inventory to its pore-bearing cells before projecting it.
+                old_wetting_density[e][j] = mass*(fault_saturated_mass(cell,p,bulk,finite)/full)*
+                                             (NODES_PER_ELEM/volume);
+            }
+        }
+        old_wetting_mass = std::accumulate(var.fault_water_mass->begin(),var.fault_water_mass->end(),0.0L);
+    }
     if (nonlinear || (var.pore_strain && param.mesh.conservative_material_remap)) {
         old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) old_pore_fraction[e] = var.mat->phi(e);
     }
     if (nonlinear) {
         const auto volume = lumped_volume(var);
+        double_vec split_support, split_weight;
+        if (var.mat->has_nonporous_material) {
+            split_support.assign(var.nnode,0.);
+            split_weight.assign(var.nelem,0.);
+            for (int e = 0; e < var.nelem; ++e) {
+                if (!hydraulic_element(*var.mat,e)) continue;
+                const double lag = hydraulic_fixed_stress_lag(*var.mat,e);
+                split_weight[e] = lag*effective_fluid_volume(param,var,e)/(*var.volume)[e];
+                const double share = split_weight[e]*(*var.volume)[e]/NODES_PER_ELEM;
+                for (int j = 0; j < NODES_PER_ELEM; ++j)
+                    split_support[(*var.connectivity)[e][j]] += share;
+            }
+        }
         const bool thermal = has_temperature_transport(param);
         CompensatedSum total_inventory[inventory_channels];
         inventory.resize(var.nelem);
@@ -2888,7 +3051,9 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
                 const double mass = ratio*state.density*state.water_fraction;
                 const double solid = (*var.solid_mass)[n]/volume[n], capacity = (*var.solid_capacity)[n]/volume[n];
                 const double cf = var.mat->cp_fluid(e), t_node = (*var.temperature)[n];
-                const double split = (*var.fluid_split)[n]/volume[n];
+                // The fixed-stress buffer scales with the mechanical storage of each cell.
+                const double split = split_support.empty() ? (*var.fluid_split)[n]/volume[n] :
+                    split_support[n] > 0. ? (*var.fluid_split)[n]*(split_weight[e]/split_support[n]) : 0.;
                 const double values[inventory_channels] = {mass,split,solid,capacity,
                     (capacity+cf*mass)*t_node,t_node-(*var.pending_temperature)[n],
                     thermal ? cf*split*t_node : 0.};
@@ -2924,7 +3089,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                             const conn_t &old_connectivity, bool integrate_first_moments,
                             const CellTransfer &transfer_cells)
 {
-    const bool hydraulic = fluid || nonlinear;
+    const bool hydraulic = fluid || nonlinear || wetting;
     const bool transfer_heat = !heat_density.empty();
     const bool transfer_plastic = var.plastic_pore_content != nullptr;
     if (!hydraulic && !var.porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return;
@@ -2957,6 +3122,10 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     const bool mixed = std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
                        param.ic.porosity.end();
     if (hydraulic) outside.resize(var.nelem,0.0);
+    if (wetting) {
+        retained_wetting_pores.resize(var.nelem,0.);
+        projected_wetting_mass.assign(var.nnode,0.);
+    }
     if (nonlinear) {
         projected.resize(var.nnode,0.0);
         retained_cell_inventory.resize(var.nelem,0.0);
@@ -3006,6 +3175,9 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         }
         for (const auto &[old, overlap] : overlaps) {
             if (rebuilt_inventory) retained_pore_volume[e][0] += overlap.volume*old_pore_fraction[old];
+            if (wetting)
+                for (int k = 0; k < 3; ++k)
+                    retained_wetting_pores[e][k] += overlap.volume*old_wetting_pores[old][k];
             if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
             if (transfer_plastic) {
                 plastic_content += overlap.volume * old_plastic[old];
@@ -3017,6 +3189,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
                     outside[e][i] -= overlap.product[i][j];
+                    if (wetting)
+                        projected_wetting_mass[nodes[i]] += overlap.product[i][j]*old_wetting_density[old][j];
                     if (fluid)
                         for (int k = 0; k < 3; ++k)
                             mapped[k] += overlap.product[i][j]*old_content[old][k*NODES_PER_ELEM+j];
@@ -3068,6 +3242,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
         for (double energy : mapped_heat) retained += energy;
         std::printf("    Pending heat remap: retained/removed [J] = %.17g %.17g\n",retained,heat_total-retained);
     }
+    if (wetting) { restore_wetting(param,var); return; }
     if (nonlinear) { restore_inventory(param,var); return; }
     if (!fluid) return;
     clear_inactive_pressure_nodes(var);
@@ -3196,6 +3371,135 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     if (var.matrix_pressure)
         std::printf("    Matrix content remap: removed/added [m^%d] = %.17g %.17g\n",
                     NDIMS,total[2]-mapped[2],imported[2]);
+}
+
+namespace {
+
+// Recover the porosity offset of a material group from its transferred void
+// volume. The same clipped material porosity is used for flow and output.
+double wetting_geometry_offset(const Param &param, const Variables &var, int e,
+                               const VentedPoreState &state, bool existing, double porosity)
+{
+    const double total = var.mat->material_weight_sum(e);
+    double current = 0., weight_sum = 0., low = 0., high = 0., smallest = 1.;
+    for (int m = 0; m < param.mat.nmat; ++m) {
+        const bool host = param.ic.porosity[m] > 0.;
+        if (host != existing || (!host && param.mat.hydraulic_perm[m] == 0.)) continue;
+        const double weight = fault_material_fraction(var,e,m,total);
+        if (weight == 0.) continue;
+        const double raw = vented_material_porosity_unbounded(param,m,state);
+        current += weight*std::max(0.,raw);
+        low = std::min(low,-raw);
+        smallest = std::min(smallest,raw);
+        weight_sum += weight;
+    }
+    if (weight_sum == 0.) {
+        if (porosity > 0.) die(EXIT_RUNTIME_NAN,"Vented remapping loses a pore-bearing material fraction.");
+        return 0.;
+    }
+    if (porosity == current) return 0.;
+    if (porosity == 0.) return low;
+    high = porosity/weight_sum-smallest;
+    for (;;) {
+        const double mid = low+.5*(high-low);
+        if (mid == low || mid == high) return mid;
+        double trial = 0.;
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            const bool host = param.ic.porosity[m] > 0.;
+            if (host != existing || (!host && param.mat.hydraulic_perm[m] == 0.)) continue;
+            const double weight = fault_material_fraction(var,e,m,total);
+            if (weight > 0.)
+                trial += weight*std::max(0.,vented_material_porosity_unbounded(param,m,state)+mid);
+        }
+        if (trial == porosity) return mid;
+        if (trial < porosity) low = mid;
+        else high = mid;
+    }
+}
+
+} // namespace
+
+void ContentRemap::restore_wetting(const Param &param, Variables &var) const
+{
+    const double rho = param.mat.fluid_rho0[0], bulk = param.mat.fluid_bulk_modulus[0];
+    const bool finite = param.control.fluid_mass_option == 1;
+    var.fault_host_pore_volume->assign(var.nelem,0.);
+    var.fault_host_geometry_offset->assign(var.nelem,0.);
+    var.fault_new_geometry_offset->assign(var.nelem,0.);
+    auto &mass = *var.fault_water_mass;
+    mass = projected_wetting_mass;
+    long double added = 0.;
+    double_vec permeability(var.nelem);
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto retained = retained_wetting_pores[e];
+        const auto conn = (*var.connectivity)[e];
+        const double volume = (*var.volume)[e], phi0 = var.mat->phi0(e);
+        double uncovered = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) uncovered += outside[e][j];
+        const double host = retained[existing_storage]+uncovered*phi0;
+        (*var.fault_host_pore_volume)[e] = host;
+        const auto state = vented_pore_state(param,var,e);
+        (*var.fault_host_geometry_offset)[e] = wetting_geometry_offset(param,var,e,state,true,
+            (retained[existing_geometry]+uncovered*phi0)/volume);
+        (*var.fault_new_geometry_offset)[e] = wetting_geometry_offset(param,var,e,state,false,
+            retained[new_geometry]/volume);
+        permeability[e] = fault_permeability(param,var,e);
+        if (uncovered == 0. || phi0 == 0.) continue;
+        const double total = var.mat->material_weight_sum(e);
+        double filled = 0.;
+        for (int m = 0; m < param.mat.nmat; ++m)
+            filled += fault_material_fraction(var,e,m,total)*param.ic.porosity[m]*param.ic.water_saturation[m];
+        // Where rezoning adds material, the entering pores use the initial water fraction.
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double water = rho*filled*outside[e][j];
+            mass[conn[j]] += water;
+            added += water;
+        }
+    }
+    const auto capacity = fault_pore_capacity(param,var);
+    const auto faces = pressure_faces(param.bc);
+    const auto tags = wetting_boundary_tags(param,var,permeability);
+    double values[nbdrytypes_hydro] = {};
+    hydraulic_boundary_values(param.bc,var,0.,0.,values);
+    double_vec shift(var.nnode);
+    long double boundary = 0.;
+    for (int n = 0; n < var.nnode; ++n) {
+        double &pressure = (*var.ppressure)[n];
+        double next;
+        const int side = pressure_boundary(n,var,faces,tags.data());
+        if (prescribed_pressure(faces,side,values,next)) {
+            const double fixed_mass = fault_saturated_mass(capacity[n],next,bulk,finite);
+            if (!(next >= 0. && std::isfinite(fixed_mass)))
+                die(EXIT_CONFIG_VALUE,"Vented remapping requires finite nonnegative face pressure.");
+            boundary += static_cast<long double>(fixed_mass)-mass[n];
+            mass[n] = fixed_mass;
+            if (capacity[n].storage(bulk,finite) == 0.) next = 0.;
+        } else {
+            next = fault_pressure(mass[n],capacity[n],bulk,finite);
+        }
+        shift[n] = pressure-next;
+        pressure = next;
+        (*var.dppressure)[n] = 0.;
+    }
+    // The remapped total stress follows the re-equilibrated water pressure.
+    for (int e = 0; e < var.nelem; ++e) {
+        if (fault_porosity(param,var,e) <= 0.) continue;
+        double increment = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j)
+            increment += shift[(*var.connectivity)[e][j]]/NODES_PER_ELEM;
+        increment *= var.mat->alpha_biot(e);
+        for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;
+        if (var.mat->is_plane_strain) (*var.stressyy)[e] += increment;
+    }
+    var.fluid_pressure_consumed = true;
+    const long double retained = std::accumulate(projected_wetting_mass.begin(),projected_wetting_mass.end(),0.0L);
+    const long double remaining = std::accumulate(mass.begin(),mass.end(),0.0L);
+    const long double residual = remaining-retained-added-boundary;
+    const double tolerance = 512*std::numeric_limits<double>::epsilon()*(old_wetting_mass+added+std::fabs(boundary));
+    if (!std::isfinite(residual) || std::fabs(residual) > tolerance)
+        die(EXIT_INTERNAL_ASSERT,"Vented remap fails its water inventory constraint.");
+    std::printf("    Vented water remap: removed/added/boundary [kg/m] = %.17g %.17g %.17g; residual %.17g\n",
+                double(old_wetting_mass-retained),double(added),double(boundary),double(residual));
 }
 
 void ContentRemap::restore_inventory(const Param &param, Variables &var) const

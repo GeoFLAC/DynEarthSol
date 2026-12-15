@@ -60,7 +60,10 @@ volumetric deformation in both modes. In option 2, `porosity` is the
 geometric porosity used for permeability, and the Biot solver also writes
 `storage porosity`. Both Biot porosities include grain compression and
 thermal expansion. `mat.permeability_evolution_option` selects the
-permeability law in the Biot and vented-flow solvers.
+permeability law in the Biot and vented-flow solvers. When porous and
+pore-free materials move and remesh, finite-density transport maps their
+material volumes and water with the same cell overlaps. The pressure
+solve then recovers pressure from the pore-bearing part of the mesh.
 
 Set `mat.hydraulic_perm` in m² at the reference porosity
 `mat.permeability_reference_porosity`. The evolving laws use
@@ -88,9 +91,14 @@ pore volume reaches zero, the prescribed closure has no finite-pressure
 solution and the run stops. If an existing pore network starts
 underfilled, set its initial water fraction in `ic.water_saturation_by_mattype`.
 
-This option is available for fixed, isothermal, gravity-free 2D non-MPI
+Vented flow supports fixed and moving isothermal, gravity-free 2D non-MPI
 CPU meshes with explicit quasi-static Biot feedback and sealed or
-prescribed-pressure faces. Run `./dynearthsol2d --help` for input details.
+prescribed-pressure faces. On moving meshes, existing pore capacity follows
+the accepted Biot strain increment. Remeshing transfers existing pore
+capacity, geometric pore volume and water using the cell overlaps. [Conservative remapping](https://epubs.siam.org/doi/10.1137/0908037)
+
+The moving-mesh solver adds symmetric edge diffusion wherever the
+assembled Darcy stencil would otherwise give an anti-diffusive flux. Run `./dynearthsol2d --help` for input details.
 
 Water mass is conserved through opening and Darcy transport. Underfilled
 nodes are at zero gauge pressure. For existing pores the saturated

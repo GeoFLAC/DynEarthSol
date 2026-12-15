@@ -760,6 +760,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                               "Fault wetting requires saved water mass.",
                               "Invalid saved fault water mass.",
                               [](double value, int) { return value >= 0 && std::isfinite(value); });
+                if (bool(var.fault_host_pore_volume) != bin.has_array("vented host pore volume"))
+                    die(EXIT_IO_RESTART,"Vented wetting must keep the checkpoint's moving-mesh mode.");
+                if (var.fault_host_pore_volume) {
+                    const char *missing = "Vented remapping requires saved pore-volume history.";
+                    const char *invalid = "Invalid saved vented pore-volume history.";
+                    read_required(bin,*var.fault_host_pore_volume,"vented host pore volume",missing,invalid,finite);
+                    read_required(bin,*var.fault_host_geometry_offset,"vented host geometry offset",missing,invalid,finite);
+                    read_required(bin,*var.fault_new_geometry_offset,"vented new geometry offset",missing,invalid,finite);
+                }
                 const auto reference = fault_wetting_reference(param);
                 if (!bin.has_array("fault wetting reference") || bin.rows("fault wetting reference") != reference.size())
                     die(EXIT_IO_RESTART, "Incomplete fault wetting reference law.");
@@ -794,7 +803,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                           [&param,&var](double value, int e) {
                               return std::isfinite(value) &&
                                   (value >= 0 || (var.fault_water_mass &&
-                                   (param.control.porosity_evolution_option == 1 || hydraulic_element(*var.mat,e))));
+                                   (param.control.porosity_evolution_option == 1 || hydraulic_element(*var.mat,e) ||
+                                    var.fault_new_geometry_offset)));
                           });
             read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
                           "Invalid plastic pore volume checkpoint.", finite);
@@ -1713,8 +1723,8 @@ int main(int argc, const char* argv[])
         bool dt_chosen = false;
         bool surface_material_changed = false;
         if (param.control.has_moving_mesh) {
-            surface_material_changed = update_mesh(param, var, !finite_density);
-            dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
+            surface_material_changed = update_mesh(param, var, !mass_transport);
+            dt_chosen = !mass_transport && param.control.use_global_velocity_scaling;
         }
         else if (!mass_transport && update_inertia) {
             // A fixed mesh still needs the accepted velocity's GVS mass and

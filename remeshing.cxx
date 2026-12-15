@@ -5883,6 +5883,7 @@ std::optional<double> transfer_material_fractions(
         pore_volume += volume * phi;
         for (int m = 0; m < nmat; ++m)
             fractions[m] += volume * (1. - phi) * donors[old][m];
+        if (interfaces.first.empty()) continue;
         const int begin = interfaces.first[old];
         const int end = interfaces.first[old + 1];
         if (end - begin < 2) continue;
@@ -5941,7 +5942,7 @@ std::optional<double> transfer_material_fractions(
         double &largest = *std::max_element(fractions.begin(),fractions.end());
         // Apply the same resolution limit as interface reconstruction. Keep
         // the total solid volume by returning unresolved shares to the largest region.
-        const double unresolved = interface_fraction_floor*solid_volume;
+        const double unresolved = interfaces.first.empty() ? 0. : interface_fraction_floor*solid_volume;
         for (double &f : fractions)
             if (&f != &largest && f <= unresolved) {
                 largest += f;
@@ -6937,6 +6938,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     PrescribedInlet side_inlet, bottom_inlet;
     const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
+    const bool shared_pore_overlap = (var.fluid_split || var.fault_water_mass) &&
+                                     var.mat->has_nonporous_material;
     std::vector<SimplexValues> swept_bottom;
     double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
     const bool remap_temperature = param.mesh.conservative_temperature_remap;
@@ -7136,10 +7139,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
         }
         const auto &donors = old_fractions ? *old_fractions : seed_fractions;
-        const FractionInterfaces interfaces = remap_material ?
-            fraction_interfaces(old.coord, old.connectivity, donors,
-                                repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity)) :
-            FractionInterfaces{};
+        // Use the donor averages shared by the pore inventory at wet/dry interfaces.
+        const FractionInterfaces interfaces = remap_material && !shared_pore_overlap
+            ? fraction_interfaces(old.coord, old.connectivity, donors,
+                                  repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity))
+            : FractionInterfaces{&old.coord,&old.connectivity,{}, {}};
         ContentRemap::CellTransfer transfer_cells;
         if (remap_stress) stress_rebuilt.assign(var.nelem, 1);
         if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() ||

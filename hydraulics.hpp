@@ -305,6 +305,7 @@ inline void fluid_means(const Variables &var, int e, double &p, double &t)
 #pragma acc routine seq
 inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
 {
+    if (!hydraulic_element(*var.mat,e)) return {};
     return fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
                        var.fluid_reference_temperature,var.mat->phi(e),p,t);
 }
@@ -314,7 +315,7 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
 #pragma acc routine seq
 inline double hydraulic_wave_storage(const Variables &var, int e, double inverse_biot)
 {
-    if (!var.fluid_split || !(var.fluid_reference_temperature > 0))
+    if (!var.fluid_split || !(var.fluid_reference_temperature > 0) || !hydraulic_element(*var.mat,e))
         return inverse_biot;
     const auto conn = (*var.connectivity)[e];
     double p, t;
@@ -604,7 +605,7 @@ private:
     };
     std::vector<WettingEdge> wetting_edges;
     std::vector<WettingEdgeTerm> wetting_edge_terms;
-    double_vec wetting_pressure_increment, wetting_initial_strain;
+    double_vec wetting_pressure_increment, wetting_initial_strain, wetting_initial_volume;
     void prepare_wetting_edges(const Variables &var);
     void advance_wetting(const Param &param, Variables &var);
     double interval = 0;
@@ -638,7 +639,7 @@ public:
                   const CellTransfer &transfer_cells = {});
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
-    bool fluid, nonlinear;
+    bool fluid, nonlinear, wetting;
     elem_cache old_content;
     double_vec old_volumetric_strain;
     shapefn outside;
@@ -654,6 +655,11 @@ private:
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
+    shapefn old_wetting_density;
+    Array2D<double,3> old_wetting_pores, retained_wetting_pores;
+    double_vec projected_wetting_mass;
+    long double old_wetting_mass = 0.;
+    void restore_wetting(const Param &param, Variables &var) const;
     void restore_inventory(const Param &param, Variables &var) const;
 };
 

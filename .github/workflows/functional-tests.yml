@@ -88,7 +88,7 @@ jobs:
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass heat long-substeps remap unsaturated-remap repeated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass heat long-substeps remap unsaturated-remap repeated-remap pore-free-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
 
@@ -234,7 +234,7 @@ jobs:
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass heat long-substeps remap unsaturated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass heat long-substeps remap unsaturated-remap pore-free-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
 

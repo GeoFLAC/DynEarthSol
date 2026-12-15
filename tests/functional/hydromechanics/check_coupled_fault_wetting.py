@@ -613,6 +613,51 @@ def check_zero_porosity_limit(exe, out, poly):
     return dict(zero=float(change[0.]), near_zero=float(change[1e-6]))
 
 
+def check_moving_wetting_remap(exe, out, poly):
+    folder = out/'moving_remap'
+    folder.mkdir()
+    cfg = configuration(poly, finite_density=True)
+    cfg['control']['has_moving_mesh'] = 'true'
+    cfg['mat']['fluid_bulk_modulus'] = '[2.2e9]'
+    cfg['sim'].update(max_steps='320', output_step_interval='20', has_output_during_remeshing='true')
+    cfg['mesh'].update(quality_check_step_interval='20', min_quality='.001',
+                       max_boundary_distortion='1', smallest_size='.01', largest_size='1')
+    wet = run_model(exe, folder, cfg, 'before_remap')
+    last = wet.frames[-1]
+
+    def inventory(model, frame):
+        x, conn = (model.read_field(frame, name) for name in ('coordinate', 'connectivity'))
+        volume = simplex_volumes(x, conn)
+        mass = model.read_field(frame, 'fluid mass')
+        phi = model.read_field(frame, 'porosity')
+        checkpoint = f'{model.modelname}.save.{frame:06d}'
+        host = checkpoint_arrays(checkpoint, ('vented host pore volume',))['vented host pore volume']
+        return fsum(mass), fsum(volume*phi), fsum(host), fsum(mass[x[:, 0] > .5])
+
+    old = inventory(wet, last)
+    assert old[-1] > .1, 'the moving fault must contain water before remeshing'
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname=wet.modelname,
+                      restarting_from_frame=str(last), max_steps='322', output_step_interval='1')
+    cfg['bc'].update(hbc_x0='0', hbc_val_x0='0')
+    cfg['mesh'].update(quality_check_step_interval='1', min_quality='.95')
+    mapped = run_model(exe, folder, cfg, 'remapped')
+    rows = list(scan_frames(mapped.modelname))
+    same_step = [row['frame'] for row in rows if row['steps'] == 320]
+    assert len(same_step) >= 2
+    new = inventory(mapped, same_step[-1])
+    assert new[-1] > .1
+    assert any(not np.array_equal(wet.read_field(last, name), mapped.read_field(same_step[-1], name))
+               for name in ('coordinate', 'connectivity'))
+    np.testing.assert_allclose(new[:3], old[:3], rtol=1e-12, atol=0)
+    final = inventory(mapped, mapped.frames[-1])
+    np.testing.assert_allclose(final[0], old[0], rtol=1e-12)
+    cfg['sim'].update(restarting_from_modelname=mapped.modelname,
+                      restarting_from_frame=str(same_step[-1]))
+    resumed = run_model(exe, folder, cfg, 'resumed')
+    assert compare_continuation(folder, 'remapped', resumed) > 0
+    return dict(water_kg_per_m=old[0], final_mass_error_kg_per_m=abs(final[0]-old[0]))
+
+
 def check_output_selection(exe, out, cfg, model):
     restart = copy.deepcopy(cfg)
     frame = model.frames[len(model.frames)//2]
@@ -708,6 +753,7 @@ def main():
         result['elastic_biot_pressure_Pa'] = check_elastic_biot_pressure(args.executable, out, poly)
         result['zero_porosity_limit'] = check_zero_porosity_limit(args.executable, out, poly)
         result['mixed_plastic_porosity_gain'] = check_mixed_plastic_content(args.executable, out, poly)
+        result['moving_wetting_remap'] = check_moving_wetting_remap(args.executable, out, poly)
         write_json(summary, result)
         print('PASS: drained compression with both water bulk moduli')
         print('PASS: total-strain opening, reversible elastic closure and restart')

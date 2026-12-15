@@ -770,6 +770,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Positive values count fluid removed.\n")
         ("control.fluid_mass_option", opt::value<int>(&p.control.fluid_mass_option)->default_value(0),
          "Fluid content: 0 linear Biot or fixed-porosity Richards, 1 finite-density water mass with evolving Biot porosity. "
+         "On a moving mesh with pore-free material, water and material fractions use common remap overlaps. "
          "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
@@ -3320,7 +3321,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "ic.water_saturation_by_mattype", p.ic.water_saturation, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dual_porosity_exchange", p.mat.dual_porosity_exchange, p.mat.nmat, nmat_key, true);
         bool vented_supported = p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
-            p.control.is_quasi_static && !p.control.has_PT && !p.control.has_moving_mesh &&
+            p.control.is_quasi_static && !p.control.has_PT &&
             p.control.gravity == 0 && !has_temperature_transport(p) && !p.control.has_thermal_pressurization &&
             p.control.surface_process_option == 0 && p.ic.isostasy_adjustment_time_in_yr == 0 &&
             (p.mat.nmat == 1 || p.mat.phase_change_option == 0) &&
@@ -3350,7 +3351,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.mat.has_vented_flow && !vented_supported)
             die(EXIT_CONFIG_VALUE,
                 "Vented wetting of initially pore-free or underfilled material requires "
-                "explicit quasistatic Biot feedback on a fixed, isothermal, gravity-free 2D non-MPI CPU mesh, "
+                "explicit quasistatic Biot feedback on an isothermal, gravity-free 2D non-MPI CPU mesh, "
                 "sealed or prescribed-pressure faces, and no retention, phase changes, "
                 "matrix exchange, surface processes, initial isostasy or internal fluid sources.");
         for (int m = 0; m < p.mat.nmat; ++m) {
@@ -3407,9 +3408,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
             die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
         if (p.control.porosity_evolution_option && p.control.fluid_mass_option == 0 &&
-            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh)
+            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh && !p.mat.has_vented_flow)
             std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
                          "interpolates pressure and porosity without conserving fluid content.\n";
+        if (p.control.has_moving_mesh && (p.control.fluid_mass_option == 1 || p.mat.has_vented_flow) &&
+            std::find(p.ic.porosity.begin(),p.ic.porosity.end(),0.) != p.ic.porosity.end())
+            p.mesh.conservative_material_remap = true;
         if (p.control.fluid_mass_option == 1 && !p.mat.has_vented_flow) {
             if (p.mesh.conservative_temperature_remap)
                 die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "

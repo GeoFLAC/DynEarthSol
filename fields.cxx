@@ -43,6 +43,11 @@ void allocate_variables(const Param &param, Variables& var)
     allocate_hydraulic_state(var);
     if (param.mat.has_vented_flow) {
         var.fault_water_mass = new double_vec(n, 0.);
+        if (param.control.has_moving_mesh) {
+            var.fault_host_pore_volume = new double_vec(e, 0.);
+            var.fault_host_geometry_offset = new double_vec(e, 0.);
+            var.fault_new_geometry_offset = new double_vec(e, 0.);
+        }
         var.fluid_pressure_consumed = true;
     } else if (param.control.fluid_mass_option == 1) {
         var.fluid_reference_temperature = param.bc.surface_temperature;

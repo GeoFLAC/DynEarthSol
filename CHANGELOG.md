@@ -168,7 +168,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   Initially pore-free conducting materials supply a positive reference
   porosity when permeability evolves.
   The vented solver transports water into newly conducting pores in
-  isothermal, gravity-free 2D fixed meshes.
+  isothermal, gravity-free 2D meshes, including moving meshes with remeshing.
+  In finite-density transport, pore-free and porous material fractions use
+  the same cell overlaps as the water inventory.
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
