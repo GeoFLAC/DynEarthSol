@@ -312,6 +312,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** In 2D the root arrays `s1`, `s3` and `heat flux` hold two
+  columns, as `velocity` does, and so do the 2D vectors that `2vtk.py -u`
+  writes; ParaView's arrays keep three, the third a virtual 0 ([#204]).
 - **Breaking.** Boundary-condition inputs that did nothing are refused with a
   message: side-wall codes that set no velocity component (other than 0 to 7;
   5 and 7 in 2D), negative `vbc_z0` without the Winkler foundation or
@@ -1260,3 +1263,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
+[#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
