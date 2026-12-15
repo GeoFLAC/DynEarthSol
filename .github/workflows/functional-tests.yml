@@ -88,9 +88,16 @@ jobs:
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass heat long-substeps remap unsaturated-remap repeated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass heat long-substeps remap unsaturated-remap repeated-remap pore-free-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
+
+    - name: test wetting of opening pores and sealed aquifer compression
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        python3 hydromechanics/check_coupled_fault_wetting.py ../../dynearthsol2d "$RUNNER_TEMP/fault-wetting"
+        python3 hydromechanics/check_coupled_fault_wetting.py ../../dynearthsol2d "$RUNNER_TEMP/fault-wetting-mixed" --mixed-stress
 
     - name: test 2D yield and prescribed velocities through stress remapping
       env:
@@ -164,6 +171,13 @@ jobs:
     - name: test that bad config files are rejected
       run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d
 
+    - name: test 2d hydraulic subcycling
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol2d
+        "$RUNNER_TEMP/hydraulic-multirate-2d" 2
+
     - name: test 2d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe ../../dynearthsol2d
 
@@ -220,7 +234,7 @@ jobs:
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass heat long-substeps remap unsaturated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass heat long-substeps remap unsaturated-remap pore-free-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
 
@@ -255,6 +269,13 @@ jobs:
 
     - name: test that bad 3d mesh settings are rejected
       run: python3 bad_input/check_bad_input.py --only-3d --exe3d ../../dynearthsol3d
+
+    - name: test 3d hydraulic subcycling
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol3d
+        "$RUNNER_TEMP/hydraulic-multirate-3d" 3
 
     - name: test 3d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d

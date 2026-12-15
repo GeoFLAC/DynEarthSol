@@ -329,7 +329,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 static double nmd_pressure_increment(const Variables &var, int e, bool mixed_trace)
 {
     const double dp = (*var.dpressure)[e];
-    return mixed_trace && hydraulic_element(*var.mat, e) ? dp * (double(NDIMS) / (NDIMS + 1)) : dp;
+    return mixed_trace && hydraulic_stress_element(var,e) ? dp * (double(NDIMS) / (NDIMS + 1)) : dp;
 }
 
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
@@ -389,7 +389,7 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
 
         TensorAccessor s = stress[e];
         const double dp_orig = nmd_pressure_increment(var, e, mixed_trace);
-        const bool use_stressyy = stressyy && (!porous_only || hydraulic_element(*var.mat, e));
+        const bool use_stressyy = stressyy && (!porous_only || hydraulic_stress_element(var,e));
         const double ddp = (dp_el - dp_orig) / (stressyy && !mixed_trace ? NDIMS + 1 : NDIMS);
         for (int i=0; i<NDIMS; ++i)
             s[i] += ddp;
@@ -1895,20 +1895,22 @@ double compute_dt(const Param& param, Variables& var)
     // The step is the smallest of the limits, times dt_fraction.
     const double dt_hydro_diffusion = hydro_diffusivity > 0
         ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
+    const double dt_hydro_global = hydro_diffusivity > 0
+        ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_diffusion, dt_hydro_wave, dt_thermal_advection}) *
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
                 param.control.dt_fraction;
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
-                  << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                  << dt_hydro_global << " " << dt_advection << " " << dt_elastic
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
-                      << " " << dt_hydro_diffusion << " " << dt_advection << " " << dt_elastic
+                      << " " << dt_hydro_global << " " << dt_advection << " " << dt_elastic
                       << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);

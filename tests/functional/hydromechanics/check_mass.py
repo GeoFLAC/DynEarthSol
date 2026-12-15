@@ -553,11 +553,11 @@ def heat_checks(exe, out, timeout=600):
     return write_summary(out,dict(passed=True,cases=reports))
 
 
-def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
+def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, pore_free=False):
     out.mkdir(parents=True,exist_ok=False)
     c = remap_tests
     reports=[]
-    kinds = ('sealed',) if partly_saturated else (
+    kinds = ('sealed',) if partly_saturated or pore_free else (
         'sealed', 'drained', 'thermal', 'explicit', 'gvs', 'domain-add', 'domain-remove',
         'domain-prescribed', 'domain-prescribed-thermal', 'domain-prescribed-depth')
     if repeated:
@@ -569,6 +569,10 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
         cfg['control'].update(fluid_mass_option='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
         cfg['control']['porosity_evolution_option']='1'
         reset_boundaries(cfg['bc'], tbc='0')
+        if pore_free:
+            cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-15,0]')
+            cfg['ic'].update(porosity_by_mattype='[.3,0]', mattype_option='1',
+                             num_mattype_layers='2', layer_mattypes='[0,1]', mattype_layer_depths='[.5]')
         if repeated:
             cfg['sim'].update(max_steps='40', max_time_in_yr='1', has_marker_output='false')
         if kind in ('thermal', 'uniform-thermal'):
@@ -675,6 +679,13 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
                 for row in (before,after):
                     saturation = model.read_field(row['frame'],'pore saturation')
                     assert ((saturation > .1) & (saturation < 1)).all()
+            if pore_free:
+                frame = after['frame']
+                dry = np.ones(len(y['nodes']), dtype=bool)
+                dry[y['cells'][model.read_field(frame,'porosity') > 0.].ravel()] = False
+                assert dry.any(), 'the remeshed fixture must retain a pore-free interior'
+                np.testing.assert_array_equal(model.read_field(frame,'fluid mass')[dry], 0.)
+                np.testing.assert_array_equal(model.read_field(frame,'hydraulic split buffer')[dry], 0.)
             mass_error=abs(y['mass']-x['mass']+removed-added-boundary)/x['mass']
             heat_error=abs(heat_residual)/x['energy']
             assert mass_error<3e-12,(kind,mass_error)
@@ -717,7 +728,7 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
             report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
         reports.append(report)
         print('PASS',kind,worst,exact,flush=True)
-    if not partly_saturated and not repeated:
+    if not (partly_saturated or repeated or pore_free):
         reports.append(c.local_pressure_remap(exe, out/'two-repairs', int(model.ndims), None, 0,
                                               thermal=True, finite_density=True))
         print('PASS finite-density local water and heat recovery',flush=True)
@@ -765,13 +776,14 @@ def main():
     parser.add_argument('output',type=Path)
     names = ('mass','heat','remap','lag','shear','transport','hydrostatic',
              'unsaturated','unsaturated-flux','unsaturated-remap')
-    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap'),default=names)
+    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap','pore-free-remap'),default=names)
     parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
     args = parser.parse_args()
     if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
     output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
     checks = {'mass':mass_checks,'heat':heat_checks,'remap':remap_checks,
               'repeated-remap':partial(remap_checks,repeated=True),
+              'pore-free-remap':partial(remap_checks,pore_free=True),
               'large-remap':large_remap_check,'long-substeps':long_substeps_check,'lag':lag_checks,'shear':shear_checks,
             'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,
             'unsaturated-flux':unsaturated_flux_check,

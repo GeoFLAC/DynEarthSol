@@ -281,6 +281,10 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
     }
 
     if (selected & derived_heat_flux) write_heat_flux(bin, var);
+    if ((selected & derived_plastic_dilation) && var.pore_dilation) {
+        bin.write_cell_array(*var.pore_dilation, "pore dilation");
+        bin.write_cell_array(*var.pore_plastic_increment, "plastic volume increment");
+    }
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
@@ -366,7 +370,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     
     bin.write_point_array(*var.temperature, "temperature");
     bin.write_point_array(*var.ppressure, "pore pressure");
-    if (var.porosity && !var.pore_strain)
+    if (var.porosity && !var.pore_strain && !var.fault_water_mass)
         bin.write_cell_array(*var.porosity, "porosity");
     if (var.matrix_pressure)
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
@@ -391,19 +395,21 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(relperm, "relative permeability");
         bin.write_cell_array(density, "bulk density");
     }
-    if (var.pore_strain || var.mat->permeability_evolution_option) {
+    if (var.pore_strain || var.mat->permeability_evolution_option || var.fault_water_mass) {
         double_vec phi(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
-            phi[e] = var.mat->phi(e);
-            perm[e] = var.mat->perm(e);
+            phi[e] = var.fault_water_mass ? fault_output_porosity(param_,var,e) : var.mat->geometric_porosity(e);
+            perm[e] = var.fault_water_mass ? fault_permeability(param_,var,e) : var.mat->perm(e);
         }
         bin.write_cell_array(phi, "porosity");
+        if (var.pore_geometry_strain) {
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->phi(e);
+            bin.write_cell_array(phi, "storage porosity");
+        }
         bin.write_cell_array(perm, "permeability");
     }
-    if (var.pore_dilation) {
-        bin.write_cell_array(*var.pore_dilation,"pore dilation");
-        bin.write_cell_array(*var.pore_plastic_increment,"plastic volume increment");
-    }
+    if (var.fault_water_mass)
+        bin.write_point_array(*var.fault_water_mass, "fluid mass");
     if (var.fluid_split) {
         double_vec water(var.nnode);
         for (int n = 0; n < var.nnode; ++n) water[n] = nodal_fluid_mass(param_,var,n);
@@ -752,6 +758,20 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
+    if (var.fault_water_mass) {
+        bin.write_scalar(param_.control.fluid_mass_option, "hydraulic content model");
+        bin.write_scalar(fault_opening_history_version(param_), "fault opening history version");
+        bin.write_aux_array(fault_wetting_reference(param_), "fault wetting reference");
+        if (var.fault_host_pore_volume) {
+            bin.write_cell_array(*var.fault_host_pore_volume,"vented host pore volume");
+            bin.write_cell_array(*var.fault_host_geometry_offset,"vented host geometry offset");
+            bin.write_cell_array(*var.fault_new_geometry_offset,"vented new geometry offset");
+        }
+    }
+    if (var.pore_dilation && !(param_.sim.derived_fields & derived_plastic_dilation)) {
+        bin.write_cell_array(*var.pore_dilation, "pore dilation");
+        bin.write_cell_array(*var.pore_plastic_increment, "plastic volume increment");
+    }
     if (var.fluid_split) {
         bin.write_scalar(1,"hydraulic content model");
         bin.write_scalar(2,"hydraulic coupling version");
@@ -813,15 +833,22 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(pieces.length, "well piece lengths");
     }
     if (param_.control.has_hydraulic_diffusion && var.fluid_balance)
-        bin.write_aux_array(*var.fluid_balance, var.fluid_split ? "fluid mass balance" : "fluid balance");
+        bin.write_aux_array(*var.fluid_balance, var.fluid_split || var.fault_water_mass ? "fluid mass balance" : "fluid balance");
     if (var.energy_balance) {
         bin.write_aux_array(*var.energy_balance,"sensible energy balance");
         bin.write_aux_array(var.split_energy_balance,"fixed-stress energy balance");
     }
-    if (var.pore_strain)
+    if (var.pore_strain) {
         bin.write_cell_array(*var.pore_strain, "pore strain");
+        if (param_.control.porosity_evolution_option == 2)
+            bin.write_scalar(1,"plastic porosity evolution");
+    }
+    if (var.pore_geometry_strain)
+        bin.write_cell_array(*var.pore_geometry_strain,"pore geometry strain");
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
+    if (param_.control.hydraulic_dt_multiplier > 1)
+        bin.write_scalar(param_.control.hydraulic_dt_multiplier, "hydraulic timestep ratio");
     write_prescribed_slip_checkpoint(param_, var, bin);
     if (param_.control.has_PT) {
         if (param_.control.PT_use_running_scale) {

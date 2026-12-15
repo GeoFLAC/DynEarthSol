@@ -32,12 +32,14 @@ OUTSIDE = {
     "log_table": "table", "sin_table": "table", "tan_table": "table",
     # Five accepted-step sums; the metadata carries them and every rank holds the reduced values.
     "fluid_balance": "reduced over the ranks",
-    # Coupled models that check_mpi_support() in input.cxx refuses in MPI builds.
+    # Coupled models that the input validation refuses in MPI builds.
     **{name: "refused under MPI" for name in (
         "heat_source", "injected_heat_rate", "injected_volume_rate", "old_temperature",
         "pending_shear_heat", "shear_heating_rate", "energy_balance", "fluid_split",
-        "pending_temperature", "pore_dilation", "pore_plastic_increment",
-        "pore_recovery", "pore_strain", "solid_capacity", "solid_mass")},
+        "fault_water_mass", "fault_host_pore_volume", "fault_host_geometry_offset",
+        "fault_new_geometry_offset", "pending_temperature", "pore_dilation",
+        "pore_geometry_strain", "pore_plastic_increment", "pore_recovery",
+        "pore_strain", "solid_capacity", "solid_mass")},
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"
