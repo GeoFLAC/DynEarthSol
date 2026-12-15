@@ -9,13 +9,16 @@
 \usepackage[hidelinks]{hyperref}
 \captionsetup{font=small,labelfont=bf}
 \graphicspath{{figs/}}
-\newcommand{\code}[1]{\texttt{#1}}
+% Long option names may break after an underscore or an explicit hyphen.
+\setlength{\emergencystretch}{3em}
+\DeclareRobustCommand{\code}[1]{\begingroup\renewcommand{\_}{\textunderscore\allowbreak}%
+  \texttt{\hyphenchar\font=`\-\relax #1}\endgroup}
 \newcommand{\sig}{\boldsymbol\sigma}
 
 \title{Duvaut--Lions viscoplastic regularization in DynEarthSol:\\
 formulation, mesh convergence, choice of $\tau$ and the mesh, and limitations}
-\author{}
-\date{November 2026}
+\author{Luc Lavier \and Eunseo Choi \and Sungho Lee}
+\date{November 2026, revised December 2026}
 
 \begin{document}
 \maketitle
@@ -23,13 +26,17 @@ formulation, mesh convergence, choice of $\tau$ and the mesh, and limitations}
 \begin{abstract}
 With rate-independent, strain-softening Mohr--Coulomb plasticity, the shear bands of DynEarthSol
 (DES) have no length scale of their own: their width is a few elements and halves when the mesh is
-refined. Branch \code{feat/regularization} adds a Duvaut--Lions regularization
-(\code{control.has\_duvaut\_lions}, \code{mat.relaxation\_time}~$\tau$) that lets the stress exceed
+refined. The Duvaut--Lions rheology types (\code{elasto-duvautlions},
+\code{elasto-visco-duvautlions} and their rate-and-state variants, with
+\code{mat.duvaut\_lions\_time}~$\tau$) add a numerical regularization that lets the stress exceed
 the yield surface by an overstress that relaxes over $\tau$. This makes the plastic flow rate
 dependent, with a viscoplastic viscosity $\eta_{vp}=G\tau$, and gives the band a physical width
 $W\sim G\tau V/\Delta c$ set by $\tau$, the slip rate $V$ and the strength lost by softening
-$\Delta c$. On the core-complex example the main-fault width becomes mesh independent
-(1.34 and 1.35\,km at 250 and 167\,m for $\tau=3.3\times10^8$\,s) once about five elements span it.
+$\Delta c$. On the core-complex example the regularization greatly reduces the mesh dependence of
+the main-fault width (1.34 and 1.35\,km at 250 and 167\,m for $\tau=3.3\times10^8$\,s, against 0.64
+and 0.34\,km without it); on finer meshes the band still narrows slowly
+(Sect.~\ref{sec:finer}). The stress update reproduces the Laghost simple-shear solution
+(Sect.~\ref{sec:laghost}).
 This note explains the formulation and why it works, documents the convergence study (issue \#109),
 gives the recipe for choosing $\tau$ and the mesh, shows that it combines with high-pass mass damping
 without changing the regularized fault while the damping removes the noise that remains, and lists
@@ -90,23 +97,28 @@ effective-stress variants), calls the unchanged return map, and blends the two b
 \code{rh\_evp} is untouched, and \code{rh\_evp} still keeps whichever candidate has the smaller
 second invariant. Options:
 \begin{itemize}
-\item \code{control.has\_duvaut\_lions} (default \emph{no});
-\item \code{mat.relaxation\_time} $=[\tau_0,\tau_1,\dots]$, per material, in seconds (default
-  $[0]$); $\tau=\eta_{vp}/G$ relates it to a viscoplastic viscosity.
+\item \code{mat.rheology\_type} = \code{elasto-duvautlions}, \code{elasto-visco-duvautlions},
+\code{elasto-duvautlions-rate-state-friction} or \code{elasto-visco-duvautlions-rate-state-friction}
+(also \code{-rsf}): the matching plastic type with the regularized return;
+\item \code{mat.duvaut\_lions\_time} $=[\tau_0,\tau_1,\dots]$, per material, in seconds (default
+  $[0]$), averaged over the material volume fractions when they are remapped.
 \end{itemize}
-Other rheologies (\code{elastic}, \code{viscous}, \code{maxwell}, both rate-and-state types) and
-$\tau<0$ are rejected at startup. Verification: flag off, and flag on with $\tau=0$, are
-bit-identical to the parent commit on \code{test-3d-equ-tiny}, \code{test-3d-remesh},
-\code{test-tiny} and \code{test-core}, plus plane-strain and \code{rh\_evp} variants of
-\code{test-core}; $\tau=10^{10}$\,s changes \code{rh\_ep} and \code{rh\_evp} results in 2D, 3D and
-plane strain.
+The rate-and-state types use the same helper around their return. Pseudo-transient (PT) trials
+restart from the stored start-of-step state, so the blend applies to each trial's increment and a
+converged PT step is the backward-Euler state. A positive $\tau$ is refused with
+\code{mesh.force\_balanced\_stress\_remap}, whose yield projection would remove the overstress at
+every remesh, and in GPU builds. Verification: with $\tau=0$ each Duvaut--Lions type is
+bit-identical to its plastic type (\code{2d-ep-irregular} explicit and PT, \code{3d-evp-regular},
+\code{ep\_rsf\_creep}); MPI runs are compared with serial ones in \code{run\_mpi.py}.
 
 \subsection{What the update does: one element}
 For $\Delta t\ll\tau$, Eq.~\eqref{eq:dl} gives a plastic strain rate
-$\dot\kappa\approx\Delta\kappa^{RI}/\tau$. Since $\Delta\kappa^{RI}$ is the overstress
-$f=\sigma^{tr}-\sigma^{RI}$ divided by the (softened) modulus, this is
+$\dot\kappa\approx\Delta\kappa^{RI}/\tau$. In shear, the overstress
+$f=\sigma^{tr}-\sigma^{RI}$ is $G$ times the engineering plastic shear strain of the return,
+$\Delta\gamma^{p,RI}$, and the stored plastic strain $\kappa$ of DES is half of it
+($\gamma^p=2\kappa$ in simple shear; Sect.~\ref{sec:laghost}). This gives
 \begin{equation}
-  f \approx G\tau\,\dot\kappa = \eta_{vp}\,\dot\kappa,\qquad \eta_{vp}=G\tau:
+  f \approx G\tau\,\dot\gamma^p = 2G\tau\,\dot\kappa = \eta_{vp}\,\dot\gamma^p,\qquad \eta_{vp}=G\tau:
   \label{eq:over}
 \end{equation}
 the stress exceeds the yield strength by a viscous overstress proportional to the plastic strain
@@ -114,7 +126,7 @@ rate. Figure~\ref{fig:element} shows this on a single element loaded in shear at
 $10^{-12}$\,s$^{-1}$ with the core-complex properties ($G=30$\,GPa, cohesion softening from 44 to
 4\,MPa over $\kappa=0.5$, $\Delta t=5.6\times10^4$\,s). The rate-independent element yields at
 44\,MPa and follows the softening curve; the regularized ones run above it by
-$G\tau\dot\kappa=0.9$, 3 and 10\,MPa. Panel C shows the other consequence: when the strength drops
+$G\tau\dot\gamma^p=0.9$, 3 and 10\,MPa. Panel C shows the other consequence: when the strength drops
 suddenly, the rate-independent stress drops within one step, while the regularized stress relaxes
 over $\tau$ (1, 3 and 10 years here). In an explicit, mass-scaled solver a one-step stress drop is
 what radiates pseudo-elastic waves; the regularization spreads it over $\tau/\Delta t$ steps
@@ -127,11 +139,38 @@ what radiates pseudo-elastic waves; the regularization spreads it over $\tau/\De
   rate-independent; blue shades: Duvaut--Lions with $\tau=3\times10^7$, $10^8$, $3.3\times10^8$\,s.
   \textbf{A}: stress under a constant shear strain rate of $10^{-12}$\,s$^{-1}$; cohesion softens
   from 44 to 4\,MPa as $\kappa$ goes from 0 to 0.5 (16\,kyr here). \textbf{B}: the overstress above
-  the current strength, $G\tau\dot\kappa$ = 0.9, 3 and 10\,MPa. \textbf{C}: a fully softened
+  the current strength, $G\tau\dot\gamma^p$ = 0.9, 3 and 10\,MPa. \textbf{C}: a fully softened
   element flowing steadily at 20\,MPa strength (plus overstress) whose strength drops by 10\,MPa at
   $t=0$: the rate-independent stress drops in one step; the regularized stress relaxes
   exponentially over $\tau$ and keeps its overstress.}
   \label{fig:element}
+\end{figure}
+
+\subsection{Verification: simple shear against Laghost}\label{sec:laghost}
+Choi and Lee derived the Duvaut--Lions stress of a constant-strength, non-dilatant Mohr--Coulomb
+cell in simple shear for Laghost \cite{laghost}. With the top of a unit cell moving at $v$, the
+shear stress follows the recursion
+\begin{equation}
+  \sigma^{tr}_{n+1}=\sigma_n+\mu v\Delta t/H,\qquad
+  \sigma_{n+1}=\frac{\sigma^{tr}_{n+1}+(\Delta t/\tau)\,\bar\sigma_{n+1}}{1+\Delta t/\tau},
+\end{equation}
+where $\bar\sigma_{n+1}$ is the rate-independent return of the trial stress. This is
+Eq.~\eqref{eq:dl}, with Laghost's ``viscosity'' read as $\tau$ in seconds.
+\code{benchmarks/duvaut\_lions\_simple\_shear} runs the DES two-element cell
+($\mu=200$\,MPa, $c=1$\,MPa, $\phi=30^\circ$, $\psi=0$, $v=10^{-5}$\,m/s, $\Delta t=1$\,s,
+3000 steps) for the six relaxation times of the Laghost benchmark. The shear stress matches the
+recursion with relative $L_2$ errors from $8\times10^{-6}$ ($\Delta t/\tau=10$) to
+$10^{-4}$ ($\Delta t/\tau=10^{-6}$), the residual coming from the finite rotation of the cell
+(Fig.~\ref{fig:laghost}). After yield, the overstress equals $2G\tau\dot\kappa$ to within
+$4\times10^{-4}$, which fixes the convention of Eq.~\eqref{eq:over}: the engineering plastic shear
+strain is twice the stored $\kappa$.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.75\textwidth]{fig_laghost_simple_shear.png}
+  \caption{Simple shear with $\Delta t/\tau=10$, $10^{-2}$, $2\times10^{-3}$, $10^{-3}$,
+  $5\times10^{-4}$ and $10^{-6}$: DES (dots) and the Laghost recursion (lines).}
+  \label{fig:laghost}
 \end{figure}
 
 \subsection{Why it gives the band a width}\label{sec:width}
@@ -320,7 +359,7 @@ regularizations act on the flow itself, at every stage.
   weak zone from $t=0$ (\code{mesh.meshing\_option} = 2), plus MMG refinement on plastic strain
   (\code{mesh.mmg\_metric\_refine\_coeff}, e.g.\ 100) to follow faults as they grow.
 \item \emph{Stop refining at $W/5$.} The metric floor is
-  $\sqrt{\code{smallest\_size}}\times\code{mmg\_remesh\_defensive\_tiny\_ratio}\times\code{resolution}$.
+  \[\sqrt{\code{smallest\_size}}\times\code{mmg\_remesh\_defensive\_tiny\_ratio}\times\code{resolution}.\]
 \end{enumerate}
 \code{examples/core-complex-dl.cfg} applies this for $\tau=3.333\times10^8$\,s: resolution
 166.7\,m with \code{smallest\_size} = 0.23, giving a 240\,m floor ($\approx W/5$), a refined zone over
@@ -475,7 +514,7 @@ This is one case (2D, one $\tau$, one mesh strategy).
 \section{Limitations}
 \label{sec:lim}
 
-\paragraph{Resolution.} The width becomes mesh independent only when about five elements span it.
+\paragraph{Resolution.} The width depends little on the mesh only when about five elements span it.
 For $W\approx1$\,km that means $\approx200$\,m elements wherever a fault can form; on the core complex
 only $\tau=3.3\times10^8$\,s converged at 250--167\,m, and only after $\sim40$\,kyr. Smaller $\tau$
 (narrower, more realistic bands) need proportionally finer meshes. A regularized model is not
@@ -492,7 +531,7 @@ width (Sect.~\ref{sec:conv}); the edge of a refined zone can nucleate faults (Fi
 Both must be designed with $W$ in mind. \code{examples/core-complex.cfg} has been left unchanged:
 switching it to the thin seed and the wider zone would change the benchmark's results.
 
-\paragraph{$\tau$ is physics, not only numerics.} The overstress adds up to $G\tau\dot\kappa$ to the
+\paragraph{The regularization changes fault strength.} The overstress adds up to $G\tau\dot\gamma^p$ to the
 fault strength --- 12--19\,MPa for $\tau=3.3\times10^8$\,s against a residual cohesion of 4\,MPa. The
 regularized fault is rate strengthening with $\eta_{vp}=10^{19}$\,Pa\,s. Choosing $\tau$ to obtain a
 convenient width therefore also chooses a fault rheology; results that depend on fault strength
@@ -505,9 +544,18 @@ calibrated on one setup (2D core complex, one material, \code{pls1} = 0.5, dilat
 softening laws, dilatancy, 3D and multi-material models have not been tested for convergence; in 3D
 only the regression check ($\tau=10^{10}$\,s changes results) was run.
 
-\paragraph{Rheologies and platforms.} Only \code{rh\_ep} and the plastic candidate of \code{rh\_evp}
-are regularized; rate-and-state rheologies are rejected. The helper is compiled for OpenACC, but GPU
-runs were not part of this study.
+\paragraph{Finer meshes.}\label{sec:finer} On fixed meshes refined over $x=30$--70\,km, the width at
+40--50\,kyr was 1.82, 1.33, 1.16 and 0.83\,km at 500, 250, 125 and 62.5\,m for
+$\tau=3.3\times10^8$\,s, against 1.56, 0.83 and 0.33\,km at 500, 250 and 125\,m without
+regularization (E.~Tan, review of \#196). From 250 to 125\,m the regularized band loses 13\,\% of
+its width and the original 60\,\%, but it still narrows; the 62.5\,m value is a single run with the
+retired \code{remeshing\_option = 11}. The regularization therefore reduces the mesh dependence
+strongly without removing it on these meshes.
+
+\paragraph{Rheologies and platforms.} The elasto-plastic, elasto-visco-plastic and both
+rate-and-state plastic returns are regularized; the rate-and-state combination and PT were checked
+for $\tau=0$ identity and a $\tau>0$ response, not for convergence. GPU builds refuse the
+Duvaut--Lions types until they are tested.
 
 \paragraph{Reproducibility of this note.} The figures and tables of Sects.~\ref{sec:conv}--\ref{sec:recipe}
 come from the issue \#109 study. The scripts are in \code{regularization/nonlocal-figures/scripts/},
@@ -518,8 +566,7 @@ Sect.~\ref{sec:damping} are in \code{highpass-runs/dl2-off} and \code{dl2-on}, a
 increment; \code{cmp\_dl.py} divides it by $\Delta t$. The width measure of the \#109 study is a ratio
 and is not affected.
 
-\paragraph{Status.} The option is on the unmerged branch \code{feat/regularization} (commits
-\code{40ccbba}, \code{ff3415b}), proposed in issue \#109.
+\paragraph{Status.} Proposed in issue \#109 and PR \#196.
 
 %======================================================================
 \section{Summary}
@@ -530,9 +577,11 @@ and is not affected.
 \item It makes plastic flow rate strengthening with $\eta_{vp}=G\tau$, which gives shear bands a width
   $W\approx2.3\,G\tau V/\Delta c$ (prefactor measured on the core complex); the measured overstress follows $G\tau V/W$ with one constant across
   $\tau$ and meshes.
-\item On the core complex with a thin seed and a wide refined zone, $\tau=3.3\times10^8$\,s gives a
-  mesh-independent main fault (1.34 and 1.35\,km at 250 and 167\,m) and keeps the core-complex
-  geometry, once about five elements span the band.
+\item On the core complex with a thin seed and a wide refined zone, $\tau=3.3\times10^8$\,s keeps the
+  main fault at 1.34 and 1.35\,km at 250 and 167\,m and keeps the core-complex geometry, once about
+  five elements span the band; finer meshes still narrow it slowly.
+\item The update reproduces the Laghost simple-shear solution to $10^{-4}$ for $\Delta t/\tau$ from
+  $10$ to $10^{-6}$.
 \item With high-pass damping added, the regularized fault is unchanged (position within 0.3\,km,
   width within 0.03\,km after 15\,kyr, slip rate within 2\,\%), and the background noise and slip-rate
   bursts that Duvaut--Lions leaves are removed.
@@ -540,5 +589,10 @@ and is not affected.
   stop refining there. The cost: resolution where faults can form, and a rate-strengthening fault
   rheology that is part of the physics.
 \end{itemize}
+
+\begin{thebibliography}{9}
+\bibitem{laghost} E.~Choi and S.~Lee, viscoplastic simple-shear benchmark, Laghost,
+  \url{https://github.com/GeoFLAC/Laghost/tree/d92ec93415ebd4cbae60f0202673008ec187d262/tests/benchmarks/viscoplastic_simple_shear_test}.
+\end{thebibliography}
 
 \end{document}
