@@ -273,6 +273,7 @@ struct Control {
     bool has_hydraulic_diffusion;
     int fluid_mass_option = 0;
     int porosity_evolution_option = 0;
+    int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
     bool has_shear_heating = false;

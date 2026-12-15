@@ -17,6 +17,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Increasing `control.hydraulic_dt_multiplier` above its default of 1
+  lets the automatic mechanics step span several hydraulic substeps within
+  the pressure solver's diffusion limit. Values above 1 require hydraulic
+  diffusion and `control.fixed_dt = 0` ([#197]).
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -1280,5 +1284,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
+[#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

@@ -774,6 +774,12 @@ static void declare_parameters(opt::Registry &cfg,
          "With a retention law this requires control.fluid_mass_option=1. "
          "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
          "pressure without conserving fluid content.")
+        ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier)->default_value(1),
+         "Integer multiplier of the hydraulic diffusion limit for the automatic mechanics timestep, at least 1. "
+         "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
+         "The pressure solver uses its assembled diffusion limit to choose its substep count. "
+         "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
+         "Check coupling accuracy during rapid transients by reducing the multiplier or timestep.")
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
          "Does the model have Pseudo-transient (PT) loop?\n")
@@ -2731,6 +2737,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.dt_fraction < 0 || p.control.dt_fraction > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.dt_fraction must be between 0 and 1.");
         }
+        if (p.control.hydraulic_dt_multiplier < 1 ||
+            (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion))
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier must be at least 1 and requires hydraulic diffusion above 1.");
+        if (p.control.hydraulic_dt_multiplier > 1 && p.control.fixed_dt != 0.0)
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires control.fixed_dt=0.");
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }
