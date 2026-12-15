@@ -2501,20 +2501,20 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // stress, strain and strain_rate of this element
         TensorAccessor s = stress[e];
         double& syy = stressyy[e];
-        const bool use_stressyy = var.mat->is_plane_strain && strain_volume;
+        const bool plane_strain = var.mat->is_plane_strain;
         TensorAccessor es = strain[e];
         TensorAccessor edot = strain_rate[e];
-        const double old_s = use_stressyy ? trace(s) + syy : trace(s);
+        const double old_s = plane_strain ? trace(s) + syy : trace(s);
         if (has_hydraulic_diffusion && param.control.has_thermal_pressurization && var.old_temperature) {
             // alpha_solid is volumetric, consistent with the density law.
             const double thermal = var.mat->bulkm(e) * var.mat->alpha_solid(e) *
                                    hydraulic_temperature_change(var, e);
             for (int d = 0; d < NDIMS; ++d) s[d] -= thermal;
-            if (var.mat->is_plane_strain) syy -= thermal;
+            if (plane_strain) syy -= thermal;
         }
 
         const double pore_start_trace = (plastic_pore_coefficient != 0 || var.pore_plastic_increment)
-            ? trace(s) + (var.mat->is_plane_strain ? syy : 0) : 0;
+            ? trace(s) + (plane_strain ? syy : 0) : 0;
 
         // anti-mesh locking correction on strain rate
         {
@@ -2591,7 +2591,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (shear_heating)
             for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
         bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
-        bool heat_has_syy = var.mat->is_plane_strain;
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
@@ -2600,14 +2599,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double shearm = var.mat->shearm(e);
                 if (coupled)
                 {
-                    if (var.mat->is_plane_strain)
+                    if (plane_strain)
                         elastic_effective(bulkm, shearm, de, s, dpp, syy);
                     else
                         elastic_effective(bulkm, shearm, de, s, dpp);
                 }
                 else
                 {
-                    if (var.mat->is_plane_strain)
+                    if (plane_strain)
                         elastic(bulkm, shearm, de, s, syy);
                     else
                         elastic(bulkm, shearm, de, s);
@@ -2616,22 +2615,20 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         case MatProps::rh_viscous:
             {
-                heat_has_syy = use_stressyy;
                 double bulkm = var.mat->bulkm(e);
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
-                        use_stressyy ? &syy : nullptr, pore_pressure_shift);
+                        plane_strain ? &syy : nullptr, pore_pressure_shift);
             }
             break;
         case MatProps::rh_maxwell:
             {
-                heat_has_syy = use_stressyy;
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, s,
-                        use_stressyy ? &syy : nullptr, dpp);
+                        plane_strain ? &syy : nullptr, dpp);
             }
             break;
         case MatProps::rh_ep:
@@ -2644,7 +2641,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                       pore_pressure_shift, start_angles,
                                                       piece);
                 int failure_mode;
-                if (var.mat->is_plane_strain) {
+                if (plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
                                      coupled, dpp, law);
                 }
@@ -2669,8 +2666,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
                 maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, sv,
-                        use_stressyy ? &svyy : nullptr, dpp);
-                double svII = use_stressyy ? second_invariant2(sv, svyy) : second_invariant2(sv);
+                        plane_strain ? &svyy : nullptr, dpp);
+                double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
@@ -2681,7 +2678,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
                 int failure_mode;
-                if (var.mat->is_plane_strain) {
+                if (plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
                                      coupled, dpp, law);
                 }
@@ -2689,15 +2686,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
                                    coupled, dpp, law);
                 }
-                double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
+                double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // use the smaller as the final stress
                 if (svII < spII) {
                     heat_maxwell = true;
-                    heat_has_syy = use_stressyy;
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
-                    if (use_stressyy) syy = svyy;
+                    if (plane_strain) syy = svyy;
                 }
                 else {
                     #pragma acc loop seq
@@ -2706,7 +2702,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     if (failure_mode < 0) rejection = -failure_mode;
                     plstrain[e] += depls;
                     delta_plstrain[e] = depls;
-                    if (var.mat->is_plane_strain) syy = spyy;
+                    if (plane_strain) syy = spyy;
                 }
             }
             break;
@@ -2735,7 +2731,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                        initial_equilibrium,
                                                        pore_pressure_shift, start_angles);
                 int failure_mode;
-                if (var.mat->is_plane_strain) {
+                if (plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
                                      coupled, dpp, law);
                 }
@@ -2761,8 +2757,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
                 maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, sv,
-                        use_stressyy ? &svyy : nullptr, dpp);
-                double svII = use_stressyy ? second_invariant2(sv, svyy) : second_invariant2(sv);
+                        plane_strain ? &svyy : nullptr, dpp);
+                double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
                 // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
@@ -2787,7 +2783,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
                 int failure_mode;
-                if (var.mat->is_plane_strain) {
+                if (plane_strain) {
                     elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
                                      coupled, dpp, law);
                 }
@@ -2795,15 +2791,14 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
                                    coupled, dpp, law);
                 }
-                double spII = use_stressyy ? second_invariant2(sp, spyy) : second_invariant2(sp);
+                double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // use the smaller as the final stress
                 if (svII < spII) {
                     heat_maxwell = true;
-                    heat_has_syy = use_stressyy;
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
-                    if (use_stressyy) syy = svyy;
+                    if (plane_strain) syy = svyy;
                 }
                 else {
                     #pragma acc loop seq
@@ -2813,7 +2808,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     plstrain[e] += depls;
                     delta_plstrain[e] = depls;
                     store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
-                    if (var.mat->is_plane_strain) syy = spyy;
+                    if (plane_strain) syy = spyy;
                 }
             }
             break;
@@ -2824,10 +2819,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         }
         const bool yielded = delta_plstrain[e] > 0;
         if (yielded && (plastic_pore_coefficient != 0 || var.pore_plastic_increment)) {
-            const int dim = var.mat->is_plane_strain ? 3 : NDIMS;
+            const int dim = plane_strain ? 3 : NDIMS;
             const double shear = var.mat->shearm(e);
             const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
-            const double final_trace = trace(s) + (var.mat->is_plane_strain ? syy : 0);
+            const double final_trace = trace(s) + (plane_strain ? syy : 0);
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
             const double plastic_volume = trace(de) - elastic_volume;
             if (plastic_pore_coefficient != 0)
@@ -2839,15 +2834,15 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             double heat = 0;
             if (param.mat.rheol_type == MatProps::rh_viscous || heat_maxwell)
                 heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,
-                                    heat_maxwell, heat_has_syy, heat_syy_start, syy);
+                                    heat_maxwell, plane_strain, heat_syy_start, syy);
             else if (yielded)
                 heat = plastic_heat(var.mat->bulkm(e), var.mat->shearm(e), heat_start, s,
-                                    de, dpp, heat_has_syy, heat_syy_start, syy,
+                                    de, dpp, plane_strain, heat_syy_start, syy,
                                     plastic_work_pressure);
             (*var.shear_heating_rate)[e] = heat / var.dt;
         }
         if (param.control.is_using_mixed_stress) {
-            const double new_trace = use_stressyy ? trace(s) + syy : trace(s);
+            const double new_trace = plane_strain ? trace(s) + syy : trace(s);
             dpressure[e] = new_trace-old_s;
         }
         // Updated without a branch or a select: NVHPC loses conditional updates of

@@ -1263,7 +1263,7 @@ struct MpiSimulation::Impl {
                           *var.vel, *var.dyn_fric_coeff, *var.state_variable);
             break;
         case MpiOp::Nmd:
-            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr, arg == 2);
+            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);
             break;
         case MpiOp::Force:
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
