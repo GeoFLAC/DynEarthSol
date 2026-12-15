@@ -93,10 +93,11 @@ jobs:
       with:
         image: ${{ env.IMAGE }}
 
-    - name: set path for nvc (${{ matrix.ndims }}D)
+    - name: Set the NVHPC host target
       # No HDF5_*_DIR: the Makefile finds the paths itself.
+      # Use an AVX2 target for consistent code generation across runners.
       run: |
-        echo "BASE_MAKE=make NVHPC_DIR=$NVHPC_DIR" >> "$GITHUB_ENV"
+        echo "BASE_MAKE=make NVHPC_DIR=$NVHPC_DIR NVHPC_HOST_TARGET=x86-64-v3" >> "$GITHUB_ENV"
 
     - name: make ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80
       run: make clean openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80 -j
