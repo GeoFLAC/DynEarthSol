@@ -663,6 +663,41 @@ static void declare_parameters(opt::Registry &cfg,
          "4: Rayleigh damping.\n")
         ("control.damping_factor", opt::value<double>(&p.control.damping_factor)->default_value(0.8),
          "A factor for force damping (0-1)")
+        ("control.has_highpass_damping", opt::value<bool>(&p.control.has_highpass_damping)->default_value(false),
+         "Damp the fluctuating part of the velocity? Adds the nodal force\n"
+         "-alpha * mass * (vel - vbar), where vbar is a running mean of the velocity over an\n"
+         "averaging time T_f. Motion steadier than T_f (creep, steady fault slip, rigid rotation) is not\n"
+         "damped; faster fluctuations, the elastic P and S waves of the mass-scaled solver, are,\n"
+         "with damping ratio alpha/(2*omega). It removes the strain-rate noise radiated by\n"
+         "slipping faults, at no cost in dt. Acts on top of control.damping_option. It adds no\n"
+         "length scale, so it does not make shear bands mesh-independent. Needs\n"
+         "control.is_quasi_static and not control.has_PT, and is not available with\n"
+         "control.use_global_velocity_scaling (which RSF rheologies turn on: the pseudo wave speed\n"
+         "then changes over an earthquake cycle, and one alpha and T_f cannot follow it) or in MPI\n"
+         "or GPU builds. The mean velocity is interpolated through remeshing like vel and is\n"
+         "checkpointed.\n")
+        ("control.highpass_damping_rate", opt::value<double>(&p.control.highpass_damping_rate)->default_value(0),
+         "Damping rate alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
+         "c = max boundary velocity (or control.characteristic_speed) * control.inertial_scaling\n"
+         "is the pseudo wave speed and L the largest extent of the initial domain; this damps\n"
+         "the domain-scale modes about 6.5 times critically. For motion slower than T_f the\n"
+         "force acts as an added mass alpha * T_f * mass, which slows that motion (the drift\n"
+         "toward equilibrium, not the pseudo waves) by sqrt(1 + alpha * T_f), which the startup\n"
+         "line prints (with the default alpha and T_f = 10 H / c, sqrt(1 + 500 H / L): ~22 on a\n"
+         "square domain, ~7 on a 10:1 one). Keep it much smaller than c / V\n"
+         "(= control.inertial_scaling for V the max boundary velocity). Gravity-driven adjustment\n"
+         "slows by the same factor: a model that starts out of isostatic balance relaxes that\n"
+         "many times slower. Relax it first with ic.isostasy_adjustment_time_in_yr, which runs\n"
+         "before the damping starts, or use a shorter T_f.\n")
+        ("control.highpass_averaging_time", opt::value<double>(&p.control.highpass_averaging_time)->default_value(0),
+         "Averaging time T_f of the running mean of control.has_highpass_damping (in seconds); not\n"
+         "the time the damping takes to act, which is 1/alpha. Required, > 0, when the damping is\n"
+         "on: the running mean treats motion that changes faster than T_f as noise, so a T_f\n"
+         "near the time over which a fault localizes damps the localization itself. Set it longer\n"
+         "than the wave periods and shorter than the time over which the slip rates should\n"
+         "change. A start is 10 * H / c, ten wave crossings of the smallest extent H of the\n"
+         "initial domain, which the startup line prints; check the localization against a run\n"
+         "without damping.\n")
 
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
@@ -2185,6 +2220,7 @@ static void check_mpi_support(const Param& p)
         {"mat.permeability_evolution_option", p.mat.permeability_evolution_option != 0},
         {"mat.pore_recovery_time", any_positive(p.mat.pore_recovery_time)},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
+        {"control.has_highpass_damping", p.control.has_highpass_damping},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
         {"sim.derived_fields = darcy-flux", (p.sim.derived_fields & derived_darcy_flux) != 0},
     };
@@ -2752,6 +2788,29 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }
+        if ( !(p.control.highpass_damping_rate >= 0 && std::isfinite(p.control.highpass_damping_rate)) ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_damping_rate must be finite and nonnegative.");
+        }
+        if ( !(p.control.highpass_averaging_time >= 0 && std::isfinite(p.control.highpass_averaging_time)) ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_averaging_time must be finite and nonnegative.");
+        }
+        if ( p.control.has_highpass_damping ) {
+#ifdef ACC
+            die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not implemented for GPU builds.");
+#endif
+            if ( p.control.highpass_averaging_time == 0 ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.highpass_averaging_time > 0:\n"
+                    "the averaging time decides which motion is damped (see its help).");
+            }
+            if ( !p.control.is_quasi_static ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.is_quasi_static = yes:\n"
+                    "with true inertia the waves it removes are physical.");
+            }
+            if ( p.control.has_PT ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not supported with control.has_PT:\n"
+                    "the pseudo-transient iterations exclude artificial damping.");
+            }
+        }
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {
@@ -2920,6 +2979,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.control.use_global_velocity_scaling = true;
             std::cerr << "Warning: RSF rheology requires control.use_global_velocity_scaling=true. Forcing it on.\n";
         }
+        // After the RSF rheologies force the global velocity scaling on.
+        if (p.control.has_highpass_damping && p.control.use_global_velocity_scaling)
+            die(EXIT_CONFIG_VALUE,
+                "control.has_highpass_damping is not supported with "
+                "control.use_global_velocity_scaling (on with every RSF rheology): the pseudo wave "
+                "speed then changes over an earthquake cycle, and one damping rate and averaging "
+                "time cannot follow it.");
         if (p.control.mass_scaling_reference_speed ==
                 mass_scaling_speed_bulk &&
             !p.control.use_global_velocity_scaling) {
