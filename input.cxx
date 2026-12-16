@@ -4493,24 +4493,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
                 // The pair's intrinsic-solid writeback P_s = pf + P_e/(1-phi) is singular at phi =
                 // 1, and melting may pass the transport bound porosity_max, so the pair requires
-                // phi_max < 1. The pair storage (alpha - phi)*beta_s goes negative where phi >
-                // alpha: phi_max must also stay below the smallest Biot alpha.
-                {
-                    // p.mat.biot_coeff fills later in validate_parameters (get_numbers below): read
-                    // a local copy; the member vector is empty here.
-                    double_vec biot_local;
-                    get_numbers(vm, "mat.biot_coeff", biot_local, p.mat.nmat, "mat.num_materials", true);
-                    double alpha_min = 1.0;
-                    for (int m = 0; m < p.mat.nmat; ++m)
-                        alpha_min = std::min(alpha_min, biot_local[m]);
-                    if ( p.mat.porosity_max >= std::min(1.0, alpha_min) ) {
-                        die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair requires mat.porosity_max < min(1, "
-                                  "mat.biot_coeff) (the intrinsic-solid writeback P_s = pf + P_e/(1-phi) "
-                                  "is singular at phi = 1, the pair storage (alpha-phi)*beta_s goes "
-                                  "negative at phi > alpha, and phi saturates AT porosity_max); got "
-                                  "porosity_max = ", p.mat.porosity_max, ", min alpha = ", alpha_min, ".");
-                    }
-                }
+                // phi_max < 1 (biot_coeff = 1 is required below).
+                if ( p.mat.porosity_max >= 1.0 )
+                    die_error(EXIT_CONFIG_VALUE, "control.compaction_yp_pair requires mat.porosity_max < 1 (the "
+                              "intrinsic-solid writeback P_s = pf + P_e/(1-phi) is singular at phi = 1, "
+                              "and phi saturates AT porosity_max); got porosity_max = ",
+                              p.mat.porosity_max, ".");
             }
             // control.compaction_cfl_factor and compaction_pt_sweeps_max: below the pair block so compaction_pt_sweeps is final.
             if ( p.control.compaction_pt_sweeps_max < 0
@@ -4579,9 +4567,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                                   "model).");
                     }
                 }
-                // alpha = 1 DECLARES incompressible grains: the pair storage drops the
-                // grain term identically, so an explicitly-set grain modulus is ignored.
-                if ( !vm.defaulted("mat.bulk_modulus_s") )
+                // alpha = 1 DECLARES incompressible grains, so an explicitly-set grain modulus
+                // is ignored.
+                if ( vm.count("mat.bulk_modulus_s") )
                     std::cout << "Note: mat.bulk_modulus_s is set but mat.biot_coeff = 1 "
                               << "declares incompressible grains -- compaction flow ignores it "
                               << "(grain_compressibility = 0).\n";

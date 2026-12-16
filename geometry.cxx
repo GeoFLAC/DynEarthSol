@@ -86,8 +86,7 @@ static inline double inertial_bulkm(const Param& param, const Variables& var, in
     if (param.control.is_compaction_flow() &&
         param.control.compaction_yp_pair) {
         const double phi_u = std::max((*var.porosity)[e], phi_st);
-        k += 1.0 / cf_storage_pair(phi_u, cf_beta_f(param), var.mat->alpha_biot(e),
-                                    var.mat->beta_mineral(e));
+        k += 1.0 / hydraulic_inverse_biot_modulus(*var.mat, e, phi_u);
     }
     return k;
 }
@@ -2370,15 +2369,11 @@ double compute_dt(const Param& param, Variables& var)
                 // subcycle count under-resolves the true D_h.
                 double S_f;
                 if (param.control.compaction_yp_pair) {
-                    S_f = cf_storage_pair(std::max(phi, phi_st), cf_beta_f(param),
-                                           var.mat->alpha_biot(e),
-                                           var.mat->beta_mineral(e));
+                    S_f = hydraulic_inverse_biot_modulus(*var.mat, e, std::max(phi, phi_st));
                     // No legacy-storage under-bound for the band: input.cxx rejects compaction-flow with
                     // biot_coeff != 1, where S_legacy = S_pair + 1/K > S_pair.
                 } else {
-                    S_f = cf_storage_legacy(phi, cf_beta_f(param),
-                                             var.mat->alpha_biot(e),
-                                             var.mat->bulkm(e));
+                    S_f = cf_storage_legacy(*var.mat, e, phi);
                 }
                 const double D_h = (k / cf_eta_f(param)) / S_f;
                 // control.compaction_cfl_factor scales only the Picard substep bound; the unscaled one feeds

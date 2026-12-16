@@ -573,7 +573,6 @@ private:
     const double_vec *pore_strain, *plastic_porosity, *created_pores;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
-    double_vec bulk_modulus_s;   // compaction flow only: beta_mineral is their inverse harmonic mean
     std::vector<SaturationLaw> saturation_laws;
     double_vec frame_yield_by_mat;  // per-material frame compaction yield [Pa]
 

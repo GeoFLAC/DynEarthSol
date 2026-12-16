@@ -1426,7 +1426,6 @@ __attribute__((noinline))
 static void evolve_pore_pressure_body(const Param& param, const Variables& var, double_vec& fluid_pressure,
                                       const double_vec* pf_base, double omega, bool reuse_solid)
 {
-    double beta_f  = cf_beta_f(param);
     double dt      = var.dt;
     double tau_min = 1.0e-30;
     CfDatum datum = cf_datum_setup(param, var);   // fluid reference column; non-const: gcc 8 rejects const in shared()
@@ -1526,7 +1525,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     // Bit-exact: no reductions, every write is per-element.
     #ifndef ACC
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
-        shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, beta_f, dt, tau_min, datum, \
+        shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, dt, tau_min, datum, \
                yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
                msrc, rock, src_fac, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
                rock_rate, rate_pj)
@@ -1608,12 +1607,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             // Pair storage (constant-strain 1/M; = phi*beta_f at alpha = 1).
             // The storage phi follows the closure convention (raw porosity, like
             // zeta1/s_c; floored under rock melting); only the P_t/P_s conversion requires phi_pt.
-            // beta_s is dead when alpha >= 1 (cf_storage_pair drops it; input.cxx requires
-            // biot_coeff == 1.0 in a compaction-flow run), so beta_mineral is not evaluated then.
-            const double alpha_e = var.mat->alpha_biot(e);
-            const double S_f   = cf_storage_pair(std::max(phi, phi_st), beta_f, alpha_e,
-                                                  (alpha_e >= 1.0) ? 0.0
-                                                                   : var.mat->beta_mineral(e));
+            const double S_f   = hydraulic_inverse_biot_modulus(*var.mat, e, std::max(phi, phi_st));
             const double zeta1 = (1.0 - phi) * (*var.zeta)[e];
             const double r_b   = (zeta1 > 0.0) ? K_e * dt / zeta1 : 0.0;
             const double s_c   = (zeta1 > 0.0) ? dt / (S_f * zeta1) : 0.0;
@@ -1864,7 +1858,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         // so in melt-rich surface elements tau can fall to ~1e-4 s << dt, where an explicit term
         // would overshoot ~1e9x and detonate pf; the implicit form gives pf -> pf_target as
         // tau -> 0 and the explicit limit as tau -> inf.
-        double S_f = cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e), var.mat->bulkm(e));
+        double S_f = cf_storage_legacy(*var.mat, e, phi);
         double tau = S_f * (*var.zeta)[e];                               // relaxation time
         if (tau < tau_min) tau = tau_min;
         const double r = dt / tau;
@@ -1926,7 +1920,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         // Top-row elements are Dirichlet-pinned by apply_pf_top_bc below and never cavitate
         // (clamping them would grow a fake void against the pin every substep).
         if (cavit && !yp_pair && !is_top_e) {
-            const double S_l = cf_storage_legacy(phi, beta_f, var.mat->alpha_biot(e), var.mat->bulkm(e));
+            const double S_l = cf_storage_legacy(*var.mat, e, phi);
             const double head = fluid_pressure[e] - pf_floor;
             const double vap0 = vap_start[e];
             double vap = vap0 - S_l * head;

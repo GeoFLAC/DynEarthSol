@@ -317,9 +317,7 @@ static void init_fields(const Param& param, Variables& var)
             double tc_min = 1e300, tc_max = 0.0, tc_sum = 0.0; long n_super = 0;
             for (int e = 0; e < var.nelem; ++e) {
                 const double K_e = var.mat->bulkm(e), G_e = var.mat->shearm(e);
-                const double M = 1.0 / cf_storage_legacy((*var.porosity)[e],
-                                                          cf_beta_f(param),
-                                                          var.mat->alpha_biot(e), K_e);
+                const double M = 1.0 / cf_storage_legacy(*var.mat, e, (*var.porosity)[e]);
                 const double tc = M / (K_e + 4.0 * G_e / 3.0);
                 tc_min = std::min(tc_min, tc); tc_max = std::max(tc_max, tc);
                 tc_sum += tc; if (tc > 1.0) ++n_super;

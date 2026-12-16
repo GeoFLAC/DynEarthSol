@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 
+#include "hydraulics.hpp"
+
 // ---- compaction-flow constitutive closures (single source) --------------------------------------------
 // var.stress is the intrinsic solid stress, compaction-flow on or off: the pair converts to its (P_t, P_e)
 // only at its read/write-back in evolve_pore_pressure (compaction_flow.cxx), where the convention lives.
@@ -25,8 +27,6 @@ constexpr double CF_PHI_EPS = 1.0e-8;
 // arithmetic. Per-element reads come with one porosity field (#157 step 5).
 #pragma acc routine seq
 inline double cf_rho_f(const Param& p)  { return p.mat.fluid_rho0[0]; }
-#pragma acc routine seq
-inline double cf_beta_f(const Param& p) { return 1.0 / p.mat.fluid_bulk_modulus[0]; }
 #pragma acc routine seq
 inline double cf_eta_f(const Param& p)  { return p.mat.fluid_visc[0]; }
 #pragma acc routine seq
@@ -117,16 +117,10 @@ inline double cf_bg_phi_elem(const Variables& var, const double_vec& bg_mat, dou
 //    at G << K the Terzaghi consolidation storage: the right coefficient for a pf equation with
 //    no explicit solid-coupling term.
 #pragma acc routine seq
-inline double cf_storage_pair(double phi, double beta_f, double alpha, double beta_s)
+inline double cf_storage_legacy(const MatProps& mat, int e, double phi)
 {
-    return (alpha >= 1.0) ? phi * beta_f
-                          : phi * beta_f + (alpha - phi) * beta_s;
-}
-
-#pragma acc routine seq
-inline double cf_storage_legacy(double phi, double beta_f, double alpha, double bulkm_e)
-{
-    return phi * beta_f + alpha * alpha / bulkm_e;
+    const double alpha = mat.alpha_biot(e);
+    return hydraulic_inverse_biot_modulus(mat, e, phi) + alpha * alpha / mat.bulkm(e);
 }
 
 // Background matrix shear viscosity eta_s for delta_c estimates and the RK4 magmon seeder, the one
