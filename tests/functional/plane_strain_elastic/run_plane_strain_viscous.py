@@ -11,9 +11,10 @@ with f1 = 1 - G dt / (2 eta), f2 = 1 / (1 + G dt / (2 eta)) and tr(de) the in-pl
 strain increment; the viscous law gives d = -2 eta tr(de) / (3 dt). The volume
 change moves only the mean, the in-plane stress rotation keeps the trace and syy,
 and the mixed-stress smoothing moves the three normal stresses together, so none
-of them changes d. The EVP material is too strong to yield; it stores whichever of
-the Maxwell and elastic stresses has the smaller J2, and in this loading that is
-the Maxwell stress (the check fails otherwise).
+of them changes d. The two EVP materials, with and without rate-and-state
+friction, are too strong to yield; each stores whichever of the Maxwell and elastic
+stresses has the smaller J2, and in this loading that is the Maxwell stress (the
+check fails otherwise).
 """
 
 import configparser
@@ -32,7 +33,7 @@ REPO_ROOT = HERE.parents[2]
 EXE = Path(sys.argv[1] if len(sys.argv) > 1 else REPO_ROOT / "dynearthsol2d").resolve()
 CFG = HERE / "plane_strain_elastic.cfg"
 MODEL = "plane-strain-viscous"
-STEPS = 6
+STEPS = 6           # more than one, so that the stored deviator enters the checked updates
 SHEAR = 2.0e8
 VISCOSITY = 4.0e8   # G dt / eta = 0.5 at dt = 1 s: the relaxation is visible each step
 DT = 1.0
@@ -53,7 +54,8 @@ def run(rheology: str, mixed_stress: bool, run_dir: Path):
     cfg["sim"].update(modelname=MODEL, max_steps=str(STEPS), output_step_interval="1")
     cfg["control"].update(fixed_dt=str(DT), has_moving_mesh="yes",
                           is_using_mixed_stress="yes" if mixed_stress else "no")
-    # min = max viscosity fixes eta; the cohesion keeps the EVP material elastic.
+    # min = max viscosity fixes eta. The cohesion keeps the EVP materials from yielding:
+    # 1e12 Pa is about six orders above the ~1 MPa stresses of this loading.
     cfg["mat"].update(rheology_type=rheology, min_viscosity=str(VISCOSITY),
                       max_viscosity=str(VISCOSITY), cohesion0="[1e12]", cohesion1="[1e12]")
     cfg_path = run_dir / "input.cfg"
@@ -61,9 +63,7 @@ def run(rheology: str, mixed_stress: bool, run_dir: Path):
         cfg.write(stream)
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
-    with (run_dir / "run.log").open("w") as log:
-        subprocess.run([str(EXE), str(cfg_path)], cwd=run_dir, env=env, check=True,
-                       stdout=log, stderr=subprocess.STDOUT)
+    subprocess.run([str(EXE), str(cfg_path)], cwd=run_dir, env=env, check=True)
 
 
 def check(rheology: str, mixed_stress: bool, run_dir: Path):
@@ -98,7 +98,8 @@ def check(rheology: str, mixed_stress: bool, run_dir: Path):
 if not EXE.is_file():
     raise FileNotFoundError(f"executable not found: {EXE}")
 
-for rheology in ("maxwell", "viscous", "elasto-visco-plastic"):
+for rheology in ("maxwell", "viscous", "elasto-visco-plastic",
+                 "elasto-visco-plastic-rate-state-friction"):
     for mixed_stress in (False, True):
         with tempfile.TemporaryDirectory(prefix="des-plane-strain-viscous-") as tmp:
             run(rheology, mixed_stress, Path(tmp))
