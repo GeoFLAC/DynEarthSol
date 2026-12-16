@@ -844,8 +844,10 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(*var.energy_balance,"sensible energy balance");
         bin.write_aux_array(var.split_energy_balance,"fixed-stress energy balance");
     }
-    if (var.pore_strain)
+    if (var.pore_strain) {
+        bin.write_scalar(1,"pore closure version");
         bin.write_cell_array(*var.pore_strain, "pore strain");
+    }
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
     if (param_.control.hydraulic_dt_multiplier > 1)

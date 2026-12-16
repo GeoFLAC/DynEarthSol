@@ -753,15 +753,32 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 read_required(bin,*var.pore_fill,"created pore saturation","Missing created pore filling.",
                               "Invalid created pore filling.",[](double x,int) { return x >= 0 && x <= 1; });
             }
-            if (var.pore_strain)
+            if (var.pore_strain) {
+                int version = 0;
+                if (bin.has_array("pore closure version")) {
+                    bin.read_scalar(version,"pore closure version");
+                    if (version != 1) die(EXIT_IO_RESTART,"Unsupported pore closure version.");
+                }
                 read_required(bin, *var.pore_strain, "pore strain",
                               "Evolving porosity requires pore strain in the checkpoint.",
-                              "Invalid porosity checkpoint state.", [&var](double strain, int e) {
+                              "Invalid porosity checkpoint state.", [&var,version](double strain, int e) {
+                                  // Preserve the actual pore volume of a checkpoint
+                                  // written with the unbounded Biot strain coordinate.
+                                  if (version == 0 && strain < 0) {
+                                      const double ref = var.mat->phi0(e), a = var.mat->existing_biot(e);
+                                      if (ref > 0 && a > ref) {
+                                          const double old = biot_porosity(ref,a,strain);
+                                          if (!(old > 0)) return false;
+                                          if (old < pore_transition(ref,a))
+                                              (*var.pore_strain)[e] = biot_pore_strain(ref,a,old);
+                                      }
+                                  }
                                   const double phi = var.mat->phi(e);
                                   return std::isfinite(strain) &&
                                       ((phi == 0 && var.mat->phi0(e) == 0) ||
                                        (phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e)));
                               });
+            }
             if (var.pore_dilation) {
                 const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
                 read_required(bin, *var.pore_dilation, "pore dilation", missing,
@@ -909,6 +926,17 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    // A legacy nodal pressure or temperature gradient may sample both
+    // sides of the transition even if the mean pore volume is unchanged.
+    if (var.fluid_split && !bin.has_array("pore closure version") && bin.has_array("fluid mass")) {
+        double_vec saved(var.nnode);
+        bin.read_array(saved,"fluid mass");
+        for (int n = 0; n < var.nnode; ++n) {
+            const double mass = nodal_fluid_mass(param,var,n);
+            if (!(std::fabs(saved[n]-mass) <= 1e-10*std::max(saved[n],mass)))
+                die(EXIT_IO_RESTART,"Legacy pore closure would change the saved nodal water mass.");
+        }
+    }
     bool hydraulic_order_changed = false;
     if (param.control.has_hydraulic_diffusion) {
         const bool saved_strain_form = bin.has_array("physical hydraulic step");
@@ -1166,10 +1194,13 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
             if (var.pore_dilation) {
                 const double gap = alpha-phi;
                 double &dilation = (*var.pore_dilation)[e];
-                if (recoverable != gap*std::expm1(dilation)) {
-                    if (!(gap > 0.))
+                const double ref = var.mat->phi0(e);
+                if (recoverable != recovered_porosity(ref,alpha,phi,dilation)) {
+                    if (!(gap > 0. && recoverable < phi))
                         die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
-                    dilation = std::log1p(recoverable/gap);
+                    dilation = phi-recoverable >= pore_transition(ref,alpha)
+                        ? std::log1p(recoverable/gap)
+                        : biot_pore_strain(ref,alpha,phi)-biot_pore_strain(ref,alpha,phi-recoverable);
                 }
             }
         }

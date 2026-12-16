@@ -2839,7 +2839,15 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
             const double final_trace = trace(s) + (var.mat->is_plane_strain ? syy : 0);
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
-            const double plastic_volume = trace(de) - elastic_volume;
+            double plastic_volume = trace(de) - elastic_volume;
+            if (var.mat->can_open(e)) {
+                // An isochoric shear return must not connect an intact cell
+                // through cancellation in the difference of stress traces.
+                const double scale = std::fabs(trace(de)) + delta_plstrain[e] +
+                    (std::fabs(final_trace)+std::fabs(pore_start_trace)+dim*std::fabs(dpp))/bulk;
+                if (std::fabs(plastic_volume) <= 64*std::numeric_limits<double>::epsilon()*scale)
+                    plastic_volume = 0;
+            }
             if (plastic_pore_coefficient != 0)
                 (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * plastic_volume;
             if (var.pore_plastic_increment && !initial_equilibrium)

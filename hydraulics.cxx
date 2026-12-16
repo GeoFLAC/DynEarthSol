@@ -179,8 +179,10 @@ inline void update_plastic_porosity(const Variables &var, int e)
     if (!var.plastic_porosity) return;
     double &pore = (*var.plastic_porosity)[e];
     const double change = (*var.pore_plastic_increment)[e];
-    pore = biot_porosity(pore,var.mat->failure_pressure_coeff(e),change);
-    if (pore < 0) pore = 0;
+    if (change == 0 || (change < 0 && pore == 0)) return;
+    const double reference = var.mat->phi0(e);
+    pore = advance_porosity(reference > 0 ? reference : pore,
+                            var.mat->failure_pressure_coeff(e),pore,change);
 }
 
 // Pore dilation after its recovery and the accepted plastic increment.
@@ -837,7 +839,8 @@ void prepare_pore_recovery(const Variables &var)
     for (int e = 0; e < var.nelem; ++e) {
         const double rate = var.mat->pore_recovery_rate(e);
         const double change = (*var.pore_dilation)[e]*(-std::expm1(-var.dt*rate));
-        const double loss = (var.mat->alpha_biot(e)-var.mat->phi(e))*std::expm1(change);
+        const double loss = recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),
+                                               var.mat->existing_porosity(e),change);
         (*var.pore_recovery)[e] = change;
         if (!(rate >= 0 && std::isfinite(rate) && change >= 0 && std::isfinite(change) &&
               loss >= 0 && std::isfinite(loss))) invalid = 1;
@@ -846,11 +849,18 @@ void prepare_pore_recovery(const Variables &var)
 }
 
 #pragma acc routine seq
-static double plastic_pore_strain_increment(double gap, double volume)
+static double plastic_pore_strain_increment(double ref, double alpha, double phi,
+                                            double eps, double volume)
 {
     if (volume == 0) return 0;
+    const double trial = advance_porosity(ref,alpha,phi,eps);
+    const double gap = alpha-trial;
     if (!(gap > 0 && volume < gap && std::isfinite(volume)))
         return std::numeric_limits<double>::quiet_NaN();
+    // An opening can leave the compaction tail. A closing increment
+    // advances along that tail and cannot consume more than is present.
+    if (volume > 0 && trial < pore_transition(ref,alpha))
+        return biot_pore_strain(ref,alpha,trial+volume)-biot_pore_strain(ref,alpha,trial);
     return -std::log1p(-volume/gap);
 }
 
@@ -888,9 +898,9 @@ void update_porosity(const Param &param, const Variables &var)
                    - var.mat->alpha_solid(e) * hydraulic_temperature_change(var, e)
                    - (var.pore_recovery ? (*var.pore_recovery)[e] : 0);
         if (var.pending_plastic_pore_content && (*var.pending_plastic_pore_content)[e] != 0)
-            eps += plastic_pore_strain_increment((alpha-phi0)*std::exp(-eps),
+            eps += plastic_pore_strain_increment(phi0,alpha,phi0,eps,
                                                 (*var.pending_plastic_pore_content)[e]);
-        const double phi = biot_porosity(phi0, alpha, eps);
+        const double phi = advance_porosity(phi0, alpha, phi0, eps);
         (*var.etmp)[e] = eps;
         if (!biot_porosity_valid(*var.mat, e, phi) || !std::isfinite(eps))
             invalid = 1;
@@ -975,7 +985,7 @@ static void pressure_element(const Param &param, const Variables &var, int e,
     coef.exchange = var.matrix_pressure ? var.mat->exchange(e) : 0;
     coef.matrix_capacity = var.matrix_pressure ? var.mat->matrix_capacity(e) : 0;
     const double loss = var.pore_recovery
-        ? (alpha-var.mat->phi(e))*std::expm1((*var.pore_recovery)[e]) : 0;
+        ? recovered_porosity(var.mat->phi0(e),alpha,var.mat->phi(e),(*var.pore_recovery)[e]) : 0;
     coef.recovery = loss*volume/(NODES_PER_ELEM*var.dt);
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     coef.thermal = param.control.has_thermal_pressurization && var.old_temperature
@@ -1450,15 +1460,13 @@ double opened_volume(const Variables &var, int e, int i, double fraction, double
     const auto frame = var.mat->pore_frame(e);
     if (!frame.weight) return 0;
     const double plastic = fraction*(*var.pore_plastic_increment)[e];
-    // Compaction can consume at most the existing void. A negative trial
-    // would require a positive pressure just to reach zero storage.
-    const double trial = std::max(0.,biot_porosity(old,frame.plastic,plastic));
-    const double alpha = frame.biot(std::max(old,trial));
-    if (alpha == 0) return 0;
+    if (old == 0 && plastic <= 0) return 0;
+    const double trial = advance_porosity(old,frame.plastic,old,plastic);
+    if (trial == 0) return 0;
+    const double alpha = frame.biot(trial);
     const double strain = fraction*dilation-plastic+frame.beta*pressure_change;
-    const double pore = biot_porosity(trial,alpha,strain);
-    if (pore <= 0) return 0;
-    slope = (alpha-pore)*frame.beta;
+    const double pore = advance_porosity(trial,alpha,trial,strain);
+    slope = (pore_coupling(trial,alpha,pore)-pore)*frame.beta;
     return pore < frame.weight ? pore : std::numeric_limits<double>::quiet_NaN();
 }
 
@@ -1508,7 +1516,7 @@ struct CurrentReference
     std::array<double,fluid_pore_motion+1> operator[](int e) const
     {
         double p, t; fluid_means(var,e,p,t);
-        return {var.mat->existing_porosity(e),p,t,effective_fluid_volume(param,var,e),0,0,0,0};
+        return {var.mat->existing_porosity(e),p,t,effective_fluid_volume(param,var,e),0,(*var.pore_strain)[e],0,0};
     }
 };
 
@@ -1558,8 +1566,14 @@ double invert_patch_fluid_mass(const Variables &var, const Reference &reference,
         const double gap = alpha-r[fluid_phi];
         // With incompressible grains, pressure cannot change pore volume.
         if (gap > 0 && beta_s > 0) {
-            const double pore_limit = std::log(gap/alpha) - fraction*r[fluid_pore_motion] +
-                fraction*r[fluid_recovery] + var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
+            // Bound the mass bracket at the normal range of the pore
+            // fraction, including the log-linear compaction tail.
+            const double ref = var.mat->phi0(e);
+            const double join = pore_transition(ref,alpha);
+            const double pore_limit = biot_pore_strain(ref,alpha,join) +
+                (exponent_floor-std::log(join))*(ref/alpha) - r[fluid_pore_strain] -
+                fraction*r[fluid_pore_motion] + fraction*r[fluid_recovery] +
+                var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
             lower = std::max(lower, r[fluid_pressure]+(pore_limit+roundoff)/beta_s);
         }
     }
@@ -1744,9 +1758,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             if (plastic != 0) {
                 // Apply the extra plastic pore volume at frozen p and T. Express it
                 // as a strain so transport and the saved porosity use the same law.
-                const double gap = (var.mat->existing_biot(e)-r[fluid_phi]) *
-                                   std::exp(r[fluid_recovery]-r[fluid_log_volume]);
-                const double increment = plastic_pore_strain_increment(gap,plastic);
+                const double increment = plastic_pore_strain_increment(var.mat->phi0(e),
+                    var.mat->existing_biot(e),r[fluid_phi],r[fluid_log_volume]-r[fluid_recovery],plastic);
                 if (!std::isfinite(increment))
                     die(EXIT_RUNTIME_NAN,"Plastic pore volume leaves the Biot porosity range.");
                 r[fluid_pore_motion] += increment;
@@ -2409,8 +2422,11 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e = 0; e < var.nelem; ++e) {
-        double increment = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,false).equivalent_increment;
-        increment *= var.mat->existing_biot(e);
+        const double a = var.mat->existing_biot(e);
+        const double old = pore_coupling(var.mat->phi0(e),a,reference[e][fluid_phi]);
+        const double current = var.mat->host_coupling(e);
+        const auto load = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,old != current);
+        double increment = old*load.equivalent_increment + (old-current)*load.equivalent;
         if (var.mat->can_open(e))
             increment += initial_load[e]-var.mat->created_load(e,*var.ppressure,*var.pore_fill);
         for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;

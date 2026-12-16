@@ -78,10 +78,11 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
     const double alpha_s = mat.alpha_solid(e), alpha_f = mat.alpha_fluid(e);
     const double increment = -volume_strain-beta_s*(p-reference_p)+
                              alpha_s*(t-reference_t)+recovery;
-    const double next = alpha == 0 ? 0 : phi-(alpha-phi)*std::expm1(increment);
+    const double next = alpha == 0 ? 0 : advance_porosity(mat.phi0(e),alpha,phi,-increment);
+    const double coupling = pore_coupling(mat.phi0(e),alpha,next);
     const double density = fluid_density(mat,e,p,t,t0);
-    FluidState state = {next,density,next,density*pore_weighted(next,alpha,beta_f,beta_s),
-                                       -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
+    FluidState state = {next,density,next,density*pore_weighted(next,coupling,beta_f,beta_s),
+                                       -density*pore_weighted(next,coupling,alpha_f,alpha_s)};
     if (mat.has_partial_saturation) {
         double sat, derivative;
         state.host_effective = element_effective_saturation(mat,e,p,&sat,&derivative);

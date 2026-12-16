@@ -2209,7 +2209,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
                 transport += (sediment_phi-transport)*added;
             }
             const double recoverable = var.pore_dilation
-                ? (var.mat->alpha_biot(e) - phi0) * std::expm1((*var.pore_dilation)[e])
+                ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),phi0,(*var.pore_dilation)[e])
                 : 0.;
             pore_volume_fractions[2*i+1] = recoverable * (1. - added);
         }

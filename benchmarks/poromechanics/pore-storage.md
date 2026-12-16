@@ -82,6 +82,39 @@ The smaller cell porosity reduces initial water mass and pressure loading
 by a factor of 2,000 at the same pressure. A finite limiting pressure slope
 therefore does not imply finite storage at zero porosity.
 
+## Compaction at small pore volume
+
+For a pre-existing pore fraction $\phi_0$ with $\alpha_0>\phi_0>0$,
+let $x$ denote the pore strain. For isothermal elastic loading,
+$dx=d\epsilon_v+dp/K_s$. DES limits the fractional rate of pore closure
+to $c=\alpha_0/\phi_0$ per unit strain. The two slopes meet at
+$\phi_*=\alpha_0/(1+c)$.
+
+$$
+\frac{d\phi}{dx}=\min(\alpha_0-\phi,c\phi),\qquad
+\phi(x)=
+\begin{cases}
+\alpha_0-(\alpha_0-\phi_0)e^{-x} & x\ge x_* ,\\
+\phi_* e^{c(x-x_*)} & x<x_* ,
+\end{cases}
+\quad
+x_*=\log\frac{\alpha_0-\phi_0}{\alpha_0-\phi_*}.
+$$
+
+Both porosity and its slope are continuous. Unloading follows the same
+curve. Removing a recoverable dilation $d$ releases the pore fraction
+$\phi(x)-\phi(x-d)$. Like the [MOOSE PorousFlow porosity model](https://mooseframework.inl.gov/docs/site/modules/porous_flow/porosity.html),
+this construction preserves positive porosity under compression. The
+rate and transition above are DES modeling choices.
+
+In the finite-density law the pore-volume derivative
+$\alpha_{\rm eff}=\phi+d\phi/dx$ enters both storage and pressure
+loading. For a homogeneous host with finite $K_s$, the bulk modulus is
+$K_d=(1-\alpha_{\rm eff})K_s$. As pores close, the solid can still
+compress. With incompressible grains DES retains the prescribed bulk
+modulus. Linear storage keeps its reference Biot coefficients and is
+a small-strain approximation even when the transport geometry evolves.
+
 ## Initially intact material
 
 For the first constitutive test, use the Mori–Tanaka estimate for spherical
@@ -102,16 +135,23 @@ compliance at the same porosity. See [Selvadurai and Suvorov
 
 The solver stores the created pore volume per bulk volume at each simplex
 corner for the lumped mass calculation. For an initially intact share $w$,
-that volume fraction is $wu$. During a step it first integrates
-$du=(b-u)d\epsilon_v^p$ and stops plastic closure at zero void volume.
-From this nonnegative trial fraction it integrates
-$du=(\alpha-u)(d\epsilon_v^e+dp/K_s)$ using the larger of the initial and
-trial fractions to evaluate $\alpha$. The pressure increment applies to
-filled pores. The final volume has a lower bound of zero. Pressure can
-keep a compacting pore open when water is trapped. In a mixed element,
-only the initially porous constituents enter the separate
-$(b-\alpha)d\epsilon_v^p$ correction. The element uses harmonic bulk
-stiffness and volume-weighted coupling.
+that volume fraction is $wu$. The first plastic dilation opens a pore
+according to $du=(b-u)d\epsilon_v^p$. For an open pore, integrate this
+law with the compaction limit above using the starting $u$ and $b$
+as the reference pair. Use the trial $u$ and its Mori–Tanaka coefficient
+as the reference pair for $du=(\alpha-u)(d\epsilon_v^e+dp/K_s)$.
+The pressure increment applies to filled pores. Trapped water resists
+further closure. In a mixed element, only the initially porous constituents
+enter the separate $(b-\alpha_0)d\epsilon_v^p$ correction. The element
+uses harmonic bulk stiffness and volume-weighted coupling.
+
+With evolving porosity, DES scales negative dilation angles by
+$(1-w)\alpha_{\rm eff}/\alpha_0+w\alpha(u)$, omitting the host term
+when $w=1$. This assumes that the contractive part of shear flow
+decreases with the compliant pore fraction. It is a constitutive
+assumption that needs calibration for a given rock. Positive dilation
+angles retain their input values. At zero porosity shear can therefore
+create space, while further pore collapse is impossible.
 
 ## Local filling condition
 
@@ -181,8 +221,8 @@ for permeability and the `porosity` output.
 
 - `0` keeps porosity fixed.
 - `1` uses the physical porosity, including elastic and plastic changes.
-- `2` integrates $d\phi_k=(b-\phi_k)d\epsilon_v^p$ with a lower bound of
-  zero. Elastic loading still changes `storage porosity`
+- `2` integrates $d\phi_k=(b-\phi_k)d\epsilon_v^p$ with the same
+  compaction limit. Elastic loading still changes `storage porosity`
   and pressure. The transport geometry stays fixed during elastic loading.
 
 For `mat.permeability_evolution_option` equal to `1` or `2`, use
@@ -205,6 +245,10 @@ Existing pore constituents retain their own relative permeability laws.
 
 `Biot coefficient` and `drained bulk modulus` are element
 fields. Restart preserves the filling state and corner volumes.
+Checkpoints store a pore closure version with the strain. For a checkpoint
+without this version, DES converts the strain at fixed pore volume and
+checks saved nodal water masses when available. If the conversion would
+change them beyond a relative tolerance of $10^{-10}$, restart stops.
 
 Run both checks on a compute host with an unused output directory for
 each executable.
@@ -221,10 +265,12 @@ permeability laws, elastic compression and extension after filling, and
 dry opening without a water source. In 2D an 8 kPa reservoir supplies
 a three-column domain. An impermeable middle column must keep the
 interior dry. The connected case must admit water and conserve the
-total inventory during subsequent sealed compaction. The contractive
-plasticity case checks mass conservation. Its local peak pressure and
-water distribution are sensitive to the mechanical step size after
-localization and should not be used as converged reference values.
+total inventory during subsequent sealed compaction. A drained cell
+with $\phi_0=0.02$ and $\alpha_0=0.6$ checks the compaction curve and
+elastic unloading. A further sealed compression of 0.001 in the
+exponential regime with $K_s=50$ MPa must produce 19,375 Pa. A
+separate cell checks shear at $-5^\circ$ before opening and after filling
+at 8 kPa. The latter checks mass and pressure under time-step refinement.
 
 The moving-mesh test also uses $K_f=2.2$ GPa in a homogeneous solid.
 It seals the inlet before remeshing. At each rebuild it compares the

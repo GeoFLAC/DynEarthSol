@@ -170,7 +170,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   on moving meshes. Set `mat.permeability_reference_porosity`
   to normalize evolving permeability and `control.porosity_evolution_option=2`
   to let only plastic deformation change transport porosity while preserving
-  elastic water storage ([#207]).
+  elastic water storage. As pores close, compaction and negative dilation
+  angles now tend to zero. Restart converts stored strains at fixed pore
+  volume and checks the saved water mass ([#207]).
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by
   `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.

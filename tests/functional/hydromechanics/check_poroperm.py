@@ -90,12 +90,15 @@ def check_sediment(exe, folder, use_fractions, plastic=False):
         return dict(deposited_cells=int(grew.sum()), max_porosity_error=float(np.abs(new_phi-expected).max()))
 
     old_biot = new_biot = biot[0]
+    old_ref = new_ref = .3
     solid_error = None
     if use_fractions:
         old_fractions = model.read_field(i, 'material volume fractions').reshape(-1, 2)[grew]
         new_fractions = model.read_field(j, 'material volume fractions').reshape(-1, 2)[grew]
         assert np.all(new_fractions[:, 1] > old_fractions[:, 1])
         old_biot, new_biot = old_fractions @ biot, new_fractions @ biot
+        old_ref = old_fractions @ [.3, sediment_phi]
+        new_ref = new_fractions @ [.3, sediment_phi]
         expected_solid = (old_volume*(1. - old_phi))[:, None]*old_fractions
         expected_solid[:, 1] += added*(1. - sediment_phi)
         solid = (new_volume*(1. - new_phi))[:, None]*new_fractions
@@ -105,8 +108,18 @@ def check_sediment(exe, folder, use_fractions, plastic=False):
     # Inverting the Biot law gives the pore volume recovered by removing the stored dilation.
     old_dilation = model.read_field(i, 'pore dilation').ravel()[grew]
     new_dilation = model.read_field(j, 'pore dilation').ravel()[grew]
-    old_recoverable = old_volume*(old_biot - old_phi)*np.expm1(old_dilation)
-    new_recoverable = new_volume*(new_biot - new_phi)*np.expm1(new_dilation)
+
+    def recoverable(ref, alpha, phi, dilation):
+        # Measure strain from the tangent point and undo the full dilation.
+        rate = alpha/ref
+        join = alpha/(1. + rate)
+        strain = np.where(phi >= join, np.log((alpha-join)/(alpha-phi)), np.log(phi/join)/rate)
+        rest = strain - dilation
+        closed = np.where(rest >= 0, alpha-(alpha-join)*np.exp(-rest), join*np.exp(rate*rest))
+        return phi - closed
+
+    old_recoverable = old_volume*recoverable(old_ref, old_biot, old_phi, old_dilation)
+    new_recoverable = new_volume*recoverable(new_ref, new_biot, new_phi, new_dilation)
     assert np.all(old_recoverable > 0.)
     np.testing.assert_allclose(new_recoverable, old_recoverable, rtol=5e-13, atol=0.)
     return dict(deposited_cells=int(grew.sum()), max_porosity_error=float(np.abs(new_phi - expected).max()),

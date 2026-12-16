@@ -12,8 +12,62 @@ inline double biot_porosity(double phi0, double alpha, double eps)
     return alpha == phi0 ? phi0 : phi0 - (alpha - phi0) * std::expm1(-eps);
 }
 
+// Bound d(log phi)/d eps by the initial fractional pore-volume response
+// alpha/phi0. At the crossover the Biot and exponential tangents agree.
+#pragma acc routine seq
+inline double pore_transition(double phi0, double alpha)
+{
+    return phi0 > 0 ? phi0*(alpha/(phi0+alpha)) : 0;
+}
+
+#pragma acc routine seq
+inline double pore_coupling(double phi0, double alpha, double phi)
+{
+    if (phi >= phi0 || phi0 == 0 || alpha <= phi0) return alpha;
+    return std::min(alpha, phi + alpha*(phi/phi0));
+}
+
+// Advance from any point of the same curve, including a reversal in its
+// exponential tail. An initially empty pore can still open by dilation.
+#pragma acc routine seq
+inline double advance_porosity(double phi0, double alpha, double phi, double eps)
+{
+    if (phi0 == 0 || alpha <= phi0 || (eps >= 0 && phi >= phi0))
+        return biot_porosity(phi,alpha,eps);
+    const double join = pore_transition(phi0,alpha);
+    if (phi < join) {
+        if (eps <= 0) return phi*std::exp(eps*(alpha/phi0));
+        const double to_join = std::log(join/phi)*(phi0/alpha);
+        if (eps <= to_join) return phi*std::exp(eps*(alpha/phi0));
+        return biot_porosity(join,alpha,eps-to_join);
+    }
+    const double next = biot_porosity(phi,alpha,eps);
+    if (next >= join || !std::isfinite(eps)) return next;
+    const double tail = eps+std::log1p((phi-join)/(alpha-phi));
+    return join*std::exp(tail*(alpha/phi0));
+}
+
+// Recoverable pore fraction. Keep small changes accurate on each side.
+#pragma acc routine seq
+inline double recovered_porosity(double ref, double alpha, double phi, double strain)
+{
+    if (strain == 0 || phi == 0) return 0;
+    const double loss = (alpha-phi)*std::expm1(strain);
+    if (ref == 0 || alpha <= ref) return loss;
+    const double join = pore_transition(ref,alpha);
+    if (phi <= join) return -phi*std::expm1(-strain*(alpha/ref));
+    if (phi-loss >= join) return loss;
+    return phi-advance_porosity(ref,alpha,phi,-strain);
+}
+
+#pragma acc routine seq
 inline double biot_pore_strain(double phi0, double alpha, double phi)
 {
+    if (phi < phi0 && alpha > phi0) {
+        const double join = pore_transition(phi0,alpha);
+        if (phi < join)
+            return -std::log1p((phi0-join)/(alpha-phi0)) + std::log(phi/join)*(phi0/alpha);
+    }
     const double reference_gap = alpha-phi0;
     const double change = (phi0-phi)/reference_gap;
     return change > -.5 ? -std::log1p(change) : std::log(reference_gap/(alpha-phi));
@@ -149,6 +203,10 @@ public:
     double existing_porosity(int e) const;
     #pragma acc routine seq
     double existing_biot(int e) const;
+    #pragma acc routine seq
+    double host_coupling(int e) const;
+    #pragma acc routine seq
+    double compaction_factor(int e) const;
 
     // Volume-weighted properties of the initially intact constituents.
     struct PoreFrame {
@@ -254,6 +312,7 @@ public:
         double pls, end;
         double cohesion, friction, dilation;
         double dcohesion, dfriction, ddilation;
+        int element;
         int rsf;              // 0: none; 1: rate and state; 2: frozen friction
         double rsf_terms[2];  // added to tan(friction), in this order
         AngleFactors factors;               // at pls
@@ -312,6 +371,7 @@ public:
     // element list must contain every element whose weights could have changed.
     bool refresh_elem_cache(const int_vec *elements = nullptr);
 
+    const bool finite_density;
     const bool is_plane_strain;
     const double visc_min;
     const double visc_max;

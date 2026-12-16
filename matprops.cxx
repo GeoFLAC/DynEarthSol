@@ -655,6 +655,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
                             [](int m) { return m != saturation_full; })),
   use_saturated_heat_capacity(p.control.has_hydraulic_diffusion && !has_partial_saturation),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
+  finite_density(p.control.fluid_mass_option == 1),
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
   visc_max(p.mat.visc_max),
@@ -908,7 +909,17 @@ MatProps::~MatProps()
 
 double MatProps::bulkm(int e) const
 {
-    const double dry = cache_props[std::size_t(e) * MP_STRIDE + MPC_BULKM];
+    double dry = cache_props[std::size_t(e) * MP_STRIDE + MPC_BULKM];
+    if (finite_density && phi0(e) > 0 && (*pore_strain)[e] < 0) {
+        const double a = existing_biot(e), current = host_coupling(e);
+        const auto frame = pore_frame(e);
+        const double share = 1-frame.weight;
+        if (current < a && a < share) {
+            // Change only host compliance, retaining its finite grain modulus.
+            const double intact = frame.weight*frame.beta;
+            dry = 1/(intact+(1/dry-intact)*(share-a)/(share-current));
+        }
+    }
     const double pore = created_porosity(e);
     if (pore == 0) return dry;
     const PoreFrame frame = pore_frame(e);
@@ -1207,6 +1218,7 @@ MatProps::StrengthPiece MatProps::strength_here(int e, double pls) const
     piece.cohesion = w.cohesion;
     piece.friction = w.friction;
     piece.dilation = w.dilation;
+    piece.element = e;
     piece.dcohesion = w.hardening;
     piece.pls = pls;
     piece.rsf = 0;
@@ -1238,6 +1250,7 @@ MatProps::AngleFactors MatProps::piece_factors(const StrengthPiece& piece, doubl
                                                double psi) const
 {
     if (piece.rsf == 1) phi = std::atan(rsf_coefficient(phi, piece.rsf_terms)) / DEG2RAD;
+    if (psi < 0 && pore_strain) psi *= compaction_factor(piece.element);
     return angle_factors(phi, psi, piece.rsf != 0);
 }
 
@@ -1314,6 +1327,7 @@ MatProps::StrengthPiece MatProps::rsf_strength_piece(int e, double pls, double s
     piece.cohesion = w.cohesion;
     piece.friction = w.friction;
     piece.dilation = w.dilation;
+    piece.element = e;
     piece.dcohesion = w.hardening;
     piece.pls = pls;
     piece.has_slopes = false;
@@ -1517,7 +1531,8 @@ MatProps::PlasticProps MatProps::plastic_props_rsf(int e, double pls, double sli
     if (!frozen_history) update_state_variable(e, slip_rate, state_variable, dt, state_model);
     const Weakening w = plastic_weakening_rsf(e, pls, slip_rate, dyn_fric_coeff, state_variable,
                                               state_model, frozen_history);
-    return PlasticProps{derived_strength(w.cohesion, w.friction, w.dilation, true), w.hardening};
+    const double psi = w.dilation < 0 && pore_strain ? w.dilation*compaction_factor(e) : w.dilation;
+    return PlasticProps{derived_strength(w.cohesion, w.friction, psi, true), w.hardening};
 }
 
 void MatProps::rsf_friction_from_state(int e, double pls, double slip_rate,
@@ -1611,7 +1626,9 @@ double MatProps::created_load(int e, const double_vec &pressure, const double_ve
 
 double MatProps::existing_porosity(int e) const
 {
-    return pore_strain ? biot_porosity(phi0(e), existing_biot(e), (*pore_strain)[e]) : (porosity ? (*porosity)[e] : 0);
+    if (!pore_strain) return porosity ? (*porosity)[e] : 0;
+    const double ref = phi0(e);
+    return advance_porosity(ref,existing_biot(e),ref,(*pore_strain)[e]);
 }
 
 double MatProps::phi(int e) const
@@ -1718,9 +1735,29 @@ double MatProps::mu_fluid(int e) const
 
 double MatProps::alpha_biot(int e) const
 {
-    if (!can_open(e)) return existing_biot(e);
+    if (!can_open(e)) return host_coupling(e);
+    return host_coupling(e)+pore_frame(e).biot(created_porosity(e));
+}
+
+double MatProps::host_coupling(int e) const
+{
+    const double a = existing_biot(e);
+    if (!finite_density || a == 0) return a;
+    const double ref = phi0(e);
+    // The transition strain log(1-(ref/a)^2) is below -(ref/a)^2.
+    if (-(*pore_strain)[e]*a*a <= ref*ref) return a;
+    return pore_coupling(ref,a,existing_porosity(e));
+}
+
+// Scale only the contractive part of shear flow. Existing pores are
+// calibrated at their reference coupling. The intact share has no initial
+// pore scale, so its compliant fraction comes from the spherical void law.
+double MatProps::compaction_factor(int e) const
+{
     const auto frame = pore_frame(e);
-    return existing_biot(e)+frame.biot(created_porosity(e));
+    const double a = existing_biot(e);
+    const double host = a > 0 ? pore_coupling(phi0(e),a,existing_porosity(e))/a : 0;
+    return (1-frame.weight)*host + frame.biot(created_porosity(e));
 }
 
 double MatProps::existing_biot(int e) const

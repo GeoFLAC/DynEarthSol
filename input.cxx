@@ -1544,9 +1544,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.friction_angle1", opt::list()->default_value("[5]"),
          "Friction angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
         ("mat.dilation_angle0", opt::list()->default_value("[0]"),
-         "Dilation angle of the materials when weakening starts '[d0, d1, d2, ...]' (in degree)")
+         "Dilation angle at the start of weakening (degrees). With evolving porosity "
+         "negative angles weaken towards zero as pores close.")
         ("mat.dilation_angle1", opt::list()->default_value("[0]"),
-         "Dilation angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
+         "Dilation angle after weakening (degrees). The same compaction limit applies as for dilation_angle0.")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "

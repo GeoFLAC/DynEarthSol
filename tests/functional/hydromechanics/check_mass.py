@@ -230,6 +230,100 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
     return worst
 
 
+def check_closure(exe, out, cfg, timeout):
+    """No Darcy flow. All corner velocities are prescribed in a unit cell."""
+    out.mkdir()
+    host = configuration()
+    host['control'].update(has_PT='false', fixed_dt='.01')
+    host['sim'].update(max_steps='100', output_step_interval='10', has_marker_output='true')
+    host['ic'].update(porosity_by_mattype='[.02]', pore_pressure_option='2', pore_pressure_value='0')
+    host['mat'].update(biot_coeff='[.6]', bulk_modulus_s='[5e7]', fluid_bulk_modulus='[1e6]')
+    reset_boundaries(host['bc'], hbc='2')
+    host['bc']['vbc_val_z1'] = '-.08'
+    drained = run_model(exe, out, host, 'drained', timeout=timeout)
+    # At the crossover d(log phi)/d eps = alpha0/phi0. Beyond it the
+    # slope is constant, including during elastic unloading.
+    rate = .6/.02
+    join = .6/(1+rate)
+    transition = math.log((.6-.02)/(.6-join))
+    for frame, time in zip(drained.frames, drained.time):
+        strain = -.08*time
+        exact = (.6-.58*math.exp(-strain) if strain >= transition else
+                 join*math.exp(rate*(strain-transition)))
+        np.testing.assert_allclose(drained.read_field(frame, 'porosity'), exact, rtol=2e-11)
+
+    def check_axial_stress(model, start_strain, dx, pressure):
+        # Mechanical stiffness is evaluated at the start of each step.
+        # The pressure correction uses the change of the full alpha*p.
+        x = start_strain + np.arange(len(pressure))*dx + pressure/5e7
+        coupling = np.minimum(.6, .6*np.exp(rate*(x-transition)))
+        stiffness = (1.-coupling[:-1])*5e7 + 4e7/3
+        expected = dx*stiffness.sum() - coupling[-1]*pressure[-1]
+        axis = model.ndims-1
+        start = model.read_field(model.frames[0], 'stress')[:, axis]
+        end = model.read_field(model.frames[-1], 'stress')[:, axis]
+        np.testing.assert_allclose(end-start, expected, rtol=0, atol=1e-5)
+
+    check_axial_stress(drained, 0., -.0008, np.zeros(101))
+    host['sim'].update(is_restarting='true', restarting_from_modelname=drained.modelname,
+                       restarting_from_frame=str(drained.frames[-1]), max_steps='110')
+    reset_boundaries(host['bc'], hbc='0')
+    host['bc']['vbc_val_z1'] = '-.01'
+    sealed = run_model(exe, out, host, 'sealed', timeout=timeout)
+    # With fixed mass, d(log rho) + d(log V) + d(log phi) = 0.
+    expected = (1+rate)*.001/(1e-6+rate/5e7)
+    np.testing.assert_allclose(sealed.read_field(sealed.frames[-1], 'pore pressure'), expected,
+                               rtol=1e-9, atol=1e-6)
+    check_axial_stress(sealed, -.08, -.0001, np.linspace(0., expected, 11))
+    host['bc']['vbc_val_z1'] = '.08'
+    reset_boundaries(host['bc'], hbc='2')
+    host['sim']['max_steps'] = '200'
+    unloaded = run_model(exe, out, host, 'unload', timeout=timeout)
+    np.testing.assert_allclose(unloaded.read_field(unloaded.frames[-1], 'porosity'), .02, atol=1e-13, rtol=0)
+
+    # Contractive shear cannot create the first pore in intact rock.
+    case = copy.deepcopy(cfg)
+    case['mesh'].update(resolution='1', smallest_size='1', largest_size='1')
+    case['sim'].update(max_steps='360', output_step_interval='360')
+    case['mat']['hydraulic_perm'] = '[0]'
+    intact = copy.deepcopy(case)
+    intact['mat'].update(dilation_angle0='[-5]', dilation_angle1='[-5]')
+    intact['bc'].update(hbc_x0='0', hbc_val_x0='0')
+    solid = run_model(exe, out, intact, 'intact', timeout=timeout)
+    last = solid.frames[-1]
+    assert solid.read_field(last, 'plastic strain').max() > 0
+    for key in ('porosity', 'storage porosity', 'Biot coefficient', 'fluid mass'):
+        np.testing.assert_array_equal(solid.read_field(last, key), 0.)
+
+    # Start every contraction from the same fully filled checkpoint.
+    case['bc'].update(hbc_x1='2', hbc_val_x1='8000')
+    wet = run_model(exe, out, case, 'filled', timeout=timeout)
+    last = wet.frames[-1]
+    np.testing.assert_array_equal(wet.read_field(last, 'pore pressure'), 8000.)
+    initial = wet.read_field(last, 'fluid mass')
+    assert initial.min() > 0
+    case['mat'].update(dilation_angle0='[-5]', dilation_angle1='[-5]')
+    case['bc'].update(hbc_x0='0', hbc_x1='0', hbc_val_x0='0', hbc_val_x1='0')
+    case['sim'].update(is_restarting='true', restarting_from_modelname=wet.modelname,
+                       restarting_from_frame=str(last))
+    pressures = []
+    for scale in (1, 8, 16):
+        case['control']['fixed_dt'] = repr(.01/scale)
+        case['sim'].update(max_steps=str(360+60*scale), output_step_interval=str(60*scale))
+        closed = run_model(exe, out, case, f'contract-{scale}', timeout=timeout)
+        end = closed.frames[-1]
+        np.testing.assert_allclose(closed.time[-1], 4.2, rtol=0, atol=1e-11)
+        np.testing.assert_allclose(closed.read_field(end, 'fluid mass'), initial, rtol=3e-12, atol=1e-13)
+        p = closed.read_field(end, 'pore pressure')
+        assert p.min() > 8000.
+        pressures.append(float(p.mean()))
+        for key in ('porosity', 'storage porosity'):
+            value = closed.read_field(end, key)
+            assert np.all((value > 0) & (value < wet.read_field(last, key)))
+    assert abs(pressures[2]-pressures[1]) < 1e-4*pressures[2], pressures
+    return pressures
+
+
 def pore_cycle_checks(exe, out, timeout=600):
     """Dilate an intact solid, then compare a supplied and a sealed region."""
     out.mkdir()
@@ -281,6 +375,7 @@ def pore_cycle_checks(exe, out, timeout=600):
     assert water > 0
     np.testing.assert_array_equal(supplied.read_field(0, 'fluid mass'), 0.)
     result['supplied_mass'] = water
+    result['sealed_contraction_Pa'] = check_closure(exe, out/'closure', cfg, timeout)
     result['remap_relative_error'] = check_opening_remap(exe, out/'moving', cfg, timeout)
 
     # Hold the plastic history fixed and seal each node. The elastic part
@@ -457,7 +552,11 @@ def pore_cycle_checks(exe, out, timeout=600):
             result['compression_maximum_Pa'] = float(pressure.max())
         else:
             np.testing.assert_array_equal(mass[interior], 0.)
-            assert np.any((geometry > 0) & (final == 0))
+            # A dry contracting pore loses volume continuously and stays
+            # positive at finite strain. No water crosses the barrier.
+            opened = geometry > 0
+            assert opened.any() and np.all(final[opened] > 0)
+            assert np.any(final[opened] < geometry[opened])
     return write_summary(out, result)
 
 
