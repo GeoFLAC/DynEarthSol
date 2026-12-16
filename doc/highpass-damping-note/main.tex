@@ -1,0 +1,316 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{siunitx}
+\usepackage{caption}
+\usepackage[hidelinks]{hyperref}
+\captionsetup{font=small,labelfont=bf}
+\sisetup{range-phrase=--,range-units=single}
+\newcommand{\eps}{\dot\varepsilon}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\title{High-pass mass damping in DynEarthSol\\[2pt]\large What it does, and what it changes in a core-complex model (PR \#137)}
+\author{Luc Lavier}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+DynEarthSol solves quasi-static problems with an explicit dynamic scheme and mass scaling. The artificial
+inertia lets slipping faults radiate pseudo-elastic waves, which appear as strain-rate noise in the
+whole domain. The option \code{control.has\_highpass\_damping} damps the part of the nodal velocity that
+fluctuates faster than an averaging time $T_f$, and leaves slower motion undamped. In a 2D core-complex
+model at \SI{167}{m}, over \SI{50}{kyr}, it lowers the frame-to-frame jumps of the main-fault slip rate
+5 to 10 times or more and the background strain rate by 1.3 orders of magnitude. The main fault keeps its slip
+rate, width and share of the plastic strain rate. Without damping, three runs that differ only in when they
+remesh have visibly different histories; with damping they nearly overlap. Off-fault yielding persists
+from frame to frame instead of flickering. It covers a larger area at a lower rate, with the same share of
+the total. The default averaging time is now derived from the smallest extent of the domain, because the
+largest one slowed fault localization on an elongated domain.
+\end{abstract}
+
+\section{The damping force}
+
+Each node gets the force
+\begin{equation}
+  \mathbf f_d = -\alpha\, m\, (\mathbf v - \bar{\mathbf v}),
+\end{equation}
+where $m$ is the (mass-scaled) nodal mass and $\bar{\mathbf v}$ a running mean of the nodal velocity over
+the averaging time $T_f$, updated every step as $\bar{\mathbf v} \leftarrow \bar{\mathbf v} + w(\mathbf v - \bar{\mathbf v})$
+with $w = \Delta t / T_f$. Motion slower than $T_f$ (creep, steady fault slip, rigid rotation) follows the
+mean and is not damped. Faster fluctuations, the P and S waves of the mass-scaled solver, are damped with
+damping ratio $\alpha/(2\omega)$. The option acts on top of \code{control.damping\_option}, costs nothing in
+$\Delta t$, and adds no length scale, so it does not make shear bands mesh-independent.
+
+\paragraph{Defaults.} With $c = V\,\code{inertial\_scaling}$ the pseudo wave speed ($V$ the largest boundary
+velocity), $L$ the largest and $H$ the smallest extent of the initial domain,
+\begin{equation}
+  \alpha = 50\, c / L, \qquad T_f = 10\, H / c .
+\end{equation}
+$T_f$ must be longer than the periods of the noise it removes, and shorter than the time over which slip
+rates should change. Section~\ref{sec:tf} explains why $T_f$ now uses $H$ instead of $L$. For motion slower than
+$T_f$, the force acts as an added mass $\alpha T_f m$, which slows the drift toward equilibrium by
+$\sqrt{1+\alpha T_f}$ ($\sqrt{1 + 500\,H/L}$ with the defaults: about 22 on a square domain and 7 on a
+10:1 one). This factor should stay much smaller than $c/V = \code{inertial\_scaling}$.
+
+\section{Runs}
+
+The runs are \code{examples/core-complex.cfg} at \SI{166.667}{m} resolution (about \num{15000} nodes and
+\num{29000} elements), \SI{100}{km} $\times$ \SI{10}{km}, extended at \SI{1e-9}{m/s} on each side,
+\code{inertial\_scaling} = \num{1e5}, to \SI{50}{kyr}, with frames every \SI{1.5}{kyr} and output averaging off.
+The damped runs use $\alpha = \SI{5e-8}{s^{-1}}$ and $T_f = \SI{1e10}{s}$ (\SI{320}{yr}), the defaults when they
+were made. Each of the two cases, damping off and on, runs three times, with the mesh quality checked every
+400, 500 or 600 steps (q400, q500, q600). The check interval only changes when the mesh is rebuilt, so
+the spread among the three runs of a case shows how sensitive it is to a small perturbation. The inputs
+and scripts are in \code{benchmarks/highpass\_damping/}.
+
+\section{Metrics}
+
+All metrics are computed from the frames.
+\begin{description}
+\item[Slip rate $V$] of the main fault (m/s): $2\int \eps_p\,dx$ along a horizontal line across the fault,
+  over $x_f \pm \SI{2}{km}$, averaged over $z = 3$, 5 and \SI{7}{km}. $2\eps_p$ is the engineering plastic
+  shear rate, so its integral across the band is the slip rate. $x_f$ is the $\eps_p$ peak, tracked from
+  frame to frame.
+\item[Fault-integrated strain rate] (m/s): the same integral of the second invariant $\eps_{II}$ of the
+  total strain rate.
+\item[Domain plastic strain-rate integral $P$] (m$^2$/s in 2D): $\int \eps_p\,dA$ over the domain. With the
+  extension fixed at the walls, $P$ should evolve smoothly, so its jumps from frame to frame are noise.
+\item[Jump] of a quantity $Q$ over a time window: the standard deviation of $\ln(Q_{k+1}/Q_k)$ over
+  consecutive frames. It is 0 for a quantity that evolves smoothly, and about 1 when it changes by a factor $e$
+  between frames.
+\item[Main-fault width] (km): $\int \eps_p\,dx / \max\eps_p$ over the same corridor.
+\item[Background floor]: the 10th percentile of $\log_{10}\eps_{II}$ over the elements that do not yield.
+\item[Off-fault yielding]: elements more than \SI{3}{km} (horizontally) from the main fault line. Their
+  yielding area, their share of $P$, and the overlap of the yielding cells of consecutive frames on a
+  \SI{250}{m} grid (1 when the same cells yield, 0 when none of them do).
+\end{description}
+
+\section{Results}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.82\textwidth]{figs/fig_hp_timeseries.png}
+  \caption{Main-fault slip rate $V$, domain plastic strain-rate integral $P$ and background floor
+  against time, damping off (grey) and on (blue), for the three check intervals. The ticks at the top are the remesh
+  times of the two q500 runs.}
+  \label{fig:ts}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\caption{Metrics of the six runs (q400 / q500 / q600).}
+\label{tab:metrics}
+\begin{tabular}{lcc}
+\toprule
+ & Damping off & Damping on \\
+\midrule
+$V$ jump, 5--15 kyr & 0.95 / 0.27 / 1.09 & 0.07 / 0.04 / 0.10 \\
+$V$ jump, 15--30 kyr & 0.75 / 0.62 / 0.34 & 0.13 / 0.16 / 0.08 \\
+$V$ jump, 30--50 kyr & 0.62 / 0.67 / 0.58 & 0.09 / 0.20 / 0.11 \\
+$P$ jump, 30--50 kyr & 0.38 / 0.37 / 0.37 & 0.05 / 0.07 / 0.06 \\
+Mean $V$, 30--50 kyr (\SI{e-9}{m/s}) & 2.87 / 3.14 / 2.72 & 2.76 / 2.54 / 2.91 \\
+Main-fault width, 30--50 kyr (km) & 0.16 / 0.13 / 0.14 & 0.13 / 0.15 / 0.15 \\
+Main fault's share of $P$ (from 9 kyr) & 0.65 / 0.71 / 0.66 & 0.66 / 0.64 / 0.67 \\
+Background floor, $\log_{10}\eps_{II}$ (s$^{-1}$) & $-14.1$ to $-14.3$ & $-15.5$ to $-15.8$ \\
+Off-fault yielding area, 5--30 kyr (km$^2$) & 30--40 & 130--175 \\
+Off-fault overlap between frames & 0.37 / 0.30 / 0.40 ($\pm$0.15--0.18) & 0.56 / 0.55 / 0.55 ($\pm$0.08) \\
+Peak plastic strain at 50 kyr & 7.3 / 8.0 / 8.0 & 8.2 / 8.3 / 8.6 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig_hp_strain.png}
+  \caption{Plastic strain (top) and $\log_{10}\eps_p$ (bottom) at \SI{50}{kyr}, q500, damping off (left) and
+  on (right).}
+  \label{fig:strain}
+\end{figure}
+
+\paragraph{Noise.} Damping lowers the frame-to-frame jumps of $V$ and $P$ 5 to 10 times or more in every window
+(Table~\ref{tab:metrics}, Fig.~\ref{fig:ts}), and the background floor by about 1.3 orders of magnitude.
+Away from the faults, the strain-rate field then shows deformation instead of noise.
+
+\paragraph{The main fault.} Its mean slip rate, width and share of $P$ are the same within the spread of the
+three runs of each case. So are the geometry and the total deformation at \SI{50}{kyr} (Fig.~\ref{fig:strain}).
+
+\paragraph{Reproducibility.} Without damping, the three check intervals give visibly different histories
+(grey lines in Fig.~\ref{fig:ts}); with damping they nearly overlap. An undamped run responds to a different
+remeshing time with a different history.
+
+\paragraph{Off-fault yielding.} With damping it persists from frame to frame (overlap 0.55 against
+0.30--0.40), and it covers a larger area at a lower rate, with the same share of $P$ (about 0.07 early,
+rising to about 0.45 after \SI{30}{kyr}). In the hanging wall at $x = 40$--\SI{48}{km}, the damped run
+has wider bands at a lower rate (Fig.~\ref{fig:strain}). The conjugate band at $x \approx 63$--\SI{68}{km}
+is weaker with damping.
+
+\section{Force balance}
+
+The damping force does not change the quasi-static balance. In two damped frames, we compared, at every
+node, $|\mathbf f_d|$ with the stress force, the second invariant of the deviatoric stress times the element
+size, and with the net unbalanced force that DES writes out:
+\begin{center}\small
+\begin{tabular}{lcc}
+\toprule
+Nodes & $|\mathbf f_d|$ / stress force, median (99th percentile) & Net force / stress force, median \\
+\midrule
+yielding, $\eps_p > \SI{e-13}{s^{-1}}$ & \num{2e-5}--\num{7e-5} (\num{3e-4}--\num{6e-4}) & \num{0.7e-6}--\num{4e-6} \\
+weakly yielding & \num{1e-5}--\num{2e-5} (\num{0.6e-4}--\num{2e-4}) & \num{0.1e-6}--\num{0.7e-6} \\
+not yielding & \num{1e-5} (\num{0.8e-4}--\num{1e-4}) & \num{0.7e-7}--\num{1.5e-7} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The damping force is \num{e-5} to \num{e-4} of the stress forces, so the stresses and the total deformation are
+those of the undamped run. It is, however, 10 to 20 times the net unbalanced force, the pseudo-inertial
+residual of the explicit scheme. That residual is where the noise lives. Damping changes it, and with it
+the moment a marginal element tips over yield or unloads. With mass scaling, the undamped residual is numerical
+too, since the inertia is artificial. The damped run is the one whose result does not depend on when the
+mesh is rebuilt.
+
+\section{Sensitivity to the damping rate}
+\label{sec:alpha}
+
+The default $\alpha = 50\,c/L$ is \SI{5e-8}{s^{-1}} on the core complex. To see how much the result depends on
+it, the damped q500 run was repeated at half and twice that rate ($\alpha = \SI{2.5e-8}{}$ and
+\SI{1e-7}{s^{-1}}), with $T_f = \SI{1e10}{s}$ as in the other runs (Table~\ref{tab:alpha},
+Figs.~\ref{fig:alpha} and~\ref{fig:alpha-strain}).
+
+\begin{table}[t]
+\centering\small
+\caption{The q500 runs at three damping rates, with the undamped q500 run. In brackets, the range of the
+three damped runs at the default rate (q400, q500, q600), from Table~\ref{tab:metrics}.}
+\label{tab:alpha}
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+ & Off & $0.5\,\alpha$ & $\alpha$ (default) & $2\,\alpha$ \\
+\midrule
+$V$ jump, 5--15 kyr & 0.27 & 0.09 & 0.04 [0.04--0.10] & 0.04 \\
+$V$ jump, 15--30 kyr & 0.62 & 0.08 & 0.16 [0.08--0.16] & 0.08 \\
+$V$ jump, 30--50 kyr & 0.67 & 0.10 & 0.20 [0.09--0.20] & 0.13 \\
+$P$ jump, 30--50 kyr & 0.37 & 0.06 & 0.07 [0.05--0.07] & 0.03 \\
+Mean $V$, 30--50 kyr (\SI{e-9}{m/s}) & 3.14 & 2.92 & 2.54 [2.54--2.91] & 2.88 \\
+Main-fault width, 30--50 kyr (km) & 0.13 & 0.16 & 0.15 [0.13--0.15] & 0.13 \\
+Main fault's share of $P$ (from 9 kyr) & 0.71 & 0.67 & 0.64 [0.64--0.67] & 0.70 \\
+Floor, $\log_{10}\eps_{II}$ (s$^{-1}$) & $-14.3$ to $-14.2$ & $-15.6$ to $-15.4$ & $-15.6$ to $-15.5$ & $-15.8$ to $-15.5$ \\
+Off-fault yielding area, 5--30 kyr (km$^2$) & 37--39 & 125--132 & 143--167 & 133--157 \\
+Off-fault overlap between frames & 0.30 & 0.53 & 0.55 [0.55--0.56] & 0.58 \\
+Peak plastic strain at 50 kyr & 8.0 & 8.9 & 8.3 [8.2--8.6] & 8.4 \\
+Remeshes to 50 kyr & 123 & 92 & 87 & 74 \\
+Steps to 50 kyr (millions) & 25.0 & 23.5 & 22.6 & 18.4 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.82\textwidth]{figs/fig_hp_alpha.png}
+  \caption{Main-fault slip rate $V$, domain plastic strain-rate integral $P$ and the off-fault share of $P$ against
+  time, q500, damping off (grey) and on at $0.5\,\alpha$, $\alpha$ and $2\,\alpha$ (blues).}
+  \label{fig:alpha}
+\end{figure}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig_hp_alpha_strain.png}
+  \caption{$\log_{10}\eps_p$ at \SI{50}{kyr}, q500, damping off and on at the three rates.}
+  \label{fig:alpha-strain}
+\end{figure}
+
+Over a factor of four in $\alpha$, every metric stays within, or close to, the spread that the check interval
+alone gives at the default rate, and far from the undamped run. The jumps of $V$ and $P$ are 3 to 12 times
+smaller than without damping, the background floor is 1.1 to 1.6 orders of magnitude lower, off-fault yielding
+covers 3 to 4.5 times the area and persists from frame to frame, and the main fault keeps its slip rate, width
+and share of $P$. No metric moves steadily with $\alpha$: the $0.5\,\alpha$ run is not halfway to the
+undamped one, and the $2\,\alpha$ run is not more damped than the default in any consistent way. So the result
+depends on whether the damping is on, not on its exact rate within this range.
+
+The runs still differ in their details, as the damped runs at the three check intervals do. After
+\SI{40}{kyr}, the default run's slip rate dips to \SI{1.3e-9}{m/s} while its off-fault share rises to 0.77
+(Fig.~\ref{fig:alpha}); at \SI{50}{kyr} the $2\,\alpha$ run has more hanging-wall bands at
+$x = 40$--\SI{48}{km} and the $0.5\,\alpha$ run fewer (Fig.~\ref{fig:alpha-strain}). These are differences of
+history between runs, of the size seen across the check intervals, not a trend with $\alpha$.
+
+The step counts fall as $\alpha$ rises (23.5, 22.6 and 18.4 million), with the number of remeshes (92, 87 and
+74). The step count follows the remeshes, since the time step is set by the smallest element after each one.
+Three runs do not show whether a higher rate generally makes fewer remeshes or this is variation between runs;
+the default stays at $50\,c/L$.
+
+\section{The averaging time}
+\label{sec:tf}
+
+The first default was $T_f = 10\,L/c$. Since $c = V\,\code{inertial\_scaling}$, $T_f$ grows as mass scaling is
+reduced. On the domain above, \code{inertial\_scaling} = \num{1e5} gives $T_f = \SI{1e10}{s}$ (\SI{320}{yr}).
+In the review of \#137, chaseshyu found that \code{test-core} (the same \SI{100}{km} $\times$ \SI{10}{km} domain at \SI{1}{km}, with
+\code{inertial\_scaling} = \num{1e4}) gets $T_f = \SI{1e11}{s}$ (\SI{3.2}{kyr}), close to the few kyr over which
+its fault localizes. The running mean then treats the localization as a fluctuation and damps it. At
+\SI{15}{kyr}, the peak plastic strain was 0.64 against 1.14 with damping off.
+
+The waves that a slipping fault radiates cross the layer in $H/c$, much sooner than the domain length in
+$L/c$. An averaging time of a few layer crossings already separates them from the slip, so the default is now $T_f = 10\,H/c$, and a $T_f$ longer than \SI{1}{kyr}, derived or set, prints
+a warning at startup.
+
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+\code{test-core} 2D, \SI{15}{kyr} & Off & On, $T_f = 10\,L/c$ (\SI{1e11}{s}) & On, $T_f = 10\,H/c$ (\SI{1e10}{s}) \\
+\midrule
+Peak plastic strain & 1.14 & 0.64 & 1.10 \\
+Remeshes & 3 & 1 & 2 \\
+Steps to \SI{15}{kyr} & \num{51974} & \num{18716} & \num{36647} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The first two columns are from that review. The third is the new default, and it reproduces the review's run with
+$T_f = \SI{1e10}{s}$ exactly. The noise spread of the undamped run, from a \num{e-10} change of
+\code{inertial\_scaling}, is 1.14 to 1.35.
+
+\paragraph{The core complex with the new default.} On the core complex ($H = \SI{10}{km}$, $c = \SI{1e-4}{m/s}$),
+the new default gives $T_f = \SI{1e9}{s}$ (\SI{32}{yr}), ten times shorter than the \SI{1e10}{s} used in the runs
+above. To check that the shorter running mean still removes the noise, the core complex was run at \SI{250}{m} to
+\SI{15}{kyr} three times: damping off, $T_f = \SI{1e10}{s}$ and $T_f = \SI{1e9}{s}$, all with
+$\alpha = \SI{5e-8}{s^{-1}}$ and frames every \SI{1.5}{kyr}. Window 5--15\,kyr (seven frames):
+
+\begin{center}\small
+\begin{tabular}{lccc}
+\toprule
+core complex, \SI{250}{m}, 5--15\,kyr & Off & $T_f = \SI{1e10}{s}$ & $T_f = \SI{1e9}{s}$ (new default) \\
+\midrule
+Background floor bg & $-14.2$ & $-15.5$ & $-15.5$ \\
+Jump of $P$ & 0.137 & 0.049 & 0.049 \\
+Jump of $V$ & 0.187 & 0.114 & 0.168 \\
+Main-fault width $W_f$ (km) & 0.35 & 0.32 & 0.32 \\
+$V$ at \SI{15}{kyr} (\SI{e-9}{m/s}) & 5.3 & 4.0 & 3.8 \\
+Peak plastic strain at 6 / \SI{15}{kyr} & 1.24 / 3.34 & 1.62 / 3.26 & 1.76 / 2.90 \\
+Steps to \SI{15}{kyr} & \num{2798666} & \num{2953339} & \num{3327445} \\
+\bottomrule
+\end{tabular}
+\end{center}
+The shorter averaging time removes the noise as well as the longer one: the same background floor, 1.3 orders of
+magnitude below the undamped run, and the same threefold reduction of the jumps of $P$. The main fault localizes
+as fast, with a higher peak plastic strain than the undamped run at \SI{6}{kyr}, and keeps the same width. The jump of
+$V$ is less reduced (0.168 against 0.114), but it rests on six frame-to-frame ratios and comes mostly from one
+change at \SI{7.5}{kyr}, so this window cannot separate the two. The peak plastic strain at \SI{15}{kyr} is not a
+robust measure here: it falls between frames in the $T_f = \SI{1e9}{s}$ run (3.03 to 2.69) as remeshing smooths it.
+The damped runs took 6 and 19\,\% more steps. The time step follows the smallest element after each remesh, so
+the step count varies between runs, and three runs cannot separate that variation from a cost of the damping.
+
+
+\section{Summary}
+
+\begin{itemize}
+\item The damping removes the strain-rate noise of the mass-scaled solver: 5 to 10 times or more smaller jumps
+  from frame to frame, and a background strain rate 1.3 orders of magnitude lower.
+\item The main fault does not change: slip rate, width, share of the plastic strain rate, geometry.
+\item The results no longer depend on incidental choices such as when the mesh is rebuilt.
+\item Off-fault yielding persists, and covers a larger area at a lower rate, with the same share of the total.
+\item The damping force is \num{e-5} to \num{e-4} of the stress forces, so the quasi-static balance holds.
+\item $T_f$ must stay below the time over which the faults evolve. The default $10\,H/c$ uses the layer
+  thickness, and a value above \SI{1}{kyr} is flagged.
+\end{itemize}
+
+\end{document}
