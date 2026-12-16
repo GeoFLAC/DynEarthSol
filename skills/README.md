@@ -13,17 +13,38 @@ A copy is in [`des-guided-setup/third_party/socratic-tutor/`](des-guided-setup/t
 
 ## Use
 
-Claude Code reads skills from `~/.claude/skills/` and from `.claude/skills/` in the project. From
-the root of this repository:
+A skill is a folder with a `SKILL.md` in the open [Agent Skills](https://agentskills.io) format,
+plain Markdown that any agent reading that format can load, open source or commercial, with a
+free or local model or a paid one. Install it by linking its folder where your agent looks for
+skills. From the root of this repository:
 
 ```sh
+# OpenCode (open source; reads ~/.config/opencode/skills/ and, in a project,
+# .opencode/skills/, .agents/skills/ and .claude/skills/)
+mkdir -p ~/.config/opencode/skills
+ln -s "$PWD/skills/des-guided-setup" ~/.config/opencode/skills/des-guided-setup
+
+# Claude Code (reads ~/.claude/skills/ and .claude/skills/ in a project)
 mkdir -p ~/.claude/skills
 ln -s "$PWD/skills/des-guided-setup" ~/.claude/skills/des-guided-setup
 ```
 
-Then ask, for example, "tutor me through setting up the core-complex example". Other agents can
-be pointed at `skills/des-guided-setup/SKILL.md`; `AGENTS.md` does this for agents that read it.
-Only Claude Code has been tried.
+For other agents, see where they read skills, or point them at
+`skills/des-guided-setup/SKILL.md`; `AGENTS.md` does this for agents that read it. Then ask, for
+example, "tutor me through setting up the core-complex example". Tried so far: Claude Code. How
+well a smaller or free model follows the tutoring is not yet known; reports are welcome.
+
+### Without an agent
+
+The walkthroughs and the reading list stand on their own. A student can work through
+[`walkthroughs/core-complex.md`](des-guided-setup/walkthroughs/core-complex.md) with DES and the
+cfg alone: answer each stage's questions, write down the predictions, run the case and compare
+with the Run table.
+
+## Conventions
+
+Everything under `skills/` is plain Markdown under the DES license, or a third-party file under
+its own open license, and depends on no single agent or service.
 
 ## Files
 
