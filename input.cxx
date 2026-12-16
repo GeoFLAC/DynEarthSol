@@ -1399,7 +1399,10 @@ static void declare_parameters(opt::Registry &cfg,
          "'elasto-plastic-rate-state-friction', or 'elasto-visco-plastic-rate-state-friction' "
          "(short '-rsf' aliases are also accepted)")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
-         "Use plane-strain constitutive updates in 2D (elastic and elasto-plastic paths).\n")
+         "Use plane-strain constitutive updates in 2D: every rheology carries the out-of-plane "
+         "stress (zero out-of-plane strain). The EVP J2, the activation-volume pressure and the "
+         "phase-change pressure include it; the hydraulic mean-stress source and the derived stress "
+         "outputs ('stress I', 'stress II', 's1', 's3', 'effective viscosity') stay in-plane.\n")
         ("mat.ti_axis", opt::list(),
          "Transverse-isotropy symmetry axis [x,y,z], one triplet for all materials or one per "
          "material (default [0,0,1]). It stays fixed in model coordinates as the material deforms or rotates.")
@@ -3027,7 +3030,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #ifdef THREED
         if ( p.mat.is_plane_strain ) {
             p.mat.is_plane_strain = false;
-            std::cerr << "Warning: mat.is_plane_strain is not avaiable in 3D.\n";
+            std::cerr << "Warning: mat.is_plane_strain is not available in 3D.\n";
         }
 #endif
 
