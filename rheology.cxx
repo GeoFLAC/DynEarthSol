@@ -616,15 +616,18 @@ static void elastic_effective(double bulkm, double shearm, const double* de, T s
 #pragma acc routine seq
 template <typename T>
 static void maxwell(double bulkm, double shearm, double viscosity, double dt,
-                    double dv, const double* de, T s, double* syy = nullptr, double dpp = 0)
+                    const double* de, T s, double* syy = nullptr, double dpp = 0)
 {
     // non-dimensional parameter: dt/ relaxation time
     double tmp = 0.5 * dt * shearm / viscosity;
     double f1 = 1 - tmp;
     double f2 = 1 / (1  + tmp);
 
+    // The volume change is the anti-locked trace(de), as in elastic(); in plane strain
+    // eps_yy is zero, so the in-plane trace is the volumetric strain.
+    const double dv = trace(de);
     const int normal_components = syy ? 3 : NDIMS;
-    double dev = trace(de) / normal_components;
+    double dev = dv / normal_components;
     double s0 = mean_normal_stress(s, syy);
 
     if (syy)
@@ -2407,8 +2410,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     const bool has_hydraulic_diffusion =
         param.control.has_hydraulic_diffusion && !initial_equilibrium;
 
-    const bool maxwell_material =
-        (param.mat.rheol_type & MatProps::rh_maxwell) == MatProps::rh_maxwell;
     const bool shear_heating = param.control.has_shear_heating && !initial_equilibrium;
     // Only option 0 projects the centroid velocity; option 1 derives its rate
     // from the strain-rate invariant.
@@ -2441,12 +2442,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     #pragma omp parallel for default(none) shared(param, var, ppressure, dppressure, \
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
-        firstprivate(has_hydraulic_diffusion, needs_slip_rate, trial_reference_geometry, maxwell_material, initial_equilibrium, \
+        firstprivate(has_hydraulic_diffusion, needs_slip_rate, initial_equilibrium, \
                      needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,trial_reference_geometry,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
@@ -2464,7 +2465,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         const bool increment = coupled && !viscous_material && !var.fluid_pressure_consumed;
         const bool strength = porous && (var.mat->rheol_type & MatProps::rh_plastic);
         const bool mean = strength || (coupled && viscous_material);
-        const bool strain_volume = trial_reference_geometry || coupled;
         if (increment || mean) {
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
@@ -2526,12 +2526,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             }
         }
 
-        // Biot storage and Maxwell's bulk stress use the same step's dilatation.
-        double maxwell_dv = 0;
-        if (maxwell_material)
-            maxwell_dv = strain_volume ? trace(edot)*strain_dt
-                : (*var.volume)[e] / (*var.volume_old)[e] - 1;
-
         double continuum_rate = 0.0;
         if (needs_slip_rate &&
             param.control.rsf_slip_rate_projection_option ==
@@ -2574,12 +2568,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
 #ifndef ACC
         if (uses_ti) {
-            const double bulk_shift = maxwell_material && param.mat.ti_stiffness.empty()
-                ? var.mat->bulkm(e) * (maxwell_dv - trace(de)) : 0;
             double viscous_work = 0;
             const auto increment = var.mat->ti_stress_increment(
                 e, kelvin_components(de, 0), kelvin_components(s, syy),
-                strain_dt, bulk_shift + dpp, viscosity[e], shear_heating ? &viscous_work : nullptr);
+                strain_dt, dpp, viscosity[e], shear_heating ? &viscous_work : nullptr);
             apply_kelvin_increment(s, syy, increment);
             if (shear_heating) (*var.shear_heating_rate)[e] = viscous_work / var.dt;
             continue;
@@ -2627,7 +2619,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double bulkm = var.mat->bulkm(e);
                 double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, s,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, s,
                         plane_strain ? &syy : nullptr, dpp);
             }
             break;
@@ -2665,7 +2657,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, sv,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
@@ -2756,7 +2748,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sv[i] = s[i];
                 double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, sv,
+                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, sv,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
