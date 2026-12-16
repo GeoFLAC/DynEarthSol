@@ -710,7 +710,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 bin.read_scalar(version,"hydraulic coupling version");
                 bin.read_scalar(consumed,"hydraulic pressure consumed");
                 if (version != 2 || (consumed != 0 && consumed != 1) ||
-                    (param.control.has_PT && consumed))
+                    (param.control.has_PT && consumed && param.mat.frames.empty()))
                     die(EXIT_IO_RESTART,"Incompatible finite-density pressure ownership.");
                 var.fluid_pressure_consumed = consumed;
                 if (!(bin.has_array("fluid reference temperature") &&
@@ -1592,7 +1592,7 @@ int main(int argc, const char* argv[])
             prepare_prescribed_slip(param, var, step_start_time);
 
         if (param.control.has_PT) {
-            require_pt_convergence(param, var, run_physical_step_pt(param, var));
+            require_pt_convergence(param, var, run_physical_step_pt(param, var, &hydraulic_step));
         } else {
             update_strain_rate(var, *var.strain_rate);
             compute_dvoldt(var, *var.ntmp, *var.etmp);

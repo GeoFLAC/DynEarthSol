@@ -647,10 +647,13 @@ double_vec hydraulic_reference(const Param &param);
 class HydraulicStep {
 public:
     void begin(const Param &param, const Variables &var);
+    void project_trial(const Param &param, Variables &var);
     void advance(const Param &param, Variables &var);
 private:
-    void correct_mechanics(const Param &param, Variables &var) const;
+    double prepare_motion(const Param &param, const Variables &var, bool trial);
+    void correct_mechanics(const Param &param, Variables &var, bool trial);
     double interval = 0;
+    double trial_deformation = 0;
     struct TransportGeometry {
         double grad[NDIMS][NODES_PER_ELEM];
         double row[NODES_PER_ELEM];
@@ -664,7 +667,8 @@ private:
     double_vec candidate, candidate_mass, candidate_fill, initial_load;
     struct ElasticStep {
         MatProps::ElasticFrame start;
-        double shear_norm, mean_shear_load;
+        double shear_norm, mean_shear_load, initial_shear;
+        double trial_shear, trial_increment;
     };
     std::vector<ElasticStep> elastic;
     double_vec energy, initial_energy, energy_rate, heat_source, source_heat, boundary_heat;

@@ -1388,7 +1388,8 @@ struct MpiSimulation::Impl {
         case MpiOp::PhysicalPT:
         case MpiOp::InitialPT:
             var.slip_step_increment = arg;
-            pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) : run_physical_step_pt(param, var);
+            pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) :
+                                          run_physical_step_pt(param, var, &hydraulic_step);
             if (rank == 0) {
                 master->l2_residual = var.l2_residual;
                 master->PT_initial_residual_max = var.PT_initial_residual_max;

@@ -119,7 +119,7 @@ $u\exp(\delta/u)$ for closure to preserve positivity. Both increments
 have the same first derivative at zero. Inverting the storage curve gives
 the strain increment distributed over the transport substeps.
 
-### Recoverable shear in the explicit finite-density step
+### Recoverable shear in the finite-density step
 
 Consider a saturated, isothermal, initially porous material with a
 calibrated frame. Let $e=\log(V/V_0)$, $D$ be recoverable deviatoric
@@ -150,8 +150,14 @@ in both derivatives under shear, and three closed strain and pressure paths.
 
 DES infers $Q$ from the deviatoric stress before and after mechanical
 loading, including the normal stress out of the plane in plane strain.
-It solves the scalar equation at the starting pressure once per physical
-step. The resulting pore increment is distributed over transport substeps.
+The explicit update solves the scalar equation once at the starting pressure.
+Each pseudo-transient (PT) trial evaluates the same drained correction
+from the physical start state before computing the force residual. On a
+fixed mesh, transport reuses the accepted trial. On a moving mesh it
+recomputes the pore increment from the accepted volume change. Only
+the accepted increment is distributed over transport substeps.
+After transport, PT adds the difference from the trial stress and records
+the pressure increment as consumed, including across a restart.
 The change in $G_\phi$ due to the pressure update enters the next mechanical
 step through the saved pressure increment. The accepted stress uses the
 new shear stiffness and four-point Gauss–Lobatto integration of the
@@ -161,10 +167,10 @@ when pressure and shear change together.
 The potential applies to a single elastic constituent at fixed plastic
 history. A mixture uses the derivative of the harmonic shear modulus with
 respect to the volume-mean host porosity. Partial saturation retains the
-existing effective pressure law. The pseudo-transient solve and elements
-containing an initially intact opening constituent retain their previous
-incremental coupling. The closed-path checks do not establish a common
-potential for these cases or for irreversible loading.
+existing effective pressure law. Elements containing an initially intact
+opening constituent retain their previous incremental coupling. The
+closed-path checks do not establish a common potential for these cases,
+mixtures or irreversible loading.
 
 ## Compaction without a calibrated frame
 

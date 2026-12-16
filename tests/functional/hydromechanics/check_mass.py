@@ -213,6 +213,9 @@ def check_material_reference(exe, folder, timeout):
 
     cfg['ic']['porosity_by_mattype'] = '[0.2]'
     check_reversible_frame(exe, folder/'cycle', cfg, timeout)
+    pt = copy.deepcopy(cfg)
+    pt['control']['has_PT'] = 'true'
+    check_reversible_frame(exe, folder/'pt-cycle', pt, timeout)
     rock = run('rock', cfg)
     np.testing.assert_allclose(rock.read_field(0,'permeability'), 1e-14*8*(.9/.8)**2, rtol=1e-14)
     cell = Cell(alpha=.64, phi0=.2, grain_bulk=5e7, fluid_bulk=1e6, shear=1.35e7)
@@ -915,7 +918,7 @@ def unsaturated_checks(exe, out, timeout=600):
         history = []
         for frame,time in zip(model.frames,model.time):
             strain = -.01*time
-            trial = x+strain-previous_strain if pt else cell.axial_coordinate(strain,previous_pressure-initial)
+            trial = cell.axial_coordinate(strain,previous_pressure-initial)
             lag = (np.exp(previous_strain)*cell.density(previous_pressure,273.)*cell.lag(model.ndims,x)
                    if pt else 0.)
             reference = brentq(lambda p: pore_state(p,strain)[2]+lag*(p-previous_pressure)-initial_mass,
@@ -933,13 +936,12 @@ def unsaturated_checks(exe, out, timeout=600):
             np.testing.assert_allclose(model.read_field(frame,'permeability'),permeability,rtol=3e-11)
             np.testing.assert_allclose(stored,mass,rtol=3e-12)
             end = trial+(reference-previous_pressure)/cell.grain_bulk
-            if not pt:
-                kd = quad(lambda u: cell.frame(x+u*(end-x))[1],0,1)[0]
-                load = retention.se(reference)*reference-retention.se(previous_pressure)*previous_pressure
-                elastic_stress += kd*(trial-x) - (1-kd/cell.grain_bulk)*load
-                stress = initial_stress + elastic_stress + cell.axial_shear(end,strain)[1]
-                np.testing.assert_allclose(model.read_field(frame,'stress')[:,model.ndims-1],
-                                           stress,rtol=0,atol=1e-5)
+            kd = quad(lambda u: cell.frame(x+u*(end-x))[1],0,1)[0]
+            load = retention.se(reference)*reference-retention.se(previous_pressure)*previous_pressure
+            elastic_stress += kd*(trial-x) - (1-kd/cell.grain_bulk)*load
+            stress = initial_stress + elastic_stress + cell.axial_shear(end,strain)[1]
+            np.testing.assert_allclose(model.read_field(frame,'stress')[:,model.ndims-1],
+                                       stress,rtol=0,atol=1e-5)
             x = end
             history.append((time,float(pressure.mean()),reference,
                             float(model.read_field(frame,'pore saturation').mean()),saturation))
@@ -1184,7 +1186,7 @@ def mass_checks(exe, out, timeout=600):
         for f,t in zip(m.frames,m.time):
             pressure=m.read_field(f,'pore pressure');mass=m.read_field(f,'fluid mass').sum();buf=m.read_field(f,'hydraulic split buffer').sum();balance=m.read_field(f,'fluid mass balance');boundary+=balance[3];eps=-.01*t
             budget=max(budget,abs(mass+buf-ref.initial_mass-boundary))
-            trial = x+eps-epsprev if method=='pt' else ref.axial_coordinate(eps,pprev)
+            trial = ref.axial_coordinate(eps,pprev)
             def inventory(p):
                 return math.exp(eps)*ref.density(p,273.)*ref.frame(trial+(p-pprev)/ref.grain_bulk)[0]
             expected = 0.

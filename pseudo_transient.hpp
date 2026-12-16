@@ -41,7 +41,8 @@ struct PTResult {
 
 // Called before any physical constitutive update. One accepted candidate is
 // left in Variables; failed solves restore physical-start mechanical history.
-PTResult run_physical_step_pt(const Param& param, Variables& var);
+class HydraulicStep;
+PTResult run_physical_step_pt(const Param& param, Variables& var, HydraulicStep *water=nullptr);
 
 // Instantaneous skeleton correction on fixed geometry, with homogeneous supports and
 // no physical aging, transport or pressure increment consumption.
