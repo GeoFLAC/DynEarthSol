@@ -153,8 +153,10 @@ static void declare_parameters(opt::Registry &cfg,
          "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
          "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
          "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element at the frame's state, "
-         "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor, and rho_f of the "
-         "temperature with control.has_darcy_thermal_buoyancy; needs control.has_hydraulic_diffusion.\n"
+         "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor. "
+         "With control.fluid_mass_option=1, rho_f is the element mean of the nodal densities from the "
+         "equation of state. Otherwise it is the reference density, adjusted for temperature with "
+         "control.has_darcy_thermal_buoyancy. Requires control.has_hydraulic_diffusion.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -809,6 +811,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
          "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
+         "Option 1 requires 0 < ic.porosity_by_mattype < 1 for every material. "
+         "Linear Biot storage (control.fluid_mass_option=0) evaluates 1/M at the initial porosity. "
          "With a retention law this requires control.fluid_mass_option=1. "
          "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
          "pressure without conserving fluid content.")
@@ -3459,7 +3463,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 const double kd = p.mat.bulk_modulus[m];
                 const double failure_coeff = p.mat.failure_pressure_coeff[m];
                 if (p.control.porosity_evolution_option && !(phi > 0 && phi < 1))
-                    die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require 0 < ic.porosity < 1.");
+                    die_error(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require 0 < ic.porosity_by_mattype < 1 "
+                              "for every material. Material ", m, " has porosity ", phi, ".");
                 if (!positive(kd) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
                     !positive(p.mat.fluid_bulk_modulus[m]) ||

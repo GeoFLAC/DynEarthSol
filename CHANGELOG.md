@@ -169,6 +169,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `control.porosity_evolution_option=1` evolves Biot porosity. `mat.permeability_evolution_option` selects
   Kozeny–Carman or power-law permeability, with the power set by
   `mat.permeability_exponent`. The current porosity and permeability are output.
+  With linear Biot storage, 1/M uses the initial porosity throughout the run.
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
@@ -326,6 +327,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   ([#165]).
 - `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
   flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
+  With `control.fluid_mass_option=1`, ρ_f is the element mean of the nodal
+  densities from the equation of state.
   It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
