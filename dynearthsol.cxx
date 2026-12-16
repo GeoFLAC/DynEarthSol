@@ -477,7 +477,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                          [](double phi) { return phi >= 0 && phi <= 1; }))
             die(EXIT_IO_RESTART, "Invalid porosity in the restart frame.");
     }
-    allocate_variables(param, var);
+    // Preserve the pore structure even through a stage with zero dilation angles.
+    const bool saved_structure = param.control.porosity_evolution_option == 1 &&
+                                 bin.has_array("structural porosity");
+    allocate_variables(param, var, saved_structure);
     var.init_elem_size_n->resize(var.nnode);
     var.refined_elem_size_n->resize(var.nnode);
 
@@ -739,11 +742,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
-            if (bool(var.plastic_porosity) != bin.has_array("transport porosity model"))
+            const bool plastic_transport = param.control.porosity_evolution_option == 2;
+            if (plastic_transport != bin.has_array("transport porosity model"))
                 die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
-            if (var.plastic_porosity)
-                read_required(bin,*var.plastic_porosity,"porosity","Missing plastic transport porosity.",
-                              "Invalid plastic transport porosity.",[](double x,int) { return x >= 0 && x < 1; });
+            if (plastic_transport || saved_structure)
+                read_required(bin,*var.plastic_porosity,plastic_transport ? "porosity" : "structural porosity",
+                              "Missing plastic porosity.", "Invalid plastic porosity.",
+                              [](double x,int) { return x >= 0 && x < 1; });
             if (var.created_pores) {
                 read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
                               "Invalid created pore volumes.",[&var](double x,int i) {
@@ -778,6 +783,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                                       ((phi == 0 && var.mat->phi0(e) == 0) ||
                                        (phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e)));
                               });
+            }
+            if (var.plastic_porosity && !plastic_transport && !saved_structure) {
+                std::cerr << "Warning: no saved structural porosity. Initializing it from storage porosity.\n";
+                for (int e = 0; e < var.nelem; ++e)
+                    (*var.plastic_porosity)[e] = var.mat->phi(e);
             }
             if (var.pore_dilation) {
                 const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";

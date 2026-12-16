@@ -207,6 +207,10 @@ public:
     double host_coupling(int e) const;
     #pragma acc routine seq
     double compaction_factor(int e) const;
+    #pragma acc routine seq
+    double dilation_capacity(int e, double trial) const;
+    #pragma acc routine seq
+    bool has_dilation_limit() const { return !critical_porosity.empty(); }
 
     // Volume-weighted properties of the initially intact constituents.
     struct PoreFrame {
@@ -372,6 +376,7 @@ public:
     bool refresh_elem_cache(const int_vec *elements = nullptr);
 
     const bool finite_density;
+    const bool plastic_transport;
     const bool is_plane_strain;
     const double visc_min;
     const double visc_max;
@@ -458,7 +463,7 @@ private:
     double_vec pls0, pls1;
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
-    double_vec dilation_angle0, dilation_angle1;
+    double_vec dilation_angle0, dilation_angle1, critical_porosity;
     // Change of cohesion and friction and dilation angles per unit plastic
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;
@@ -506,7 +511,7 @@ private:
     // rsf selects the library trigonometry of rate-and-state instead of the
     // tables of Mohr-Coulomb.
     #pragma acc routine seq
-    AngleFactors angle_factors(double phi, double psi, bool rsf) const;
+    AngleFactors angle_factors(int e, double phi, double psi, bool rsf) const;
     // The angle factors of the piece at friction angle phi and dilation angle
     // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
     #pragma acc routine seq
@@ -522,9 +527,8 @@ private:
     Strength strength_from(double cohesion, const AngleFactors& factors) const;
     #pragma acc routine seq
     void finish_piece(StrengthPiece& piece) const;
-    // The strength of cohesion and angles phi and psi in degrees; rsf as for angle_factors.
     #pragma acc routine seq
-    Strength derived_strength(double cohesion, double phi, double psi, bool rsf) const;
+    double dilation_factor(int e) const;
 };
 
 

@@ -171,14 +171,15 @@ inline double nodal_fluid_density(const Variables &var, int e, int n)
     return fluid_density(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],var.fluid_reference_temperature);
 }
 
-// Plastic-only permeability follows signed plastic strain even when
-// elastic storage and the pressure equation continue to evolve.
+// Track the uncompressed pore structure for shear dilation. Elastic strain
+// changes the water storage independently of this history.
 #pragma acc routine seq
 inline void update_plastic_porosity(const Variables &var, int e)
 {
     if (!var.plastic_porosity) return;
     double &pore = (*var.plastic_porosity)[e];
-    const double change = (*var.pore_plastic_increment)[e];
+    const double change = (*var.pore_plastic_increment)[e] -
+                          (var.pore_recovery ? (*var.pore_recovery)[e] : 0);
     if (change == 0 || (change < 0 && pore == 0)) return;
     const double reference = var.mat->phi0(e);
     pore = advance_porosity(reference > 0 ? reference : pore,

@@ -27,7 +27,7 @@ static void allocate_source_fields(const Param &param, Variables &var)
     var.injected_heat_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
 }
 
-void allocate_variables(const Param &param, Variables& var)
+void allocate_variables(const Param &param, Variables& var, bool saved_structure)
 {
     const int n = var.nnode;
     const int e = var.nelem;
@@ -68,7 +68,7 @@ void allocate_variables(const Param &param, Variables& var)
     }
     if (param.control.porosity_evolution_option)
         var.pore_strain = new double_vec(e, 0);
-    if (param.control.porosity_evolution_option == 2)
+    if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_porosity.empty())
         var.plastic_porosity = new double_vec(e,0);
     if (param.control.porosity_evolution_option &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {

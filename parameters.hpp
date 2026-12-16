@@ -653,6 +653,7 @@ struct Mat {
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1;
+    double_vec critical_porosity; // end of shear dilation, resolved per material
 
     // hydraulic parameters
     int permeability_evolution_option;
@@ -1190,7 +1191,7 @@ struct Variables {
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
-    double_vec *plastic_porosity = nullptr; // transport geometry at fixed elastic strain
+    double_vec *plastic_porosity = nullptr; // structural porosity at fixed elastic strain
     double_vec *created_pores = nullptr; // pore volume / bulk volume at each simplex corner
     double_vec *pore_fill = nullptr; // nodal liquid fraction of newly formed pore space
     double_vec *pore_strain = nullptr; // porosity history; physical steps only

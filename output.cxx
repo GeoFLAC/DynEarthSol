@@ -412,7 +412,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         }
         bin.write_cell_array(phi, "porosity");
         bin.write_cell_array(perm, "permeability");
-        if (var.plastic_porosity) {
+        if (param_.control.porosity_evolution_option == 2) {
             for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->phi(e);
             bin.write_cell_array(phi,"storage porosity");
         }
@@ -777,7 +777,10 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
     if (var.created_pores) bin.write_aux_array(*var.created_pores,"created pore volume fractions");
-    if (var.plastic_porosity) bin.write_scalar(2,"transport porosity model");
+    if (param_.control.porosity_evolution_option == 2)
+        bin.write_scalar(2,"transport porosity model");
+    else if (var.plastic_porosity)
+        bin.write_cell_array(*var.plastic_porosity,"structural porosity");
     if (var.fluid_split) {
         bin.write_scalar(1,"hydraulic content model");
         bin.write_scalar(2,"hydraulic coupling version");

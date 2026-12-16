@@ -656,6 +656,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   use_saturated_heat_capacity(p.control.has_hydraulic_diffusion && !has_partial_saturation),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
   finite_density(p.control.fluid_mass_option == 1),
+  plastic_transport(p.control.porosity_evolution_option == 2),
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
   visc_max(p.mat.visc_max),
@@ -693,6 +694,13 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     friction_angle1 = p.mat.friction_angle1;
     dilation_angle0 = p.mat.dilation_angle0;
     dilation_angle1 = p.mat.dilation_angle1;
+    critical_porosity = p.mat.critical_porosity;
+    // The integral of a weakening positive angle already sets the pore
+    // capacity. Using accumulated shear again would preclude reopening.
+    if (!critical_porosity.empty())
+        for (int m = 0; m < nmat; ++m)
+            if (dilation_angle0[m] > dilation_angle1[m] && dilation_angle1[m] >= 0)
+                dilation_angle1[m] = dilation_angle0[m];
     cohesion_slope.assign(nmat, 0);
     friction_slope.assign(nmat, 0);
     dilation_slope.assign(nmat, 0);
@@ -898,7 +906,7 @@ MatProps::~MatProps()
 
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
-    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity)
+    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,critical_porosity)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
@@ -1250,8 +1258,7 @@ MatProps::AngleFactors MatProps::piece_factors(const StrengthPiece& piece, doubl
                                                double psi) const
 {
     if (piece.rsf == 1) phi = std::atan(rsf_coefficient(phi, piece.rsf_terms)) / DEG2RAD;
-    if (psi < 0 && pore_strain) psi *= compaction_factor(piece.element);
-    return angle_factors(phi, psi, piece.rsf != 0);
+    return angle_factors(piece.element, phi, psi, piece.rsf != 0);
 }
 
 void MatProps::rsf_terms(int e, double slip_rate, double state_variable, int state_model,
@@ -1492,16 +1499,37 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
     }
 }
 
-MatProps::Strength MatProps::derived_strength(double cohesion, double phi, double psi,
-                                              bool rsf) const
+// The current space and the relaxed structure both limit opening. Elastic
+// compression alone cannot erase the irreversible dilation history.
+double MatProps::dilation_factor(int e) const
 {
-    return strength_from(cohesion, angle_factors(phi, psi, rsf));
+    const double ref = phi0(e);
+    const double pore = std::max(phi(e), (*plastic_porosity)[e]);
+    if (pore <= ref) return 1;
+    const double limit = arithmetic_property(critical_porosity,e);
+    return pore >= limit ? 0 : (limit-pore)/(limit-ref);
 }
 
-MatProps::AngleFactors MatProps::angle_factors(double phi, double psi, bool rsf) const
+// Largest plastic volume increment consistent with the relaxed pore limit.
+// The linear estimate avoids a logarithm on steps far from crossing it.
+double MatProps::dilation_capacity(int e, double trial) const
 {
+    if (critical_porosity.empty() || trial <= 0) return trial;
+    const double pore = (*plastic_porosity)[e];
+    const double gap = arithmetic_property(critical_porosity,e)-pore;
+    const double slope = failure_pressure_coeff(e)-pore;
+    if (gap <= 0) return 0;
+    if (trial*slope <= gap || slope <= gap) return trial;
+    return -std::log1p(-gap/slope);
+}
+
+MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi, bool rsf) const
+{
+    if (psi < 0 && pore_strain) psi *= compaction_factor(e);
     const double sphi = rsf ? std::sin(phi * DEG2RAD) : sin_safe(sin_table,phi * DEG2RAD);
-    const double spsi = rsf ? std::sin(psi * DEG2RAD) : sin_safe(sin_table,psi * DEG2RAD);
+    double spsi = rsf ? std::sin(psi * DEG2RAD) : sin_safe(sin_table,psi * DEG2RAD);
+    if (psi > 0 && !critical_porosity.empty())
+        spsi = std::min(sphi,spsi*dilation_factor(e));
 
     AngleFactors factors;
     factors.anphi = (1 + sphi) / (1 - sphi);
@@ -1531,8 +1559,7 @@ MatProps::PlasticProps MatProps::plastic_props_rsf(int e, double pls, double sli
     if (!frozen_history) update_state_variable(e, slip_rate, state_variable, dt, state_model);
     const Weakening w = plastic_weakening_rsf(e, pls, slip_rate, dyn_fric_coeff, state_variable,
                                               state_model, frozen_history);
-    const double psi = w.dilation < 0 && pore_strain ? w.dilation*compaction_factor(e) : w.dilation;
-    return PlasticProps{derived_strength(w.cohesion, w.friction, psi, true), w.hardening};
+    return PlasticProps{strength_from(w.cohesion, angle_factors(e, w.friction, w.dilation, true)), w.hardening};
 }
 
 void MatProps::rsf_friction_from_state(int e, double pls, double slip_rate,
@@ -1638,7 +1665,7 @@ double MatProps::phi(int e) const
 
 double MatProps::transport_porosity(int e) const
 {
-    return plastic_porosity ? (*plastic_porosity)[e] : phi(e);
+    return plastic_transport ? (*plastic_porosity)[e] : phi(e);
 }
 
 // Reference porosity of the current material mixture for storage and hydraulic activity.

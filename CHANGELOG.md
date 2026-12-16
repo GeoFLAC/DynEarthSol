@@ -171,7 +171,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   to normalize evolving permeability and `control.porosity_evolution_option=2`
   to let only plastic deformation change transport porosity while preserving
   elastic water storage. As pores close, compaction and negative dilation
-  angles now tend to zero. Restart converts stored strains at fixed pore
+  angles now tend to zero. With evolving porosity, positive shear dilation
+  is bounded by friction and fades at `mat.critical_porosity`, estimated
+  from the dilation curve by default. After compaction, nonnegative
+  weakening laws can dilate again past `pls1` without restoring strength.
+  Restart converts stored strains at fixed pore
   volume and checks the saved water mass ([#207]).
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by

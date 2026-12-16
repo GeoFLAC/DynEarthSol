@@ -1033,6 +1033,7 @@ struct StrengthCurve {
     MatProps::AngleFactors start_factors;
     // What the search of consistent_return has evaluated on this curve (spend).
     mutable int evaluations;
+    double dilation_scale = 1;
 };
 
 // For law.start_angles: the angles of every piece are those at delta = 0.
@@ -1100,6 +1101,8 @@ static void pore_strength(double q, double anphi, double &amc, double &ten_max)
 static Strength strength_at(const StrengthCurve& curve, double delta)
 {
     Strength r = curve.law.mat->piece_strength(curve.piece, delta - curve.from);
+    if (curve.dilation_scale != 1 && r.anpsi > 1)
+        r.anpsi = 1 + curve.dilation_scale*(r.anpsi-1);
     pore_strength(curve.law.pore, r.anphi, r.amc, r.ten_max);
     return r;
 }
@@ -1916,6 +1919,50 @@ static int consistent_return(const double trial[3], double a1, double a2,
                                                                            : status;
 }
 
+#pragma acc routine seq
+static double returned_volume(const double trial[3], const double p[3], double stiffness, int nd)
+{
+    double trace = 0;
+    for (int i = 0; i < nd; ++i) trace += trial[i]-p[i];
+    return trace/stiffness;
+}
+
+// A coarse increment may cross the limit even as the angle tends to zero.
+// Return again from the same trial with less shear dilation, so the stress,
+// plastic history and fluid all see the same accepted volume. Tensile flow
+// remains possible even at zero shear dilation.
+#pragma acc routine seq
+static int limit_shear_dilation(const double trial[3], double a1, double a2,
+                                const StrengthLaw& law, bool plane_strain, int nd,
+                                double p[3], double& depls)
+{
+    const double stiffness = a1+(nd-1)*a2;
+    const double volume = returned_volume(trial,p,stiffness,nd);
+    const double available = law.mat->dilation_capacity(law.e,volume);
+    if (volume <= available) return 0;
+
+    double lo = 0, hi = 1;
+    const double guess = depls;
+    for (int i = 0; i <= std::numeric_limits<double>::digits; ++i) {
+        StrengthCurve reduced = start_curve(law);
+        const double scale = i == 0 ? 0 : .5*(lo+hi);
+        reduced.dilation_scale = scale;
+        double candidate[3], increment;
+        const int error = consistent_return(trial,a1,a2,reduced,plane_strain,nd,guess,candidate,increment);
+        if (error) return error;
+        const double v = returned_volume(trial,candidate,stiffness,nd);
+        if (i == 0 || v <= available) {
+            lo = scale;
+            for (int k = 0; k < nd; ++k) p[k] = candidate[k];
+            depls = increment;
+            if (v >= available || available-v <= 64*std::numeric_limits<double>::epsilon()*volume)
+                break;
+        }
+        else hi = scale;
+    }
+    return 0;
+}
+
 // Keep the closed-form return p, depls (if closed_form) where it holds for the
 // whole strength law; otherwise search consistent_return from it, or from 0
 // without one, and set failure_mode to 30. False if the search is rejected,
@@ -1935,6 +1982,14 @@ static bool law_return(const double trial[3], double a1, double a2, StrengthCurv
             return false;
         }
         failure_mode = 30;
+    }
+    if (curve.law.mat->has_dilation_limit() &&
+        (curve.law.strength.anpsi > 1 || (!curve.law.start_angles && strength_at(curve,depls).anpsi > 1))) {
+        const int error = limit_shear_dilation(trial,a1,a2,curve.law,plane_strain,nd,p,depls);
+        if (error) {
+            failure_mode = -error;
+            return false;
+        }
     }
     return true;
 }

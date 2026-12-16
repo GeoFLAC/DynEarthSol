@@ -1547,7 +1547,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Dilation angle at the start of weakening (degrees). With evolving porosity "
          "negative angles weaken towards zero as pores close.")
         ("mat.dilation_angle1", opt::list()->default_value("[0]"),
-         "Dilation angle after weakening (degrees). The same compaction limit applies as for dilation_angle0.")
+         "Dilation angle after weakening (degrees). For evolving pores, nonnegative softening "
+         "sets the opening capacity. Compaction can restore the ability to dilate.")
+        ("mat.critical_porosity", opt::list()->default_value("[0]"),
+         "Porosity at which shear dilation stops. Zero estimates it from the positive dilation "
+         "angles and pls0, pls1. A measured value overrides that estimate per material. "
+         "Requires plasticity with evolving porosity.")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
@@ -1790,6 +1795,52 @@ static void get_numbers(const opt::Registry &vm, const char *name,
     }
 }
 
+
+// Reference loading is one plane-strain shear face. The ratio of plastic
+// volume strain to half the principal strain difference is 2 sin(psi).
+// Integrate the positive part of the angle law through the end of weakening.
+static double reference_dilation(double start, double end, double psi0, double psi1)
+{
+    const double a = std::max(0.,psi0)*DEG2RAD, b = std::max(0.,psi1)*DEG2RAD;
+    double span = end-start;
+    if (psi0*psi1 < 0) span *= std::fabs((psi0 > 0 ? psi0 : psi1)/(psi0-psi1));
+    const double half = (b-a)*.5;
+    const double mean = std::sin(.5*(a+b))*(half == 0 ? 1 : std::sin(half)/half);
+    return 2*(start*std::sin(a)+span*mean);
+}
+
+static void resolve_dilation_limits(Param &p)
+{
+    Mat &mat = p.mat;
+    const bool active = p.control.porosity_evolution_option && (mat.rheol_type & MatProps::rh_plastic);
+    bool signed_flow = false;
+    for (int m = 0; m < mat.nmat; ++m) {
+        double &limit = mat.critical_porosity[m];
+        const double ref = p.ic.porosity[m];
+        if (limit != 0 && !(active && ref < limit && limit < 1))
+            die(EXIT_CONFIG_VALUE, "mat.critical_porosity requires evolving plastic pores and "
+                "must be zero (automatic) or between initial porosity and one.");
+        if (!active) continue;
+        const double d0 = mat.dilation_angle0[m], d1 = mat.dilation_angle1[m];
+        if (!(std::fabs(d0) < 90 && std::fabs(d1) < 90))
+            die(EXIT_CONFIG_VALUE, "Dilation angles must be strictly between -90 and 90 degrees.");
+        signed_flow |= d0 != 0 || d1 != 0;
+        if (d0 <= 0 && d1 <= 0) {
+            if (limit == 0) limit = ref;
+            continue;
+        }
+        if (limit != 0) continue;
+        const double start = mat.pls0[m], end = mat.pls1[m];
+        if (!(0 <= start && start <= end && std::isfinite(end)))
+            die(EXIT_CONFIG_VALUE, "Automatic critical porosity requires 0 <= pls0 <= pls1.");
+        const double strain = reference_dilation(start,end,d0,d1);
+        limit = ref - (mat.failure_pressure_coeff[m]-ref)*std::expm1(-strain);
+        if (!(ref < limit && limit < 1))
+            die_error(EXIT_CONFIG_VALUE,"Cannot estimate mat.critical_porosity for material ",m,
+                      ". Check pls0, pls1 and failure_pressure_coeff or supply a measured limit.");
+    }
+    if (!signed_flow) mat.critical_porosity.clear();
+}
 
 // Read count numbers per material from key: one group for all materials, or
 // one group per material in material ID order.
@@ -3332,6 +3383,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.critical_porosity", p.mat.critical_porosity, p.mat.nmat, nmat_key, true);
+        resolve_dilation_limits(p);
         const bool has_grain_bulk = vm.count("mat.bulk_modulus_s") != 0;
         const bool has_biot = !vm.defaulted("mat.biot_coeff");
         double_vec grain_bulk;

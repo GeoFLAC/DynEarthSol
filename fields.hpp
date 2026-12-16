@@ -96,7 +96,7 @@ int explicit_substeps(double dt, double limit, const char *message);
 double nodal_step_limit(const Variables &var, const elem_cache &work, const double_vec &mass,
                         double limit, const double_vec *inflow = nullptr, double capacity = 0);
 
-void allocate_variables(const Param &param, Variables& var);
+void allocate_variables(const Param &param, Variables& var, bool saved_structure = false);
 void reallocate_tmp(const Param &param, Variables& var);
 void reallocate_variables(const Param &param, Variables& var);
 #pragma acc routine seq

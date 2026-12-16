@@ -230,6 +230,75 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
     return worst
 
 
+def check_dilation_limit(exe, out, template, timeout):
+    """Drained affine pure shear. Keep shearing past the weakening strain."""
+    out.mkdir()
+    cfg = copy.deepcopy(template)
+    cfg['bc'].update(hbc_val_x0='0', hbc_val_x1='0', vbc_val_x1='.1', vbc_val_z1='-.1')
+    cfg['mat'].update(dilation_angle1='[0]', pls1='[.05]')
+    cfg['sim'].update(max_steps='900', output_step_interval='300')
+    # One plane-strain face gives 2 sin(psi) per unit plastic history.
+    # Integrate the linear decay from ten degrees to zero independently.
+    angle = math.radians(10)
+    dilation = .1*(1-math.cos(angle))/angle
+    estimate = 1-math.exp(-dilation)
+    for ref in (0., .12):
+        cfg['ic']['porosity_by_mattype'] = repr([ref])
+        cfg['mat']['biot_coeff'] = '[1]' if ref else '[0]'
+        model = run_model(exe, out, cfg, f'auto-{ref}', timeout=timeout)
+        end = model.frames[-1]
+        limit = ref+(1-ref)*estimate
+        assert model.read_field(end, 'plastic strain').min() > .5
+        np.testing.assert_allclose(model.read_field(end, 'porosity'), limit, atol=2e-12, rtol=0)
+        for frame in model.frames:
+            assert model.read_field(frame, 'porosity').max() <= limit+2e-12
+
+    # The first shear step alone would exceed this measured capacity.
+    cfg['mat']['critical_porosity'] = '[.1201]'
+    cfg['sim'].update(max_steps='2', output_step_interval='1')
+    coarse = run_model(exe, out, cfg, 'large-step', timeout=timeout)
+    for f in coarse.frames[1:]:
+        np.testing.assert_allclose(coarse.read_field(f, 'porosity'), .1201, atol=2e-13, rtol=0)
+
+    # At the reference porosity the current friction angle limits dilation.
+    friction = copy.deepcopy(cfg)
+    friction['mat']['critical_porosity'] = '[.15]'
+    first = []
+    for psi in (20, 30):
+        friction['mat']['dilation_angle0'] = repr([psi])
+        m = run_model(exe, out, friction, f'friction-{psi}', timeout=timeout)
+        first.append(m.read_field(m.frames[1], 'porosity'))
+    assert np.all(first[0] > .12)
+    np.testing.assert_allclose(first[0], first[1], atol=1e-13, rtol=0)
+
+    # Both choices of transport geometry use the same structural history.
+    # Plastic compaction should restore dilation even after pls1.
+    cfg['mat']['critical_porosity'] = '[.124]'
+    for option in (1, 2):
+        case = copy.deepcopy(cfg)
+        case['control']['porosity_evolution_option'] = str(option)
+        history = []
+        for name, psi, steps in [('open', 10, 300), ('hold', 0, 310),
+                                 ('compact', -10, 322), ('reopen', 10, 622)]:
+            case['mat'].update(dilation_angle0=repr([psi]), dilation_angle1=repr([min(0,psi)]))
+            case['sim'].update(max_steps=str(steps), output_step_interval='50')
+            m = run_model(exe, out, case, f'{name}-{option}', timeout=timeout)
+            last = m.frames[-1]
+            field = 'structural porosity' if option == 1 else 'porosity'
+            history.append(m.read_field(last, field))
+            assert m.read_field(last, 'plastic strain').min() > .05
+            case['sim'].update(is_restarting='true', restarting_from_modelname=m.modelname,
+                               restarting_from_frame=str(last))
+        opened, held, compacted, reopened = history
+        np.testing.assert_allclose(held, opened, atol=1e-13, rtol=0)
+        assert np.all(compacted < opened-.001)
+        np.testing.assert_allclose([opened,reopened], .124, atol=1e-11, rtol=0)
+        if option == 1:
+            total = history
+        else:
+            np.testing.assert_allclose(history, total, atol=1e-12, rtol=0)
+
+
 def check_closure(exe, out, cfg, timeout):
     """No Darcy flow. All corner velocities are prescribed in a unit cell."""
     out.mkdir()
@@ -297,6 +366,7 @@ def check_closure(exe, out, cfg, timeout):
 
     # Start every contraction from the same fully filled checkpoint.
     case['bc'].update(hbc_x1='2', hbc_val_x1='8000')
+    check_dilation_limit(exe, out/'limit', case, timeout)
     wet = run_model(exe, out, case, 'filled', timeout=timeout)
     last = wet.frames[-1]
     np.testing.assert_array_equal(wet.read_field(last, 'pore pressure'), 8000.)

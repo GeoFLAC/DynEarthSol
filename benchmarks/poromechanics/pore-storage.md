@@ -145,13 +145,59 @@ further closure. In a mixed element, only the initially porous constituents
 enter the separate $(b-\alpha_0)d\epsilon_v^p$ correction. The element
 uses harmonic bulk stiffness and volume-weighted coupling.
 
+## Limits on plastic shear flow
+
 With evolving porosity, DES scales negative dilation angles by
 $(1-w)\alpha_{\rm eff}/\alpha_0+w\alpha(u)$, omitting the host term
 when $w=1$. This assumes that the contractive part of shear flow
-decreases with the compliant pore fraction. It is a constitutive
-assumption that needs calibration for a given rock. Positive dilation
-angles retain their input values. At zero porosity shear can therefore
-create space, while further pore collapse is impossible.
+decreases with the compliant pore fraction. At zero porosity shear
+can still create space, while further pore collapse is impossible.
+
+Positive shear dilation tapers to zero at a critical porosity $\phi_c$.
+The CNS model relates $\tan\psi$ to the remaining pore space
+([van den Ende et al., 2020, Eq. 2](https://se.copernicus.org/articles/11/2245/2020/index.html)).
+DES uses the pore deficit to scale $\sin\psi$ because a single plane-strain
+Mohr–Coulomb shear face gives $d\epsilon_v^p=2\sin\psi\,ds$, where $ds$
+is half the difference of the extreme principal plastic strain increments.
+This is a reference loading path for both dimensions.
+
+Set `mat.critical_porosity` to a measured fraction between $\phi_0$ and
+one. The default zero estimates it per material from the input angle
+curve $\psi_{\rm in}(s)$, constant up to `pls0` and linear to `pls1`.
+Integrating the positive dilation along the reference path gives
+
+$$
+A=\int_0^{s_1}2\max(0,\sin\psi_{\rm in}(s))\,ds,\qquad
+\phi_c=\phi_0+(b-\phi_0)(1-e^{-A}),\quad s_1=\text{pls1}.
+$$
+
+For example, weakening from 10° to 0° over $0\le s\le0.05$ with $b=1$
+gives $\phi_c=0.008667$ for intact rock and $0.127627$ for $\phi_0=0.12$.
+For a dilating material the estimate requires $A>0$, $b>\phi_0$ and
+$\phi_c<1$. The estimate is a DES calibration assumption. Check it
+against drained shear data at the relevant effective stress.
+
+Let $\phi_p$ be the porosity due to plastic strain and recovery alone.
+For a positive driving angle $\psi_d$ and current friction angle $\varphi$,
+
+$$
+r=\mathrm{clamp}\left(\frac{\phi_c-\max(\phi,\phi_p)}{\phi_c-\phi_0},0,1\right),
+\qquad
+\sin\psi_{\rm eff}=\min(\sin\varphi,r\sin\psi_d).
+$$
+
+For nonnegative weakening angles the initial angle drives shear and the
+two input angles determine the automatic capacity. Reaching `pls1`
+therefore leaves room for renewed dilation after plastic compaction or
+recovery, even when `dilation_angle1=0`. Elastic compression alone cannot
+erase the structural history. Friction and cohesion still follow cumulative
+plastic strain. Hardening and sign-changing angles retain their strain
+dependence. Fixed-porosity runs retain the input angle law.
+
+If a step would open the structure past $\phi_c$, DES repeats the stress
+return from the same trial with reduced shear dilation. The accepted
+plastic volume also drives the water balance. This limit applies to shear
+dilation. Tensile failure and elastic loading can still change pore volume.
 
 ## Local filling condition
 
@@ -224,6 +270,12 @@ for permeability and the `porosity` output.
 - `2` integrates $d\phi_k=(b-\phi_k)d\epsilon_v^p$ with the same
   compaction limit. Elastic loading still changes `storage porosity`
   and pressure. The transport geometry stays fixed during elastic loading.
+
+Option 2 stores $\phi_p$ as `porosity`. In option 1, shear dilation or
+compaction adds a `structural porosity` checkpoint field. Restart preserves
+it even when both angles are temporarily zero. If it is needed but absent,
+DES warns and seeds it from storage porosity. This preserves water mass
+but cannot reconstruct the elastic part of the earlier history.
 
 For `mat.permeability_evolution_option` equal to `1` or `2`, use
 $k=k_{\rm ref}F(\phi_k)/F(\phi_{\rm ref})$ with $F(x)=x^3/(1-x)^2$

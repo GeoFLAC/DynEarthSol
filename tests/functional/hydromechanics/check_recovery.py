@@ -56,7 +56,9 @@ def check(model, cfg, method):
     errors = dict(plastic_volume=0., flow_rule=0., porosity=0., recoverable=0., source=0., pressure=0.)
     factor = lambda a: (1+math.sin(math.radians(a)))/(1-math.sin(math.radians(a)))
     nphi = factor(20)
-    npsi = factor(json.loads(cfg['mat']['dilation_angle0'])[0])
+    psi = json.loads(cfg['mat']['dilation_angle0'])[0]
+    sine = math.sin(math.radians(psi))
+    npsi = factor(psi)
     lame = plastic.BULK-2*plastic.SHEAR/3
     failure_coeff = json.loads(cfg['mat'].get('failure_pressure_coeff', '[1]'))[0]
     for frame, time in zip(model.frames, model.time):
@@ -87,6 +89,14 @@ def check(model, cfg, method):
             axial = old['stress'][:, dim-1]+shift+(lame+2*plastic.SHEAR)*de
             lateral = old['stress'][:, 0]+shift+lame*de
             cohesion = json.loads(cfg['mat']['cohesion0'])[0]
+            if psi > 0:
+                # Constant input angle through 0.1 reference shear strain.
+                # The surviving plastic volume gives the relaxed geometry.
+                capacity = -(failure_coeff-PHI)*math.expm1(-.2*sine)
+                structural = PHI-(failure_coeff-PHI)*np.expm1(-old['pore dilation'])
+                excess = np.maximum(structural,old['porosity'])-PHI
+                scaled = sine*np.clip(1-excess/capacity, 0., 1.)
+                npsi = (1+scaled)/(1-scaled)
             multiplier = np.maximum(-(axial-nphi*lateral+2*cohesion*math.sqrt(nphi))/(
                 plastic.SHEAR*(2+nphi*npsi)+lame*(nphi-1)*(npsi-1)), 0.)
             if float(cfg['bc']['vbc_val_z1']) < 0:
