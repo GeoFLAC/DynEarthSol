@@ -106,6 +106,14 @@ struct SurfaceTopo {
     // [(i*mgy + j)*ndg + l]. x, y uniform; depth sqrt-spaced d = dmax*(l/(ndg-1))^2
     // (fine near the surface, where the high-k modes die).
     int mg = 0, ndg = 0;
+    // The grid counts build() takes (its comments give the reasons), which a stored record must
+    // hold: NDG depth rows, mg between NG_MIN and NG_MAX.
+    static constexpr int NDG = 65;
+#ifdef THREED
+    static constexpr int NG_MIN = 33, NG_MAX = 97;
+#else
+    static constexpr int NG_MIN = 65, NG_MAX = 257;
+#endif
     double x0g = 0.0, Lg = 0.0, dmax = 0.0;
     double_vec heff;
 #ifdef THREED
@@ -138,9 +146,15 @@ struct SurfaceTopo {
     // resamples with this instead of elev() when the DCT grid is coarser than the
     // surface nodes, so unresolved relief is averaged rather than aliased.
     double elev_avg(double xa, double xb) const;
+    // The profile on the mg-point grid of the table into s; returns max |s|.
+    double sample_profile(double_vec& s) const;
 #endif
-    // Every member above, appended flat to out; unpack() reads them back from p and returns the
-    // position after them. A new member goes into both.
+    // heff from the profile (2-D x, z; 3-D gh), mg, ndg, the grid extent and dmax; sets atten.
+    // build() and unpack() share it, so a restart rebuilds the table the run held.
+    void tabulate();
+    // Every member above but heff, appended flat to out; unpack() reads them back from p and
+    // returns the position after them (SurfaceReference::unpack() rebuilds heff). A new member
+    // goes into both.
     void pack(double_vec& out) const;
     const double* unpack(const double* p, const double* end);
 };
@@ -155,7 +169,7 @@ struct SurfaceReference {
     void build(const Param& param, const Variables& var);
     #pragma acc routine seq
     double pressure(const Param& param, const double* p) const;   // p: double[NDIMS]
-    // Its tables, flat, for the checkpoint and the MPI ranks.
+    // Its surface profiles, flat, for the checkpoint and the MPI ranks; unpack() rebuilds the tables.
     double_vec pack() const;
     void unpack(const double_vec& packed);
 };
