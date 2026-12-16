@@ -2290,6 +2290,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Biot-Willis coefficient '[d0, d1, ...]'. Optional alternative to specifying bulk_modulus_s.")
         ("mat.failure_pressure_coeff", opt::list()->default_value("[1.0]"),
          "Dimensionless pore-pressure coefficient for yield '[d0, d1, ...]'. One gives Terzaghi effective stress. "
+         "Compaction flow shifts the yield by it times pf (where the melt is connected). "
          "With saturated poroelastic feedback it also weights the plastic volume change in the fluid content and shear work.")
         ("mat.bulk_modulus_s", opt::list(),
          "Bulk modulus of the solid grains '[d0, d1, ...]' (Pa). Omit both this and biot_coeff for incompressible grains.")
