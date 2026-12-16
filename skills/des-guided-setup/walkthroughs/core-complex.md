@@ -10,8 +10,11 @@ For each stage: the questions to ask, one at a time, and the predictions a well-
 should make. **In tutor mode, never show the predictions.** Use them to judge the answers. The
 **Run** values come from the cfg as shipped, run with `./dynearthsol2d core-complex.cfg` in a
 2D build: 3,396,491 steps and 13 remeshes to 50 kyr, about 4 minutes on 2 threads of a laptop.
-Compare the user's run with them in stage 6. A different build or machine gives the same values
-within a few percent, not bit for bit.
+Compare the user's run with them in stage 6. A different build or machine gives the extension,
+stress drop, fault dips and topography within a few percent, not bit for bit. The counts of
+steps, remeshes and elements and the peak plastic strain depend on the remeshing history and
+can differ by 10–20%: another machine gave 3,125,158 steps, 12 remeshes, 1,059 elements and a
+peak plastic strain of 2.34 at 50 kyr.
 
 DES counts stress as positive in tension, so a compressive stress is negative.
 
@@ -170,8 +173,8 @@ Expected answers:
   orientation for a non-dilatant band 45° + ψ/2 = 45°. Numerical bands in a frictional material
   form between the two, near the intermediate angle 45° + (φ + ψ)/4 = 52.5° (Cundall 1989
   found 52–54° for φ = 40°). The angle a model gives also depends on the mesh: coarse meshes
-  give lower angles, and the Coulomb angle is reached only at high resolution or with small
-  friction angles (Kaus 2010; Choi and Petersen 2015). With offset, the footwall flexes and the
+  give lower angles, and the Coulomb angle is reached only when the weak seed spans at least
+  5–10 elements (Kaus 2010). With offset, the footwall flexes and the
   fault rotates to a lower dip (Buck 1988). So "about 50° at first, lower with offset, steeper on
   a finer mesh" is the full answer; 45° alone is not.
 - With all 3.16 km of extension on a fault of mean dip near 47°, the slip is about 4.6 km and

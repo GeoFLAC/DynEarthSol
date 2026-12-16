@@ -67,9 +67,16 @@ the first frame for the first yielding and the time step.
   Never guess one, and send the user there too.
 - Check the user's cfg by running it, not by reading their description of it. A run that
   stops on an input error is a question for the user: what did the message say, and why?
-- In stage 6, read the frames yourself (`.vtkhdf`, with `h5py`, or ParaView) and compare
-  them with the predictions, number by number. Where a prediction failed, ask why before
-  saying anything about it.
+- In stage 6, the full run takes minutes and can outlast your command time limit. Have the
+  user start it in their own terminal, or launch it so that it survives your shell (on
+  Linux, for example `setsid nohup ./dynearthsol2d case.cfg > run.log 2>&1 &`). Never restart
+  a run that is still going. Read the frames once it is done.
+- Read the frames yourself (`.vtkhdf`, with `h5py`, or ParaView) and compare them with the
+  predictions, number by number. Where a prediction failed, ask why before saying anything
+  about it, and before showing any measured number. For where the material yields at a
+  frame, read `plastic strain-rate`: `plastic strain` is accumulated and includes the
+  initial strain of a weak zone. Check a reading that contradicts a sound prediction before
+  using it.
 
 ## Sources
 

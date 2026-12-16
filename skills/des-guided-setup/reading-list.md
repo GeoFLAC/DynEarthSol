@@ -129,7 +129,8 @@ Turcotte and Schubert: *Faulting*; *Flows in Porous Media*, for pore pressure.
   orientation, between the Coulomb and the non-dilatant angles.
 - Buck (1988): why a normal fault rotates to a lower dip as it slips: flexure of the footwall.
 - Kaus (2010) and Choi and Petersen (2015): what sets the dip of a shear band in a numerical
-  model (friction and dilation angles, mesh resolution, element type), and how to reach the
+  model (friction and dilation angles, mesh resolution, the size of the weak seed in
+  elements), and how to reach the
   Coulomb angle.
 - Duretz et al. (2019): why a softening shear band takes the width of the mesh, and how a
   viscoplastic regularization gives it a finite thickness.

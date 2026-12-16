@@ -24,15 +24,28 @@ skills. From the root of this repository:
 mkdir -p ~/.config/opencode/skills
 ln -s "$PWD/skills/des-guided-setup" ~/.config/opencode/skills/des-guided-setup
 
-# Claude Code (reads ~/.claude/skills/ and .claude/skills/ in a project)
+# Claude Code (reads ~/.claude/skills/ and .claude/skills/ in a project); OpenCode reads
+# ~/.claude/skills/ too
 mkdir -p ~/.claude/skills
 ln -s "$PWD/skills/des-guided-setup" ~/.claude/skills/des-guided-setup
+
+# Antigravity CLI (reads .agents/skills/ in the project, not ~/.claude/skills/); OpenCode
+# reads .agents/skills/ too
+mkdir -p .agents/skills
+ln -s "$PWD/skills/des-guided-setup" .agents/skills/des-guided-setup
 ```
 
 For other agents, see where they read skills, or point them at
 `skills/des-guided-setup/SKILL.md`; `AGENTS.md` does this for agents that read it. Then ask, for
-example, "tutor me through setting up the core-complex example". Tried so far: Claude Code. How
-well a smaller or free model follows the tutoring is not yet known; reports are welcome.
+example, "tutor me through setting up the core-complex example".
+
+Tried so far: Claude Code; OpenCode with its built-in free model, which needs no account; and
+the Antigravity CLI on Google's free plan. With each free setup, a user went through all six
+stages of the core-complex case. On Antigravity's free plan, one full case used about half of
+the weekly quota. OpenCode stops shell commands after two minutes, so there the user starts the
+full run of stage 6 in their own terminal. Free models made more mistakes in reading the
+frames, so a user should question a verdict that looks wrong. Reports from other agents and
+models are welcome.
 
 ### Without an agent
 
