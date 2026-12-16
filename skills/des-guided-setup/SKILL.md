@@ -32,7 +32,8 @@ Work in or next to a DES checkout: you need its `examples/defaults.cfg` and a bu
    - **expert**: you build the case, as without this skill, and explain on request.
 3. **Choose the case** and its question: what the model should show, in one sentence. If the
    case has a walkthrough, read it and use its questions and its expected predictions. Never
-   show the expected predictions in tutor mode. Walkthroughs, in this skill's folder:
+   show the expected predictions in tutor mode. Without a walkthrough there is no checked
+   answer to grade against, so suggest guided mode instead of tutor mode. Walkthroughs, in this skill's folder:
    - `examples/core-complex.cfg`: [`walkthroughs/core-complex.md`](walkthroughs/core-complex.md)
 4. **Run the diagnostic** of `socratic-tutor` over the subskills of the stages below, then
    show the skill map.
@@ -51,12 +52,14 @@ method can solve a quasi-static problem before mass scaling.
 3. **Initial conditions:** initial temperature and stress, weak zones.
 4. **Boundary conditions:** velocities, the bottom support, the surface, temperature.
 5. **Numerical controls:** mass scaling, time step, remeshing, output interval.
-6. **Run and compare:** run DES, then compare the frames with the predictions.
+6. **Run and compare:** run the case to the end, then compare the frames with the predictions.
 
 At each stage the user writes the cfg values and, next to each, a prediction of what it
 does. Question the reasoning until it holds. Ask for numbers, not only directions: the
 time at which faulting starts, the slip rate a fault needs to take all the extension, the
-number of time steps. DES runs only after the predictions of every stage are written down.
+number of time steps. No run checks a stage before its predictions are written down; a short
+run is then the check, for example frame 0 for the mesh, materials and initial conditions, or
+the first frame for the first yielding and the time step.
 
 ## Checking against DES, not against memory
 

@@ -154,7 +154,7 @@ Run:
 | Horizontal stress drop at 4–6 km depth by 1.5 kyr | 76 MPa (about 51 kPa/yr) |
 | Yielding at 1.5 kyr | the whole top kilometre, across the full width; nothing below 3 km |
 | Yielding at 3 kyr | localized at x = 40–54 km, from the surface to the base of the layer |
-| Fault dip, from the strain-rate peaks at 3 and 7 km depth | 38–48° from 6 kyr on (about ±7° at 1 km resolution) |
+| Fault dip, a line fit through the element of largest plastic strain at each depth, 0–8 km | 50–53° at 3–15 kyr, 46° at 25 kyr, 42° at 50 kyr |
 | Topography at 50 kyr | footwall +1.36 km at x ≈ 54 km; hanging wall −1.51 km at x ≈ 50.5 km |
 | Peak plastic strain at 15 / 50 kyr | 1.67 / 2.82 |
 | Off-fault yielding | east of x = 55 km after about 10 kyr; plastic strain stays below 0.55 there |
@@ -165,20 +165,28 @@ Run:
 Expected answers:
 - The yielding sequence follows stage 4: a thin layer at the surface first, then the weak zone,
   where the fault forms through the whole layer by 3 kyr.
-- The fault takes a dip of about 45°, not the 60° of the weak zone. With φ = 30° and no dilation,
-  the Coulomb orientation is 60° and the orientation for a non-dilatant band is 45°; the numerical
-  band lies near the latter (Cundall 1989 on band orientations). The measurement is coarse at
-  1 km.
-- With all 3.16 km of extension on a 45° fault, the slip is 4.5 km and the throw 3.16 km. The
-  relief at 50 kyr is 2.87 km, smoothed by surface diffusion and shared with off-fault
-  deformation.
+- The fault starts at about 50°, not the 60° of the weak zone, and flattens as it slips. With
+  φ = 30° and no dilation (ψ = 0), the Coulomb orientation is 45° + φ/2 = 60° and the
+  orientation for a non-dilatant band 45° + ψ/2 = 45°. Numerical bands in a frictional material
+  form between the two, near the intermediate angle 45° + (φ + ψ)/4 = 52.5° (Cundall 1989
+  found 52–54° for φ = 40°). The angle a model gives also depends on the mesh: coarse meshes
+  give lower angles, and the Coulomb angle is reached only at high resolution or with small
+  friction angles (Kaus 2010; Choi and Petersen 2015). With offset, the footwall flexes and the
+  fault rotates to a lower dip (Buck 1988). So "about 50° at first, lower with offset, steeper on
+  a finer mesh" is the full answer; 45° alone is not.
+- With all 3.16 km of extension on a fault of mean dip near 47°, the slip is about 4.6 km and
+  the throw 3.4 km. The relief at 50 kyr is 2.87 km, smoothed by surface diffusion and shared
+  with off-fault deformation.
 - The footwall rises because unloading by the fault is compensated isostatically by the Winkler
   foundation, and the layer flexes (Turcotte and Schubert, *Elasticity and Flexure*).
 - With slip of a few km over a band 1–2 elements wide, the plastic strain reaches a few units.
   The same case at `mesh.resolution = 166.667` reaches a peak plastic strain of 7.3–8.0 at 50 kyr in three runs:
   a softening band is as narrow as the mesh, so its strain grows as the mesh is refined
-  (Duretz et al. 2019).
+  (Duretz et al. 2019). A finer mesh can also change the fault pattern, not only the peak
+  strain: the band weakens over an offset of about `mat.pls1` times its width, and Lavier et al.
+  (2000) show that this offset decides between one long-lived fault and a series of short ones.
+  With `pls1 = 0.5`, the offset is about 1.5 km at 1 km resolution and 0.25 km at 167 m.
 
 Close the session by asking what the user would change to make a second fault form, or to make
 the fault rotate to a low angle, and what they predict. Lavier et al. (2000) is the reference
-for the first, Buck (1991) for the setting.
+for the first, Buck (1988) for the second, and Buck (1991) for the setting.

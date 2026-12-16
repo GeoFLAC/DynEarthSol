@@ -115,6 +115,9 @@ Turcotte and Schubert: *Faulting*; *Flows in Porous Media*, for pore pressure.
 - Buck, W. R. (1991). Modes of continental lithospheric extension. *Journal of Geophysical Research: Solid Earth*, 96, 20161-20178. doi:10.1029/91jb01485
 - Lavier, L. L., Buck, W. R., and Poliakov, A. N. B. (2000). Factors controlling normal fault offset in an ideal brittle layer. *Journal of Geophysical Research: Solid Earth*, 105, 23431-23442. doi:10.1029/2000jb900108
 - Cundall, P. A. (1989). Numerical experiments on localization in frictional materials. *Ingenieur-Archiv*, 59, 148-159. doi:10.1007/bf00538368
+- Buck, W. R. (1988). Flexural rotation of normal faults. *Tectonics*, 7, 959-973. doi:10.1029/TC007i005p00959
+- Kaus, B. J. P. (2010). Factors that control the angle of shear bands in geodynamic numerical models of brittle deformation. *Tectonophysics*, 484, 36-47. doi:10.1016/j.tecto.2009.08.042
+- Choi, E. and Petersen, K. D. (2015). Making Coulomb angle-oriented shear bands in numerical tectonic models. *Tectonophysics*, 657, 94-101. doi:10.1016/j.tecto.2015.06.026
 - Duretz, T., de Borst, R., and Le Pourhiet, L. (2019). Finite Thickness of Shear Bands in Frictional Viscoplasticity and Implications for Lithosphere Dynamics. *Geochemistry, Geophysics, Geosystems*, 20, 5598-5616. doi:10.1029/2019gc008531
 
 - Buck (1991): which mode of extension (narrow rift, wide rift, core complex) a lithosphere takes,
@@ -123,7 +126,11 @@ Turcotte and Schubert: *Faulting*; *Flows in Porous Media*, for pore pressure.
   cohesion with strain decide between one long-lived normal fault and a series of short ones. The
   question behind `mat.cohesion0`, `mat.cohesion1`, `mat.pls0` and `mat.pls1`.
 - Cundall (1989): shear bands forming in an explicit model of a frictional material, and their
-  orientation.
+  orientation, between the Coulomb and the non-dilatant angles.
+- Buck (1988): why a normal fault rotates to a lower dip as it slips: flexure of the footwall.
+- Kaus (2010) and Choi and Petersen (2015): what sets the dip of a shear band in a numerical
+  model (friction and dilation angles, mesh resolution, element type), and how to reach the
+  Coulomb angle.
 - Duretz et al. (2019): why a softening shear band takes the width of the mesh, and how a
   viscoplastic regularization gives it a finite thickness.
 
