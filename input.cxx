@@ -667,18 +667,24 @@ static void declare_parameters(opt::Registry &cfg,
          "with damping ratio alpha/(2*omega). It removes the strain-rate noise radiated by\n"
          "slipping faults, at no cost in dt. Acts on top of control.damping_option. It adds no\n"
          "length scale, so it does not make shear bands mesh-independent. Needs\n"
-         "control.is_quasi_static and not control.has_PT, and is not available in MPI or GPU\n"
-         "builds. The mean velocity is interpolated through remeshing like vel and is checkpointed.\n")
+         "control.is_quasi_static and not control.has_PT, and is not available with\n"
+         "control.use_global_velocity_scaling (which RSF rheologies turn on: the pseudo wave speed\n"
+         "then changes over an earthquake cycle, and one alpha and T_f cannot follow it) or in MPI\n"
+         "or GPU builds. The mean velocity is interpolated through remeshing like vel and is\n"
+         "checkpointed.\n")
         ("control.highpass_damping_rate", opt::value<double>(&p.control.highpass_damping_rate)->default_value(0),
          "Damping rate alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
          "c = max boundary velocity (or control.characteristic_speed) * control.inertial_scaling\n"
          "is the pseudo wave speed and L the largest extent of the initial domain; this damps\n"
          "the domain-scale modes about 6.5 times critically. For motion slower than T_f the\n"
          "force acts as an added mass alpha * T_f * mass, which slows that motion (the drift\n"
-         "toward equilibrium, not the pseudo waves) by sqrt(1 + alpha * T_f) (with the defaults\n"
-         "sqrt(1 + 500 H / L): ~22 on a square domain, ~7 on a 10:1 one): keep sqrt(1 + alpha * T_f)\n"
-         "much smaller than c / V (= control.inertial_scaling for V the max boundary velocity),\n"
-         "so raising alpha or T_f has a cost.\n")
+         "toward equilibrium, not the pseudo waves) by sqrt(1 + alpha * T_f), which the startup\n"
+         "line prints (with the default alpha and T_f = 10 H / c, sqrt(1 + 500 H / L): ~22 on a\n"
+         "square domain, ~7 on a 10:1 one). Keep it much smaller than c / V\n"
+         "(= control.inertial_scaling for V the max boundary velocity). Gravity-driven adjustment\n"
+         "slows by the same factor: a model that starts out of isostatic balance relaxes that\n"
+         "many times slower. Relax it first with ic.isostasy_adjustment_time_in_yr, which runs\n"
+         "before the damping starts, or use a shorter T_f.\n")
         ("control.highpass_averaging_time", opt::value<double>(&p.control.highpass_averaging_time)->default_value(0),
          "Averaging time T_f of the running mean of control.has_highpass_damping (in seconds); not\n"
          "the time the damping takes to act, which is 1/alpha. Required, > 0, when the damping is\n"
@@ -687,7 +693,7 @@ static void declare_parameters(opt::Registry &cfg,
          "than the wave periods and shorter than the time over which the slip rates should\n"
          "change. A start is 10 * H / c, ten wave crossings of the smallest extent H of the\n"
          "initial domain, which the startup line prints; check the localization against a run\n"
-         "without damping. A T_f longer than 1 kyr prints a warning.\n")
+         "without damping.\n")
 
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
@@ -2929,6 +2935,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.control.use_global_velocity_scaling = true;
             std::cerr << "Warning: RSF rheology requires control.use_global_velocity_scaling=true. Forcing it on.\n";
         }
+        // After the RSF rheologies force the global velocity scaling on.
+        if (p.control.has_highpass_damping && p.control.use_global_velocity_scaling)
+            die(EXIT_CONFIG_VALUE,
+                "control.has_highpass_damping is not supported with "
+                "control.use_global_velocity_scaling (on with every RSF rheology): the pseudo wave "
+                "speed then changes over an earthquake cycle, and one damping rate and averaging "
+                "time cannot follow it.");
         if (p.control.mass_scaling_reference_speed ==
                 mass_scaling_speed_bulk &&
             !p.control.use_global_velocity_scaling) {

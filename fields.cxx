@@ -876,13 +876,10 @@ void init_highpass_damping(const Param& param, Variables& var)
             for (int j=0; j<NDIMS; j++)
                 (*var.vel_highpass_mean)[i][j] = (*var.vel)[i][j];
         std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (c = %.3g m/s, L = %.3g m, H = %.3g m,\n"
-                    "  10 H / c = %.3g s)\n",
-                    var.highpass_rate, var.highpass_averaging_time, c, L, H, 10 * H / c);
-        if (var.highpass_averaging_time > 1e3 * YEAR2SEC)
-            std::printf("  Warning: T_f = %.3g yr is longer than 1 kyr. A running mean that long can slow the\n"
-                        "  localization of faults; set control.highpass_averaging_time shorter than the time\n"
-                        "  over which the slip rates should change, or raise control.inertial_scaling.\n",
-                        var.highpass_averaging_time / YEAR2SEC);
+                    "  10 H / c = %.3g s). Motion slower than T_f, gravity-driven adjustment included,\n"
+                    "  is slowed by sqrt(1 + alpha T_f) = %.3g.\n",
+                    var.highpass_rate, var.highpass_averaging_time, c, L, H, 10 * H / c,
+                    std::sqrt(1 + var.highpass_rate * var.highpass_averaging_time));
     }
     else
         std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (from the checkpoint)\n",

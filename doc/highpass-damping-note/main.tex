@@ -15,6 +15,7 @@
 \author{Luc Lavier}
 \date{\today}
 
+\emergencystretch=2em
 \begin{document}
 \maketitle
 
@@ -40,13 +41,14 @@ Each node gets the force
 \end{equation}
 where $m$ is the (mass-scaled) nodal mass and $\bar{\mathbf v}$ a running mean of the nodal velocity over
 the averaging time $T_f$, updated every step as $\bar{\mathbf v} \leftarrow \bar{\mathbf v} + w(\mathbf v - \bar{\mathbf v})$
-with $w = \Delta t / T_f$. Motion slower than $T_f$ (creep, steady fault slip, rigid rotation) follows the
+with $w = 1 - e^{-\Delta t / T_f} \approx \Delta t / T_f$. Motion slower than $T_f$ (creep, steady fault slip, rigid rotation) follows the
 mean and is not damped. Faster fluctuations, the P and S waves of the mass-scaled solver, are damped with
 damping ratio $\alpha/(2\omega)$. The option acts on top of \code{control.damping\_option}, costs nothing in
 $\Delta t$, and adds no length scale, so it does not make shear bands mesh-independent.
 
-\paragraph{Defaults.} With $c = V\,\code{inertial\_scaling}$ the pseudo wave speed ($V$ the largest boundary
+\paragraph{Parameters.} With $c = V\,\code{inertial\_scaling}$ the pseudo wave speed ($V$ the largest boundary
 velocity), $L$ the largest and $H$ the smallest extent of the initial domain,
+the default rate and the suggested starting value of the averaging time are
 \begin{equation}
   \alpha = 50\, c / L, \qquad T_f = 10\, H / c .
 \end{equation}
@@ -54,7 +56,15 @@ $T_f$ must be longer than the periods of the noise it removes, and shorter than 
 rates should change. Section~\ref{sec:tf} explains why it has no default. For motion slower than
 $T_f$, the force acts as an added mass $\alpha T_f m$, which slows the drift toward equilibrium by
 $\sqrt{1+\alpha T_f}$ ($\sqrt{1 + 500\,H/L}$ with the default $\alpha$ and $T_f = 10\,H/c$: about 22 on a square
-domain and 7 on a 10:1 one). This factor should stay much smaller than $c/V = \code{inertial\_scaling}$.
+domain and 7 on a 10:1 one). This factor should stay much smaller than $c/V = \code{inertial\_scaling}$,
+and the startup line prints it. Gravity-driven adjustment is slow motion too, and slows by the same factor:
+in chaseshyu's tests on \code{test-topo}, the initial isostatic adjustment ran about 19 times slower with
+damping. A model that starts out of balance should relax first, with \code{ic.isostasy\_adjustment\_time\_in\_yr},
+which runs before the damping starts, or use a shorter $T_f$. The option is refused
+with
+\code{control.use\_global\_velocity\_scaling}, which every rate-and-state rheology turns on: the pseudo
+wave speed then changes over an earthquake cycle, and one $\alpha$ and $T_f$ cannot follow it. In the same
+tests, the recurrence of \code{ep\_rsf\_eq} grew by about 35\,\% with damping.
 
 \section{Runs}
 
@@ -253,7 +263,8 @@ The waves that a slipping fault radiates cross the layer in $H/c$, much sooner t
 $L/c$, so an averaging time of a few layer crossings, such as $10\,H/c$, should already separate them from the
 slip. But whether a given $T_f$ leaves the localization alone depends on the case, and no rule has been checked
 against evolving slip, so \code{control.highpass\_averaging\_time} has no default: it must be set when the damping
-is on. The startup line prints $10\,H/c$ as a starting value, and a $T_f$ longer than \SI{1}{kyr} prints a warning.
+is on. The startup line prints $10\,H/c$ as a starting value, and the factor $\sqrt{1+\alpha T_f}$ by which it slows
+slow motion.
 
 \begin{center}\small
 \begin{tabular}{lccc}
@@ -314,8 +325,10 @@ the step count varies between runs, and three runs cannot separate that variatio
 \item Off-fault yielding persists, and covers a larger area at a lower rate, with the same share of the total.
 \item The damping force is \num{e-5} to \num{e-4} of the stress forces, so the quasi-static balance holds.
 \item $T_f$ must stay below the time over which the faults evolve, so it has no default and must be set;
-  $10\,H/c$ is a starting value, the localization should be checked against a run without damping, and a
-  value above \SI{1}{kyr} is flagged.
+  $10\,H/c$ is a starting value, and the localization should be checked against a run without damping.
+\item Motion slower than $T_f$, gravity-driven adjustment included, slows by $\sqrt{1+\alpha T_f}$, which the
+  startup line prints; an unbalanced start should relax before the damping starts. The option is refused
+  with the global velocity scaling of the rate-and-state rheologies.
 \end{itemize}
 
 \end{document}

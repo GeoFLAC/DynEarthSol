@@ -208,6 +208,10 @@ REJECTED = [
     ("high-pass damping on without an averaging time",
      replace("damping_factor = 1", "damping_factor = 1\nhas_highpass_damping = yes"),
      EXIT_CONFIG_VALUE, "needs control.highpass_averaging_time > 0"),
+    ("high-pass damping with global velocity scaling",
+     replace("use_global_velocity_scaling = no", "use_global_velocity_scaling = yes\n"
+             "has_highpass_damping = yes\nhighpass_averaging_time = 1e9"),
+     EXIT_CONFIG_VALUE, "not supported with control.use_global_velocity_scaling"),
     ("high-pass averaging time = -1",
      replace("damping_factor = 1", "damping_factor = 1\nhighpass_averaging_time = -1"),
      EXIT_CONFIG_VALUE, "control.highpass_averaging_time must be finite and nonnegative"),

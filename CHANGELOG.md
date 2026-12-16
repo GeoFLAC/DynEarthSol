@@ -20,8 +20,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs. The damping rate is derived from the model unless set; the averaging
-  time `control.highpass_averaging_time` must be set, and a value above 1 kyr
-  prints a warning ([#137]).
+  time `control.highpass_averaging_time` must be set. The startup line prints
+  the factor by which slow motion, gravity-driven adjustment included, is
+  slowed. It is refused with `control.use_global_velocity_scaling`, and so
+  with every RSF rheology ([#137]).
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
