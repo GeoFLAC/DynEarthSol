@@ -52,6 +52,8 @@ HEADERLEN = 4096    # the ASCII header of a des-binary file
 # The frame revisions, for the Python tools and tests, which take them from here. FILE_REVISION
 # and RESTART_REVISION are those of binaryio.hpp: DES restarts only from a frame of its own two
 # (tests/functional/restart_every_frame.py checks this tool against a frame DES wrote).
+# A frame's revision is FILE_REVISION.RESTART_REVISION, 5.0 for one without restart_revision; a
+# pair has PAIR_REVISION. A "Serves:" line above a helper for some revisions only names them.
 PAIR_REVISION = 4       # the layout of a .save/.chkpt pair, in both formats
 FILE_REVISION = 5       # one frame holds the checkpoint
 RESTART_REVISION = 2    # the data that a restart reads
@@ -63,6 +65,7 @@ def die(msg):
     sys.exit('Error: ' + msg)
 
 
+# Serves: a des-binary pair (revision 4).
 def layout(ndims):
     '''Each des-binary record: its C++ type and its column count (0: one value per row),
     as the .vtkhdf writers of revision 4 gave the record of the same name: the frame and
@@ -99,6 +102,7 @@ def layout(ndims):
     return rec
 
 
+# Serves: a des-binary pair (revision 4).
 def read_binary(path):
     '''The ndims and the named arrays of a des-binary file. Its header lists each record's
     name and byte offset in write order; a record ends where the next one starts.'''
@@ -138,6 +142,7 @@ def read_binary(path):
     return ndims, arrays
 
 
+# Serves: a pair (revision 4), des-binary or .vtkhdf.
 def check_pair(save, chkpt, ndims, times):
     '''Stop unless the two files of a pair have one ndims and, where both hold it, one time:
     a stale checkpoint of an earlier run under the same name would else join the frame.'''
@@ -149,6 +154,7 @@ def check_pair(save, chkpt, ndims, times):
             % (save, times[0], chkpt, times[1]))
 
 
+# Serves: a des-binary pair (revision 4), which becomes one frame.
 def write_hdf5(path, ndims, arrays):
     '''Write each array under its name at the file root, as HDF5Input in binaryio.cxx
     reads it, and assert that every array reads back unchanged.'''
@@ -162,6 +168,7 @@ def write_hdf5(path, ndims, arrays):
             assert np.array_equal(f[name][()], a), name
 
 
+# Serves: add_element_sizes().
 def element_size_records(coord, conn):
     '''The MMG element-size records of a mesh, by initialize_elem_size_n() in
     remeshing.cxx. 0.433 and 0.118 are its sizefactor (remeshing.cxx), rounded as
@@ -185,6 +192,8 @@ def element_size_records(coord, conn):
             'surface dh': np.zeros(nnode)}
 
 
+# Serves: a pair (revision 4) of a build without MMG. A frame of revision 5 holds the records, as
+# every build that writes one has MMG.
 def add_element_sizes(path):
     """Add the MMG element-size records to the frame at PATH if it has none; say which."""
     with h5py.File(path, 'r+') as f:
@@ -195,6 +204,7 @@ def add_element_sizes(path):
     return 'without MMG, element-size records added'
 
 
+# Serves: a pair (revision 4); a frame of revision 5 holds both records.
 def add_plastic_strain_increment(path):
     '''Add the step's plastic-strain increment and the dt of its step, which DES reads from the
     checkpoint data, to a converted pair that lacks them. A pair held the increment as
@@ -216,6 +226,7 @@ def add_plastic_strain_increment(path):
     return ', added %s' % ' and '.join(added) if added else ''
 
 
+# Serves: a pair and a frame of 5.0; a frame holds max_surf_vel from restart revision 1 on.
 def add_surface_speed(path):
     '''Add the top's largest surface-process speed, which compute_dt reads, to a frame that
     lacks it, as zero: the value with which the build that wrote the frame restarted. Returns
@@ -227,6 +238,8 @@ def add_surface_speed(path):
     return ', added max_surf_vel'
 
 
+# Serves: a pair, a frame of 5.0 or 5.1, and a frame of a run without gravity; a frame of a run
+# with gravity holds the record from restart revision 2 on.
 def add_side_support(path):
     '''Add the side-wall support, which a restart with gravity reads, to a frame that lacks it,
     empty: DES then builds it below the frame's surface. Returns a note.'''
@@ -237,12 +250,14 @@ def add_side_support(path):
     return ', added an empty side wall support reference'
 
 
+# Serves: every converted frame and marker file; a pair and a frame of 5.0 lack restart_revision.
 def set_restart_revision(path):
     '''Mark the file at PATH as one that a restart of RESTART_REVISION reads.'''
     with h5py.File(path, 'r+') as f:
         f.attrs['restart_revision'] = np.int32(RESTART_REVISION)     # int32, as DES writes it
 
 
+# Serves: a frame of revision 5 and its marker file.
 def check_restart_revision(path, stream):
     '''Stop unless the file at PATH, open as STREAM, is of a restart revision this tool
     converts: 0, of a build before the attribute, up to RESTART_REVISION.'''
@@ -252,6 +267,7 @@ def check_restart_revision(path, stream):
             % (path, revision, RESTART_REVISION))
 
 
+# Serves: a pair (revision 4); a frame of revision 5 holds steps, nnode, nelem and nseg.
 def add_frame_sizes(path, source, model, frame):
     """Add steps, nnode, nelem and nseg from the frame's row in MODEL.info to the frame at
     PATH, converted from SOURCE, if it holds none of them; say which."""
