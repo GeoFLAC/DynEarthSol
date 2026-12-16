@@ -4,8 +4,7 @@
 Each run is core-complex.cfg at 167 m (resolution 166.667) to 50 kyr, with frames every
 1.5 kyr. The mesh quality is checked every 400, 500 or 600 steps (q400, q500, q600), with the
 damping off and on; the q500 damped run is repeated at 0.5 and 2 times the default rate.
-The damped runs fix T_f = 1e10 s, the default when they were made (10 L / c); the default is
-now 10 H / c = 1e9 s for this domain.
+The damped runs set T_f = 1e10 s (10 L / c for this domain); 10 H / c would be 1e9 s.
 
     python3 make_inputs.py ../../examples/core-complex.cfg
 """

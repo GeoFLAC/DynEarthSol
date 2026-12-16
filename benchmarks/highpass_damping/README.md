@@ -15,8 +15,8 @@ OMP_NUM_THREADS=2 ../../dynearthsol2d on_q500.cfg       # and so on, one per inp
   so the spread among the three shows how sensitive a run is to small perturbations.
 - `on_q500_a05` and `on_q500_a2`: the q500 damped run at 0.5 and 2 times the default damping rate.
 
-The damped inputs set `control.highpass_averaging_time = 1e10`, the default `T_f` (10 L / c) when
-the runs were made. The default is now 10 H / c, which is 1e9 s for this domain.
+The damped inputs set `control.highpass_averaging_time = 1e10`, 10 L / c for this domain; 10 H / c
+would be 1e9 s.
 
 Each run takes 6 to 11 hours on 2 threads of an Apple M-series CPU.
 

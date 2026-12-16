@@ -871,14 +871,13 @@ void init_highpass_damping(const Param& param, Variables& var)
         }
         c = var.max_vbc_val * param.control.inertial_scaling;  // find_max_vbc keeps it > 0
         var.highpass_rate = param.control.highpass_damping_rate > 0 ? param.control.highpass_damping_rate : 50 * c / L;
-        // T_f from the smallest extent: on an elongated domain, 10 L / c can reach the time over
-        // which a fault localizes, and the running mean then damps the localization itself.
-        var.highpass_averaging_time = param.control.highpass_averaging_time > 0 ? param.control.highpass_averaging_time : 10 * H / c;
+        var.highpass_averaging_time = param.control.highpass_averaging_time;  // required > 0
         for (int i=0; i<var.nnode; ++i)
             for (int j=0; j<NDIMS; j++)
                 (*var.vel_highpass_mean)[i][j] = (*var.vel)[i][j];
-        std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (c = %.3g m/s, L = %.3g m, H = %.3g m)\n",
-                    var.highpass_rate, var.highpass_averaging_time, c, L, H);
+        std::printf("  High-pass damping: alpha = %.3g 1/s, T_f = %.3g s (c = %.3g m/s, L = %.3g m, H = %.3g m,\n"
+                    "  10 H / c = %.3g s)\n",
+                    var.highpass_rate, var.highpass_averaging_time, c, L, H, 10 * H / c);
         if (var.highpass_averaging_time > 1e3 * YEAR2SEC)
             std::printf("  Warning: T_f = %.3g yr is longer than 1 kyr. A running mean that long can slow the\n"
                         "  localization of faults; set control.highpass_averaging_time shorter than the time\n"

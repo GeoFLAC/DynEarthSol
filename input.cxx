@@ -681,11 +681,13 @@ static void declare_parameters(opt::Registry &cfg,
          "so raising alpha or T_f has a cost.\n")
         ("control.highpass_averaging_time", opt::value<double>(&p.control.highpass_averaging_time)->default_value(0),
          "Averaging time T_f of the running mean of control.has_highpass_damping (in seconds); not\n"
-         "the time the damping takes to act, which is 1/alpha. 0: 10 * H / c, ten wave crossings\n"
-         "of the smallest extent H of the initial domain (the layer thickness of an elongated\n"
-         "domain); 10 * L / c would reach the time over which a fault localizes there, and damp\n"
-         "the localization itself. Set it longer than the wave periods and shorter than the\n"
-         "time over which the slip rates should change. A T_f longer than 1 kyr prints a warning.\n")
+         "the time the damping takes to act, which is 1/alpha. Required, > 0, when the damping is\n"
+         "on: the running mean treats motion that changes faster than T_f as noise, so a T_f\n"
+         "near the time over which a fault localizes damps the localization itself. Set it longer\n"
+         "than the wave periods and shorter than the time over which the slip rates should\n"
+         "change. A start is 10 * H / c, ten wave crossings of the smallest extent H of the\n"
+         "initial domain, which the startup line prints; check the localization against a run\n"
+         "without damping. A T_f longer than 1 kyr prints a warning.\n")
 
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
@@ -2746,6 +2748,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #ifdef ACC
             die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not implemented for GPU builds.");
 #endif
+            if ( p.control.highpass_averaging_time == 0 ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.highpass_averaging_time > 0:\n"
+                    "the averaging time decides which motion is damped (see its help).");
+            }
             if ( !p.control.is_quasi_static ) {
                 die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.is_quasi_static = yes:\n"
                     "with true inertia the waves it removes are physical.");

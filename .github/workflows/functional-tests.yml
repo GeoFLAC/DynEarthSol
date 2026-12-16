@@ -150,7 +150,8 @@ jobs:
       run: >-
         OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
         "$RUNNER_TEMP/restart-every-frame-highpass" --jobs 4 --restarts-only
-        --set control.has_highpass_damping=yes --set sim.has_output_during_remeshing=yes
+        --set control.has_highpass_damping=yes --set control.highpass_averaging_time=1e9
+        --set sim.has_output_during_remeshing=yes
         --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
 
     - name: test 2d RSF ATS benchmark subset

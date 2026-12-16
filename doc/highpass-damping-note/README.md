@@ -1,6 +1,6 @@
 # High-pass damping note
 
-`main.pdf` explains `control.has_highpass_damping` (#137): the damping force, its defaults, and what it
+`main.pdf` explains `control.has_highpass_damping` (#137): the damping force, its parameters, and what it
 changes in `examples/core-complex.cfg` at 167 m over 50 kyr. It covers noise, the main fault,
 reproducibility, off-fault yielding, the force balance, the damping rate and the averaging time `T_f`.
 
