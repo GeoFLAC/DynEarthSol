@@ -122,7 +122,8 @@ Questions:
 Predictions:
 - Scaling the inertia lowers the pseudo wave speed to c = 1e-9 × 1e5 = 1e-4 m/s, which allows a
   long time step. The boundary speed must stay much smaller than c (here by 1e5) for the
-  solution to remain quasi-static. A larger factor gives longer steps but more inertia.
+  solution to remain quasi-static. The step scales as 1/`inertial_scaling`: a smaller factor
+  gives longer steps but more inertia, and a larger one is closer to quasi-static but slower.
 - With h_min ≈ 600 m, dt ≈ 0.5 × 600 / 1e-4 = 3e6 s ≈ 0.1 yr: about 16,000 steps per 1.5 kyr
   frame and 5e5 steps to 50 kyr if the mesh did not change.
 - Remeshing puts small elements along the fault, h_min falls and dt with it: the step count is
