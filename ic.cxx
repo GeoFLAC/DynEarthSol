@@ -409,7 +409,8 @@ void initial_stress_state(const Param &param, const Variables &var,
             stressyy[e] = -p;
     }
 
-    compensation_pressure = reference_column_pressure(param, -param.mesh.zlength);
+    // The Winkler base: the column below a rock surface at z = 0, with the water above z = 0.
+    compensation_pressure = ref_pressure(param, -param.mesh.zlength) + loading_water_pressure(param, 0.0);
 }
 
 void initial_stress_state_1d_load(const Param &param, const Variables &var,

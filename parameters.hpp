@@ -71,6 +71,7 @@ using ConstRegularAccessor = regular_t::ConstAccessor;
 using ConstArrayIndirectAccessor = array_t::ConstIndirectAccessor;
 
 class Output;
+struct SurfaceReference;
 #ifdef USEMPI
 class MpiSimulation;
 #endif
@@ -1182,6 +1183,11 @@ struct Variables {
     // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
     // nothing reads it during a step yet. MPI: rank zero's full mesh only.
     double_vec *ref_pressure_e = nullptr;
+    // The support of a side wall with a free normal (apply_stress_bcs): the reference pressure
+    // below the initial surface, built at init when gravity is on and fixed for the run. In the
+    // checkpoint, as a restart's mesh no longer holds the initial surface. MPI: rank zero's
+    // compute copy shares rank zero's; the metadata rebuilds it on the other ranks.
+    SurfaceReference *side_reference = nullptr;
 
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element

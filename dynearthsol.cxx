@@ -177,7 +177,15 @@ void init(const Param& param, Variables& var)
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     validate_hydraulic_boundaries(param, var);
-    update_ref_pressure_e(param, var, *var.ref_pressure_e);
+    {
+        SurfaceReference surface;
+        surface.build(param, var);
+        update_ref_pressure_e(param, var, surface, *var.ref_pressure_e);
+        // A free-normal side wall is supported by the reference the interior starts on, kept
+        // under gravity whether or not a wall is free, as a restart may free one.
+        if (param.control.gravity != 0)
+            var.side_reference = new SurfaceReference(std::move(surface));
+    }
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     if (param.control.has_hydraulic_diffusion) {
@@ -612,6 +620,23 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.stress, "stress");
         // Derived from the mesh, as the run's write of this frame refreshed it: not in the checkpoint.
         update_ref_pressure_e(param, var, *var.ref_pressure_e);
+        // The side-wall support below the initial surface (init()). utils/convert_checkpoint.py
+        // gives a checkpoint of an earlier version, which lacks that surface, an empty one: the
+        // support is then built below the checkpoint's own surface.
+        if (param.control.gravity != 0) {
+            if (!bin.has_array("side wall support reference"))
+                die_error(EXIT_IO_RESTART, filename_save, " holds no \"side wall support reference\", "
+                          "as its run had no gravity. utils/convert_checkpoint.py adds an empty one: the "
+                          "support is then built below this frame's surface.");
+            double_vec packed(bin.rows("side wall support reference"));
+            var.side_reference = new SurfaceReference;
+            if (packed.empty()) {
+                var.side_reference->build(param, var);
+            } else {
+                bin.read_array(packed, "side wall support reference");
+                var.side_reference->unpack(packed);
+            }
+        }
         bin.read_array(*var.plstrain, "plastic strain");
         const bool plastic_content = bin.has_array("plastic pore content");
         const bool plastic_pending = bin.has_array("pending plastic pore content");

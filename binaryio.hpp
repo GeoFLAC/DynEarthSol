@@ -17,7 +17,8 @@
 // "restart_revision" attribute, which only a restart checks. Bump it when a restart reads a
 // new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
-#define RESTART_REVISION 1
+// 2: side wall support reference.
+#define RESTART_REVISION 2
 
 struct BuildInfo;
 struct CpuInfo;

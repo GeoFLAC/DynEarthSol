@@ -1263,6 +1263,73 @@ double SurfaceReference::pressure(const Param& param, const double* p) const
     return ref;
 }
 
+void SurfaceTopo::pack(double_vec& out) const
+{
+    const auto put = [&](const double_vec& v) {
+        out.push_back(static_cast<double>(v.size()));
+        out.insert(out.end(), v.begin(), v.end());
+    };
+    out.insert(out.end(), {double(on), double(atten), double(mg), double(ndg), x0g, Lg, dmax});
+    put(x);
+    put(z);
+    put(heff);
+#ifdef THREED
+    out.insert(out.end(), {double(mgy), y0g, Lyg});
+    put(gh);
+#endif
+}
+
+const double* SurfaceTopo::unpack(const double* p, const double* end)
+{
+    const auto need = [&](std::size_t n) {
+        if (n > static_cast<std::size_t>(end - p))
+            die(EXIT_IO_RESTART, "Truncated surface reference in the checkpoint or MPI state.");
+    };
+    const auto take = [&](double_vec& v) {
+        need(1);
+        const std::size_t n = static_cast<std::size_t>(*p++);
+        need(n);
+        v.assign(p, p + n);
+        p += n;
+    };
+    need(7);
+    on = p[0] != 0;
+    atten = p[1] != 0;
+    mg = static_cast<int>(p[2]);
+    ndg = static_cast<int>(p[3]);
+    x0g = p[4];
+    Lg = p[5];
+    dmax = p[6];
+    p += 7;
+    take(x);
+    take(z);
+    take(heff);
+#ifdef THREED
+    need(3);
+    mgy = static_cast<int>(p[0]);
+    y0g = p[1];
+    Lyg = p[2];
+    p += 3;
+    take(gh);
+#endif
+    return p;
+}
+
+double_vec SurfaceReference::pack() const
+{
+    double_vec out;
+    rock.pack(out);
+    water.pack(out);
+    return out;
+}
+
+void SurfaceReference::unpack(const double_vec& packed)
+{
+    const double* end = packed.data() + packed.size();
+    if (water.unpack(rock.unpack(packed.data(), end), end) != end)
+        die(EXIT_IO_RESTART, "Surface reference of the wrong size in the checkpoint or MPI state.");
+}
+
 void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e)
 {
     SurfaceReference surface;

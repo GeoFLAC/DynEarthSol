@@ -18,12 +18,15 @@ interpolates it linearly between them, so the check does the same. The 3D sea le
 the whole top, so w is a plane too. A second 2D sea level lies below z = 0: only the top below
 it carries water, measured from that sea level.
 
-The Winkler and side-wall supports carry a reference column whose rock surface lies at z = 0. With
-the water loading and the sea level above z = 0, the column carries that water too, so
-compensation_pressure is rho0 g H + rho_w g (sea level); with the sea level below z = 0 the column
-is dry. A flat box with its top at z = 0, under water, on the Winkler foundation and with
-supported side walls must then start at rest: the water puts rho_w g (sea level) into its initial
-stress, and may not change its first step.
+The Winkler support carries a reference column whose rock surface lies at z = 0. With the water
+loading and the sea level above z = 0, the column carries that water too, so compensation_pressure
+is rho0 g H + rho_w g (sea level); with the sea level below z = 0 the column is dry. A side wall
+with a free normal is supported by the reference below the initial surface. A flat box with its
+top at z = 0, under water, on the Winkler foundation and with supported side walls must then start
+at rest: the water puts rho_w g (sea level) into its initial stress, and may not change its first
+step. So must a box on a fixed bottom whose flat top lies 2 km below z = 0, with supported side
+walls, as the same box with its top at z = 0 does: their support follows the top, not z = 0. A
+restart reads that support from the checkpoint, so its frames match those of the continuous run.
 
 A remesh moves the stress relative to the same reference, the water included. The water box starts
 on its reference and remeshes at its first step, a step too short to move the stress; the remeshed
@@ -47,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'tests/functional'))
 from Dynearthsol import Dynearthsol
-from des_test_utils import read_config, run_des
+from des_test_utils import compare_continuation, read_config, run_des
 
 L = H = 1.0e4
 RHO_G = 3000.0 * 10.0
@@ -68,6 +71,14 @@ TOL_KERNEL = 3.0 * RHO_G
 # supports, this water changes it by 3e-14 m/s in 2D and 1e-13 m/s in 3D; counted, by 3e-28 and
 # 1e-27 m/s. The tolerance is 1e-6 of the former.
 TOL_BALANCE = {2: 3e-20, 3: 1e-19}
+# The box whose flat top lies DEEP below z = 0, on supported side walls, and the same box with its
+# top at z = 0. Neither starts exactly at rest: their elements hold one stress each against a
+# gravity load that varies with depth, so the first step moves them at 7e-14 m/s at most (2D and
+# 3D, either box). With the support of a rock surface at z = 0 the deep box moves 7 to 16 times
+# faster than the box at z = 0; with the support below the top, 0.66 to 1.0 times. The two boxes
+# are meshed apart, so the check compares their speeds, not their fields.
+DEEP = 2000.0
+TOL_WALL_RATIO = 2.0
 # Sea level (control.surf_base_level) of the water-loaded cases, and the water weight per depth.
 SEA = {2: 400.0, 3: 1000.0}
 RHO_W_G = 1030.0 * 10.0
@@ -87,11 +98,11 @@ P_SCHIST = 0.88e9 - (0.88e9 - 0.704e9) * (710.8 - (T_SCHIST - 273.0)) / (710.8 -
 TOL_PHASE = 1.0e-9 * P_SCHIST
 
 
-def write_poly(path, ndims, top=None, L=L):
+def write_poly(path, ndims, top=None, L=L, bottom=-H):
     top = top or TOP[ndims]
     if ndims == 2:
         # Counterclockwise: the bottom, then the top from x = L back to x = 0.
-        nodes = [(0.0, -H), (L, -H)] + top[::-1]
+        nodes = [(0.0, bottom), (L, bottom)] + top[::-1]
         n = len(nodes)
         flags = [16, 2] + [32] * (n - 3) + [1]
         lines = [f'{n} 2 0 0'] + [f'{i} {x:.17g} {z:.17g}' for i, (x, z) in enumerate(nodes)]
@@ -99,7 +110,7 @@ def write_poly(path, ndims, top=None, L=L):
         lines += ['0', '1', f'0 {L / 2:.17g} {-H / 2:.17g} 0 4e5']
     else:
         z0, z1 = top[0][1], top[-1][1]
-        nodes = [(0, 0, -H), (L, 0, -H), (L, L, -H), (0, L, -H),
+        nodes = [(0, 0, bottom), (L, 0, bottom), (L, L, bottom), (0, L, bottom),
                  (L, 0, z1), (L, L, z1), (0, L, z0), (0, 0, z0)]
         facets = [(16, (0, 1, 2, 3)), (2, (1, 2, 5, 4)), (32, (4, 5, 6, 7)),
                   (1, (0, 3, 6, 7)), (4, (0, 1, 4, 7)), (8, (3, 2, 5, 6))]
@@ -130,7 +141,7 @@ def config(ndims, water, sea=None, box=False, L=L):
         cfg['bc'].update({'vbc_' + side: '1', 'vbc_val_' + side: '0'})
     if box:
         # A flat top at z = 0, the Winkler foundation below, and side walls with a free normal
-        # (code 2), each supported by the reference column.
+        # (code 2), each supported by the reference below the initial surface.
         cfg['mesh'].update(meshing_option='1')
         del cfg['mesh']['poly_filename']
         cfg['bc'].update(vbc_z0='0', has_winkler_foundation='yes')
@@ -352,6 +363,61 @@ def check_balance(exe, out, ndims):
           f'{counted:.3g} m/s: PASS')
 
 
+def free_side_walls(cfg, ndims):
+    """Side walls with a free normal (code 2), each carrying its support."""
+    for side in ('x0', 'x1', 'y0', 'y1') if ndims == 3 else ('x0', 'x1'):
+        cfg['bc']['vbc_' + side] = '2'
+
+
+def first_step_box(exe, out, ndims, label, top, water):
+    """The velocity after the first step of a flat box from top down to top - (H - DEEP), on a fixed
+    bottom and supported side walls; under water, the sea level lies DEEP above the top."""
+    folder = out/label
+    folder.mkdir()
+    write_poly(folder/'topo.poly', ndims, [(0.0, top), (L, top)], bottom=top - (H - DEEP))
+    cfg = config(ndims, water, top + DEEP)
+    free_side_walls(cfg, ndims)
+    run_des(exe, folder, 'topo', cfg, timeout=600)
+    model = Dynearthsol(str(folder/'topo'))
+    return model.read_field(model.frames[-1], 'velocity')
+
+
+def check_side_walls(exe, out, ndims):
+    deep = first_step_box(exe, out, ndims, 'walls-deep', -DEEP, False)
+    datum = first_step_box(exe, out, ndims, 'walls-datum', 0.0, False)
+    ratio = np.max(np.abs(deep)) / np.max(np.abs(datum))
+    if ratio > TOL_WALL_RATIO:
+        raise AssertionError(f'{ndims}D side walls: the box {DEEP:g} m deep moves {ratio:.3g} times '
+                             f'faster than at z = 0 (tolerance {TOL_WALL_RATIO:g}): its walls are off its top')
+    # Water from z = 0 down to the top: on the same mesh, the water in the initial stress and on the
+    # top and the walls must cancel, as in check_balance.
+    water = first_step_box(exe, out, ndims, 'walls-deep-water', -DEEP, True)
+    counted = np.max(np.abs(water - deep))
+    if counted > TOL_BALANCE[ndims]:
+        raise AssertionError(f'{ndims}D side walls: the water changes the first step of the deep box by '
+                             f'{counted:.3g} m/s (tolerance {TOL_BALANCE[ndims]:.3g})')
+    print(f'{ndims}D side walls: the deep box moves {ratio:.3g} times as fast as at z = 0; the water '
+          f'changes its first step by {counted:.3g} m/s: PASS')
+
+
+def check_side_wall_restart(exe, out, ndims):
+    """A restart from frame 2 of the relief box under water, on supported side walls and a moving
+    mesh: its frames 3 and 4 match the continuous run's in every array."""
+    folder = out/'side-wall-restart'
+    folder.mkdir()
+    write_poly(folder/'topo.poly', ndims)
+    cfg = config(ndims, True)
+    free_side_walls(cfg, ndims)
+    cfg['sim'].update(max_steps='4', has_marker_output='yes')
+    cfg['control'].update(has_moving_mesh='yes')
+    run_des(exe, folder, 'topo', cfg, timeout=600)
+    cfg['sim'].update(modelname='resumed', is_restarting='yes', restarting_from_modelname='topo',
+                      restarting_from_frame='2')
+    run_des(exe, folder, 'resumed', cfg, timeout=600)
+    payloads = compare_continuation(folder, 'topo', Dynearthsol(str(folder/'resumed')))
+    print(f'{ndims}D side-wall restart: {payloads} payloads of frames 3 and 4 match: PASS')
+
+
 def check_remesh(exe, out, ndims, rheology):
     label = f'remesh-{rheology}'
     folder = out/label
@@ -403,6 +469,8 @@ def main():
             check(args.exe, out, args.ndims, 'attenuated-water-below-datum', water=True, sea=-100.0)
             check_wide_water(args.exe, out)
         check_balance(args.exe, out, args.ndims)
+        check_side_walls(args.exe, out, args.ndims)
+        check_side_wall_restart(args.exe, out, args.ndims)
         for rheology in ('elastic', 'maxwell'):
             check_remesh(args.exe, out, args.ndims, rheology)
         check_phase_change(args.exe, out, args.ndims)

@@ -228,6 +228,16 @@ void metadata(MpiState& state, Variables& var) {
     ARCHIVE(max_global_vel_mag);
     ARCHIVE(global_dt_min);
     ARCHIVE(compensation_pressure);
+    {   // the side-wall support (init()): a rank rebuilds it from its tables
+        double_vec side;
+        if (!state.reading() && var.side_reference) side = var.side_reference->pack();
+        state.value(side);
+        if (state.reading() && !side.empty()) {
+            delete var.side_reference;
+            var.side_reference = new SurfaceReference;
+            var.side_reference->unpack(side);
+        }
+    }
     ARCHIVE(bottom_temperature);
     ARCHIVE(nnode);
     ARCHIVE(nelem);
@@ -369,6 +379,7 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
     COPY(max_global_vel_mag);
     COPY(global_dt_min);
     COPY(compensation_pressure);
+    COPY(side_reference);   // shared with root's mesh: no kernel writes it
     COPY(bottom_temperature);
     COPY(PT_initial_residual_max);
     COPY(PT_skip_scale_update);

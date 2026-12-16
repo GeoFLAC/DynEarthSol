@@ -719,10 +719,12 @@ static void declare_parameters(opt::Registry &cfg,
          "starts from the lithostat below z = 0. Under relief the start is still out of balance:\n"
          "an isotropic stress cannot balance the horizontal gradient of the reference, so the\n"
          "first steps carry that transient.\n"
-         "The Winkler compensation_pressure and the support of a side wall with a free normal carry\n"
-         "a reference column whose rock surface lies at z = 0; with water loading, also the water\n"
-         "above z = 0 when the sea level lies above it. So the base sinks from the first step under\n"
-         "a mean rock elevation above z = 0, or under more water than that column carries.\n")
+         "The support of a side wall with a free normal is this reference below the initial\n"
+         "surface, fixed for the run, so the wall starts on the stress next to it. The Winkler\n"
+         "compensation_pressure carries a reference column whose rock surface lies at z = 0; with\n"
+         "water loading, also the water above z = 0 when the sea level lies above it. So the base\n"
+         "sinks from the first step under a mean rock elevation above z = 0, or under more water\n"
+         "than that column carries.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
          "If use Nodal Mixed Discretization For Stress")
         ("control.iterative_return_mapping_option",
@@ -928,7 +930,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
          "water load, for the free-surface stress pin that must match it, and for the water "
-         "column in the initial stress and in the supports of the reference column "
+         "in the initial stress, the side-wall supports and the Winkler base's reference column "
          "(control.ref_pressure_option), and for the water above the surface in "
          "mat.phase_change_pressure_option 1.")
         ;
@@ -1009,9 +1011,9 @@ static void declare_parameters(opt::Registry &cfg,
          "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
          "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
          "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
-         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
-         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
-         "is the whole normal traction, without the support. On a side wall, only a held normal value "
+         "free. A free normal carries the side's support: on a side wall the reference pressure below "
+         "the initial surface (control.ref_pressure_option), on z0 the Winkler foundation and on z1 "
+         "water loading. A normal traction is the whole normal traction, without the support. On a side wall, only a held normal value "
          "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
          "over the bottom shear zone. With letters, "
          "bc.stress_bc_* is refused; give a traction as t.")

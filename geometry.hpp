@@ -94,8 +94,9 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
 // free-surface pin at ref_pressure(0) = 0 stays exact. The 3-D build rasterizes the
 // top boundary onto a uniform (x,y) grid and uses a separable 2-D DCT-I with
 // kernel e^{-|k| d}, |k| = pi*sqrt((m/Lx)^2 + (n/Ly)^2).
-// No persistent state: consumers build local instances from the current mesh, so
-// remeshing and restart need no extra plumbing. When inactive (no top nodes),
+// Consumers build local instances from the current mesh, so remeshing needs no extra
+// plumbing; only the side-wall support (Variables::side_reference) keeps the initial one,
+// in the checkpoint. When inactive (no top nodes),
 // elev() returns 0.0 and zeff() returns z -- fixed-datum behavior, bit-exact.
 struct SurfaceTopo {
     bool on = false;
@@ -138,18 +139,25 @@ struct SurfaceTopo {
     // surface nodes, so unresolved relief is averaged rather than aliased.
     double elev_avg(double xa, double xb) const;
 #endif
+    // Every member above, appended flat to out; unpack() reads them back from p and returns the
+    // position after them. A new member goes into both.
+    void pack(double_vec& out) const;
+    const double* unpack(const double* p, const double* end);
 };
 
 // The reference pressure below the current surface: ref_pressure() at the attenuated zeff() of
 // the rock surface and, with bc.has_water_loading, the weight of the water above the surface,
 // attenuated alike. The initial stress (update_ref_pressure_e) and the remesh stress remap read
 // this one rule, so a remap centers the stress on the rule the initial stress used, evaluated
-// on the current surface.
+// on the current surface. A free-normal side wall reads the initial instance for the run.
 struct SurfaceReference {
     SurfaceTopo rock, water;      // water: off without water loading or without a wet surface
     void build(const Param& param, const Variables& var);
     #pragma acc routine seq
     double pressure(const Param& param, const double* p) const;   // p: double[NDIMS]
+    // Its tables, flat, for the checkpoint and the MPI ranks.
+    double_vec pack() const;
+    void unpack(const double_vec& packed);
 };
 
 // SurfaceReference::pressure() at each element centroid into ref_pressure_e; the first form

@@ -744,6 +744,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 
     bin.write_scalar(var.info_display_next_step, "info_display_next_step");
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
+    if (var.side_reference)
+        bin.write_aux_array(var.side_reference->pack(), "side wall support reference");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");

@@ -207,15 +207,6 @@ double loading_water_pressure(const Param& param, double z_surf)
 }
 
 
-double reference_column_pressure(const Param& param, double z)
-{
-    // No water above the rock surface at z = 0: the dry column.
-    if (loading_water_pressure(param, 0.0) == 0.0)
-        return ref_pressure(param, z);
-    return (z < 0.0 ? ref_pressure(param, z) : 0.0) + loading_water_pressure(param, std::max(z, 0.0));
-}
-
-
 double ref_pressure(const Param& param, double z)
 {
     // Get pressure at this depth

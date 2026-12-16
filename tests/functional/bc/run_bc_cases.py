@@ -59,6 +59,7 @@ import copy
 import fnmatch
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -658,11 +659,12 @@ def largest_difference(old, new):
 
 
 # What the current build adds to its checkpoints: the boundary normals that a restart keeps,
-# the velocity conditions in force, and the boundary and surface speeds that the time step
-# and the mass scaling read.
+# the velocity conditions in force, the boundary and surface speeds that the time step
+# and the mass scaling read, and the side-wall support of a run with gravity.
 RECORD = ('boundary condition controls version', 'boundary condition control count',
           'boundary condition controls')
-ADDED_FIELDS = ('boundary normals', 'max_vbc_val', 'max_surf_vel') + RECORD
+ADDED_FIELDS = ('boundary normals', 'max_vbc_val', 'max_surf_vel',
+                'side wall support reference') + RECORD
 
 
 def field_name(key):
@@ -744,11 +746,18 @@ def check_speed_restarts(exe, parent, current):
     if not new_dt < slower_dt:
         raise RuntimeError(f'expected a larger timestep at the lower speed, got {slower_dt:g} s')
 
-    for folder, model, bc, initial, dt in (
-            (parent.folder, 'legacy-restart', None, old, new_dt),
-            (current.folder, 'slower-restart', slower, fresh, slower_dt)):
+    # The parent's checkpoint, of an earlier restart revision, restarts after the converter.
+    converted = subprocess.run([sys.executable, str(ROOT/'utils'/'convert_checkpoint.py'),
+                                str(parent.folder/'bc'), '0', '-o', str(parent.folder/'converted')],
+                               capture_output=True, text=True)
+    if converted.returncode:
+        raise RuntimeError('convert_checkpoint.py exited {}: {}'.format(converted.returncode,
+                                                                        converted.stderr[-500:]))
+    for folder, model, bc, initial, dt, source in (
+            (parent.folder, 'legacy-restart', None, old, new_dt, 'converted/bc'),
+            (current.folder, 'slower-restart', slower, fresh, slower_dt, 'bc')):
         run_again(exe, folder, current, model, bc, is_restarting='true',
-                  restarting_from_modelname='bc', restarting_from_frame='0', **shorter_run)
+                  restarting_from_modelname=source, restarting_from_frame='0', **shorter_run)
         resumed = fields(folder/f'{model}.save.000001')
         elapsed = saved_field(resumed, 'time').item() - saved_field(initial, 'time').item()
         if elapsed != dt:

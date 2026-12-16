@@ -15,12 +15,6 @@ double ref_pressure(const Param& param, double z);
 // with bc.has_water_loading; else 0.
 #pragma acc routine seq
 double loading_water_pressure(const Param& param, double z_surf);
-// The pressure at height z in the reference column, whose rock surface lies at z = 0, that the
-// Winkler foundation and the support of a side wall with a free normal carry: ref_pressure(z).
-// With water above z = 0 (loading_water_pressure(0) > 0), plus the water above max(z, 0); above
-// z = 0 the column then holds only that water.
-#pragma acc routine seq
-double reference_column_pressure(const Param& param, double z);
 double initial_porosity(const IC &ic, const int_vec &marker_counts);
 double initial_porosity(const IC &ic, const double_vec &fractions);
 void initialize_porosity(const Param &param, Variables &var);

@@ -323,7 +323,8 @@ def check_mixed_pair_refused(output):
 
 
 def check_later_revision_refused(executable, cfg, output, timeout):
-    '''Split frame 1 with restart revision 2, in both files and in the marker file alone.'''
+    '''Split frame 1 with restart revision 3, one above this build's, in both files and in the
+    marker file alone.'''
     import h5py
     for name, edited in (('laterboth', ('save', 'marker')), ('latermarker', ('marker',))):
         for kind in ('save', 'marker'):
@@ -331,14 +332,14 @@ def check_later_revision_refused(executable, cfg, output, timeout):
                             output / f'{name}.{kind}.000001.vtkhdf')
         for kind in edited:
             with h5py.File(output / f'{name}.{kind}.000001.vtkhdf', 'r+') as stream:
-                stream.attrs.create('restart_revision', 2, dtype='int32')   # as DES writes it
+                stream.attrs.create('restart_revision', 3, dtype='int32')   # as DES writes it
         code = run(executable, cfg, output, name + '1', timeout, is_restarting='yes',
                    restarting_from_modelname=str(output / name), restarting_from_frame='1',
                    has_separate_marker_file='yes')
         assert code == 22, f'A restart from {name} exited with {code}'
         assert 'mismatching revision' in (output / (name + '1.log')).read_text()
         converted = convert(output, name, 1, name + '-converted')
-        assert converted.returncode != 0 and 'restart revision 2' in converted.stderr, converted
+        assert converted.returncode != 0 and 'restart revision 3' in converted.stderr, converted
         assert not (output / (name + '-converted')).exists(), f'The converter wrote {name}'
 
 

@@ -20,9 +20,12 @@ the MMG remesher reads:
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
 A checkpoint without max_surf_vel gets it as zero.
+A checkpoint without side wall support reference gets it empty: a restart with gravity then
+builds the support of the free-normal side walls below the checkpoint's surface, as the
+initial surface that a later build keeps is not in such a checkpoint.
 The frame, and a marker file copied with it, get the restart revision that DES checks
 (the restart_revision attribute). A checkpoint frame or marker file of a restart revision
-other than 0 (no attribute) or RESTART_REVISION, as a later build writes, is refused.
+above RESTART_REVISION, as a later build writes, is refused.
 The frame keeps its volume_old: where that is of a build before restart revision 1, the
 first step after the restart gives the elements at the top no volume change, as that
 build gave them in every step.
@@ -48,7 +51,7 @@ import numpy as np
 HEADERLEN = 4096    # the ASCII header of a des-binary file
 PAIR_REVISION = 4   # the layout of a .save/.chkpt pair, in both formats
 REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
-RESTART_REVISION = 1    # RESTART_REVISION in binaryio.hpp: the data that a restart reads
+RESTART_REVISION = 2    # RESTART_REVISION in binaryio.hpp: the data that a restart reads
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 
@@ -221,6 +224,16 @@ def add_surface_speed(path):
     return ', added max_surf_vel'
 
 
+def add_side_support(path):
+    '''Add the side-wall support, which a restart with gravity reads, to a frame that lacks it,
+    empty: DES then builds it below the frame's surface. Returns a note.'''
+    with h5py.File(path, 'r+') as f:
+        if 'side wall support reference' in f:
+            return ''
+        f.create_dataset('side wall support reference', data=np.zeros(0, F8))
+    return ', added an empty side wall support reference'
+
+
 def set_restart_revision(path):
     '''Mark the file at PATH as one that a restart of RESTART_REVISION reads.'''
     with h5py.File(path, 'r+') as f:
@@ -229,10 +242,10 @@ def set_restart_revision(path):
 
 def check_restart_revision(path, stream):
     '''Stop unless the file at PATH, open as STREAM, is of a restart revision this tool
-    converts: 0, of a build before the attribute, or RESTART_REVISION.'''
+    converts: 0, of a build before the attribute, up to RESTART_REVISION.'''
     revision = int(stream.attrs.get('restart_revision', 0))
-    if revision not in (0, RESTART_REVISION):
-        die('%s has restart revision %d; this tool converts a frame of restart revision 0 or %d'
+    if not 0 <= revision <= RESTART_REVISION:
+        die('%s has restart revision %d; this tool converts a frame of restart revision 0 to %d'
             % (path, revision, RESTART_REVISION))
 
 
@@ -409,7 +422,7 @@ def build_frame(kind, src, out, model, frame):
     is_pair = kind != 'checkpoint frame'
     sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
              if is_pair else '')
-    note = add_element_sizes(out) + sizes + add_surface_speed(out)
+    note = add_element_sizes(out) + sizes + add_surface_speed(out) + add_side_support(out)
     set_restart_revision(out)
     return note
 
