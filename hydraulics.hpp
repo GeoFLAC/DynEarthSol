@@ -650,8 +650,10 @@ public:
     void project_trial(const Param &param, Variables &var);
     void advance(const Param &param, Variables &var);
 private:
-    double prepare_motion(const Param &param, const Variables &var, bool trial);
-    void correct_mechanics(const Param &param, Variables &var, bool trial);
+    double prepare_motion(const Param &param, Variables &var, bool trial);
+    void correct_mechanics(const Param &param, Variables &var);
+    #pragma acc routine seq
+    void correct_element(const Param &param, Variables &var, int e, const MatProps::ElasticFrame *trial);
     double interval = 0;
     double trial_deformation = 0;
     struct TransportGeometry {
@@ -664,7 +666,11 @@ private:
     elem_cache reference, transport, aux_transport;
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
-    double_vec candidate, candidate_mass, candidate_fill, initial_load;
+    double_vec candidate, candidate_mass, candidate_fill;
+    struct OpeningStep {
+        double pore, pressure;
+    };
+    std::vector<OpeningStep> opening;
     struct ElasticStep {
         MatProps::ElasticFrame start;
         double shear_norm, mean_shear_load, initial_shear;

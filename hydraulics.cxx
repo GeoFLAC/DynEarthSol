@@ -1464,6 +1464,28 @@ void fluid_point_source(int point, int n, double volume_rate, void *context)
 } // namespace
 
 namespace {
+// The gas phase is vented. Only filled corners carry a liquid pressure.
+#pragma acc routine seq
+double filled_mean(const Variables &var, int e, const double_vec &field)
+{
+    double value = 0;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = (*var.connectivity)[e][j];
+        if ((*var.pore_fill)[n] == 1) value += field[n]/NODES_PER_ELEM;
+    }
+    return value;
+}
+
+#pragma acc routine seq
+MatProps::StoragePoint opening_path(const MatProps &mat, int e, double pore, double plastic, double elastic)
+{
+    if (pore == 0 && plastic <= 0) return {0,0};
+    const auto frame = mat.pore_frame(e);
+    const double trial = advance_porosity(pore,frame.plastic,pore,plastic);
+    if (trial == 0) return {0,0};
+    return mat.opened_state(e,trial,elastic);
+}
+
 // P1 mass lumping samples the same initially intact constituent at each
 // corner. Trapped liquid can hold a compacting pore open through dp.
 #pragma acc routine seq
@@ -1476,11 +1498,8 @@ double opened_volume(const Variables &var, int e, int i, double fraction, double
     const auto frame = var.mat->pore_frame(e);
     if (!frame.weight) return 0;
     const double plastic = fraction*(*var.pore_plastic_increment)[e];
-    if (old == 0 && plastic <= 0) return 0;
-    const double trial = advance_porosity(old,frame.plastic,old,plastic);
-    if (trial == 0) return 0;
     const double strain = fraction*dilation-plastic+frame.beta*pressure_change;
-    const auto s = var.mat->opened_state(e,trial,strain);
+    const auto s = opening_path(*var.mat,e,old,plastic,strain);
     slope = (s.coupling-s.phi)*frame.beta;
     return s.phi;
 }
@@ -1509,7 +1528,8 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
             const double sat = fill < 0 ? (*var.pore_fill)[n] : fill;
             const double p0 = initial_p && (*var.pore_fill)[n] == 1 ? (*initial_p)[n] : 0;
             double derivative;
-            const double pore = opened_volume(var,e,var.support.local(n)[k],fraction,r[fluid_log_volume],
+            const double pore = opened_volume(var,e,var.support.local(n)[k],fraction,
+                                              r[fluid_log_volume]+r[fluid_shear_motion],
                                               sat == 1 ? p-p0 : 0,derivative);
             value += weight*state.density*sat*pore;
             // The timestep uses the saturated tangent at an advancing front.
@@ -1530,10 +1550,10 @@ struct CurrentReference
 {
     const Param &param;
     const Variables &var;
-    std::array<double,fluid_pore_motion+1> operator[](int e) const
+    std::array<double,fluid_shear_motion+1> operator[](int e) const
     {
         double p, t; fluid_means(var,e,p,t);
-        return {var.mat->existing_porosity(e),p,t,effective_fluid_volume(param,var,e),0,(*var.pore_strain)[e],0,0};
+        return {var.mat->existing_porosity(e),p,t,effective_fluid_volume(param,var,e),0,(*var.pore_strain)[e],0,0,0};
     }
 };
 
@@ -1738,15 +1758,12 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
     pressure = *var.ppressure;
     temperature = *var.temperature;
     initial_split = *var.fluid_split;
-    const bool use_frame = var.mat->evolving_frame() &&
-        (param.mat.rheol_type & MatProps::rh_elastic);
+    const bool use_frame = var.mat->evolving_frame();
     if (use_frame) elastic.resize(var.nelem);
     else elastic.clear();
     if (var.mat->has_opening_material) {
         candidate_fill.resize(var.nnode);
-        initial_load.resize(var.nelem);
-        for (int e = 0; e < var.nelem; ++e)
-            initial_load[e] = var.mat->created_load(e,pressure,*var.pore_fill);
+        opening.resize(var.nelem);
     }
     if (!param.control.has_PT && param.control.has_moving_mesh) {
         initial_velocity.resize(var.nnode,false);
@@ -1776,11 +1793,14 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         r[fluid_recovery] = var.pore_recovery ? (*var.pore_recovery)[e] : 0;
         r[fluid_pore_motion] = 0;
         r[fluid_shear_motion] = 0;
-        if (use_frame && e < owned_elements && !var.mat->can_open(e)) {
+        if (use_frame && e < owned_elements) {
             auto &frame = step->elastic[e];
-            frame.start = var.mat->elastic_frame(e,r[fluid_pore_strain],0);
+            const double pore = var.mat->created_porosity(e);
+            if (var.mat->can_open(e))
+                step->opening[e] = {pore,filled_mean(var,e,step->pressure)};
+            frame.start = var.mat->elastic_frame(e,r[fluid_pore_strain],pore);
             const double q0 = elastic_shear_norm(var,e,frame.start.shear);
-            frame.mean_shear_load = (frame.start.shear+(1-r[fluid_phi])*frame.start.shear_slope)*q0;
+            frame.mean_shear_load = (frame.start.shear+(1-r[fluid_phi]-pore)*frame.start.shear_slope)*q0;
             // Recover the previous mechanical stage before its pressure and
             // thermal update. This keeps the shear shifts telescoping.
             frame.initial_shear = frame.start.shear_slope*q0;
@@ -1790,7 +1810,12 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
                 for (int j = 0; j < NODES_PER_ELEM; ++j)
                     dp += (*var.dppressure)[(*var.connectivity)[e][j]]/NODES_PER_ELEM;
                 const double lag = beta*dp+var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
-                if (lag != 0) frame.initial_shear = var.mat->elastic_frame(e,x0+lag,0).shear_slope*q0;
+                const double lag_open = pore > 0 ?
+                    var.mat->pore_frame(e).beta*filled_mean(var,e,*var.dppressure) : 0;
+                if (lag != 0 || lag_open != 0) {
+                    const double prior = lag_open != 0 ? var.mat->opened_state(e,pore,lag_open).phi : pore;
+                    frame.initial_shear = var.mat->elastic_frame(e,x0+lag,prior).shear_slope*q0;
+                }
             }
         }
     }
@@ -1837,10 +1862,9 @@ void HydraulicStep::project_trial(const Param &param, Variables &var)
 {
     if (elastic.empty()) return;
     trial_deformation = prepare_motion(param,var,true);
-    correct_mechanics(param,var,true);
 }
 
-double HydraulicStep::prepare_motion(const Param &param, const Variables &var, bool trial)
+double HydraulicStep::prepare_motion(const Param &param, Variables &var, bool trial)
 {
     auto *const step = this;
     const int owned_elements = mpi_element_end(var);
@@ -1883,24 +1907,32 @@ double HydraulicStep::prepare_motion(const Param &param, const Variables &var, b
                 r[fluid_pore_motion] += increment;
             }
         }
-        if (use_frame && !var.mat->can_open(e)) {
+        if (use_frame) {
             auto &frame = step->elastic[e];
             const double q1 = trial || !param.control.has_PT ?
                 elastic_shear_norm(var,e,frame.start.shear) : frame.shear_norm;
             frame.shear_norm = q1;
-            const double beta = var.mat->beta_mineral(e);
+            const auto intact = var.mat->pore_frame(e);
+            const double beta = (1-intact.weight)*var.mat->beta_mineral(e)+intact.weight*intact.beta;
             const double x0 = r[fluid_pore_strain];
             const double x1 = x0+r[fluid_pore_motion]-r[fluid_recovery];
-            const double gap = frame.start.coupling-r[fluid_phi];
+            const double pore = intact.weight ? step->opening[e].pore : 0;
+            const double plastic = intact.weight ? (*var.pore_plastic_increment)[e] : 0;
+            const double gap = frame.start.coupling-r[fluid_phi]-pore;
             r[fluid_shear_motion] = 0;
-            if (beta > 0 && gap > 0 && (frame.initial_shear != 0 || q1 > 0)) {
+            MatProps::ElasticFrame end;
+            if (beta > 0 && (gap > 0 || plastic > 0) && (frame.initial_shear != 0 || q1 > 0)) {
                 // The stored coordinate y represents the physical pore fraction.
                 // At fixed pressure solve y = x - beta * dG/dphi * (D:D).
                 double shift = 0, previous = 0, residual = 0;
                 for (int i = 0; i < 24; ++i) {
-                    const auto end = var.mat->elastic_frame(e,x1+shift,0);
+                    const double opened = intact.weight ? opening_path(*var.mat,e,pore,plastic,
+                        r[fluid_log_volume]-plastic+shift).phi : 0;
+                    end = var.mat->elastic_frame(e,x1+shift,opened);
                     const double next = beta*(frame.initial_shear-end.shear_slope*q1);
                     if (std::fabs(next-shift) <= 8*std::numeric_limits<double>::epsilon()) {
+                        if (trial && next != shift)
+                            end = var.mat->elastic_frame(e,x1+next,opened);
                         shift = next;
                         break;
                     }
@@ -1917,7 +1949,12 @@ double HydraulicStep::prepare_motion(const Param &param, const Variables &var, b
                 }
                 r[fluid_shear_motion] = shift;
                 r[fluid_pore_motion] += shift;
+            } else if (trial) {
+                end = var.mat->elastic_frame(e,x1,0);
             }
+            // PT currently admits pre-existing pores only. Apply the drained
+            // trial while the converged tangent and strain are still local.
+            if (trial) step->correct_element(param,var,e,&end);
         }
         deformation = std::max(deformation,std::max(std::fabs(r[fluid_log_volume]),
                                                    std::fabs(r[fluid_pore_motion]))+r[fluid_recovery]);
@@ -1947,17 +1984,18 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     auto *const step = this;
     const int owned_elements = mpi_element_end(var);
     // A moving mesh now has the actual volume, including surface changes.
-    const double deformation = param.control.has_PT && !elastic.empty() && !param.control.has_moving_mesh ?
+    const bool frame = var.mat->evolving_frame();
+    const double deformation = param.control.has_PT && frame && !param.control.has_moving_mesh ?
         trial_deformation : prepare_motion(param,var,false);
 #ifdef USEMPI
     if (mpi) {
         // The owner of a node needs its full patch for storage and the
         // final mass check. Moving meshes already exchanged their volumes.
-        const bool motion = var.pending_plastic_pore_content || !elastic.empty();
+        const bool motion = var.pending_plastic_pore_content || frame;
         if (!param.control.has_moving_mesh || var.pending_shear_heat || motion || var.pore_plastic_increment)
             mpi->exchange(MpiEntity::Element, {{var.strain->data(),param.control.has_moving_mesh ? 0 : NSTR},
             {var.pending_shear_heat ? var.pending_shear_heat->data() : nullptr, var.pending_shear_heat ? 1 : 0},
-            {reference.data()+fluid_pore_motion*var.nelem, motion ? 1 : 0},
+            {reference.data()+fluid_pore_motion*var.nelem, motion ? (var.mat->has_opening_material ? 2 : 1) : 0},
             {var.pore_plastic_increment ? var.pore_plastic_increment->data() : nullptr,
              var.pore_plastic_increment ? 1 : 0}});
         for (int e = owned_elements; e < var.nelem; ++e) {
@@ -2427,7 +2465,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 const int e = var.support.patch(n)[k], i = var.support.local(n)[k];
                 if (!var.mat->can_open(e)) continue;
                 double derivative;
-                const double pore = opened_volume(var,e,i,1,reference[e][fluid_log_volume],dp,derivative);
+                const auto r = reference[e];
+                const double pore = opened_volume(var,e,i,1,r[fluid_log_volume]+r[fluid_shear_motion],dp,derivative);
                 (*var.created_pores)[e*NODES_PER_ELEM+i] = pore;
                 volume += pore;
             }
@@ -2511,7 +2550,9 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(),var.pending_shear_heat->end(),0.0);
     }
     if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
-    if (!param.control.has_PT || !elastic.empty()) correct_mechanics(param,var,false);
+    // Even the rank writing the checkpoint may own no elements. Pressure
+    // ownership is a property of the model, independent of partition size.
+    if (!param.control.has_PT || frame) correct_mechanics(param,var);
 }
 
 namespace {
@@ -2689,7 +2730,7 @@ double unsaturated_remap_offset(const Variables &var, PressureFaces faces, const
 // Pressure transport commits once, on the accepted geometry. The explicit
 // force uses that pressure in this interval; a moving-mesh predictor must not
 // add a second momentum kick or use the next GVS interval/mass for this one.
-void HydraulicStep::correct_mechanics(const Param &param, Variables &var, bool trial)
+void HydraulicStep::correct_mechanics(const Param &param, Variables &var)
 {
     #pragma acc wait
     const int owned_nodes = mpi_node_end(var);
@@ -2713,72 +2754,90 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var, bool t
     if (!param.control.has_PT && param.control.has_moving_mesh)
         std::copy(initial_velocity.begin(),initial_velocity.end(),var.vel->begin());
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, param) firstprivate(owned_elements,trial)
+    #pragma omp parallel for default(none) shared(var, param) firstprivate(owned_elements)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned_elements,trial)
-    for (int e = 0; e < owned_elements; ++e) {
-        double increment;
-        if (!elastic.empty() && !var.mat->can_open(e)) {
-            const double dp = trial ? 0 :
-                element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,false).equivalent_increment;
-            auto &frame = elastic[e];
-            const auto r = reference[e];
-            const double x0 = r[fluid_pore_strain];
-            const double x1 = trial ? x0+r[fluid_pore_motion]-r[fluid_recovery] : var.mat->strain_at(e);
-            const auto end = var.mat->elastic_frame(e,x1,0);
-            const double dx = x1-x0;
-            // Integrate the volumetric tangent and its pressure conjugate
-            // over the same path in pore strain.
-            // Four-point Gauss-Lobatto reuses both endpoint tangents.
-            const double offset = dx/std::sqrt(20.);
-            const auto left = var.mat->elastic_frame(e,x0+.5*dx-offset,0,false);
-            const auto right = var.mat->elastic_frame(e,x0+.5*dx+offset,0,false);
-            const double k = (frame.start.bulk+5*(left.bulk+right.bulk)+end.bulk)/12;
-            const double alpha = (frame.start.coupling+5*(left.coupling+right.coupling)+end.coupling)/12;
-            const double plastic = var.pore_plastic_increment ? (*var.pore_plastic_increment)[e] : 0;
-            const double dv = r[fluid_log_volume]-plastic;
-            increment = alpha*dp + (k-frame.start.bulk)*dv +
-                k*r[fluid_shear_motion];
-            if (!trial && param.control.has_thermal_pressurization)
-                increment += (end.bulk-k)*var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
-            const double dg = end.shear_slope;
-            increment += (end.shear+(1-var.mat->host_state(e,x1).phi)*dg)*frame.shear_norm
-                -frame.mean_shear_load;
-            double previous = frame.start.shear;
-            if (trial) {
-                frame.trial_increment = increment;
-                frame.trial_shear = end.shear;
-            } else if (param.control.has_PT) {
-                // The accepted trial already carries the drained correction.
-                // Add only the change due to transport and mesh motion.
-                increment -= frame.trial_increment;
-                previous = frame.trial_shear;
-            }
-            // Preserve elastic strain when the shear stiffness changes.
-            auto s = (*var.stress)[e];
-            const bool plane = NDIMS == 2 && var.mat->is_plane_strain;
-            const double mean = (trace(s)+(plane ? (*var.stressyy)[e] : 0))/(NDIMS+plane);
-            const double scale = previous > 0 ? (end.shear-previous)/previous : 0;
-            for (int i = 0; i < NSTR; ++i)
-                s[i] += scale*(s[i]-(i < NDIMS ? mean : 0));
-            if (plane) (*var.stressyy)[e] += scale*((*var.stressyy)[e]-mean);
-        } else {
-            const double a = var.mat->existing_biot(e);
-            const double old = var.mat->evolving_frame() ? var.mat->host_state(e,reference[e][fluid_pore_strain]).coupling :
-                               pore_coupling(var.mat->phi0(e),a,reference[e][fluid_phi]);
-            const double current = var.mat->host_coupling(e);
-            const auto load = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,old != current);
-            increment = old*load.equivalent_increment + (old-current)*load.equivalent;
-            if (var.mat->can_open(e))
-                increment += initial_load[e]-var.mat->created_load(e,*var.ppressure,*var.pore_fill);
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned_elements)
+    for (int e = 0; e < owned_elements; ++e)
+        correct_element(param,var,e,nullptr);
+    var.fluid_pressure_consumed = true;
+}
+
+void HydraulicStep::correct_element(const Param &param, Variables &var, int e,
+                                    const MatProps::ElasticFrame *trial)
+{
+    double increment;
+    if (!elastic.empty()) {
+        const double dp = trial ? 0 :
+            element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,false).equivalent_increment;
+        auto &frame = elastic[e];
+        const auto r = reference[e];
+        const double x0 = r[fluid_pore_strain];
+        const double x1 = trial ? x0+r[fluid_pore_motion]-r[fluid_recovery] : var.mat->strain_at(e);
+        const auto intact = var.mat->pore_frame(e);
+        const double plastic = var.pore_plastic_increment ? (*var.pore_plastic_increment)[e] : 0;
+        const double dv = r[fluid_log_volume]-plastic;
+        const double pore0 = intact.weight ? opening[e].pore : 0;
+        const double pw = intact.weight && !trial ? opening[e].pressure-filled_mean(var,e,*var.ppressure) : 0;
+        const double motion = dv+r[fluid_shear_motion]-intact.beta*pw;
+        const double pore1 = var.mat->created_porosity(e);
+        const auto end = trial ? *trial : var.mat->elastic_frame(e,x1,pore1);
+        const double dx = x1-x0;
+        // Integrate the volumetric tangent and its pressure conjugate
+        // over the same path in pore strain.
+        // Four-point Gauss-Lobatto reuses both endpoint tangents.
+        const double l = .5-1/std::sqrt(20.), h = .5+1/std::sqrt(20.);
+        const bool active = pore0 > 0 || pore1 > 0;
+        const double pl = active ? opening_path(*var.mat,e,pore0,l*plastic,l*motion).phi : 0;
+        const double ph = active ? opening_path(*var.mat,e,pore0,h*plastic,h*motion).phi : 0;
+        const auto left = var.mat->elastic_frame(e,x0+l*dx,pl,false);
+        const auto right = var.mat->elastic_frame(e,x0+h*dx,ph,false);
+        const double k = (frame.start.bulk+5*(left.bulk+right.bulk)+end.bulk)/12;
+        const double alpha = (frame.start.coupling+5*(left.coupling+right.coupling)+end.coupling)/12;
+        increment = alpha*dp + (k-frame.start.bulk)*dv +
+            k*r[fluid_shear_motion];
+        // The intact share may still be vented at a pressurized host node.
+        if (active && pw != dp) {
+            const double opened = intact.weight == 1 ? alpha :
+                (var.mat->opened_biot(e,pore0)+5*(var.mat->opened_biot(e,pl)+
+                 var.mat->opened_biot(e,ph))+var.mat->opened_biot(e,pore1))/12;
+            increment += opened*(pw-dp);
         }
-        for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;
-        const bool plane_strain = NDIMS == 2 && var.mat->is_plane_strain;
-        if (plane_strain) (*var.stressyy)[e] += increment;
-        if (param.control.is_using_mixed_stress)
-            (*var.dpressure)[e] += (NDIMS + plane_strain)*increment;
+        if (!trial && param.control.has_thermal_pressurization)
+            increment += (end.bulk-k)*var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
+        const double dg = end.shear_slope;
+        increment += (end.shear+(1-end.phi)*dg)*frame.shear_norm
+            -frame.mean_shear_load;
+        double previous = frame.start.shear;
+        if (trial) {
+            frame.trial_increment = increment;
+            frame.trial_shear = end.shear;
+        } else if (param.control.has_PT) {
+            // The accepted trial already carries the drained correction.
+            // Add only the change due to transport and mesh motion.
+            increment -= frame.trial_increment;
+            previous = frame.trial_shear;
+        }
+        // Preserve elastic strain when the shear stiffness changes.
+        auto s = (*var.stress)[e];
+        const bool plane = NDIMS == 2 && var.mat->is_plane_strain;
+        const double mean = (trace(s)+(plane ? (*var.stressyy)[e] : 0))/(NDIMS+plane);
+        const double scale = previous > 0 ? (end.shear-previous)/previous : 0;
+        for (int i = 0; i < NSTR; ++i)
+            s[i] += scale*(s[i]-(i < NDIMS ? mean : 0));
+        if (plane) (*var.stressyy)[e] += scale*((*var.stressyy)[e]-mean);
+    } else {
+        const double a = var.mat->existing_biot(e);
+        const double old = var.mat->evolving_frame() ? var.mat->host_state(e,reference[e][fluid_pore_strain]).coupling :
+                           pore_coupling(var.mat->phi0(e),a,reference[e][fluid_phi]);
+        const double current = var.mat->host_coupling(e);
+        const auto load = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,old != current);
+        increment = old*load.equivalent_increment + (old-current)*load.equivalent;
     }
-    if (!trial) var.fluid_pressure_consumed = true;
+    for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;
+    const bool plane_strain = NDIMS == 2 && var.mat->is_plane_strain;
+    if (plane_strain) (*var.stressyy)[e] += increment;
+    if (param.control.is_using_mixed_stress)
+        (*var.dpressure)[e] += (NDIMS + plane_strain)*increment;
 }
 
 ContentRemap::ContentRemap(const Param &param, const Variables &var) :

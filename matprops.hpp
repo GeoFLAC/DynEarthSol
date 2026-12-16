@@ -225,7 +225,7 @@ public:
     #pragma acc routine seq
     DrainedFrame drained_frame(int e) const;
     // Shear slope is dG/dphi at fixed plastic history.
-    struct ElasticFrame { double bulk, shear, shear_slope, coupling; };
+    struct ElasticFrame { double bulk, shear, shear_slope, coupling, phi; };
     #pragma acc routine seq
     ElasticFrame elastic_frame(int e, double strain, double opened, bool derivative=true) const;
     #pragma acc routine seq
@@ -259,8 +259,6 @@ public:
     bool has_opening_material = false;
     #pragma acc routine seq
     double created_porosity(int e) const;
-    #pragma acc routine seq
-    double created_load(int e, const double_vec &pressure, const double_vec &fill) const;
     #pragma acc routine seq
     double phi0(int e) const;
     #pragma acc routine seq

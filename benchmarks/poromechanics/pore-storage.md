@@ -59,9 +59,9 @@ Adding the fluid term again would count it twice. At zero deviatoric strain,
 the saturated pressure tangent at fixed strain is $-\alpha\mathbf I$.
 Its coupling must match the elastic derivative of pore volume. In a mixed
 cell, assemble both from the same constituent volumes, including zero
-contribution from an intact solid. For created pores the stress correction
-uses the change in the full pressure load, including changes in the Biot
-coefficient.
+contribution from an intact solid. For a calibrated frame, integrate
+$-\alpha\,dp$ along the pore-strain path. This avoids an extra
+$-p\,d\alpha$ when the stiffness evolves at fixed pressure.
 
 ## Reproduce the limit
 
@@ -164,13 +164,15 @@ new shear stiffness and four-point Gauss–Lobatto integration of the
 volumetric and pressure tangents. This splitting leaves a time-step error
 when pressure and shear change together.
 
-The potential applies to a single elastic constituent at fixed plastic
-history. A mixture uses the derivative of the harmonic shear modulus with
-respect to the volume-mean host porosity. Partial saturation retains the
-existing effective pressure law. Elements containing an initially intact
-opening constituent retain their previous incremental coupling. The
-closed-path checks do not establish a common potential for these cases,
-mixtures or irreversible loading.
+The potential applies to a single saturated elastic constituent at fixed
+plastic history. The same shear correction also applies once a first
+pore opens. For a mixture, DES differentiates the harmonic shear modulus
+with respect to the volume-mean storage porosity along a common elastic
+strain increment. Both pre-existing and created pores contribute to
+this derivative. The shear shift uses the volume-weighted grain
+compressibility. Partial saturation retains the host's effective pressure
+law. Neither this mixing rule nor the treatment of partial saturation
+and irreversible loading has been shown to follow from a common potential.
 
 ## Compaction without a calibrated frame
 
@@ -235,11 +237,20 @@ that volume fraction is $wu$. The first plastic dilation opens a pore
 according to $du=(b-u)d\epsilon_v^p$. For an open pore, integrate this
 law with the compaction limit above using the starting $u$ and $b$
 as the reference pair. Starting at this trial $u$, apply
-$du=(\alpha(u)-u)(d\epsilon_v^e+dp/K_s)$ along the same DEM curve.
+$du=(\alpha(u)-u)\,dy$ along the same DEM curve. Here $dy$ includes
+elastic volume strain, the recoverable shear shift and $dp/K_s$.
+The mass inverse and the accepted corner volumes use the same shift.
 The pressure increment applies to filled pores. Trapped water resists
 further closure. In a mixed element, only the initially porous constituents
-enter the separate $(b-\alpha)d\epsilon_v^p$ correction. The element
-uses harmonic bulk and shear moduli and volume-weighted coupling.
+enter the separate $(b-\alpha)d\epsilon_v^p$ correction.
+
+Mechanics uses the element mean of the created corner fractions. For the
+initially intact share it averages the liquid pressure over the corners,
+with zero gauge pressure at vented corners. This pressure and the
+effective pressure of the pre-existing pores can therefore differ.
+`check_mass.py --cases pore-cycle` fills initially intact material, freezes
+plastic history and checks unloading under both constant and varying
+pressure. First-pore creation still requires the explicit isothermal step.
 
 ## Limits on plastic shear flow
 

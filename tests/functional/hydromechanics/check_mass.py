@@ -455,6 +455,37 @@ def check_dilation_limit(exe, out, template, timeout):
             np.testing.assert_allclose(history, total, atol=1e-12, rtol=0)
 
 
+def check_opened_frame(exe, out, initial, filled, timeout):
+    """Freeze plastic history after the first pores fill, then unload elastically."""
+    cfg = copy.deepcopy(initial)
+    cfg['mat'].update(cohesion0='[1e9]', cohesion1='[1e9]')
+    cfg['sim'].update(is_restarting='true', output_step_interval='8')
+    model = filled
+    first = filled.frames[-1]
+    shear, squeeze = np.array([.001,-.001]), np.array([-.0005,-.0005])
+    hold = np.zeros(2)
+    path = [(shear,8000.),(squeeze,8000.),(-shear,8000.),(-squeeze,8000.),
+            (shear,8000.),(hold,2e5),(hold,8000.),(-shear,8000.)]
+    for i, ((ex, ez), pressure) in enumerate(path):
+        cfg['sim'].update(restarting_from_modelname=model.modelname,
+                          restarting_from_frame=str(model.frames[-1]), max_steps=str(360+8*(i+1)))
+        cfg['bc'].update(vbc_val_x1=str(ex/.08), vbc_val_z1=str(ez/.08),
+                         hbc_val_x0=str(pressure), hbc_val_x1=str(pressure))
+        model = run_model(exe, out, cfg, f'opened-{i}', timeout=timeout)
+        end = model.frames[-1]
+        np.testing.assert_array_equal(model.read_field(end, 'plastic strain'),
+                                      filled.read_field(first, 'plastic strain'))
+        np.testing.assert_allclose(model.read_field(end, 'pore pressure'), pressure, rtol=0, atol=1e-9)
+        if i in (3,7):
+            for field, tol in [('strain',1e-14),('stress',1e-5),('storage porosity',1e-12),('fluid mass',1e-10)]:
+                np.testing.assert_allclose(model.read_field(end, field), filled.read_field(first, field),
+                                           rtol=0, atol=tol)
+            if model.ndims == 2:
+                read = cell_tests.water.checkpoint_field
+                np.testing.assert_allclose(read(model,end,'stressyy'), read(filled,first,'stressyy'),
+                                           rtol=0, atol=1e-5)
+
+
 def check_closure(exe, out, cfg, timeout):
     """No Darcy flow. All corner velocities are prescribed in a unit cell."""
     out.mkdir()
@@ -518,6 +549,7 @@ def check_closure(exe, out, cfg, timeout):
     np.testing.assert_array_equal(wet.read_field(last, 'pore pressure'), 8000.)
     initial = wet.read_field(last, 'fluid mass')
     assert initial.min() > 0
+    check_opened_frame(exe, out, case, wet, timeout)
     case['mat'].update(dilation_angle0='[-5]', dilation_angle1='[-5]')
     case['bc'].update(hbc_x0='0', hbc_x1='0', hbc_val_x0='0', hbc_val_x1='0')
     case['sim'].update(is_restarting='true', restarting_from_modelname=wet.modelname,
@@ -720,29 +752,40 @@ def pore_cycle_checks(exe, out, timeout=600):
         last = m.frames[-1]
         conn = m.read_field(0, 'connectivity')
         stress = (m.read_field(last, 'stress')-m.read_field(0, 'stress'))[:, :2]
-        # Compare both normal stresses, including the Jaumann rotation
-        # of deviatoric stress accumulated at earlier shear moduli.
-        expected = m.read_field(0,'stress').copy()
+        # Integrate the mean tangent independently with Gauss-Legendre
+        # quadrature. Rotate the recoverable strain, then convert it to
+        # stress with the current harmonic modulus.
+        nodes, weights = np.polynomial.legendre.leggauss(4)
+        dev = np.zeros((len(conn),3))
+        mean = np.zeros(len(conn))
+        def shear_terms(x):
+            phi, _, g = host.frame(x)
+            shear = 1/(fraction/g+(1-fraction)/1e7)
+            slope = (shear/g)**2*host.shear_slope(x)
+            q = (dev**2).sum(axis=1)+dev[:,2]**2+(dev[:,0]+dev[:,1])**2
+            return shear,(shear+(1-fraction*phi)*slope)*q
+
         points = m.read_field(0,'coordinate')[conn]
         inv = np.linalg.inv(points[:,1:]-points[:,:1])
         dt = float(mixed['control']['fixed_dt'])
         for before, after in zip(m.frames,m.frames[1:]):
-            _, k, g = host.frame(m.read_field(before,'pore strain'))
-            kd = 1/(fraction/k+(1-fraction)/2e7)
-            shear = 1/(fraction/g+(1-fraction)/1e7)
+            x, y = (m.read_field(f,'pore strain') for f in (before,after))
+            dp = (m.read_field(after,'pore pressure')-m.read_field(before,'pore pressure'))[conn].mean(axis=1)
+            _, k, _ = host.frame(x+.5*(nodes[:,None]+1)*(y-x))
+            kd = .5*weights @ (1/(fraction/k+(1-fraction)/2e7))
+            alpha = .5*weights @ (fraction*(1-k/host.grain_bulk))
+            _, start = shear_terms(x)
             de = m.read_field(after,'strain-rate')*dt
-            expected += 2*shear[:,None]*de
-            expected[:,:2] += ((kd-2*shear/3)*de[:,:2].sum(axis=1))[:,None]
+            dev += de
+            dev[:,:2] -= de[:,:2].sum(axis=1)[:,None]/3
+            shear, end = shear_terms(y)
+            mean += kd*(y-x-dp/host.grain_bulk)-alpha*dp+end-start
             velocity = m.read_field(after,'velocity')[conn]
             grad = inv @ (velocity[:,1:]-velocity[:,:1])
             angle = dt*(grad[:,0,1]-grad[:,1,0])/2
-            xx,zz,xz = expected.T
-            expected += angle[:,None]*np.stack((-2*xz,2*xz,xx-zz),axis=1)
-        expected = expected[:,:2]-m.read_field(0,'stress')[:,:2]
-        for f, sign in [(0,1.),(last,-1.)]:
-            _, k, _ = host.frame(m.read_field(f,'pore strain'))
-            p = m.read_field(f,'pore pressure')[conn].mean(axis=1)
-            expected += (sign*fraction*(1-k/host.grain_bulk)*p)[:,None]
+            xx,zz,xz = dev.T
+            dev += angle[:,None]*np.stack((-2*xz,2*xz,xx-zz),axis=1)
+        expected = mean[:,None]+2*shear[:,None]*dev[:,:2]
         np.testing.assert_allclose(stress[contact], expected[contact], atol=2e-8, rtol=1e-12)
 
     sealed = copy.deepcopy(cfg)

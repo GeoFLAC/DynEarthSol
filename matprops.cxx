@@ -1262,7 +1262,7 @@ MatProps::ElasticFrame MatProps::elastic_frame(int e, double x, double opened, b
     const double open = share ? opened/share : 0;
     const int only = nmat == 1 ? 0 : sole_material[e];
     const int first = only < 0 ? 0 : only, end = only < 0 ? nmat : only+1;
-    double k = 0, g = 0, a = 0, total = 0, dg = 0, gap = 0;
+    double k = 0, g = 0, a = 0, total = 0, dg = 0, gap = 0, pore = 0;
     for (int m = first; m < end; ++m) {
         const double w = only < 0 ? material_weight(e,m) : 1;
         if (w == 0) continue;
@@ -1283,19 +1283,20 @@ MatProps::ElasticFrame MatProps::elastic_frame(int e, double x, double opened, b
             const double q = 5*(3*f.bulk+4*f.shear)/(9*f.bulk+8*f.shear);
             slope = -f.shear*q/(frames[m].limit-phi);
         }
-        if (only >= 0) return {f.bulk,f.shear,slope,f.biot};
+        if (only >= 0) return {f.bulk,f.shear,slope,f.biot,phi};
         k += w/f.bulk;
         g += w/f.shear;
         a += w*f.biot;
+        pore += w*phi;
         total += w;
         if (derivative) {
-            gap += w*(s.coupling-s.phi);
-            dg += w*slope*(s.coupling-s.phi)/(f.shear*f.shear);
+            gap += w*(f.biot-phi);
+            dg += w*slope*(f.biot-phi)/(f.shear*f.shear);
         }
     }
     // Differentiate both the harmonic shear modulus and the volume mean
     // of the pore fractions along the same common strain coordinate.
-    return {total/k,total/g,gap > 0 ? total*total*dg/(g*g*gap) : 0,a/total};
+    return {total/k,total/g,gap > 0 ? total*total*dg/(g*g*gap) : 0,a/total,pore/total};
 }
 
 double MatProps::bulkm(int e) const
@@ -2015,18 +2016,6 @@ double MatProps::created_porosity(int e) const
     for (int j = 0; j < NODES_PER_ELEM; ++j)
         pore += (*created_pores)[e*NODES_PER_ELEM+j];
     return pore/NODES_PER_ELEM;
-}
-
-double MatProps::created_load(int e, const double_vec &pressure, const double_vec &fill) const
-{
-    const PoreFrame frame = pore_frame(e);
-    if (frame.weight == 0) return 0;
-    double load = 0;
-    for (int j = 0; j < NODES_PER_ELEM; ++j) {
-        const int n = connectivity[e][j];
-        load += opened_biot(e,(*created_pores)[e*NODES_PER_ELEM+j])*fill[n]*pressure[n];
-    }
-    return load/NODES_PER_ELEM;
 }
 
 double MatProps::existing_porosity(int e) const

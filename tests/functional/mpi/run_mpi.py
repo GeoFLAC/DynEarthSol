@@ -465,12 +465,13 @@ def main():
     # including newly wetted corners carried through a change of partition.
     sys.path.insert(0, str(ROOT / "tests/functional/hydromechanics"))
     import h5py
+    import check_mass
     import check_plastic_content
     import check_recovery
 
     for ndims in ((2, 3) if args.serial3d else (2,)):
         suffix = "" if ndims == 2 else "3d"
-        for case in ("recovery", "opening"):
+        for case in ("recovery", "opening", "pt-frame"):
             if case == "recovery":
                 cfg = check_recovery.configuration("explicit", 10, sealed=True)
                 cfg["control"].update(has_thermal_diffusion="true", has_shear_heating="true",
@@ -478,6 +479,13 @@ def main():
                 cfg["bc"].update(surface_temperature="293", mantle_temperature="293", vbc_val_z1="-.01")
                 cfg["mat"]["fluid_alpha"] = "[0.0002]"
                 required = {"PoreStart", "Porosity", "ShearHeat", "Temperature"}
+            elif case == "pt-frame":
+                # A three-way partition of this unit cell can leave the
+                # checkpoint writer empty. Pressure must still be consumed.
+                cfg = check_mass.configuration()
+                cfg["sim"]["has_marker_output"] = "true"
+                cfg["bc"]["vbc_val_z1"] = "-.001"
+                required = {"PoreStart", "PhysicalPT", "FluidStep"}
             else:
                 cfg = check_plastic_content.configuration("explicit", 10)
                 cfg["control"].update(fluid_mass_option="1", porosity_evolution_option="2",
@@ -499,6 +507,9 @@ def main():
                     cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(current / "result"),
                                       restarting_from_frame="2")
                 current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+                if case == "pt-frame":
+                    with h5py.File(current / "result.save.000004.vtkhdf") as checkpoint:
+                        assert checkpoint["Checkpoint/hydraulic pressure consumed"][0] == 1
                 if not required.issubset(timing["kernels"]):
                     raise RuntimeError(f"{label}: missing distributed pore updates")
                 frames = range(1, 5) if ranks == 3 else (3, 4)
