@@ -292,6 +292,10 @@ public:
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
+    #pragma acc routine seq
+    int fluid_material(int e) const { return nmat == 1 ? 0 : sole_material[e]; }
+    #pragma acc routine seq
+    double reference_biot(int m) const { return biot_coeff[m]; }
     // Unnormalized share of host pores. A common factor cancels for a single material.
     #pragma acc routine seq
     double pore_weight(int e, int m) const
@@ -306,6 +310,12 @@ public:
     // Saturation law of material m; has_partial_saturation when any law is unsaturated.
     #pragma acc routine seq
     const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
+    #pragma acc routine seq
+    double retention_pressure(int m, double p) const
+    {
+        return equivalent_pressure(saturation_laws[m],p,retention_integrals.empty() ?
+                                   nullptr : &retention_integrals[m]);
+    }
     const bool has_partial_saturation;
     // Communication and pressure assembly use the same active laws on every rank.
     bool active_retention = false;
@@ -530,6 +540,7 @@ private:
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;
+    std::vector<VanGenuchtenIntegral> retention_integrals;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;

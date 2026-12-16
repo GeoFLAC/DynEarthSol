@@ -750,6 +750,14 @@ MatProps::MatProps(const Param& p, const Variables& var) :
             ? SaturationLaw{saturation_full, 0, 0, 0}
             : SaturationLaw{p.mat.pore_saturation_option[m], p.mat.pore_saturation_alpha[m],
                         p.mat.pore_saturation_n[m], p.mat.pore_saturation_residual[m]});
+    if (finite_density && has_partial_saturation) {
+        for (int m = 0; m < nmat; ++m) {
+            const auto &law = saturation_laws[m];
+            if (law.model != saturation_van_genuchten || law.n == 2) continue;
+            if (retention_integrals.empty()) retention_integrals.resize(nmat);
+            retention_integrals[m].initialize(law.n);
+        }
+    }
     // Rate-and-state friction parameters
     direct_a = p.mat.direct_a;
     evolution_b = p.mat.evolution_b;

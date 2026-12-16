@@ -7,7 +7,8 @@ Contents:
 - ``content`` / ``content_slope`` / ``advance_content``: the nodal fluid
   content F(p) = phi*S(p) + s*p that the explicit update conserves, and the
   pointwise pressure for a given content increment;
-- ``equivalent_pore_pressure``: the equivalent pore pressure chi*p for the mechanics;
+- ``equivalent_pore_pressure``: Bishop pressure chi*p for linear storage;
+- ``retention_pressure``: integral of total saturation for finite-density water;
 - ``Column``: a 1D vertical model of the explicit DES update (lumped P1
   storage, element mobility, conservative content update, local inversion);
 - ``srivastava_yeh``: exact transient infiltration for the Gardner model
@@ -181,13 +182,20 @@ def advance_content(ret, phi, s, p, dm, iterations=100, fluid=0.0):
 
 
 def equivalent_pore_pressure(ret, p):
-    """Equivalent pore pressure pi = chi*p with Bishop chi = Se (Lu et al., 2010,
+    """Linear storage uses pi = chi*p with Bishop chi = Se (Lu et al., 2010,
     doi:10.1029/2009WR008646). Effective stress is sigma' = sigma + alpha*pi,
     tension positive; pi = p when saturated. Mechanics and porosity take the
     increment of pi, a function of the nodal state, so the coupling cannot drift.
     """
     p = np.asarray(p, float)
     return np.where(p >= ret.p_sat, p, ret.se(p) * p)
+
+
+def retention_pressure(ret, p):
+    """Finite-density skeleton pressure in Pa for fixed atmospheric gas pressure."""
+    if p >= ret.p_sat:
+        return p
+    return ret.p_sat + quad(ret.sat, ret.p_sat, p, epsabs=1e-10, epsrel=1e-13)[0]
 
 
 class Column:

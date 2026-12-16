@@ -196,6 +196,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   correction to newly opened pores. PT evaluates each trial at fixed
   pressure and applies the pressure correction once after transport.
   A restart preserves whether the correction has been applied ([#207]).
+- With finite-density water, partial saturation now enters skeleton
+  loading and pore strain through the integral of total saturation.
+  Density and flow still use liquid pressure. Regenerate finite-density
+  checkpoints made with a retention curve before this change. Saturated
+  and linear-storage checkpoints retain their previous law ([#207]).
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by
   `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.

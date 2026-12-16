@@ -87,8 +87,8 @@ therefore does not imply finite storage at zero porosity.
 For a calibrated isotropic material with finite-density water, use the
 [frame measured at the reference porosity](#frame-calibration) for both
 initialization and subsequent loading. At fixed plastic history let
-$x$ be the pore strain, zero at the initial porosity. For isothermal
-hydrostatic loading,
+$x$ be the pore strain, zero at the initial porosity. For saturated,
+isothermal hydrostatic loading,
 
 $$
 dx=d\epsilon_v+dp/K_s,\qquad
@@ -170,14 +170,61 @@ pore opens. For a mixture, DES differentiates the harmonic shear modulus
 with respect to the volume-mean storage porosity along a common elastic
 strain increment. Both pre-existing and created pores contribute to
 this derivative. The shear shift uses the volume-weighted grain
-compressibility. Partial saturation retains the host's effective pressure
-law. Neither this mixing rule nor the treatment of partial saturation
-and irreversible loading has been shown to follow from a common potential.
+compressibility. A common potential has not been established for mixtures
+or irreversible loading.
+
+## Retention and pressure work
+
+For pre-existing pores with finite-density water, take a single-valued,
+isothermal retention law and a gas phase at zero gauge pressure. Following
+the [equivalent pressure formulation of Kim, Tchelepi and Juanes (2013)](https://suetri-b.stanford.edu/publications/journal-articles/rigorous-coupling-geomechanics-and-multiphase-flow-strong-capillarity),
+use the integral of **total** liquid saturation, including residual water,
+for the pressure acting on the skeleton,
+
+$$
+\Pi(p)=\int_0^p S(q)\,dq,\qquad
+d\Pi=S\,dp,\qquad
+-\partial_p\Omega(e,D,\Pi)=J\phi S,\quad J=\exp(e).
+$$
+
+Thus the pressure contribution to pore strain is $d\Pi/K_s$. The liquid
+equation of state, retention curve and Darcy gradient still use $p$.
+For one elastic constituent at zero shear, the normal stress and mass
+tangents at fixed plastic history obey
+
+$$
+-\frac{\partial\sigma_{zz}}{\partial p}
+=\frac{1}{\rho V}\frac{\partial m_w}{\partial\epsilon_{zz}}
+=\alpha S,\qquad
+\frac{1}{\rho V}\frac{\partial m_w}{\partial p}
+=\frac{\phi S}{K_f}+\frac{(\alpha-\phi)S^2}{K_s}
+ +\phi\frac{dS}{dp}.
+$$
+
+The PT fixed-stress buffer is a separate numerical term. In the saturated
+range $\Pi=p$ and the saturated tangents follow directly. Linear storage
+continues to use Bishop's $S_e p$ for the mechanical load. Pores created
+in intact rock use the local filling rule below.
+
+DES integrates the law at each corner before taking an element mean.
+Gardner and Brooks–Corey use elementary primitives, as does van Genuchten
+with $n=2$. For other van Genuchten exponents DES expands the
+[incomplete beta integral](https://dlmf.nist.gov/8.17) from either end,
+with coefficients computed once per material. In mixed elements one
+strain coordinate is anchored at the mean of the constituent pressures
+weighted by $w_m\alpha_{m,0}$. Fixed weights keep this coordinate
+independent of the pressure iteration. For an evolving frame, stress
+uses each constituent's own pressure increment and current Biot tangent,
+and water storage sums the individual liquid volumes.
+
+The unsaturated tests compare a free-top column with a quadrature-based
+reference and perturb pressure and strain independently in a two-material
+cell. They cover both sides of air entry and restart under suction.
 
 ## Compaction without a calibrated frame
 
 For a pre-existing pore fraction $\phi_0$ with $\alpha_0>\phi_0>0$,
-let $x$ denote the pore strain. For isothermal elastic loading,
+let $x$ denote the pore strain. For saturated isothermal elastic loading,
 $dx=d\epsilon_v+dp/K_s$. DES limits the fractional rate of pore closure
 to $c=\alpha_0/\phi_0$ per unit strain. The two slopes meet at
 $\phi_*=\alpha_0/(1+c)$.
@@ -489,20 +536,31 @@ fields. DEM runs also output `drained shear modulus`. Restart
 preserves the filling state and corner volumes. Finite-density checkpoints
 must match the saved frame law, including its grain moduli and rigidity
 endpoint. A checkpoint from a different frame law cannot be continued.
+With a retention curve, the saved hydraulic law also identifies the
+pressure integral. Earlier finite-density retention checkpoints used a
+different strain anchor and must be regenerated.
 Checkpoints store a pore closure version with the strain. For a checkpoint
 without this version, DES converts the strain at fixed pore volume and
 checks saved nodal water masses when available. If the conversion would
 change them beyond a relative tolerance of $10^{-10}$, restart stops.
 
-Run both checks on a compute host with an unused output directory for
+Run these checks on a compute host with an unused output directory for
 each executable.
 
 ```sh
+python3 tests/functional/hydromechanics/check_unsaturated_header.py
 for dim in 2 3; do
     OMP_NUM_THREADS=1 python3 tests/functional/hydromechanics/check_mass.py \
-        "./dynearthsol${dim}d" "results-${dim}d" --cases biot-limit pore-cycle
+        "./dynearthsol${dim}d" "results-${dim}d" --cases biot-limit pore-cycle \
+        unsaturated unsaturated-flux unsaturated-remap
 done
 ```
+
+The header test compares the pressure primitives with independent
+quadrature. Under suction, `biot-limit` checks both coupling derivatives
+before and after pure shear and checks recovery of the initial state
+on unloading. The three `unsaturated` cases cover drained settlement,
+sealed compression, mixed constituents, flux and remeshing.
 
 The `pore-cycle` test uses a synthetic $K_f=1$ MPa. It checks both
 permeability laws, elastic compression and extension after filling, and
