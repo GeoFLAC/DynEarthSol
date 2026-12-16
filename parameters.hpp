@@ -239,6 +239,9 @@ struct Control {
     double fixed_dt;
     double damping_factor;
     int damping_option;
+    bool has_highpass_damping;
+    double highpass_damping_rate;
+    double highpass_averaging_time;
     int ref_pressure_option;
     bool is_using_mixed_stress;
     int iterative_return_mapping_option;
@@ -1202,6 +1205,9 @@ struct Variables {
 #endif
 
     array_t *vel = nullptr, *force = nullptr, *coord0 = nullptr;
+    array_t *vel_highpass_mean = nullptr;  // running mean of vel for control.has_highpass_damping; null when off
+    bool vel_highpass_mean_from_chkpt = false;  // restored at a restart: do not reset it to vel
+    double highpass_rate = 0, highpass_averaging_time = 0;  // values in use (given or derived)
     array_t *force_residual = nullptr;
     // Valid only after an accepted PT solve and until remeshing.
     bool PT_force_residual_valid = false;

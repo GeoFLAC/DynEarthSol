@@ -35,7 +35,7 @@ OUTSIDE = {
     # Coupled models that check_mpi_support() in input.cxx refuses in MPI builds.
     **{name: "refused under MPI" for name in (
         "heat_source", "injected_heat_rate", "injected_volume_rate", "old_temperature",
-        "pending_shear_heat", "shear_heating_rate")},
+        "pending_shear_heat", "shear_heating_rate", "vel_highpass_mean")},
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"
