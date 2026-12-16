@@ -11,7 +11,9 @@ ARG GOSPL=0
 # Hub rebuilds the image; every build then misses the ghcr.io layer cache and
 # runs apt, until master publishes the cache again. To update:
 #   docker buildx imagetools inspect ubuntu:22.04
-ARG UBUNTU=ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+# From Amazon ECR Public, which carries Docker's official images with the same
+# digests: Docker Hub refuses a pull now and then.
+ARG UBUNTU=public.ecr.aws/docker/library/ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
 
 FROM ${UBUNTU} AS base
 ENV DEBIAN_FRONTEND=noninteractive
