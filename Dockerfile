@@ -7,16 +7,27 @@
 # GOSPL=1: add the gospl conda env and build the 3D GoSPL executable.
 ARG GOSPL=0
 
-FROM ubuntu:22.04 AS base
+# ubuntu:22.04, the multi-arch index digest. The tag alone moves when Docker
+# Hub rebuilds the image; every build then misses the ghcr.io layer cache and
+# runs apt, until master publishes the cache again. To update:
+#   docker buildx imagetools inspect ubuntu:22.04
+ARG UBUNTU=ubuntu:22.04@sha256:f8094bc50f643efc04935a4bc01e4050c7e117cfaefc6653c8215aa876f7762f
+
+FROM ${UBUNTU} AS base
 ENV DEBIAN_FRONTEND=noninteractive
 ARG CXXVERSION=gcc-11
 # gcc-11 is the Ubuntu 22.04 default; clang-14 adds clang and its OpenMP.
 # apt downloads go to cache mounts, kept between builds but not in the image.
 # docker-clean is removed because it would empty that cache.
+# apt-get update fails while an Ubuntu mirror syncs ("File has unexpected
+# size"), so it is tried again; five tries 30 s apart are untuned.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     rm -f /etc/apt/apt.conf.d/docker-clean \
-    && apt-get update && apt-get install -y \
+    && n=0 && until apt-get update; do \
+      n=$((n+1)); [ $n -lt 5 ] || exit 1; sleep 30; \
+    done \
+    && apt-get install -y \
     build-essential \
     cmake \
     python3 \
@@ -36,7 +47,10 @@ FROM base AS env-0
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
     --mount=type=cache,target=/root/.cache/pip \
-    apt-get update && apt-get install -y libhdf5-dev pkg-config \
+    n=0 && until apt-get update; do \
+      n=$((n+1)); [ $n -lt 5 ] || exit 1; sleep 30; \
+    done \
+    && apt-get install -y libhdf5-dev pkg-config \
     && pip install numpy scipy h5py
 
 # GoSPL image: Miniforge, the gospl env (Python 3.11, the Makefile default)

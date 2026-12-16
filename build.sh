@@ -43,7 +43,6 @@ case $(uname -m) in
 esac
 CACHE=ghcr.io/geoflac/dynearthsol/docker-cache:$VARIANT-$ARCH
 
-docker pull ubuntu:22.04
 docker build --rm -t $TAG . \
     --cache-from type=registry,ref=$CACHE \
     --build-arg CXXVERSION=$CXXVERSION \
