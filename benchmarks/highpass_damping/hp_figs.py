@@ -7,6 +7,7 @@ fig_hp_alpha.png, fig_hp_alpha_strain.png: with the two damping-rate runs, V, P 
     of P against time, and the plastic strain rate at the last common frame.
 """
 import glob, json, re
+from pathlib import Path
 import numpy as np
 import h5py
 import matplotlib
@@ -19,12 +20,13 @@ RUNS = ['off_q400', 'off_q500', 'off_q600', 'on_q400', 'on_q500', 'on_q600']
 STYLE = {'400': '-', '500': '--', '600': ':'}
 COLOR = {'off': '#7a7a7a', 'on': '#1f5fa8'}
 
-res = {r['model'].split('/')[-1]: r for r in json.load(open('hp_metrics.json'))}
+res = {r['model'].split('/')[-1]: r for r in json.loads(Path('hp_metrics.json').read_text())}
 
 
 def remesh_times(run):
     times = []
-    lines = [l for fn in (run + '.log', run + '_rs.log') if glob.os.path.exists(fn) for l in open(fn)]
+    lines = [l for fn in (run + '.log', run + '_rs.log') if Path(fn).exists()
+             for l in Path(fn).read_text().splitlines()]
     for line in lines:
         m = re.search(r'Remeshing starts \(#\d+, step \d+, t = ([0-9.eE+-]+) yr', line)
         if m:

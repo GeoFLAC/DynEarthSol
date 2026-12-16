@@ -2,9 +2,10 @@
 Bin yielding (eps_p > 1e-15) off-fault area onto a 250 m grid; per frame pair, Jaccard overlap
 of the yielding cells; also the main fault's share of total P (localization)."""
 import glob, json, sys
+from pathlib import Path
 import numpy as np, h5py
 YEAR = 365.2422 * 86400
-res = {r['model'].split('/')[-1]: r for r in json.load(open('hp_metrics.json'))}
+res = {r['model'].split('/')[-1]: r for r in json.loads(Path('hp_metrics.json').read_text())}
 G = 250.0
 def grid(fn, fr):
     with h5py.File(fn, 'r') as f:

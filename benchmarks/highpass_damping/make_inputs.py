@@ -10,6 +10,7 @@ now 10 H / c = 1e9 s for this domain.
     python3 make_inputs.py ../../examples/core-complex.cfg
 """
 import re
+from pathlib import Path
 import sys
 
 ALPHA = 5e-8   # the default 50 c / L of this domain, in 1/s
@@ -19,7 +20,7 @@ RUNS['on_q500_a2'] = dict(q=500, on=True, rate=2 * ALPHA)
 
 
 def make(source, name, q, on, rate=None):
-    text = open(source).read()
+    text = Path(source).read_text()
     text = re.sub(r'(?m)^modelname\s*=.*$', f'modelname = {name}', text)
     text = re.sub(r'(?m)^resolution\s*=.*$', 'resolution = 166.667', text)
     text = re.sub(r'(?m)^quality_check_step_interval\s*=.*$', f'quality_check_step_interval = {q}', text)
@@ -28,7 +29,7 @@ def make(source, name, q, on, rate=None):
         if rate:
             lines.append(f'highpass_damping_rate = {rate:g}')
         text = text.replace('[control]\n', '[control]\n' + '\n'.join(lines) + '\n', 1)
-    open(f'{name}.cfg', 'w').write(text)
+    Path(f'{name}.cfg').write_text(text)
 
 
 if __name__ == '__main__':

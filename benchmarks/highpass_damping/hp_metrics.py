@@ -125,7 +125,8 @@ def run(model):
 
 if __name__ == '__main__':
     res = [run(m) for m in sys.argv[1:]]
-    json.dump(res, open('hp_metrics.json', 'w'), indent=1)
+    with open('hp_metrics.json', 'w') as f:
+        json.dump(res, f, indent=1)
     for r in res:
         last = r['frames'][-1] if r['frames'] else {}
         print(r['model'], 't_end %.1f kyr' % last.get('t', 0), 'kmax %.3f' % last.get('kmax', 0))
