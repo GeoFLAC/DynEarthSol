@@ -6,7 +6,7 @@ the split closes M+R, while sensible heat is (Cs+cf*M)*T. References use a
 constant-compressibility EOS and Eulerian Biot porosity, with explicit
 reservoir mass/enthalpy reactions and geometric loss/import at remeshing.
 
-    check_mass.py EXECUTABLE OUTPUT [--cases mass heat remap repeated-remap lag shear transport hydrostatic
+    check_mass.py EXECUTABLE OUTPUT [--cases mass biot-limit heat remap repeated-remap lag shear transport hydrostatic
                                       unsaturated unsaturated-flux unsaturated-remap]
 """
 import argparse
@@ -99,6 +99,56 @@ def hydrostatic_checks(exe, out, timeout=600):
     assert drift < .002*float(exact.max()), drift
     return write_summary(out, dict(initial_error_Pa=float(np.max(np.abs(pressure-exact))),
                                    maximum_step_drift_Pa=drift, analytical_base_Pa=float(exact.max())))
+
+
+def biot_limit_checks(exe, out, timeout=600):
+    """Recover the signed Biot tangent of a sealed, saturated elastic cell."""
+    out.mkdir()
+    reports = []
+    # Same alpha/phi0 ratio, hence the same sealed pressure tangent,
+    # but much smaller water inventory and pressure work in the second cell.
+    for phi0, alpha in ((.2, .6), (1e-4, 3e-4)):
+        cell = Cell(alpha=alpha, phi0=phi0, grain_bulk=5e7, fluid_bulk=1e6)
+        drained = (1-alpha)*cell.grain_bulk
+        shear = 1e7
+        storage = cell.phi0/cell.fluid_bulk + (cell.alpha-cell.phi0)/cell.grain_bulk
+        for loading, sign in (('compression', -1), ('extension', 1)):
+            errors = []
+            for magnitude in (1e-3, 1e-4, 1e-5):
+                folder = out/f'{phi0:g}-{loading}-{magnitude:g}'
+                folder.mkdir()
+                cfg = configuration()
+                cfg['sim'].update(max_steps='10', output_step_interval='10')
+                # Explicit coupling avoids a fixed-stress buffer in this comparison.
+                cfg['control'].update(has_PT='false', is_quasi_static='true', fixed_dt='.01')
+                cfg['ic'].update(porosity_by_mattype=repr([cell.phi0]), pore_pressure_option='2',
+                                 pore_pressure_value='0')
+                cfg['mat'].update(biot_coeff=repr([cell.alpha]), bulk_modulus=repr([drained]),
+                                  shear_modulus=repr([shear]),
+                                  bulk_modulus_s=repr([cell.grain_bulk]), fluid_bulk_modulus=repr([cell.fluid_bulk]))
+                cfg['bc']['vbc_val_z1'] = repr(sign*magnitude/.1)
+                model = run_model(exe, folder, cfg, 'column', timeout=timeout)
+                frame = model.frames[-1]
+                strain = sign*magnitude
+                pressure = model.read_field(frame, 'pore pressure')
+                linear = -cell.alpha*strain/storage
+                exact = cell.sealed_pressure(cell.reference_temperature, strain)
+                np.testing.assert_allclose(pressure, exact, rtol=0, atol=1e-5)
+                # The same alpha must couple pressure to total stress.
+                axis = model.ndims-1
+                stress = model.read_field(frame, 'stress')[:, axis] - model.read_field(0, 'stress')[:, axis]
+                expected = (drained+4*shear/3)*strain - alpha*exact
+                np.testing.assert_allclose(stress, expected, rtol=0, atol=1e-5)
+                mass = float(model.read_field(frame, 'fluid mass').sum())
+                np.testing.assert_allclose(mass, cell.initial_mass, rtol=3e-12)
+                errors.append(float(np.max(abs(pressure/linear-1))))
+                reports.append(dict(phi0=phi0, alpha=alpha, strain=strain, biot_Pa=linear,
+                                    pressure_Pa=float(pressure.mean()),
+                                    relative_error=errors[-1], mass_error_kg=mass-cell.initial_mass))
+            # The nonlinear pressure correction is quadratic in strain.
+            assert all(8 < a/b < 12 for a, b in zip(errors, errors[1:])), errors
+            assert errors[-1] < 2e-5, errors
+    return write_summary(out, dict(passed=True, cases=reports))
 
 
 def lag_checks(exe, out, timeout=600):
@@ -753,14 +803,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable',type=Path)
     parser.add_argument('output',type=Path)
-    names = ('mass','heat','remap','lag','shear','transport','hydrostatic',
+    names = ('mass','biot-limit','heat','remap','lag','shear','transport','hydrostatic',
              'unsaturated','unsaturated-flux','unsaturated-remap')
     parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap'),default=names)
     parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
     args = parser.parse_args()
     if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
     output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
-    checks = {'mass':mass_checks,'heat':heat_checks,'remap':remap_checks,
+    checks = {'mass':mass_checks,'biot-limit':biot_limit_checks,'heat':heat_checks,'remap':remap_checks,
               'repeated-remap':partial(remap_checks,repeated=True),
               'large-remap':large_remap_check,'long-substeps':long_substeps_check,'lag':lag_checks,'shear':shear_checks,
             'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,

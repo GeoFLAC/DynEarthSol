@@ -170,6 +170,11 @@ if it exceeds the explicit conduction bound.
 With evolving porosity and linear Biot content, remeshing
 interpolates pressure and porosity without a global fluid inventory
 constraint. The finite-density model remaps water and sensible heat.
+The [sealed-cell limit and proposed pore-volume law](pore-storage.md)
+derive the Biot response for compression and extension.
+`check_mass.py --cases biot-limit` verifies pressure, total stress and mass
+as the initial porosity and Biot coefficient decrease together.
+
 For evolving porosity with a retention law, set `fluid_mass_option=1`
 and disable heat transport. The water mass is $V\rho_w\phi S_w$, and relative
 permeability multiplies the current intrinsic permeability. The porosity law
