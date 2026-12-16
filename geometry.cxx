@@ -1982,7 +1982,9 @@ void compute_mass(const Param &param, const Variables &var,
                     tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
                     tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
                                               !std::isfinite(diffusivity) || diffusivity < 0 ||
-                                              (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e)));
+                                              (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e))) ||
+                                              (var.plastic_porosity && !((*var.plastic_porosity)[e] >= 0 &&
+                                                                        (*var.plastic_porosity)[e] < 1));
                 } else {
                     tr[hydraulic_mass_slot] = 0;
                     tr[hydraulic_check_slot] = 0;
@@ -2714,6 +2716,50 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
     if (donor_moment)
         std::copy_n(result.donor_moment, NODES_PER_ELEM, donor_moment);
     return result.volume;
+}
+
+void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccessor target,
+                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM])
+{
+    // The part of a simplex lumped to vertex i has N_i >= N_j for
+    // every other barycentric coordinate. These planes divide it into
+    // equal volumes even on a skew mesh.
+    using namespace overlap;
+    static_assert(2*NDIMS <= MAX_OVERLAP_HALF_SPACES);
+    auto partition = [](ConstArrayIndirectAccessor x, HalfSpace (&cuts)[N][NDIMS]) {
+        Simplex points;
+        Real scale = 0;
+        for (int i = 0; i < N; ++i)
+            for (int d = 0; d < NDIMS; ++d) {
+                points[i][d] = Real(x[i][d])-x[0][d];
+                scale = std::max(scale,std::fabs(points[i][d]));
+            }
+        for (auto &point : points)
+            for (auto &v : point) v /= scale;
+        Shape shape;
+        if (!shape.build(points)) die(EXIT_MESH_QUALITY,"Degenerate simplex in corner transfer.");
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j) {
+                if (i == j) continue;
+                auto &plane = cuts[i][j-(j>i)];
+                const auto a = shape.coefficient[i], b = shape.coefficient[j];
+                plane.offset = a[0]-b[0];
+                for (int d = 0; d < NDIMS; ++d) {
+                    plane.origin[d] = x[0][d];
+                    plane.normal[d] = (a[d+1]-b[d+1])/scale;
+                }
+            }
+    };
+    HalfSpace source[N][NDIMS], destination[N][NDIMS], cuts[2*NDIMS];
+    partition(donor,source);
+    partition(target,destination);
+    for (int i = 0; i < N; ++i) {
+        std::copy_n(destination[i],NDIMS,cuts);
+        for (int j = 0; j < N; ++j) {
+            std::copy_n(source[j],NDIMS,cuts+NDIMS);
+            volume[i][j] = clipped_simplex_volume(donor,target,cuts,2*NDIMS);
+        }
+    }
 }
 
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,

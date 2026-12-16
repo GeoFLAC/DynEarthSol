@@ -2471,8 +2471,18 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             dpp = pressure.equivalent_increment * alpha;
             const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
             pore_pressure_shift = pressure.equivalent * failure;
-            if (coupled && var.pending_plastic_pore_content)
-                plastic_pore_coefficient = failure - alpha;
+            if (var.created_pores && strength) {
+                const double b = var.mat->pore_frame(e).plastic;
+                double filled_pressure = 0;
+                for (int i = 0; i < NODES_PER_ELEM; ++i)
+                    filled_pressure += ppressure[conn[i]]*(*var.pore_fill)[conn[i]]/NODES_PER_ELEM;
+                pore_pressure_shift += b*(filled_pressure-pressure.equivalent);
+            }
+            if (coupled && var.pending_plastic_pore_content) {
+                // The newly opened share already receives its own b*d(eps_p).
+                plastic_pore_coefficient = failure - var.mat->existing_biot(e);
+                if (var.created_pores) plastic_pore_coefficient -= var.mat->pore_frame(e).plastic;
+            }
             if (shear_heating && strength && coupled) {
                 const double coefficient = param.control.has_poroelastic_pressure_feedback &&
                     !var.mat->has_partial_saturation ? failure : alpha;

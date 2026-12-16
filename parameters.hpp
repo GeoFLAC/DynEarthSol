@@ -656,7 +656,7 @@ struct Mat {
 
     // hydraulic parameters
     int permeability_evolution_option;
-    double_vec permeability_exponent;
+    double_vec permeability_exponent, permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
@@ -1190,6 +1190,9 @@ struct Variables {
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
+    double_vec *plastic_porosity = nullptr; // transport geometry at fixed elastic strain
+    double_vec *created_pores = nullptr; // pore volume / bulk volume at each simplex corner
+    double_vec *pore_fill = nullptr; // nodal liquid fraction of newly formed pore space
     double_vec *pore_strain = nullptr; // porosity history; physical steps only
     double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
     double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain

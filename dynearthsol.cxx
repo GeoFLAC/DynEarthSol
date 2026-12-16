@@ -176,6 +176,8 @@ void init(const Param& param, Variables& var)
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (var.plastic_porosity)
+        for (int e = 0; e < var.nelem; ++e) (*var.plastic_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
@@ -737,13 +739,28 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
+            if (bool(var.plastic_porosity) != bin.has_array("transport porosity model"))
+                die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
+            if (var.plastic_porosity)
+                read_required(bin,*var.plastic_porosity,"porosity","Missing plastic transport porosity.",
+                              "Invalid plastic transport porosity.",[](double x,int) { return x >= 0 && x < 1; });
+            if (var.created_pores) {
+                read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
+                              "Invalid created pore volumes.",[&var](double x,int i) {
+                                  const double w = var.mat->pore_frame(i/NODES_PER_ELEM).weight;
+                                  return x == 0 || (x > 0 && x < w);
+                              });
+                read_required(bin,*var.pore_fill,"created pore saturation","Missing created pore filling.",
+                              "Invalid created pore filling.",[](double x,int) { return x >= 0 && x <= 1; });
+            }
             if (var.pore_strain)
                 read_required(bin, *var.pore_strain, "pore strain",
                               "Evolving porosity requires pore strain in the checkpoint.",
                               "Invalid porosity checkpoint state.", [&var](double strain, int e) {
                                   const double phi = var.mat->phi(e);
                                   return std::isfinite(strain) &&
-                                      phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e);
+                                      ((phi == 0 && var.mat->phi0(e) == 0) ||
+                                       (phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e)));
                               });
             if (var.pore_dilation) {
                 const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";

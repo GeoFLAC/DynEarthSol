@@ -21,7 +21,7 @@ from des_case import expect_exit, material_properties, read_config, restart_chec
 from des_test_utils import edit_checkpoint, run_des, simplex_volumes
 
 
-def check_sediment(exe, folder, use_fractions):
+def check_sediment(exe, folder, use_fractions, plastic=False):
     """Deposit new pores and preserve the retained recoverable and solid volumes."""
     sediment_phi = .12
     biot = np.array([.8, .95 if use_fractions else .8])
@@ -40,6 +40,9 @@ def check_sediment(exe, folder, use_fractions):
                       biot_coeff=repr(biot.tolist()), failure_pressure_coeff=repr(biot.tolist()),
                       pore_recovery_time='[1e30]')
     cfg['bc'].update(stress_bc_z1='0', hbc_z1='0')
+    if plastic:
+        cfg['control']['porosity_evolution_option'] = '2'
+        del cfg['mat']['pore_recovery_time']
     run_des(exe, folder, 'seed', cfg)
 
     def relief(coords):
@@ -54,7 +57,8 @@ def check_sediment(exe, folder, use_fractions):
         elements = len(seed.read_field(0, 'connectivity'))
         fields['material volume fractions'] = np.tile([.7, .3], elements)
     edit_checkpoint(folder/'seed.save.000000',
-                    replace={'coordinate': relief, 'pore strain': -.08, 'pore dilation': .05},
+                    replace={'coordinate': relief, 'pore strain': -.08,
+                             **({'porosity': .25} if plastic else {'pore dilation': .05})},
                     add=fields)
     cfg['control']['surface_process_option'] = '1'
     cfg['sim'].update(modelname='deposited', max_steps='1', is_restarting='true',
@@ -75,6 +79,15 @@ def check_sediment(exe, folder, use_fractions):
     new_phi = model.read_field(j, 'porosity').ravel()[grew]
     expected = (old_volume*old_phi + added*sediment_phi)/new_volume
     np.testing.assert_allclose(new_phi, expected, rtol=0., atol=5e-14)
+
+    if plastic:
+        # The stored transport history and the elastic pore volume mix separately.
+        np.testing.assert_allclose(old_phi, .25, rtol=0, atol=1e-14)
+        storage = model.read_field(i, 'storage porosity').ravel()[grew]
+        expected_storage = (old_volume*storage + added*sediment_phi)/new_volume
+        np.testing.assert_allclose(model.read_field(j, 'storage porosity').ravel()[grew],
+                                   expected_storage, rtol=0., atol=5e-14)
+        return dict(deposited_cells=int(grew.sum()), max_porosity_error=float(np.abs(new_phi-expected).max()))
 
     old_biot = new_biot = biot[0]
     solid_error = None
@@ -111,14 +124,15 @@ def main():
     exe, output = args.executable.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     summary = {}
-    for mode in ('fixed', 'remesh', 'thermal-matrix', 'thermal-only'):
+    for mode in ('fixed', 'remesh', 'plastic-remesh', 'thermal-matrix', 'thermal-only'):
+        moving = mode in ('remesh', 'plastic-remesh')
         cfg = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
-        cfg['control']['porosity_evolution_option'] = '1'
+        cfg['control']['porosity_evolution_option'] = '2' if mode == 'plastic-remesh' else '1'
         cfg['mat'].update(permeability_evolution_option=str(args.permeability_model))
         if args.permeability_model == 2:
             cfg['mat']['permeability_exponent'] = repr([args.exponent])
         cfg['control']['PT_absolute_tolerance'] = '1e-8'
-        if mode != 'remesh':
+        if not moving:
             cfg['control']['has_moving_mesh'] = 'false'
         if mode == 'thermal-matrix':
             cfg['control']['has_thermal_pressurization'] = 'true'
@@ -131,7 +145,7 @@ def main():
             cfg['bc'].update(tbc_z0='1',tbc_z1='1')
             cfg['mat']['alpha'] = '[3e-5]'
         case = output / mode
-        restart_check(exe, cfg, case, 4, 1, require_remesh=mode == 'remesh')
+        restart_check(exe, cfg, case, 4, 1, require_remesh=moving)
         model = Dynearthsol(str(case / 'fresh'))
         material = material_properties(cfg)
         phi0, alpha, grain = (material[key] for key in ('porosity', 'biot', 'grain_bulk'))
@@ -173,11 +187,15 @@ def main():
                         message='Cannot disable matrix exchange on restart with saved matrix pressure.')
         if mode == 'thermal-only':
             assert max_temperature_change > 1e-8
-        assert np.max(np.abs(phi - phi0)) > 1e-8, 'Loaded porosity did not evolve'
+        if mode == 'plastic-remesh':
+            np.testing.assert_allclose(phi, phi0, rtol=0, atol=1e-14)
+            assert np.max(np.abs(model.read_field(model.frames[-1], 'storage porosity') - phi0)) > 1e-8
+        else:
+            assert np.max(np.abs(phi - phi0)) > 1e-8, 'Loaded porosity did not evolve'
         summary[mode] = dict(ndims=int(model.ndims), frames=len(model.frames),
                              phi_min=float(phi.min()), phi_max=float(phi.max()),
                              max_phi_error=max_phi_error if mode in ('fixed', 'thermal-only') else None,
-                             exact_restart=True, changed_mesh=mode == 'remesh')
+                             exact_restart=True, changed_mesh=moving)
     mixed = read_config(ROOT / 'tests/functional/pt_remesh_restart.cfg')
     mixed['control'].update(porosity_evolution_option='1', PT_absolute_tolerance='1e-8')
     mixed['mesh']['conservative_material_remap'] = 'true'
@@ -196,6 +214,7 @@ def main():
         mode: check_sediment(exe, output / ('sediment-' + mode), mode == 'fractions')
         for mode in ('markers', 'fractions')
     }
+    summary['sediment']['plastic'] = check_sediment(exe, output/'sediment-plastic', True, plastic=True)
     write_json(output / 'summary.json', summary)
     print('PASS: Biot porosity, permeability law', args.permeability_model,
           'exact restart and remeshing')

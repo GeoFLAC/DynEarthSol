@@ -11,8 +11,10 @@ Generated study results are ignored by Git. Run and check them on a compute host
 For saturated poromechanics, enter the drained frame bulk modulus `K_d` in
 `mat.bulk_modulus`. Biot coupling gives the undrained bulk modulus
 `K_u = K_d + alpha^2 M`, which enters the explicit pressure-wave timestep bound.
-Set reference porosities in `ic.porosity_by_mattype`. A zero value denotes a nonporous
-solid. Porous elements assemble the nodal pressure equation, and facets of
+Set initial porosities in `ic.porosity_by_mattype`. At zero porosity the
+solid initially has no pressure coupling. With evolving porosity and
+finite-density flow, plastic dilation can [create storage](pore-storage.md).
+Porous elements assemble the nodal pressure equation, and facets of
 nonporous elements carry zero hydraulic flux. In mixed marker elements, the
 fluid properties are averaged over the porous constituents, and intrinsic
 permeability uses the harmonic mean including the impermeable constituents.
@@ -170,10 +172,15 @@ if it exceeds the explicit conduction bound.
 With evolving porosity and linear Biot content, remeshing
 interpolates pressure and porosity without a global fluid inventory
 constraint. The finite-density model remaps water and sensible heat.
-The [sealed-cell limit and proposed pore-volume law](pore-storage.md)
+The [sealed-cell limit and pore-volume law](pore-storage.md)
 derive the Biot response for compression and extension.
 `check_mass.py --cases biot-limit` verifies pressure, total stress and mass
 as the initial porosity and Biot coefficient decrease together.
+Add `pore-cycle` to check dry opening, filling, sealed elastic response
+and the spherical-pore stiffness law. Both dimensions check water mass,
+storage and transport pore volumes across repeated remeshing and restart.
+The 2D case also covers a mixed material contact, an impermeable barrier
+and plastic compaction.
 
 For evolving porosity with a retention law, set `fluid_mass_option=1`
 and disable heat transport. The water mass is $V\rho_w\phi S_w$, and relative

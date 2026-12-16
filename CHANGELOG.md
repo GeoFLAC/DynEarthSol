@@ -165,6 +165,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
+- Initially intact solids can open, fill and compact in explicit, isothermal
+  finite-density runs. Remeshing transfers water and pore volumes locally
+  on moving meshes. Set `mat.permeability_reference_porosity`
+  to normalize evolving permeability and `control.porosity_evolution_option=2`
+  to let only plastic deformation change transport porosity while preserving
+  elastic water storage ([#207]).
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by
   `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.
@@ -1294,4 +1300,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
+[#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204

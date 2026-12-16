@@ -2204,6 +2204,10 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             (var.porosity ? (*var.porosity)[e] : 0.);
         if (pore_volume_fractions) {
             pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
+            if (var.plastic_porosity && added > 0.) {
+                double &transport = (*var.plastic_porosity)[e];
+                transport += (sediment_phi-transport)*added;
+            }
             const double recoverable = var.pore_dilation
                 ? (var.mat->alpha_biot(e) - phi0) * std::expm1((*var.pore_dilation)[e])
                 : 0.;

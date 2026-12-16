@@ -407,11 +407,22 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (var.pore_strain || var.mat->permeability_evolution_option) {
         double_vec phi(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
-            phi[e] = var.mat->phi(e);
+            phi[e] = var.mat->transport_porosity(e);
             perm[e] = var.mat->perm(e);
         }
         bin.write_cell_array(phi, "porosity");
         bin.write_cell_array(perm, "permeability");
+        if (var.plastic_porosity) {
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->phi(e);
+            bin.write_cell_array(phi,"storage porosity");
+        }
+        if (var.created_pores) {
+            bin.write_point_array(*var.pore_fill,"created pore saturation");
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->alpha_biot(e);
+            bin.write_cell_array(phi,"Biot coefficient");
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->bulkm(e);
+            bin.write_cell_array(phi,"drained bulk modulus");
+        }
     }
     if (var.pore_dilation) {
         bin.write_cell_array(*var.pore_dilation,"pore dilation");
@@ -765,6 +776,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
+    if (var.created_pores) bin.write_aux_array(*var.created_pores,"created pore volume fractions");
+    if (var.plastic_porosity) bin.write_scalar(2,"transport porosity model");
     if (var.fluid_split) {
         bin.write_scalar(1,"hydraulic content model");
         bin.write_scalar(2,"hydraulic coupling version");

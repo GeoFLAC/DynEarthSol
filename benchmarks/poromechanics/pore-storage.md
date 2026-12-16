@@ -1,8 +1,9 @@
 # Water storage as pores open and close
 
-The sealed-cell test below exercises the existing finite-density solver.
-The extension to zero pore volume is a proposal. The current solver requires
-positive initial porosity in every material when porosity evolves.
+The finite-density solver conserves water in pre-existing and newly
+created pores on the same nodal patches. Plastic dilation can open an
+initially intact solid. A local supply of water determines how much of
+that new space fills.
 
 ## One water balance
 
@@ -20,14 +21,14 @@ Water must come from existing inventory, a source or a flux. If $V_p=0$,
 there is no water storage to invert for pressure and saturation is undefined.
 An empty pore has $V_p>0$ and $S=0$. An impermeable material can hold water
 at nonzero pressure. A fixed computational mesh must still account for the
-physical change in $V$. A moving mesh accounts for each change once.
+physical change in $V$. A moving mesh provides $V$ directly.
 
 ## Saturated small-strain limit
 
 Take tension-positive volumetric strain, positive pressure in compression
 (Pa), constant temperature and locally constant coefficients. The drained,
 grain and fluid bulk moduli are $K_d,K_s,K_f$ (Pa).
-For an open, saturated material the proposed incremental pore volume is
+For an open, saturated material the incremental pore volume is
 
 $$
 \frac{dV_p}{V}
@@ -58,8 +59,9 @@ Adding the fluid term again would count it twice. For a saturated elastic
 increment the pressure part of the total stress is $-\alpha p\mathbf I$.
 Its coupling must match the elastic derivative of pore volume. In a mixed
 cell, assemble both from the same constituent volumes, including zero
-contribution from an intact solid. A change in coupling requires updating
-the full pressure load and checking reversible work.
+contribution from an intact solid. For created pores the stress correction
+uses the change in the full pressure load, including changes in the Biot
+coefficient.
 
 ## Reproduce the limit
 
@@ -80,30 +82,139 @@ The smaller cell porosity reduces initial water mass and pressure loading
 by a factor of 2,000 at the same pressure. A finite limiting pressure slope
 therefore does not imply finite storage at zero porosity.
 
-## Proposed extension and remaining tests
+## Initially intact material
 
-- **Intact solid.** When $K_d=K_s$, $\alpha=0$. Elastic loading alone
-  cannot nucleate pores in that limit. Plastic dilation or damage can create
-  the first volume. A closed crack may retain compliance. A constitutive
-  law must specify how stiffness and coupling recover together. The
-  [dependence on pore shape](https://doi.org/10.1038/s41598-020-75979-6)
-  rules out inferring a unique stiffness from a permeability reference.
-- **Filling and drainage.** With $V_p>0$, partial saturation contributes
-  $\rho V_p\,dS$ to the mass increment. Retain each material's retention
-  law and relative permeability. A zero-capillary-pressure filling interval
-  requires local gas access and a rule for loss of that access. Existing
-  retention curves give $S=1$ at zero gauge pressure. Test that a sealed
-  saturated cell in extension keeps its negative gauge pressure when a
-  disconnected material becomes permeable. Cavitation would require an
-  absolute-pressure criterion. See [Brantut (2020)](https://www.normalesup.org/~brantut/files/Brantut_EPSL_2020.pdf).
-- **Permeability.** Use $k=k_{\rm ref}F(\phi_k)/F(\phi_{\rm ref})$
-  for evolving permeability, with $F(x)=x^3/(1-x)^2$ or $x^n$.
-  A positive initial porosity can supply the default reference. Starting
-  from zero with positive reference permeability needs a positive reference
-  porosity. A plastic-only transport history $\phi_k$ can stay fixed during
-  an elastic cycle while physical storage and pressure respond.
-- **Closure.** Test opening without supply, subsequent inflow, sealed
-  compression, drainage, closure and reopening. Trapped water must resist
-  closure until it can escape. Verify mass and work across mixed materials,
-  restart and remeshing. Water carried in by newly added basal material
-  belongs to the geometric inlet budget.
+For the first constitutive test, use the Mori–Tanaka estimate for spherical
+voids in an isotropic solid with grain moduli $K_s,G_s$. With $u$ the
+current pore fraction of that constituent,
+
+$$
+K_d(u)=K_s\frac{1-u}{1+3K_s u/(4G_s)},\qquad
+\alpha(u)=1-K_d(u)/K_s.
+$$
+
+This updates the drained bulk modulus and scalar pressure coupling together.
+The shear modulus stays fixed. At $u=0$ the intact solid has $K_d=K_s$ and
+$\alpha=0$, so purely elastic strain cannot create the first pore.
+The spherical shape is a test assumption. Thin cracks can have a different
+compliance at the same porosity. See [Selvadurai and Suvorov
+(2020)](https://doi.org/10.1038/s41598-020-75979-6).
+
+The solver stores the created pore volume per bulk volume at each simplex
+corner for the lumped mass calculation. For an initially intact share $w$,
+that volume fraction is $wu$. During a step it first integrates
+$du=(b-u)d\epsilon_v^p$ to obtain a trial fraction. It then integrates
+$du=(\alpha-u)(d\epsilon_v^e+dp/K_s)$ using the larger of the initial and
+trial fractions to evaluate $\alpha$. The pressure increment applies to
+filled pores. The final volume has a lower bound of zero. Pressure can
+keep a compacting pore open when water is trapped. In a mixed element,
+only the initially porous constituents enter the separate
+$(b-\alpha)d\epsilon_v^p$ correction. The element uses harmonic bulk
+stiffness and volume-weighted coupling.
+
+## Local filling condition
+
+Assume that gas can escape from newly formed pores at zero gauge pressure
+with negligible capillary pressure. At each node let $H$ be the water
+mass in its pre-existing pores at zero pressure and $A$ the mass needed
+to fill the new space at that pressure. Both use the current substep
+deformation. For available mass $m$ on a patch with gas access,
+
+- If $m<H$, leave the new space empty and solve for the existing water.
+- If $H\leq m\leq H+A$ and $A>0$, set $p=0$ and fill the fraction
+  $(m-H)/A$.
+- If $m>H+A$, solve the finite-density mass equation with the new space full.
+
+When the total capacity vanishes the node stores no water. A prescribed
+pressure boundary can supply water and its mass reaction enters the balance.
+Darcy transfer is pairwise. A vented donor at zero gauge pressure can
+drain in less than a substep. In that case each outgoing transfer uses
+the same fraction of the substep, limited by available mass divided by
+total outgoing mass rate. The recipient gains exactly the amount removed
+from the donor. This adapts the [draining time method](https://www.igpm.rwth-aachen.de/Download/reports/pdf/IGPM313_2.pdf#page=14)
+to the lumped water balance.
+The filling rule acts locally. Existing saturated pores retain their
+signed pressure response, and existing retention curves still apply.
+
+Once full at the end of a physical step, a patch keeps the new space
+saturated, even in extension, until the created volume vanishes. This
+assumes no gas re-entry or cavitation. Gas mass, gas pressure dynamics
+and capillary entry into new pores are outside this approximation.
+
+## Moving meshes
+
+Remeshing changes the support of a nodal mass. For each simplex, the
+part assigned to corner $i$ is where its barycentric coordinate $N_i$
+is largest. Its volume is $V/(d+1)$ in $d$ dimensions. Intersect these
+regions on the old and new meshes and use the same overlap volumes for
+created pore space, occupied volume, water mass and its sensible heat.
+The filling fraction follows from the transferred volumes. A pressure
+solve on each new patch closes its water balance. Unchanged cells retain
+their corner values. Plastic transport porosity uses cell overlap volumes.
+
+Where a reconstructed interface separates originally porous and intact
+constituents, use each group's mean inventory within its part of the
+overlap. Material fractions describe solid shares, so the reconstruction
+first adds each group's pore space to obtain its bulk share. Incoming
+material outside the old domain starts with its prescribed initial porosity.
+
+A node has one pressure and filling state. A new node whose support
+overlaps wet and dry regions can become partly filled even without a
+Darcy step. Repeated remeshing can broaden that front. Resolve barriers
+with several elements and check sensitivity to mesh size and remesh
+frequency when interpreting water penetration.
+
+## Inputs and diagnostics
+
+Use `control.fluid_mass_option=1` with coupled quasistatic hydraulics,
+`control.has_PT=false`, and isothermal conditions for
+initially intact materials. Set their initial porosity to zero, give the
+solid bulk and positive shear moduli, and use $K_d=K_s$ and $\alpha=0$
+if supplying grain modulus or Biot coefficient. Pore recovery requires
+pre-existing porosity. With multiple materials on a moving mesh, DES
+enables `mesh.conservative_material_remap` when omitted and rejects an
+explicit false setting. MPI does not support evolving porosity.
+
+`control.porosity_evolution_option` selects the geometry $\phi_k$ used
+for permeability and the `porosity` output.
+
+- `0` keeps porosity fixed.
+- `1` uses the physical porosity, including elastic and plastic changes.
+- `2` integrates $d\phi_k=(b-\phi_k)d\epsilon_v^p$ with a lower bound of
+  zero. Elastic loading still changes `storage porosity`
+  and pressure. The transport geometry stays fixed during elastic loading.
+
+For `mat.permeability_evolution_option` equal to `1` or `2`, use
+$k=k_{\rm ref}F(\phi_k)/F(\phi_{\rm ref})$ with $F(x)=x^3/(1-x)^2$
+or $F(x)=x^n$, respectively. `mat.hydraulic_perm` gives $k_{\rm ref}$
+in m². `mat.permeability_reference_porosity` defaults to the initial
+porosity. Supply a positive value below one when the initial porosity is
+zero and $k_{\rm ref}>0$. With permeability option `0`, permeability
+is constant when open. A pore-free element has zero permeability.
+
+`created pore saturation` is nodal and is saved as zero when there is no
+created space. `Biot coefficient` and `drained bulk modulus` are element
+fields. Restart preserves the filling state and corner volumes.
+
+Run both checks on a compute host with an unused output directory for
+each executable.
+
+```sh
+for dim in 2 3; do
+    OMP_NUM_THREADS=1 python3 tests/functional/hydromechanics/check_mass.py \
+        "./dynearthsol${dim}d" "results-${dim}d" --cases biot-limit pore-cycle
+done
+```
+
+The `pore-cycle` test uses a synthetic $K_f=1$ MPa. It checks both
+permeability laws, elastic compression and extension after filling, and
+dry opening without a water source. In 2D an 8 kPa reservoir supplies
+a three-column domain. An impermeable middle column must keep the
+interior dry. The connected case must admit water and conserve the
+total inventory during subsequent sealed compaction.
+
+The moving-mesh test also uses $K_f=2.2$ GPa in a homogeneous solid.
+It seals the inlet before remeshing. At each rebuild it compares the
+water mass and both pore volumes at the same physical time, then checks
+that continuation from the first rebuilt mesh reproduces the saved fields.
+The mixed-material test checks water beyond the support of the barrier.

@@ -588,7 +588,8 @@ void MatProps::refresh_anisotropy(int nelem)
         double min_ratio = std::numeric_limits<double>::infinity();
         int group = -2;  // no material yet
         Matrix<NDIMS> resistance{}, conduction{};
-        const double k_hyd = a.permeability.empty() ? 0 : perm(e);
+        // The normalized shape is independent of the porosity multiplier.
+        const double k_hyd = a.permeability.empty() ? 0 : harmonic_property(hydraulic_perm,e);
         const double k_th = a.conductivity.empty() ? 0 : k(e);
         for (int m = 0; m < nmat; ++m) {
             const double w = total ? material_weight(e, m) / total : double(m == 0);
@@ -670,7 +671,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   tan_table(table_or_empty(var.tan_table)),
   sin_table(table_or_empty(var.sin_table)),
   porosity(var.porosity),
-  pore_strain(var.pore_strain)
+  pore_strain(var.pore_strain), plastic_porosity(var.plastic_porosity), created_pores(var.created_pores)
 {
     rho0 = p.mat.rho0;
     alpha = p.mat.alpha;
@@ -711,6 +712,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     dual_porosity_exchange = p.mat.dual_porosity_exchange;
     hydraulic_perm = p.mat.hydraulic_perm;
     permeability_exponent = p.mat.permeability_exponent;
+    if (p.mat.permeability_reference_porosity != porosity0)
+        permeability_reference_porosity = p.mat.permeability_reference_porosity;
     pore_recovery_time = p.mat.pore_recovery_time;
     pore_recovery_temperature = p.mat.pore_recovery_temperature;
     pore_recovery_energy = p.mat.pore_recovery_energy;
@@ -889,7 +892,7 @@ MatProps::~MatProps()
 
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
-    #pragma acc exit data delete(permeability_exponent)
+    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
@@ -900,7 +903,13 @@ MatProps::~MatProps()
 
 double MatProps::bulkm(int e) const
 {
-    return cache_props[std::size_t(e) * MP_STRIDE + MPC_BULKM];
+    const double dry = cache_props[std::size_t(e) * MP_STRIDE + MPC_BULKM];
+    const double pore = created_porosity(e);
+    if (pore == 0) return dry;
+    const PoreFrame frame = pore_frame(e);
+    // Keep the harmonic mixture and replace the intact share's compliance
+    // by 1/Kd = (1/Ks + 3 phi/(4 Gs))/(1-phi).
+    return 1/(1/dry + pore*(frame.beta+frame.shear_compliance)/(1-pore/frame.weight));
 }
 
 
@@ -1552,9 +1561,63 @@ double MatProps::k(int e) const
 }
 
 // hydraulic parameters
+MatProps::PoreFrame MatProps::pore_frame(int e) const
+{
+    PoreFrame frame;
+    if (!created_pores) return frame;
+    double total = 0;
+    for (int m = 0; m < nmat; ++m) {
+        const double w = material_weight(e,m);
+        total += w;
+        if (w == 0 || porosity0[m] > 0) continue;
+        frame.weight += w;
+        frame.plastic += w*failure_pressure_coefficients[m];
+        frame.beta += w/bulk_modulus[m];
+        frame.shear_compliance += .75*w/shear_modulus[m];
+    }
+    if (frame.weight > 0) {
+        frame.beta /= frame.weight;
+        frame.shear_compliance /= frame.weight;
+        frame.weight /= total;
+        frame.plastic /= total;
+    }
+    return frame;
+}
+
+double MatProps::created_porosity(int e) const
+{
+    if (!created_pores) return 0;
+    double pore = 0;
+    for (int j = 0; j < NODES_PER_ELEM; ++j)
+        pore += (*created_pores)[e*NODES_PER_ELEM+j];
+    return pore/NODES_PER_ELEM;
+}
+
+double MatProps::created_load(int e, const double_vec &pressure, const double_vec &fill) const
+{
+    const PoreFrame frame = pore_frame(e);
+    if (frame.weight == 0) return 0;
+    double load = 0;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = connectivity[e][j];
+        load += frame.biot((*created_pores)[e*NODES_PER_ELEM+j])*fill[n]*pressure[n];
+    }
+    return load/NODES_PER_ELEM;
+}
+
+double MatProps::existing_porosity(int e) const
+{
+    return pore_strain ? biot_porosity(phi0(e), existing_biot(e), (*pore_strain)[e]) : (porosity ? (*porosity)[e] : 0);
+}
+
 double MatProps::phi(int e) const
 {
-    return pore_strain ? biot_porosity(phi0(e), alpha_biot(e), (*pore_strain)[e]) : (porosity ? (*porosity)[e] : 0);
+    return existing_porosity(e) + created_porosity(e);
+}
+
+double MatProps::transport_porosity(int e) const
+{
+    return plastic_porosity ? (*plastic_porosity)[e] : phi(e);
 }
 
 // Reference porosity of the current material mixture for storage and hydraulic activity.
@@ -1566,11 +1629,13 @@ double MatProps::phi0(int e) const
 double MatProps::perm(int e) const
 {
     const double k0 = harmonic_property(hydraulic_perm,e);
-    if (permeability_evolution_option == 2) {
-        if (k0 == 0) return k0;
-        return k0 * std::pow(phi(e) / phi0(e), arithmetic_property(permeability_exponent,e));
-    }
-    return permeability_evolution_option == 1 ? kozeny_carman(k0, phi0(e), phi(e)) : k0;
+    if (k0 == 0 || (created_pores && phi(e) == 0)) return 0;
+    if (!permeability_evolution_option) return k0;
+    const double ref = permeability_reference_porosity.empty() ? phi0(e) :
+        arithmetic_property(permeability_reference_porosity,e);
+    const double pore = transport_porosity(e);
+    return permeability_evolution_option == 1 ? kozeny_carman(k0,ref,pore) :
+           k0 * std::pow(pore/ref,arithmetic_property(permeability_exponent,e));
 }
 
 double MatProps::pore_recovery_rate(int e) const
@@ -1648,6 +1713,13 @@ double MatProps::mu_fluid(int e) const
 }
 
 double MatProps::alpha_biot(int e) const
+{
+    if (!created_pores) return existing_biot(e);
+    const auto frame = pore_frame(e);
+    return existing_biot(e)+frame.biot(created_porosity(e));
+}
+
+double MatProps::existing_biot(int e) const
 {
     return cache_props[std::size_t(e) * MP_STRIDE + MPC_ALPHA_BIOT];
 }

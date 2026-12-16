@@ -773,7 +773,10 @@ static void declare_parameters(opt::Registry &cfg,
          "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
-         "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
+         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability and output. "
+         "Both evolving models retain elastic water storage. Initially zero porosity requires "
+         "explicit isothermal finite-density flow. Mixed materials with initially intact solids "
+         "on a moving mesh use conservative material remapping. "
          "With a retention law this requires control.fluid_mass_option=1. "
          "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
          "pressure without conserving fluid content.")
@@ -1547,9 +1550,12 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
-         "Models 1 and 2 require control.porosity_evolution_option=1.")
+         "Models 1 and 2 require evolving porosity.")
+        ("mat.permeability_reference_porosity", opt::list()->default_value("[]"),
+         "Porosity at which hydraulic_perm is measured. Defaults to ic.porosity_by_mattype. "
+         "Supply a positive reference for evolving positive permeability at zero initial porosity.")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),
-         "Positive dimensionless exponent n in k=k0*(phi/phi0)^n for permeability_evolution_option=2. "
+         "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2. "
          "Material exponents use material volume fractions when available and marker counts otherwise.")
         ("mat.pore_recovery_time", opt::list()->default_value("[0]"),
          "Recovery time in seconds at pore_recovery_temperature; 0 disables recovery. "
@@ -1563,7 +1569,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.porosity", opt::list()->default_value("[0.0]"),
          "Legacy alias for ic.porosity_by_mattype.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
-         "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
+         "Isotropic intrinsic permeability at the reference porosity (m^2). Mixed elements use the harmonic mean over their markers.")
         ("mat.dual_porosity_storage", opt::list()->default_value("[0]"),
          "Immobile matrix reservoir storage per bulk volume in 1/Pa.")
         ("mat.dual_porosity_exchange", opt::list()->default_value("[0]"),
@@ -3286,6 +3292,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.has_hydraulic_diffusion)
             check_phase_transition_porosity(p);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
+        if (read_numbers(vm.str("mat.permeability_reference_porosity"),
+                         p.mat.permeability_reference_porosity, 0) == 0)
+            p.mat.permeability_reference_porosity = p.ic.porosity;
+        else
+            get_numbers(vm, "mat.permeability_reference_porosity", p.mat.permeability_reference_porosity,
+                        p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
@@ -3342,11 +3354,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.has_thermal_pressurization &&
             !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
             die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
-        if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 1 ||
+        if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 2 ||
             p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 2)
-            die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0 or 1; mat.permeability_evolution_option must be 0, 1 or 2.");
+            die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1 or 2; mat.permeability_evolution_option must be 0, 1 or 2.");
         if (p.mat.permeability_evolution_option && !p.control.porosity_evolution_option)
-            die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1.");
+            die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");
+        if (p.control.porosity_evolution_option == 2 && !(p.mat.rheol_type & MatProps::rh_plastic))
+            std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";
         if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
             die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
         if (p.control.porosity_evolution_option && p.control.fluid_mass_option == 0 &&
@@ -3358,9 +3372,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "
                     "Set mesh.conservative_temperature_remap=false to use the finite-density heat budget.");
             if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
-                  p.control.is_quasi_static && p.control.porosity_evolution_option == 1 &&
+                  p.control.is_quasi_static && p.control.porosity_evolution_option != 0 &&
                   (p.mat.rheol_type & MatProps::rh_elastic)))
-                die(EXIT_CONFIG_VALUE,"Finite-density content requires coupled quasistatic hydraulics, porosity_evolution_option=1 and elastic bulk response.");
+                die(EXIT_CONFIG_VALUE,"Finite-density content requires coupled quasistatic hydraulics, evolving porosity and elastic bulk response.");
             if (has_temperature_transport(p) &&
                 !(p.control.has_thermal_pressurization && p.control.has_darcy_heat_advection))
                 die(EXIT_CONFIG_VALUE,"Finite-density heat transport requires thermal pressurization and fluid thermal advection.");
@@ -3392,8 +3406,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 const double phi = p.ic.porosity[m];
                 const double kd = p.mat.bulk_modulus[m];
                 const double failure_coeff = p.mat.failure_pressure_coeff[m];
-                if (p.control.porosity_evolution_option && !(phi > 0 && phi < 1))
-                    die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require 0 < ic.porosity < 1.");
+                const double ref = p.mat.permeability_reference_porosity[m];
+                if (p.control.porosity_evolution_option && phi >= 1)
+                    die(EXIT_CONFIG_VALUE, "Evolving porosity requires initial porosity below one.");
+                if (p.mat.permeability_evolution_option &&
+                    (!(ref >= 0 && ref < 1) || (ref == 0 && p.mat.hydraulic_perm[m] > 0)))
+                    die(EXIT_CONFIG_VALUE, "Evolving positive permeability requires 0 < mat.permeability_reference_porosity < 1.");
                 if (!positive(kd) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
                     !positive(p.mat.fluid_bulk_modulus[m]) ||
@@ -3408,6 +3426,25 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                         "and nonnegative finite shear_modulus and hydraulic_perm.");
                 }
                 double &alpha = p.mat.biot_coeff[m];
+                if (phi == 0 && p.control.porosity_evolution_option) {
+                    if (!p.control.fluid_mass_option || p.control.has_PT ||
+                        has_temperature_transport(p) || !p.mat.ti_stiffness.empty() || !(p.mat.shear_modulus[m] > 0))
+                        die(EXIT_CONFIG_VALUE,"Pore creation requires explicit isothermal finite-density flow "
+                            "and isotropic stiffness with positive shear modulus.");
+                    if (p.control.has_moving_mesh && p.mat.nmat > 1 && !p.mesh.conservative_material_remap) {
+                        if (!vm.defaulted("mesh.conservative_material_remap"))
+                            die(EXIT_CONFIG_VALUE,"Remapping created pores across materials requires mesh.conservative_material_remap=true.");
+                        p.mesh.conservative_material_remap = true;
+                        std::cout << "Enabling conservative material remapping for initially intact solids.\n";
+                    }
+                    if (p.mat.pore_recovery_time[m] > 0)
+                        die(EXIT_CONFIG_VALUE,"Pore recovery requires pre-existing porosity in that material.");
+                    if ((has_biot && alpha != 0) || (has_grain_bulk && grain_bulk[m] != kd))
+                        die(EXIT_CONFIG_VALUE,"An intact zero-porosity material requires biot_coeff=0 and Kd=Ks.");
+                    alpha = 0;
+                    p.mat.grain_compressibility[m] = 1/kd;
+                    continue;
+                }
                 if (phi == 0) {
                     alpha = 0;
                     p.mat.failure_pressure_coeff[m] = 0;

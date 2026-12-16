@@ -68,10 +68,16 @@ void allocate_variables(const Param &param, Variables& var)
     }
     if (param.control.porosity_evolution_option)
         var.pore_strain = new double_vec(e, 0);
+    if (param.control.porosity_evolution_option == 2)
+        var.plastic_porosity = new double_vec(e,0);
+    if (param.control.porosity_evolution_option &&
+        std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {
+        var.created_pores = new double_vec(e*NODES_PER_ELEM,0);
+        var.pore_fill = new double_vec(n,0);
+    }
     if (std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
                     [](double t) { return t > 0; })) {
         var.pore_dilation = new double_vec(e,0);
-        var.pore_plastic_increment = new double_vec(e,0);
         var.pore_recovery = new double_vec(e,0);
     }
 
@@ -104,6 +110,8 @@ void allocate_variables(const Param &param, Variables& var)
 
     var.strain_rate = new tensor_t(e, 0);
 
+    if (var.pore_dilation || var.plastic_porosity || var.created_pores)
+        var.pore_plastic_increment = new double_vec(e,0);
     var.mat = new MatProps(param, var);
     if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
         (param.mat.rheol_type & MatProps::rh_plastic) &&

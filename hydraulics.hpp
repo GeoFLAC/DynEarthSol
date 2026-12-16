@@ -53,8 +53,9 @@ inline double element_effective_saturation(const MatProps &mat, int e, double p,
 }
 
 struct FluidState {
-    double porosity, density, water_fraction;
+    double porosity, density, water_fraction; // host porosity, water density and total liquid fraction
     double pressure_slope, temperature_slope; // derivatives of mass per bulk volume
+    double opened_water = 0; // occupied fraction of bulk volume in newly created pores
 };
 
 // Range of the Eulerian Biot porosity law.
@@ -71,12 +72,12 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
                               double phi, double reference_p, double reference_t,
                               double volume_strain = 0, double recovery = 0)
 {
-    const double alpha = mat.alpha_biot(e);
+    const double alpha = mat.existing_biot(e);
     const double beta_s = mat.beta_mineral(e), beta_f = mat.beta_fluid(e);
     const double alpha_s = mat.alpha_solid(e), alpha_f = mat.alpha_fluid(e);
     const double increment = -volume_strain-beta_s*(p-reference_p)+
                              alpha_s*(t-reference_t)+recovery;
-    const double next = phi-(alpha-phi)*std::expm1(increment);
+    const double next = alpha == 0 ? 0 : phi-(alpha-phi)*std::expm1(increment);
     const double density = fluid_density(mat,e,p,t,t0);
     FluidState state = {next,density,next,density*pore_weighted(next,alpha,beta_f,beta_s),
                                        -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
@@ -101,7 +102,7 @@ inline double hydraulic_mean_stress_compliance(const MatProps &mat, int e)
 #pragma acc routine seq
 inline bool hydraulic_element(const MatProps &mat, int e)
 {
-    return mat.phi0(e) > 0;
+    return mat.phi0(e) > 0 || mat.created_porosity(e) > 0;
 }
 
 inline int hydraulic_reference_material(const Param &param)
@@ -121,7 +122,11 @@ inline int hydraulic_reference_material(const Param &param)
 #pragma acc routine seq
 inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e, double phi)
 {
-    return pore_weighted(phi, mat.alpha_biot(e), mat.beta_fluid(e), mat.beta_mineral(e));
+    const double base = pore_weighted(phi,mat.existing_biot(e),mat.beta_fluid(e),mat.beta_mineral(e));
+    const double open = mat.created_porosity(e);
+    if (!open) return base;
+    const auto frame = mat.pore_frame(e);
+    return base+pore_weighted(open,frame.biot(open),mat.beta_fluid(e),frame.beta);
 }
 
 // Fluid part phi/K_f of the inverse Biot modulus. With
@@ -282,8 +287,19 @@ inline void fluid_means(const Variables &var, int e, double &p, double &t)
 #pragma acc routine seq
 inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
 {
-    return fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
-                       var.fluid_reference_temperature,var.mat->phi(e),p,t);
+    auto state = fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
+                             var.fluid_reference_temperature,var.mat->existing_porosity(e),p,t);
+    if (var.created_pores) {
+        const auto frame = var.mat->pore_frame(e);
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            if ((*var.connectivity)[e][i] != n) continue;
+            const double pore = (*var.created_pores)[e*NODES_PER_ELEM+i];
+            state.opened_water = pore*(*var.pore_fill)[n];
+            state.water_fraction += state.opened_water;
+            state.pressure_slope += state.density*pore_weighted(pore,frame.biot(pore),var.mat->beta_fluid(e),frame.beta);
+        }
+    }
+    return state;
 }
 
 // Minimum nodal tangent bounds the local undrained modulus. Density cancels
@@ -299,7 +315,8 @@ inline double hydraulic_wave_storage(const Variables &var, int e, double inverse
     double storage = inverse_biot;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         const auto state = nodal_fluid_state(var,e,conn[j],p,t);
-        storage = std::min(storage,state.pressure_slope/state.density);
+        if (state.pressure_slope > 0 || !var.created_pores)
+            storage = std::min(storage,state.pressure_slope/state.density);
     }
     return storage;
 }
@@ -571,17 +588,16 @@ public:
     void correct_mechanics(const Param &param, Variables &var) const;
 private:
     double interval = 0;
-    elem_cache reference, transport, heat_transport;
+    // The auxiliary rows hold either heat transport or isothermal edge fluxes.
+    elem_cache reference, transport, aux_transport;
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
-    double_vec candidate, candidate_mass;
+    double_vec candidate, candidate_mass, candidate_fill, initial_load;
     double_vec energy, initial_energy, energy_rate, heat_row, heat_source, source_heat, boundary_heat;
     double_vec candidate_temperature, candidate_energy, internal_heat;
     array_t initial_velocity;
     double content(const Param &param, const Variables &var, int n, double p, double t,
                    double fraction, double &slope, double *thermal_slope = nullptr) const;
-    double invert(const Param &param, const Variables &var, int n, double fraction,
-                  double value, double guess, double t) const;
 };
 
 struct CellOverlap;
@@ -590,9 +606,22 @@ struct CellOverlap;
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
+    // The reconstructed interface partitions the same overlap for solid,
+    // existing pores and created pores. Each group has its own water inventory.
+    enum PoreGroup { host_pores, opening_pores };
+    using PoreVolumes = std::array<double,2>;
+    struct PoreOverlap {
+        PoreVolumes volume = {};
+        bool reconstructed = false;
+    };
+    static PoreGroup pore_group(const Param &param, int m) {
+        return param.ic.porosity[m] > 0 ? host_pores : opening_pores;
+    }
+    double_vec2D bulk_fractions(const Param &param, const double_vec2D &solid);
+    double pore_fraction(int donor, PoreGroup group) const;
     using CellTransfer = std::function<std::optional<double>(
         int cell, const std::vector<CellOverlap> &overlaps, double covered_volume,
-        double uncovered_volume, const double_vec &old_porosity)>;
+        double uncovered_volume, const double_vec &old_porosity, std::vector<PoreOverlap> &pores)>;
     // Other transfers can share the overlap pass, including the shape products if needed.
     // The callback can supply porosity when pore and solid volumes are transferred together.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
@@ -612,6 +641,13 @@ private:
     Array2D<double,inventory_channels> projected;
     Array2D<double,4> retained_cell_inventory;
     double_vec old_pore_fraction;
+    std::vector<PoreVolumes> old_pore_support;
+    struct CreatedInventory {
+        double pore = 0, occupied = 0, water = 0, heat = 0;
+        std::array<double,NODES_PER_ELEM> water_at, heat_at;
+    };
+    std::vector<CreatedInventory> old_created;
+    double_vec mapped_capacity;
     Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;

@@ -144,6 +144,30 @@ public:
     #pragma acc routine seq
     double phi(int e) const;
     #pragma acc routine seq
+    double transport_porosity(int e) const;
+    #pragma acc routine seq
+    double existing_porosity(int e) const;
+    #pragma acc routine seq
+    double existing_biot(int e) const;
+
+    // Volume-weighted properties of the initially intact constituents.
+    struct PoreFrame {
+        double weight = 0, plastic = 0, beta = 0, shear_compliance = 0;
+        // Mori-Tanaka spherical voids, Selvadurai & Suvorov (2020).
+        #pragma acc routine seq
+        double biot(double pore) const
+        {
+            if (pore == 0 || weight == 0) return 0;
+            return pore*(beta+shear_compliance)/(beta+shear_compliance*pore/weight);
+        }
+    };
+    #pragma acc routine seq
+    PoreFrame pore_frame(int e) const;
+    #pragma acc routine seq
+    double created_porosity(int e) const;
+    #pragma acc routine seq
+    double created_load(int e, const double_vec &pressure, const double_vec &fill) const;
+    #pragma acc routine seq
     double phi0(int e) const;
     #pragma acc routine seq
     double perm(int e) const;
@@ -380,9 +404,9 @@ private:
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec dual_porosity_storage, dual_porosity_exchange;
-    double_vec permeability_exponent;
+    double_vec permeability_exponent, permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
-    const double_vec *pore_strain;
+    const double_vec *pore_strain, *plastic_porosity, *created_pores;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;
