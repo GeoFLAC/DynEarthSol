@@ -662,6 +662,11 @@ private:
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
     double_vec candidate, candidate_mass, candidate_fill, initial_load;
+    struct ElasticStep {
+        MatProps::ElasticFrame start;
+        double shear_norm, mean_shear_load;
+    };
+    std::vector<ElasticStep> elastic;
     double_vec energy, initial_energy, energy_rate, heat_source, source_heat, boundary_heat;
     double_vec candidate_temperature, candidate_energy, internal_heat;
     array_t initial_velocity;

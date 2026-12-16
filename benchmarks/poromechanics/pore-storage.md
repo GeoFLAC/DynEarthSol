@@ -55,8 +55,8 @@ $$
 
 This recovers [Biot storage](https://doi.org/10.1063/1.1712886) in the
 elastic limit. Evaluating the full mass already includes fluid compressibility.
-Adding the fluid term again would count it twice. For a saturated elastic
-increment the pressure part of the total stress is $-\alpha p\mathbf I$.
+Adding the fluid term again would count it twice. At zero deviatoric strain,
+the saturated pressure tangent at fixed strain is $-\alpha\mathbf I$.
 Its coupling must match the elastic derivative of pore volume. In a mixed
 cell, assemble both from the same constituent volumes, including zero
 contribution from an intact solid. For created pores the stress correction
@@ -88,7 +88,7 @@ For a calibrated isotropic material with finite-density water, use the
 [frame measured at the reference porosity](#frame-calibration) for both
 initialization and subsequent loading. At fixed plastic history let
 $x$ be the pore strain, zero at the initial porosity. For isothermal
-elastic loading,
+hydrostatic loading,
 
 $$
 dx=d\epsilon_v+dp/K_s,\qquad
@@ -97,16 +97,15 @@ dx=d\epsilon_v+dp/K_s,\qquad
 $$
 
 Evaluate $K_d$, $G$ and $\alpha$ at the **storage porosity** even when
-only plastic deformation changes the permeability. The explicit mechanical
-increment uses the starting moduli. The pressure correction uses the
-change in the full pressure load. In a saturated element that load is
-$\alpha p$. In a partially filled element the saturation law also enters
-the load. The mass balance uses the same pore-volume derivative.
+only plastic deformation changes the permeability.
 
 For $G_s/K_s=3/4$, both moduli scale as $(1-\phi/\phi_r)^2$ and the
 pore-strain equation is logistic. Otherwise DES tabulates
 $\int d\phi/(\alpha-\phi)$ per material using four-point Gauss quadrature
-and interpolates its inverse and slope together. As $\phi$ tends to zero,
+and interpolates its inverse and slope together. The same knots supply
+quintic Hermite values for $G$ and $G/K_d-3/4$, which scales as $G^{3/5}$.
+The final interval near loss of rigidity uses the analytic curve.
+As $\phi$ tends to zero,
 $K_d$ and $G$ tend to the grain moduli and $\alpha$ tends to zero.
 As $\phi$ approaches $\phi_r$ from below, both moduli vanish and
 $\alpha$ tends to one. The solid mechanics equations require positive
@@ -119,6 +118,53 @@ For a trial fraction $u$, DES uses $u+\delta$ for opening and
 $u\exp(\delta/u)$ for closure to preserve positivity. Both increments
 have the same first derivative at zero. Inverting the storage curve gives
 the strain increment distributed over the transport substeps.
+
+### Recoverable shear in the explicit finite-density step
+
+Consider a saturated, isothermal, initially porous material with a
+calibrated frame. Let $e=\log(V/V_0)$, $D$ be recoverable deviatoric
+strain, $Q=D:D$ and $G_\phi=dG/d\phi$. Set $u'(y)=\alpha(u)-u$ with
+$u(0)=\phi_0$, and $P(y)=\int_0^y K_d(u(z))\,dz$. For an unstressed
+reference at zero gauge pressure the reversible target is
+
+$$
+y=e+p/K_s-G_\phi Q/K_s,\quad \phi=u(y),\qquad
+\sigma_m=P(y)-p+[G+(1-\phi)G_\phi]Q,\quad s=2GD.
+$$
+
+The mean stress and pore volume are coupled. Updating only the shear
+modulus can leave residual stress after a closed elastic strain path.
+This DES model uses the stationary value in $y$ of the following
+potential per reference volume, with $A'=u$ and $x=e+p/K_s$.
+
+$$
+\Omega=\int_0^e \exp(t)P(t)\,dt+
+\exp(e)\bigl[G(u(y))Q-K_s\{A(y)-A(e)+(x-y)u(y)\}\bigr].
+$$
+
+At stationarity, $-\partial_p\Omega=\exp(e)\phi$. At $Q=0$, differentiating
+the mean stress with respect to pressure gives $-\alpha$ even at nonzero
+pressure. The test in `check_mass.py --cases biot-limit` checks this derivative,
+the corresponding pore-volume derivative under axial strain, the change
+in both derivatives under shear, and three closed strain and pressure paths.
+
+DES infers $Q$ from the deviatoric stress before and after mechanical
+loading, including the normal stress out of the plane in plane strain.
+It solves the scalar equation at the starting pressure once per physical
+step. The resulting pore increment is distributed over transport substeps.
+The change in $G_\phi$ due to the pressure update enters the next mechanical
+step through the saved pressure increment. The accepted stress uses the
+new shear stiffness and four-point Gauss–Lobatto integration of the
+volumetric and pressure tangents. This splitting leaves a time-step error
+when pressure and shear change together.
+
+The potential applies to a single elastic constituent at fixed plastic
+history. A mixture uses the derivative of the harmonic shear modulus with
+respect to the volume-mean host porosity. Partial saturation retains the
+existing effective pressure law. The pseudo-transient solve and elements
+containing an initially intact opening constituent retain their previous
+incremental coupling. The closed-path checks do not establish a common
+potential for these cases or for irreversible loading.
 
 ## Compaction without a calibrated frame
 

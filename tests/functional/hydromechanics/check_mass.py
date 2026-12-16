@@ -19,7 +19,7 @@ import re
 import sys
 
 import numpy as np
-from scipy.integrate import solve_ivp
+from scipy.integrate import quad, solve_ivp
 from scipy.optimize import brentq, root
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -102,6 +102,74 @@ def hydrostatic_checks(exe, out, timeout=600):
                                    maximum_step_drift_Pa=drift, analytical_base_Pa=float(exact.max())))
 
 
+def check_reversible_frame(exe, folder, initial, timeout):
+    """Drained, rotation-free strain paths and conjugate pressure probes."""
+    folder.mkdir()
+    cfg = copy.deepcopy(initial)
+    cfg['sim'].update(has_marker_output='true', output_step_interval='8')
+    cfg['mat']['hydraulic_perm'] = '[0]'
+    cfg['bc'].update(hbc_x0='2', hbc_x1='2')
+
+    def leg(name, ex=0., ez=0., pressure=0., previous=None):
+        cfg['sim']['is_restarting'] = 'true' if previous else 'false'
+        start = previous.frames[-1] if previous else 0
+        if previous:
+            cfg['sim'].update(restarting_from_modelname=previous.modelname,
+                              restarting_from_frame=str(start))
+        cfg['sim']['max_steps'] = str(8*(start+1))
+        cfg['bc'].update(vbc_val_x1=str(ex/.08), vbc_val_z1=str(ez/.08),
+                         hbc_val_x0=str(pressure), hbc_val_x1=str(pressure))
+        model = run_model(exe, folder, cfg, name, timeout=timeout)
+        end = model.frames[-1]
+        assert end == start+1
+        axes = [0,model.ndims-1]
+        de = model.read_field(end,'strain')[:,axes]-model.read_field(start,'strain')[:,axes]
+        np.testing.assert_allclose(de, np.broadcast_to([ex,ez],de.shape), rtol=0, atol=1e-14)
+        np.testing.assert_allclose(model.read_field(end,'pore pressure'), pressure, rtol=0, atol=1e-9)
+        return model
+
+    seed = leg('seed')
+    shear, squeeze = np.array([.005,-.005]), np.array([-.0025,-.0025])
+    for label, a, b in [('shear',shear,squeeze), ('squeeze',squeeze,shear)]:
+        m = seed
+        for i, de in enumerate((a,b,-a,-b)):
+            m = leg(f'{label}{i}', *de, previous=m)
+        for field, tol in [('strain',1e-14),('porosity',1e-12),('stress',1e-5)]:
+            np.testing.assert_allclose(m.read_field(m.frames[-1],field), seed.read_field(0,field),
+                                       rtol=0, atol=tol)
+
+    # One common checkpoint, two independent perturbations. J = 1 here.
+    p, dp, h = 5e5, 50., 1e-6
+    base = leg('pressurize', pressure=p, previous=seed)
+    def probe(state, label, sign):
+        fixed = leg(f'{label}p{sign}', pressure=p+sign*dp, previous=state)
+        stress = fixed.read_field(fixed.frames[-1],'stress')[:,fixed.ndims-1].mean()
+        drained = leg(f'{label}e{sign}', ez=sign*h, pressure=p, previous=state)
+        volume = drained.read_field(drained.frames[-1],'fluid mass').sum()/(1000*math.exp(p/1e6))
+        return np.array([stress, volume])
+    ds, dv = probe(base,'',1)-probe(base,'',-1)
+    alpha = base.read_field(base.frames[-1],'Biot coefficient').mean()
+    np.testing.assert_allclose([-ds/(2*dp),dv/(2*h)], alpha, rtol=0, atol=1e-8)
+
+    # Pressure changes G_phi even at fixed, nonzero shear. A closed path
+    # including a pressure excursion must restore the original pore volume.
+    m = leg('distort', *shear, previous=seed)
+    m = leg('fill', pressure=p, previous=m)
+    # Differentiate y + G_phi(phi(y)) Q/Ks = log J + p/Ks. For the
+    # quadratic frame G/Ks = 3/4 (1-2 phi)^2 and D_zz = -a.
+    phi = m.read_field(m.frames[-1],'porosity').mean()
+    a = shear[0]
+    slope = 1-(1-2*phi)**2-phi
+    tangent = phi+slope*(1-6*(1-2*phi)*a)/(1+12*slope*a*a)
+    ds, dv = probe(m,'sheared',1)-probe(m,'sheared',-1)
+    np.testing.assert_allclose([-ds/(2*dp),dv/(2*h)], tangent, rtol=0, atol=1e-8)
+    m = leg('unload', *(-shear), pressure=p, previous=m)
+    m = leg('vent', previous=m)
+    for field, tol in [('porosity',1e-12),('stress',1e-5),('fluid mass',1e-10)]:
+        np.testing.assert_allclose(m.read_field(m.frames[-1],field),seed.read_field(0,field),
+                                   rtol=0,atol=tol)
+
+
 def check_material_reference(exe, folder, timeout):
     """One sealed rock measured at different porosities. For G/K = 3/4,
     both moduli follow (1-phi/limit)^2 exactly. Use limit=.5, Ks=50 MPa.
@@ -144,14 +212,15 @@ def check_material_reference(exe, folder, timeout):
     assert soft.read_field(f,'porosity').max() < .499
 
     cfg['ic']['porosity_by_mattype'] = '[0.2]'
+    check_reversible_frame(exe, folder/'cycle', cfg, timeout)
     rock = run('rock', cfg)
     np.testing.assert_allclose(rock.read_field(0,'permeability'), 1e-14*8*(.9/.8)**2, rtol=1e-14)
     cell = Cell(alpha=.64, phi0=.2, grain_bulk=5e7, fluid_bulk=1e6, shear=1.35e7)
-    pressure = cell.sealed_pressure(273.,-1e-5)
+    pressure,expected,_ = cell.axial(-1e-5,10)
     last, axis = rock.frames[-1], rock.ndims-1
     np.testing.assert_allclose(rock.read_field(last,'pore pressure'), pressure, rtol=0, atol=1e-5)
     stress = rock.read_field(last,'stress')[:,axis]-rock.read_field(0,'stress')[:,axis]
-    np.testing.assert_allclose(stress, cell.axial(-1e-5,10), rtol=0, atol=1e-5)
+    np.testing.assert_allclose(stress, expected, rtol=0, atol=1e-5)
 
     # Remeasuring at 30% changes neither the initial inventory nor its response.
     other = copy.deepcopy(cfg)
@@ -217,7 +286,7 @@ def biot_limit_checks(exe, out, timeout=600):
                 strain = sign*magnitude
                 pressure = model.read_field(frame, 'pore pressure')
                 linear = -cell.alpha*strain/storage
-                exact = cell.sealed_pressure(cell.reference_temperature, strain)
+                exact,expected,_ = cell.axial(strain,10)
                 np.testing.assert_allclose(pressure, exact, rtol=0, atol=1e-5)
                 if magnitude == 1e-3:
                     # Freezing transport porosity must not remove elastic storage.
@@ -230,7 +299,6 @@ def biot_limit_checks(exe, out, timeout=600):
                 # The same alpha must couple pressure to total stress.
                 axis = model.ndims-1
                 stress = model.read_field(frame, 'stress')[:, axis] - model.read_field(0, 'stress')[:, axis]
-                expected = cell.axial(strain,10)
                 np.testing.assert_allclose(stress, expected, rtol=0, atol=1e-5)
                 mass = float(model.read_field(frame, 'fluid mass').sum())
                 np.testing.assert_allclose(mass, cell.initial_mass, rtol=3e-12)
@@ -397,33 +465,28 @@ def check_closure(exe, out, cfg, timeout):
     drained = run_model(exe, out, host, 'drained', timeout=timeout)
     cell = Cell(alpha=.6, phi0=.02, grain_bulk=5e7, fluid_bulk=1e6)
     for frame, time in zip(drained.frames, drained.time):
-        phi, k, g = cell.frame(-.08*time)
+        phi, k, g = cell.frame(cell.axial_coordinate(-.08*time))
         for field, expected in [('porosity',phi),('drained bulk modulus',k),
                                 ('drained shear modulus',g),('Biot coefficient',1-k/cell.grain_bulk)]:
             np.testing.assert_allclose(drained.read_field(frame,field), expected, rtol=2e-11)
 
-    def check_axial_stress(model, start_strain, dx, pressure):
-        x = start_strain + np.arange(len(pressure))*dx + pressure/cell.grain_bulk
-        _, k, g = cell.frame(x)
-        stiffness = k[:-1]+4*g[:-1]/3
-        expected = dx*stiffness.sum() - (1-k[-1]/cell.grain_bulk)*pressure[-1]
+    def check_axial_stress(model, expected):
         axis = model.ndims-1
         start = model.read_field(model.frames[0], 'stress')[:, axis]
         end = model.read_field(model.frames[-1], 'stress')[:, axis]
         np.testing.assert_allclose(end-start, expected, rtol=0, atol=1e-5)
 
-    check_axial_stress(drained, 0., -.0008, np.zeros(101))
+    _,drained_stress,_ = cell.axial(-.08,100,sealed=False)
+    check_axial_stress(drained, drained_stress)
     host['sim'].update(is_restarting='true', restarting_from_modelname=drained.modelname,
                        restarting_from_frame=str(drained.frames[-1]), max_steps='110')
     reset_boundaries(host['bc'], hbc='0')
     host['bc']['vbc_val_z1'] = '-.01'
     sealed = run_model(exe, out, host, 'sealed', timeout=timeout)
-    initial_mass = cell.mass(0.,273.,-.08)
-    pressure = np.array([brentq(lambda p: cell.mass(p,273.,-.08-i*.0001)-initial_mass,
-                               -1e5,1e5) for i in range(11)])
-    np.testing.assert_allclose(sealed.read_field(sealed.frames[-1], 'pore pressure'), pressure[-1],
+    pressure,sealed_stress,_ = cell.axial(-.081,10,start=-.08)
+    np.testing.assert_allclose(sealed.read_field(sealed.frames[-1], 'pore pressure'), pressure,
                                rtol=1e-9, atol=1e-6)
-    check_axial_stress(sealed, -.08, -.0001, pressure)
+    check_axial_stress(sealed, sealed_stress-drained_stress)
     host['bc']['vbc_val_z1'] = '.08'
     reset_boundaries(host['bc'], hbc='2')
     host['sim']['max_steps'] = '200'
@@ -840,18 +903,19 @@ def unsaturated_checks(exe, out, timeout=600):
         model = run_model(exe, folder, cfg, 'column', timeout=timeout)
         elastic_stress = 0.
         initial_stress = model.read_field(0,'stress')[:,model.ndims-1]
+        previous_pressure, previous_strain = initial, 0.
+        x = trial = 0.
         def pore_state(p, strain):
-            phi = cell.frame(strain+(p-initial)/cell.grain_bulk)[0]
+            phi = cell.frame(trial+(p-previous_pressure)/cell.grain_bulk)[0]
             saturation = retention.sat(p)
             return phi, saturation, np.exp(strain)*cell.density(p,273.)*phi*saturation
 
         initial_mass = pore_state(initial,0.)[2]
-        previous_pressure, previous_strain = initial, 0.
         max_pressure_error = max_mass_error = 0.
         history = []
         for frame,time in zip(model.frames,model.time):
             strain = -.01*time
-            x = previous_strain+(previous_pressure-initial)/cell.grain_bulk
+            trial = x+strain-previous_strain if pt else cell.axial_coordinate(strain,previous_pressure-initial)
             lag = (np.exp(previous_strain)*cell.density(previous_pressure,273.)*cell.lag(model.ndims,x)
                    if pt else 0.)
             reference = brentq(lambda p: pore_state(p,strain)[2]+lag*(p-previous_pressure)-initial_mass,
@@ -868,14 +932,15 @@ def unsaturated_checks(exe, out, timeout=600):
             permeability = initial_permeability*porosity_ratio**3*((1-cell.phi0)/(1-phi))**2
             np.testing.assert_allclose(model.read_field(frame,'permeability'),permeability,rtol=3e-11)
             np.testing.assert_allclose(stored,mass,rtol=3e-12)
+            end = trial+(reference-previous_pressure)/cell.grain_bulk
             if not pt:
-                _, kd, shear = cell.frame(x)
-                elastic_stress += (kd+4*shear/3)*(strain-previous_strain)
-                current = 1-cell.frame(strain+(reference-initial)/cell.grain_bulk)[1]/cell.grain_bulk
-                stress = (initial_stress + elastic_stress - current*retention.se(reference)*reference
-                          + cell.alpha*retention.se(initial)*initial)
+                kd = quad(lambda u: cell.frame(x+u*(end-x))[1],0,1)[0]
+                load = retention.se(reference)*reference-retention.se(previous_pressure)*previous_pressure
+                elastic_stress += kd*(trial-x) - (1-kd/cell.grain_bulk)*load
+                stress = initial_stress + elastic_stress + cell.axial_shear(end,strain)[1]
                 np.testing.assert_allclose(model.read_field(frame,'stress')[:,model.ndims-1],
                                            stress,rtol=0,atol=1e-5)
+            x = end
             history.append((time,float(pressure.mean()),reference,
                             float(model.read_field(frame,'pore saturation').mean()),saturation))
             previous_pressure, previous_strain = reference, strain
@@ -921,17 +986,31 @@ def check_mixed_retention(exe, out, timeout):
     cap = limit*(2-limit)
     se = np.exp(-5000*np.array([1e-4,3e-4]))
     sat = se+(1-se)*np.array([.1,.2])
+    def pores(x):
+        return cap/(1+(cap/.2-1)*np.exp(-(2/limit-1)*x))
+
+    def coordinate(weights, strain):
+        # Differentiate the harmonic shear modulus and the mean pore
+        # fraction independently by a complex-step perturbation.
+        def residual(x):
+            phi = pores(x+1e-20j)
+            g = 3.75e7*(1-phi/limit)**2
+            dg = (1/(weights@(1/g))).imag/(weights@phi).imag
+            return x+dg*(2/3)*strain**2/5e7-strain
+        return brentq(residual,-.01,.01,xtol=1e-17)
+
     for frame,time in zip(model.frames,model.time):
         np.testing.assert_array_equal(model.read_field(frame,'pore pressure'), -5000.)
-        phi = cap/(1+(cap/.2-1)*np.exp((2/limit-1)*.01*time))
-        pore = w@phi
+        phi = np.array([pores(coordinate(row,-.01*time)) for row in w])
+        shares = w*phi
+        pore = shares.sum(axis=1)
         k = 1e-15*(pore[:,None]/[.1,.2])**[2,3]
         resistance = (w/k).sum(axis=1)
         kr = resistance/(w/(k*se)).sum(axis=1)
-        mass = (volume @ (w@(phi*sat)))*1000*np.exp(-.01*time-5000/1e8)
+        mass = (volume @ (shares@sat))*1000*np.exp(-.01*time-5000/1e8)
         np.testing.assert_allclose(model.read_field(frame,'fluid mass').sum(),mass,rtol=2e-12)
-        for field,target in [('porosity',pore), ('pore saturation',w@(phi*sat)/pore),
-                             ('effective pore saturation',w@(phi*se)/pore),
+        for field,target in [('porosity',pore), ('pore saturation',(shares@sat)/pore),
+                             ('effective pore saturation',(shares@se)/pore),
                              ('permeability',1/resistance), ('relative permeability',kr)]:
             np.testing.assert_allclose(model.read_field(frame,field),target,rtol=2e-12,atol=0,err_msg=field)
 
@@ -1101,16 +1180,23 @@ def mass_checks(exe, out, timeout=600):
         folder=out/(method+('-drained' if drained else '-sealed'));folder.mkdir();cfg=config(method,drained);cfg['control']['inertial_scaling']=repr(scaling)
         m=run_model(exe,folder,cfg,'column',timeout=timeout);dim=int(m.ndims);bulk=2e7+(1e7/3 if dim==2 else 0)
         pprev=0.;epsprev=0.;boundary=0.;worst=0.;budget=0.;history=[]
+        x = 0.
         for f,t in zip(m.frames,m.time):
             pressure=m.read_field(f,'pore pressure');mass=m.read_field(f,'fluid mass').sum();buf=m.read_field(f,'hydraulic split buffer').sum();balance=m.read_field(f,'fluid mass balance');boundary+=balance[3];eps=-.01*t
             budget=max(budget,abs(mass+buf-ref.initial_mass-boundary))
+            trial = x+eps-epsprev if method=='pt' else ref.axial_coordinate(eps,pprev)
+            def inventory(p):
+                return math.exp(eps)*ref.density(p,273.)*ref.frame(trial+(p-pprev)/ref.grain_bulk)[0]
+            expected = 0.
             if drained:
-                expected=ref.mass(0,273,eps);worst=max(worst,abs(mass-expected));assert np.max(abs(pressure))==0
+                worst=max(worst,abs(mass-inventory(0.)));assert np.max(abs(pressure))==0
             elif f:
-                lag=ref.density(pprev,273)*math.exp(epsprev)*ref.lag(dim,epsprev+pprev/ref.grain_bulk) if method=='pt' else 0.
-                expected=brentq(lambda x:ref.mass(x,273,eps)+lag*(x-pprev)-ref.initial_mass,-1e7,1e7,xtol=1e-7)
-                worst=max(worst,float(abs(pressure-expected).max()));pprev=expected;epsprev=eps
-            np.testing.assert_allclose(mass,ref.mass(float(pressure.mean()),273,eps),rtol=2e-13,atol=2e-11)
+                lag=ref.density(pprev,273)*math.exp(epsprev)*ref.lag(dim,x) if method=='pt' else 0.
+                expected=brentq(lambda p:inventory(p)+lag*(p-pprev)-ref.initial_mass,-1e7,1e7,xtol=1e-7)
+                worst=max(worst,float(abs(pressure-expected).max()))
+            np.testing.assert_allclose(mass,inventory(float(pressure.mean())),rtol=2e-13,atol=2e-11)
+            x = trial+(expected-pprev)/ref.grain_bulk
+            pprev,epsprev = expected,eps
             history.append([t,float(pressure.mean()),mass,buf,boundary])
         assert budget<2e-9,budget
         assert worst<(1e-8 if drained else 1e-4),worst

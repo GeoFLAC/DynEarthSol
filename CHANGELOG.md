@@ -190,6 +190,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   weakening laws can dilate again past `pls1` without restoring strength.
   Restart converts stored strains at fixed pore
   volume and checks the saved water mass ([#207]).
+- With finite-density water and an evolving elastic frame, the explicit
+  step now accounts for recoverable shear in the storage of pre-existing
+  pores. This changes pressure and stress under shear in elements without
+  an initially intact opening constituent ([#207]).
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by
   `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.

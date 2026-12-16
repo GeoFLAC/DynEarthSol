@@ -149,6 +149,7 @@ def check_finite_density(exe, folder, method):
     cell = Cell(phi0=PHI, alpha=ALPHA, grain_bulk=GRAIN, shear=plastic.SHEAR)
     x = np.zeros(len(conn))
     cumulative = np.zeros(len(conn))
+    shear_shift = np.zeros(len(conn))
     porosity_error = mass_error = largest_increment = 0.
     old = None
     for frame, time in zip(model.frames, model.time):
@@ -168,6 +169,19 @@ def check_finite_density(exe, folder, method):
                 target = trial[e]+increment[e]
                 x[e] = brentq(lambda z: cell.frame(z)[0]-target, cell.path[0].t_min,
                               cell.path[1].t_max, xtol=1e-17)
+            if method != 'pt':
+                # Infer the elastic deviator from the returned stress, including
+                # the hidden normal component in a plane-strain checkpoint.
+                stress = model.read_field(frame, 'stress')
+                normal = stress[:,:model.ndims]
+                if model.ndims == 2:
+                    normal = np.column_stack((normal,plastic.water.checkpoint_field(model,frame,'stressyy')))
+                dev = normal-normal.mean(axis=1,keepdims=True)
+                g = model.read_field(frame,'drained shear modulus')
+                norm = ((dev**2).sum(axis=1)+2*(stress[:,model.ndims:]**2).sum(axis=1))/(4*g*g)
+                target = x-shear_shift
+                x = np.array([cell.coordinate(y,q) for y,q in zip(target,norm)])
+                shear_shift = x-target
             x += (pressure-old_pressure)/GRAIN
             reference = cell.frame(x)[0]
             porosity_error = max(porosity_error, float(np.max(abs(phi-reference))))

@@ -1402,8 +1402,10 @@ struct CompensatedSum {
 };
 
 enum FluidReference { fluid_phi, fluid_pressure, fluid_temperature, fluid_volume,
-                      fluid_log_volume, fluid_pore_strain, fluid_recovery, fluid_pore_motion };
+                      fluid_log_volume, fluid_pore_strain, fluid_recovery, fluid_pore_motion,
+                      fluid_shear_motion };
 
+#pragma acc routine seq
 double effective_fluid_volume(const Param &param, const Variables &var, int e)
 {
     return (*var.volume)[e]*(param.control.has_moving_mesh ? 1 : std::exp(trace((*var.strain)[e])));
@@ -1711,6 +1713,18 @@ double HydraulicStep::content(const Param &param, const Variables &var, int n, d
     return patch_fluid_content(var,reference,n,p,t,fraction,slope,thermal_slope,&pressure);
 }
 
+// D:D of the recoverable deviatoric strain, also after a plastic return.
+// Isotropic pressure shifts leave this invariant unchanged.
+#pragma acc routine seq
+static double elastic_shear_norm(const Variables &var, int e, double shear)
+{
+    if (shear <= 0) return 0;
+    const auto s = (*var.stress)[e];
+    const double j2 = var.mat->is_plane_strain ? second_invariant2(s,(*var.stressyy)[e]) :
+                                                second_invariant2(s);
+    return j2/(2*shear*shear);
+}
+
 void HydraulicStep::begin(const Param &param, const Variables &var)
 {
     if (!var.fluid_split && !var.pore_dilation) return;
@@ -1724,6 +1738,10 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
     pressure = *var.ppressure;
     temperature = *var.temperature;
     initial_split = *var.fluid_split;
+    const bool use_frame = !param.control.has_PT && var.mat->evolving_frame() &&
+        (param.mat.rheol_type & MatProps::rh_elastic);
+    if (use_frame) elastic.resize(var.nelem);
+    else elastic.clear();
     if (var.mat->has_opening_material) {
         candidate_fill.resize(var.nnode);
         initial_load.resize(var.nelem);
@@ -1739,9 +1757,16 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         transport.resize(var.nelem);
         aux_transport.resize(var.nelem);
     }
+    auto *const step = this;
+    const int owned_elements = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param,var) firstprivate(step,use_frame,owned_elements) if(var.nelem >= 256)
+#endif
+    #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(use_frame,owned_elements) \
+        if(des_acc_offload_enabled() && var.nelem >= 256)
     for (int e = 0; e < var.nelem; ++e) {
         double p, t; fluid_means(var,e,p,t);
-        auto r = reference[e];
+        auto r = step->reference[e];
         r[fluid_phi] = var.mat->existing_porosity(e);
         r[fluid_pressure] = p;
         r[fluid_temperature] = t;
@@ -1750,6 +1775,13 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         r[fluid_pore_strain] = (*var.pore_strain)[e];
         r[fluid_recovery] = var.pore_recovery ? (*var.pore_recovery)[e] : 0;
         r[fluid_pore_motion] = 0;
+        r[fluid_shear_motion] = 0;
+        if (use_frame && e < owned_elements && !var.mat->can_open(e)) {
+            auto &frame = step->elastic[e];
+            frame.start = var.mat->elastic_frame(e,r[fluid_pore_strain],0);
+            frame.shear_norm = elastic_shear_norm(var,e,frame.start.shear);
+            frame.mean_shear_load = 0;
+        }
     }
 #ifdef USEMPI
     // On a fixed mesh only the owner has the current total strain.
@@ -1761,22 +1793,31 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
     if (thermal) initial_energy.resize(var.nnode);
     lag.assign(var.nnode,0);
     const int owned_nodes = mpi_node_end(var);
+    int invalid_start = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param,var) firstprivate(step,owned_nodes,thermal) \
+        reduction(|:invalid_start) if(owned_nodes >= 256)
+#endif
+    #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned_nodes,thermal) \
+        reduction(|:invalid_start) if(des_acc_offload_enabled() && owned_nodes >= 256)
     for (int n = 0; n < owned_nodes; ++n) {
         double slope;
-        initial_mass[n] = content(param,var,n,pressure[n],temperature[n],0,slope);
-        if (thermal) initial_energy[n] = ((*var.solid_capacity)[n]+param.mat.fluid_heat_capacity[0]*initial_mass[n])*temperature[n];
-        if (!(initial_mass[n] >= 0 && std::isfinite(initial_mass[n]) && temperature[n] > 0))
-            die(EXIT_RUNTIME_NAN,"Invalid finite-density physical-start state.");
+        const double p = step->pressure[n], t = step->temperature[n];
+        const double m = step->content(param,var,n,p,t,0,slope);
+        step->initial_mass[n] = m;
+        if (thermal) step->initial_energy[n] = ((*var.solid_capacity)[n]+param.mat.fluid_heat_capacity[0]*m)*t;
+        invalid_start |= !(m >= 0 && std::isfinite(m) && t > 0);
         if (!param.control.has_PT) continue;
         const int *patch = var.support.patch(n);
         for (int k = 0; k < var.support.size(n); ++k) {
             const int e = patch[k];
             const double alpha = var.mat->alpha_biot(e);
-            lag[n] += reference[e][fluid_volume]/NODES_PER_ELEM*
-                fluid_density(*var.mat,e,pressure[n],temperature[n],var.fluid_reference_temperature)*
+            step->lag[n] += step->reference[e][fluid_volume]/NODES_PER_ELEM*
+                fluid_density(*var.mat,e,p,t,var.fluid_reference_temperature)*
                 alpha*alpha*hydraulic_mean_stress_compliance(*var.mat,e);
         }
     }
+    if (invalid_start) die(EXIT_RUNTIME_NAN,"Invalid finite-density physical-start state.");
 }
 
 void HydraulicStep::advance(const Param &param, Variables &var)
@@ -1794,24 +1835,19 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     var.fluid_pressure_consumed = false;
     if (pressure.size() != static_cast<std::size_t>(var.nnode) || reference.size() != static_cast<std::size_t>(var.nelem))
         die(EXIT_INTERNAL_ASSERT,"Finite-density physical step requires fixed topology until transport accepts.");
-#ifdef USEMPI
-    if (mpi) {
-        // The owner of a node needs its full patch for storage and the
-        // final mass check. Moving meshes already exchanged their volumes.
-        if (!param.control.has_moving_mesh || var.pending_shear_heat ||
-            var.pending_plastic_pore_content || var.pore_plastic_increment)
-            mpi->exchange(MpiEntity::Element, {{var.strain->data(),param.control.has_moving_mesh ? 0 : NSTR},
-            {var.pending_shear_heat ? var.pending_shear_heat->data() : nullptr, var.pending_shear_heat ? 1 : 0},
-            {var.pending_plastic_pore_content ? var.pending_plastic_pore_content->data() : nullptr,
-             var.pending_plastic_pore_content ? 1 : 0},
-            {var.pore_plastic_increment ? var.pore_plastic_increment->data() : nullptr,
-             var.pore_plastic_increment ? 1 : 0}});
-        if (var.mat->has_opening_material) mpi_sync(var,initial_mass,MpiEntity::Node);
-    }
-#endif
+    auto *const step = this;
+    const int owned_elements = mpi_element_end(var);
+    const bool use_frame = !elastic.empty();
+    int invalid_motion = 0;
     double deformation = 0;
-    for (int e = 0; e < var.nelem; ++e) {
-        auto r = reference[e];
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param,var) firstprivate(step,owned_elements,use_frame) \
+        reduction(max:deformation) reduction(|:invalid_motion) if(owned_elements >= 256)
+#endif
+    #pragma acc parallel loop gang vector firstprivate(owned_elements,use_frame) copyin(step[0:1]) \
+        reduction(max:deformation) reduction(|:invalid_motion) if(des_acc_offload_enabled() && owned_elements >= 256)
+    for (int e = 0; e < owned_elements; ++e) {
+        auto r = step->reference[e];
         r[fluid_log_volume] = std::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
         r[fluid_pore_motion] = r[fluid_log_volume];
         if (var.pending_plastic_pore_content) {
@@ -1831,14 +1867,86 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     increment = plastic_pore_strain_increment(var.mat->phi0(e),
                         var.mat->existing_biot(e),r[fluid_phi],eps,plastic);
                 }
-                if (!std::isfinite(increment))
-                    die(EXIT_RUNTIME_NAN,"Plastic pore volume leaves the Biot porosity range.");
+                if (!std::isfinite(increment)) {
+                    invalid_motion |= 1;
+                    continue;
+                }
                 r[fluid_pore_motion] += increment;
             }
+        }
+        if (use_frame && !var.mat->can_open(e)) {
+            auto &frame = step->elastic[e];
+            const double q0 = frame.shear_norm;
+            const double q1 = elastic_shear_norm(var,e,frame.start.shear);
+            frame.shear_norm = q1;
+            const double beta = var.mat->beta_mineral(e);
+            const double x0 = r[fluid_pore_strain];
+            const double x1 = x0+r[fluid_pore_motion]-r[fluid_recovery];
+            const double gap = frame.start.coupling-r[fluid_phi];
+            if (beta > 0 && gap > 0 && (q0 > 0 || q1 > 0)) {
+                // The stored coordinate y represents the physical pore fraction.
+                // At fixed pressure solve y = x - beta * dG/dphi * (D:D).
+                // The previous mechanical stage preceded its pressure/heat
+                // update. Recover that stage so successive shifts telescope.
+                double initial = frame.start.shear_slope*q0;
+                if (q0 > 0) {
+                    double dp = 0;
+                    for (int j = 0; j < NODES_PER_ELEM; ++j)
+                        dp += (*var.dppressure)[(*var.connectivity)[e][j]]/NODES_PER_ELEM;
+                    const double lag = beta*dp+var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
+                    if (lag != 0) initial = var.mat->elastic_frame(e,x0+lag,0).shear_slope*q0;
+                }
+                double shift = 0, previous = 0, residual = 0;
+                for (int i = 0; i < 24; ++i) {
+                    const auto end = var.mat->elastic_frame(e,x1+shift,0);
+                    const double next = beta*(initial-end.shear_slope*q1);
+                    if (std::fabs(next-shift) <= 8*std::numeric_limits<double>::epsilon()) {
+                        shift = next;
+                        break;
+                    }
+                    if (i == 23 || !std::isfinite(next)) {
+                        invalid_motion |= 2;
+                        break;
+                    }
+                    const double error = next-shift;
+                    const double correction = i && error != residual ?
+                        error*(previous-shift)/(error-residual) : error;
+                    residual = error;
+                    previous = shift;
+                    shift += correction;
+                }
+                r[fluid_shear_motion] = shift;
+                r[fluid_pore_motion] += shift;
+                frame.mean_shear_load = (1-r[fluid_phi])*frame.start.shear_slope*q0;
+            }
+            frame.mean_shear_load += frame.start.shear*q0;
         }
         deformation = std::max(deformation,std::max(std::fabs(r[fluid_log_volume]),
                                                    std::fabs(r[fluid_pore_motion]))+r[fluid_recovery]);
     }
+    if (invalid_motion & 1)
+        die(EXIT_RUNTIME_NAN,"Plastic pore volume leaves the Biot porosity range.");
+    if (invalid_motion & 2)
+        die(EXIT_RUNTIME_NAN,"Elastic shear leaves the stable pore-volume branch.");
+#ifdef USEMPI
+    if (mpi) {
+        // The owner of a node needs its full patch for storage and the
+        // final mass check. Moving meshes already exchanged their volumes.
+        const bool motion = var.pending_plastic_pore_content || !elastic.empty();
+        if (!param.control.has_moving_mesh || var.pending_shear_heat || motion || var.pore_plastic_increment)
+            mpi->exchange(MpiEntity::Element, {{var.strain->data(),param.control.has_moving_mesh ? 0 : NSTR},
+            {var.pending_shear_heat ? var.pending_shear_heat->data() : nullptr, var.pending_shear_heat ? 1 : 0},
+            {reference.data()+fluid_pore_motion*var.nelem, motion ? 1 : 0},
+            {var.pore_plastic_increment ? var.pore_plastic_increment->data() : nullptr,
+             var.pore_plastic_increment ? 1 : 0}});
+        for (int e = owned_elements; e < var.nelem; ++e) {
+            auto r = reference[e];
+            r[fluid_log_volume] = std::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
+            if (!motion) r[fluid_pore_motion] = r[fluid_log_volume];
+        }
+        if (var.mat->has_opening_material) mpi_sync(var,initial_mass,MpiEntity::Node);
+    }
+#endif
     mass = target = initial_mass;
     target_roundoff.assign(var.nnode, 0.);
     const bool thermal = has_temperature_transport(param);
@@ -1910,7 +2018,6 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     }
     const auto *element_geometry = geometry.data();
     const auto *conductance_rows = conduction.empty() ? nullptr : conduction.data();
-    auto *const step = this;
     double elapsed = 0, boundary = 0, extraction = 0;
     double supplied_heat = 0, well_heat = 0, carried_heat = 0, thermal_reaction = 0;
     std::uint64_t steps = 0;
@@ -2589,14 +2696,48 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned_elements)
     for (int e = 0; e < owned_elements; ++e) {
-        const double a = var.mat->existing_biot(e);
-        const double old = var.mat->evolving_frame() ? var.mat->host_state(e,reference[e][fluid_pore_strain]).coupling :
-                           pore_coupling(var.mat->phi0(e),a,reference[e][fluid_phi]);
-        const double current = var.mat->host_coupling(e);
-        const auto load = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,old != current);
-        double increment = old*load.equivalent_increment + (old-current)*load.equivalent;
-        if (var.mat->can_open(e))
-            increment += initial_load[e]-var.mat->created_load(e,*var.ppressure,*var.pore_fill);
+        double increment;
+        if (!elastic.empty() && !var.mat->can_open(e)) {
+            const auto load = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,false);
+            const auto &frame = elastic[e];
+            const auto r = reference[e];
+            const double x0 = r[fluid_pore_strain], x1 = var.mat->strain_at(e);
+            const auto end = var.mat->elastic_frame(e,x1,0);
+            const double dx = x1-x0;
+            // Integrate the volumetric tangent and its pressure conjugate
+            // over the same path in pore strain.
+            // Four-point Gauss-Lobatto reuses both endpoint tangents.
+            const double offset = dx/std::sqrt(20.);
+            const auto left = var.mat->elastic_frame(e,x0+.5*dx-offset,0,false);
+            const auto right = var.mat->elastic_frame(e,x0+.5*dx+offset,0,false);
+            const double k = (frame.start.bulk+5*(left.bulk+right.bulk)+end.bulk)/12;
+            const double alpha = (frame.start.coupling+5*(left.coupling+right.coupling)+end.coupling)/12;
+            const double plastic = var.pore_plastic_increment ? (*var.pore_plastic_increment)[e] : 0;
+            const double dv = r[fluid_log_volume]-plastic+
+                var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
+            increment = alpha*load.equivalent_increment + (k-frame.start.bulk)*dv +
+                k*r[fluid_shear_motion];
+            const double dg = end.shear_slope;
+            increment += (end.shear+(1-var.mat->existing_porosity(e))*dg)*frame.shear_norm
+                -frame.mean_shear_load;
+            // Preserve elastic strain when the shear stiffness changes.
+            auto s = (*var.stress)[e];
+            const bool plane = NDIMS == 2 && var.mat->is_plane_strain;
+            const double mean = (trace(s)+(plane ? (*var.stressyy)[e] : 0))/(NDIMS+plane);
+            const double scale = frame.start.shear > 0 ? (end.shear-frame.start.shear)/frame.start.shear : 0;
+            for (int i = 0; i < NSTR; ++i)
+                s[i] += scale*(s[i]-(i < NDIMS ? mean : 0));
+            if (plane) (*var.stressyy)[e] += scale*((*var.stressyy)[e]-mean);
+        } else {
+            const double a = var.mat->existing_biot(e);
+            const double old = var.mat->evolving_frame() ? var.mat->host_state(e,reference[e][fluid_pore_strain]).coupling :
+                               pore_coupling(var.mat->phi0(e),a,reference[e][fluid_phi]);
+            const double current = var.mat->host_coupling(e);
+            const auto load = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,old != current);
+            increment = old*load.equivalent_increment + (old-current)*load.equivalent;
+            if (var.mat->can_open(e))
+                increment += initial_load[e]-var.mat->created_load(e,*var.ppressure,*var.pore_fill);
+        }
         for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;
         const bool plane_strain = NDIMS == 2 && var.mat->is_plane_strain;
         if (plane_strain) (*var.stressyy)[e] += increment;

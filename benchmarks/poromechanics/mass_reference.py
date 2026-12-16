@@ -176,7 +176,7 @@ class Cell:
             slope = 1-k/self.grain_bulk-phi
             return slope, -k*p*slope/(limit-phi), -g*q*slope/(limit-phi)
         start = [self.phi0,k0,self.shear]
-        return solve(rate,-.1,start), solve(rate,min(.05,.8*(limit-self.phi0)),start)
+        return solve(rate,-.1,start), solve(rate,min(.05,.8*(limit-self.phi0)),start), limit
 
     def frame(self, x):
         if self.path is None:
@@ -197,17 +197,52 @@ class Cell:
         _, k, g = self.frame(x)
         return (1-k/self.grain_bulk)**2/(k+(g/3 if dim==2 else 0))
 
-    def axial(self, strain, steps):
-        """Explicit strain increments use the previous mechanical tangent."""
-        stress = 0.
-        for i in range(steps):
-            eps = strain*i/steps
-            p = self.sealed_pressure(self.reference_temperature,eps)
-            _, k, g = self.frame(eps+p/self.grain_bulk)
-            stress += (k+4*g/3)*strain/steps
-        p = self.sealed_pressure(self.reference_temperature,strain)
-        _, k, _ = self.frame(strain+p/self.grain_bulk)
-        return stress-(1-k/self.grain_bulk)*p
+    def shear_slope(self, y):
+        phi,k,g = self.frame(y)
+        return -g*spherical_factors(k,g)[1]/(self.path[2]-phi) if self.path is not None else 0.
+
+    def axial_shear(self, y, eps):
+        """Derivative of the uniaxial shear energy G(phi) * 2 eps² / 3."""
+        phi,k,g = self.frame(y)
+        if self.path is None:
+            return 0., 4*g*eps/3
+        q = (2/3)*eps**2
+        slope = self.shear_slope(y)
+        return slope*q, (g+(1-phi)*slope)*q + 4*g*eps/3
+
+    def coordinate(self, target, norm):
+        if self.path is None:
+            return target
+        def residual(z):
+            return z+self.shear_slope(z)*norm/self.grain_bulk-target
+        return brentq(residual,self.path[0].t_min,self.path[1].t_max,xtol=1e-17)
+
+    def axial_coordinate(self, eps, pressure_change=0.):
+        """Solve directly from the undeformed state, independent of solver history."""
+        return self.coordinate(eps+pressure_change/self.grain_bulk,(2/3)*eps**2)
+
+    def axial_stress(self, y, eps, pressure):
+        """Total stress from the integrated bulk law and shear energy."""
+        bulk = quad(lambda z: self.frame(z)[1],0,y,epsabs=1e-9,epsrel=2e-13)[0]
+        return bulk-pressure+self.axial_shear(y,eps)[1]
+
+    def axial(self, strain, steps, start=0., sealed=True):
+        """Start drained, then advance under prescribed strain at constant temperature."""
+        y = self.axial_coordinate(start)
+        p = 0.
+        initial = math.exp(start)*self.frame(y)[0]
+        for e in np.linspace(start,strain,steps+1)[1:]:
+            z = self.axial_coordinate(e,p)
+            if sealed:
+                def mass_error(dp):
+                    phi = self.frame(z+dp/self.grain_bulk)[0]
+                    return math.exp(e+(p+dp)/self.fluid_bulk)*phi-initial
+                span = min(.01*self.grain_bulk,.2*self.fluid_bulk)
+                dp = brentq(mass_error,-span,span,xtol=1e-10)
+                p += dp
+                z += dp/self.grain_bulk
+            y = z
+        return p,self.axial_stress(y,strain,p),y
 
 
     @property

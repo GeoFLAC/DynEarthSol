@@ -224,6 +224,10 @@ public:
     StoragePoint opened_state(int e, double pore, double dx) const;
     #pragma acc routine seq
     DrainedFrame drained_frame(int e) const;
+    // Shear slope is dG/dphi at fixed plastic history.
+    struct ElasticFrame { double bulk, shear, shear_slope, coupling; };
+    #pragma acc routine seq
+    ElasticFrame elastic_frame(int e, double strain, double opened, bool derivative=true) const;
     #pragma acc routine seq
     void elastic_moduli(int e, double &bulk, double &shear) const
     {
@@ -485,12 +489,14 @@ private:
     double_vec cache_props;
     std::vector<PoreFrame> pore_frames;
     std::vector<FrameCurve> frames;
-    struct PoreSample { double x, phi, slope, curvature; };
+    struct PoreSample { double x, phi, slope, curvature, bulk, shear; };
     std::vector<PoreSample> samples;
     int_vec offsets;
     void prepare_storage();
     #pragma acc routine seq
-    StoragePoint curve_state(int m, double strain) const;
+    StoragePoint curve_state(int m, double strain, int *interval=nullptr) const;
+    #pragma acc routine seq
+    DrainedFrame sample_frame(int m, int interval, const StoragePoint &state) const;
     #pragma acc routine seq
     double curve_coordinate(int m, double phi) const;
     #pragma acc routine seq

@@ -998,7 +998,7 @@ void MatProps::prepare_storage()
                 const auto f = c.at(phi);
                 const double slope = f.biot-phi;
                 const double derivative = f.bulk/c.ks*(1+.75*f.bulk/f.shear)/(c.limit-phi);
-                return PoreSample{x,phi,slope,slope*(derivative-1)};
+                return PoreSample{x,phi,slope,slope*(derivative-1),f.bulk,f.shear};
             };
             const auto origin = sample(ref,0);
             auto extend = [&](int sign) {
@@ -1057,7 +1057,7 @@ static inline MatProps::StoragePoint quadratic_storage(const FrameCurve &c, doub
     return {p,fraction*(2-fraction)};
 }
 
-MatProps::StoragePoint MatProps::curve_state(int m, double x) const
+MatProps::StoragePoint MatProps::curve_state(int m, double x, int *interval) const
 {
     const auto &c = frames[m];
     if (c.quadratic()) return quadratic_storage(c,porosity0[m],x);
@@ -1073,6 +1073,7 @@ MatProps::StoragePoint MatProps::curve_state(int m, double x) const
         if (x < samples[mid].x) hi = mid;
         else lo = mid;
     }
+    if (interval) *interval = lo;
     const auto &a = samples[lo], &b = samples[hi];
     const double h = b.x-a.x, t = (x-a.x)/h;
     const double v = a.slope*h, w = a.curvature*h*h/2;
@@ -1213,36 +1214,88 @@ bool MatProps::frame_valid(int e) const
     return true;
 }
 
+// Quintic Hermite on the same interval as the storage inverse.
+// dF/dphi = -F*q/(limit-phi). dq is (limit-phi)*dq/dphi.
+#pragma acc routine seq
+static inline double frame_interpolant(double t, double ha, double hb,
+                                       double a, double qa, double dqa,
+                                       double b, double qb, double dqb)
+{
+    const double v = -a*qa*ha, w = .5*a*ha*ha*(qa*(qa-1)-dqa);
+    const double d = b-a-v-w, u = -b*qb*hb-v-2*w;
+    const double z = .5*b*hb*hb*(qb*(qb-1)-dqb)-w;
+    return a+t*(v+t*(w+t*(10*d-4*u+z+t*(-15*d+7*u-2*z+t*(6*d-3*u+z)))));
+}
+
+DrainedFrame MatProps::sample_frame(int m, int interval, const StoragePoint &s) const
+{
+    const auto &c = frames[m];
+    const auto &a = samples[interval], &b = samples[interval+1];
+    // Inside the final, uniformly spaced tail, use the analytic curve.
+    if (c.limit-a.phi < .001*c.limit) return c.at(s.phi);
+    const double h = b.phi-a.phi, ha = h/(c.limit-a.phi), hb = h/(c.limit-b.phi);
+    const double ra = a.bulk/a.shear, rb = b.bulk/b.shear;
+    const double t = (s.phi-a.phi)/h;
+    const double va = 1/(9*ra+8), vb = 1/(9*rb+8);
+    const double qa = 5*(3*ra+4)*va, qb = 5*(3*rb+4)*vb;
+    const double dqa = -60*va*va*ra*(qa-1-.75*ra);
+    const double dqb = -60*vb*vb*rb*(qb-1-.75*rb);
+    const double g = frame_interpolant(t,ha,hb,a.shear,qa,dqa,b.shear,qb,dqb);
+    // The spherical DEM invariant G/K - 3/4 is proportional to G^(3/5).
+    // Its slope stays bounded even when K varies rapidly relative to G.
+    const double beta = .75+frame_interpolant(t,ha,hb,1/ra-.75,.6*qa,.6*dqa,
+                                                       1/rb-.75,.6*qb,.6*dqb);
+    return {g/beta,g,s.coupling};
+}
+
 // Evaluate the same tangent at a material's initial and current pore volume.
 // Mechanical mixing retains the harmonic mean of the constituent stiffnesses.
 DrainedFrame MatProps::drained_frame(int e) const
 {
-    const double x = strain_at(e);
-    const auto frame = pore_frame(e);
-    const double open = frame.weight ? created_porosity(e)/frame.weight : 0;
+    const auto f = elastic_frame(e,strain_at(e),created_porosity(e),false);
+    return {f.bulk,f.shear,f.coupling};
+}
+
+MatProps::ElasticFrame MatProps::elastic_frame(int e, double x, double opened, bool derivative) const
+{
+    const double share = pore_frame(e).weight;
+    const double open = share ? opened/share : 0;
     const int only = nmat == 1 ? 0 : sole_material[e];
     const int first = only < 0 ? 0 : only, end = only < 0 ? nmat : only+1;
-    double k = 0, g = 0, a = 0, total = 0;
+    double k = 0, g = 0, a = 0, total = 0, dg = 0, gap = 0;
     for (int m = first; m < end; ++m) {
         const double w = only < 0 ? material_weight(e,m) : 1;
         if (w == 0) continue;
-        const auto s = material_state(m,x);
+        int interval = -1;
+        const auto s = x != 0 && porosity0[m] > 0 && frames[m].limit > 0 ?
+            curve_state(m,x,&interval) : material_state(m,x);
         const double phi = porosity0[m] ? s.phi : open;
         DrainedFrame f = {bulk_modulus[m],shear_modulus[m],biot_coeff[m]};
         if (phi != porosity0[m]) {
-            if (frames[m].limit > 0) f = frames[m].at(phi);
+            if (frames[m].limit > 0) f = interval >= 0 ? sample_frame(m,interval,s) : frames[m].at(phi);
             else if (s.coupling != f.biot && f.biot < 1) {
                 f.bulk *= (1-s.coupling)/(1-f.biot);
                 f.biot = s.coupling;
             }
         }
-        if (only >= 0) return f;
+        double slope = 0;
+        if (derivative && phi > 0 && phi < frames[m].limit) {
+            const double q = 5*(3*f.bulk+4*f.shear)/(9*f.bulk+8*f.shear);
+            slope = -f.shear*q/(frames[m].limit-phi);
+        }
+        if (only >= 0) return {f.bulk,f.shear,slope,f.biot};
         k += w/f.bulk;
         g += w/f.shear;
         a += w*f.biot;
         total += w;
+        if (derivative) {
+            gap += w*(s.coupling-s.phi);
+            dg += w*slope*(s.coupling-s.phi)/(f.shear*f.shear);
+        }
     }
-    return {total/k,total/g,a/total};
+    // Differentiate both the harmonic shear modulus and the volume mean
+    // of the pore fractions along the same common strain coordinate.
+    return {total/k,total/g,gap > 0 ? total*total*dg/(g*g*gap) : 0,a/total};
 }
 
 double MatProps::bulkm(int e) const
