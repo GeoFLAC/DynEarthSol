@@ -1412,8 +1412,11 @@ bool valid_fluid(const MatProps &mat, int e, const FluidState &state)
 
 FluidState remap_fluid_state(const Variables &var, int e, int n, double pressure, double p, double t)
 {
-    const auto state = fluid_state(*var.mat,e,pressure,(*var.temperature)[n],
-                                   var.fluid_reference_temperature,var.mat->phi(e),p,t);
+    // Preserve the complete nodal storage state on the donor mesh. Only
+    // an inlet with a different pressure needs a new constitutive evaluation.
+    const auto state = pressure == (*var.ppressure)[n] ? nodal_fluid_state(var,e,n,p,t) :
+        fluid_state(*var.mat,e,pressure,(*var.temperature)[n],
+                    var.fluid_reference_temperature,var.mat->phi(e),p,t);
     if (!valid_fluid(*var.mat,e,state)) die(EXIT_RUNTIME_NAN,"Invalid fluid remap state.");
     return state;
 }
@@ -2499,9 +2502,9 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
             }
             for (int i = 0; i < NODES_PER_ELEM; ++i)
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                    const double weight = overlap.product[i][j];
-                    outside[e][i] -= weight;
+                    outside[e][i] -= overlap.product[i][j];
                     if (fluid) {
+                        const double weight = overlap.product[i][j];
                         for (int k = 0; k < 2; ++k) {
                             const double value = old_content[old][k*NODES_PER_ELEM+j];
                             target[k] += weight*value;
@@ -2509,6 +2512,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                         }
                     }
                     if (rebuilt_inventory) {
+                        const double weight = overlap.product[i][j];
                         for (std::size_t k = 0; k < physical_inventory_channels.size(); ++k)
                             retained_cell_inventory[e][k] += weight*inventory[old][physical_inventory_channels[k]*NODES_PER_ELEM+j];
                         retained_cell_inventory[e][3] += weight*inventory[old][4*NODES_PER_ELEM+j];
