@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import sys
 
+import h5py
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -593,6 +594,117 @@ def hydrostatic_bottom_remap(exe, folder, dim, regular):
                 maximum_pressure_error_pa=pressure_error, added_content_error=added_error)
 
 
+def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_density=False, hbc=0):
+    cfg = boundary_remesh_configuration(dim, regular=False)
+    law = SaturationLaw('gardner', 1e-3, sr=.1)
+    advance, pressure, gravity, density = .125, -500., 10., 1000.
+    assert pressure + density*gravity*advance > 0
+    cfg['sim']['max_steps'] = '2'
+    cfg['control'].update(gravity=repr(gravity), fixed_dt='1e-6')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(pressure))
+    cfg['mat'].update(pore_saturation_options(law))
+    cfg['mat'].update(fluid_rho0=f'[{density}]', pore_saturation_storage_option=str(storage_option))
+    cfg['bc'].update(hbc_z0=str(hbc), hbc_val_z0='0')
+    if finite_density:
+        cfg['control']['fluid_mass_option'] = '1'
+        cfg['control']['porosity_evolution_option'] = '1'
+        reset_boundaries(cfg['bc'], tbc='0')
+
+    translated_remesh(exe, folder, cfg, dim, 'z', advance, np.zeros_like)
+    model = Dynearthsol(str(folder/'flow'))
+    rows = scan_frames(model.modelname)
+    _, before, after = first_step_remesh(rows, cfg.getfloat('control', 'fixed_dt'))
+    volumes, contents = [], []
+    for row in (before, after):
+        frame = row['frame']
+        x, cells, p, saturation = (model.read_field(frame, field) for field in
+                                   ('coordinate', 'connectivity', 'pore pressure', 'pore saturation'))
+        np.testing.assert_allclose(p, pressure, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(saturation, law.sat(pressure), rtol=0, atol=1e-10)
+        volumes.append(float(simplex_volumes(x, cells).sum()))
+        if finite_density:
+            contents.append(float(model.read_field(frame, 'fluid mass').sum()))
+        else:
+            contents.append(inventories(model, frame, cfg, saturation_law=law)['mobile'])
+    np.testing.assert_allclose(volumes, [1., 1.+advance], rtol=0, atol=1e-12)
+
+    log = (folder/'flow.log').read_text()
+    ledger = r'Fluid mass remap: removed/added/boundary \[kg\]' if finite_density else \
+        rf'Unsaturated content remap: removed/added/Dirichlet \[m\^{dim}\]'
+    entries = re.findall(ledger + r' = (\S+) (\S+) (\S+);', log)
+    removed, added, boundary = map(float, entries[0])
+    expected = advance*contents[0]/volumes[0]
+    if hbc == 1:
+        np.testing.assert_allclose(boundary,0.,rtol=0,atol=64*np.finfo(float).eps*abs(expected))
+    else:
+        assert boundary == 0
+    np.testing.assert_allclose(added, expected, rtol=3e-11, atol=1e-13)
+    np.testing.assert_allclose(contents[1]-contents[0]+removed-boundary, added, rtol=3e-11, atol=1e-13)
+    exact = continuation(exe, folder, cfg, rows)
+    assert exact > 0
+    return dict(case='unsaturated-bottom', dimension=dim, hbc=hbc, added=added, expected_added=expected,
+                boundary_exchange=boundary,
+                maximum_pressure_pa=float(p.max()), maximum_saturation=float(saturation.max()),
+                exact_restart_payloads=exact)
+
+
+def mixed_basal_remap(exe, folder, dim, storage_option=0, *, finite_density=False):
+    cfg = boundary_remesh_configuration(dim, regular=True)
+    pressure, advance, step = -500., .125, 1e-6
+    cfg['mesh']['resolution'] = '.1'
+    cfg['sim']['max_steps'] = '0'
+    cfg['control'].update(gravity='10', fixed_dt=repr(step))
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(pressure))
+    cfg['markers'] = {'markers_per_element': '16'}
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', tbc='0')
+    cfg['bc'].update(vbc_val_z0=repr(advance/step), vbc_val_z1=repr(advance/step))
+    laws = [SaturationLaw('gardner', .001*(1+.35*m), sr=.1) for m in range(5)]
+    laws[1] = SaturationLaw('brooks_corey', .001, n=2, sr=.1)
+    cfg['mat'].update(pore_saturation_options(*laws))
+    cfg['mat'].update(num_materials='5', pore_saturation_storage_option=str(storage_option))
+    if finite_density:
+        cfg['control']['fluid_mass_option'] = '1'
+        cfg['control']['porosity_evolution_option'] = '1'
+
+    seed = run_model(exe, folder, cfg, 'seed')
+    assert seed.ndims == dim
+    x, cells, markers = (seed.read_field(0, field) for field in ('coordinate', 'connectivity', 'markerset.elem'))
+    # A pure saturated Brooks–Corey band meets pure unsaturated Gardner bands at the old floor.
+    material = np.array([0, 2, 3, 1, 4])[np.searchsorted([.09, .19, .28, .72], x[cells, 0].mean(axis=1))]
+    initial = folder/'seed.save.000000'
+    with h5py.File(checkpoint_file(initial), 'r+') as checkpoint:
+        field = checkpoint['markerset.mattype']
+        if field.is_virtual:
+            source, = field.virtual_sources()
+            field = checkpoint[source.dset_name]
+        field[:] = np.asarray(material[markers], dtype=field.dtype)
+
+    def translate(velocity):
+        velocity[...] = 0
+        velocity[:, -1] = advance/step
+        return velocity
+
+    edit_checkpoint(initial, replace={'velocity': translate, 'strain': 0., 'stress': 0.})
+    cfg['sim']['max_steps'] = '1'
+    model = resume_seed(exe, folder, cfg)
+    _, before, after = first_step_remesh(scan_frames(model.modelname), step)
+    a, b = before['frame'], after['frame']
+    old_floor = model.read_field(a, 'coordinate')[:, -1].min()
+    x, cells, p, markers, types = (model.read_field(b, field) for field in
+                                   ('coordinate', 'connectivity', 'pore pressure', 'markerset.elem', 'markerset.mattype'))
+    np.testing.assert_allclose([old_floor, x[:, -1].min()], [-1+advance, -1], atol=1e-12, rtol=0)
+    np.testing.assert_allclose(model.read_field(a, 'pore pressure'), pressure, rtol=0, atol=1e-6)
+    counts = np.bincount(markers*len(laws)+types, minlength=len(cells)*len(laws)).reshape(-1, len(laws))
+    below = x[cells, -1] < old_floor - 1e-10
+    wet_cells = counts[:, 1] == counts.sum(axis=1)
+    dry_cells = counts[:, 1] < counts.sum(axis=1)
+    assert np.any(below & wet_cells[:, None]) and np.any(below & dry_cells[:, None])
+    dry_pressure = p[cells[below & dry_cells[:, None]]]
+    assert dry_pressure.max() < 0
+    assert p[cells[below & wet_cells[:, None]]].max() > 0
+    return dict(case='mixed-basal', maximum_dry_pressure=float(dry_pressure.max()))
+
+
 def prescribed_bottom_pt_remap(exe, folder, dim, regular, rheology):
     # Clip an affine flow pressure while the lagged mechanical pressure is uniform.
     dt, shift = .001, -.125
@@ -997,6 +1109,12 @@ def main():
         print('PASS two local pressure remaps with thermal pressurization', flush=True)
         records.append(local_pressure_remap(exe, output/'matrix-pressure-remap', dim, None, 0, matrix=True))
         print('PASS two local matrix pressure remaps', flush=True)
+    else:
+        for hbc in (0, 1, 3):
+            records.append(unsaturated_bottom_remap(exe, output/f'unsaturated-bottom-{hbc}', dim,
+                                                    args.storage_option, hbc=hbc))
+        records.append(mixed_basal_remap(exe, output/'mixed-basal', dim, args.storage_option))
+        print('PASS unsaturated bottom extension with sealed, held or zero flux boundary', flush=True)
     if args.storage_option:
         write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
         return

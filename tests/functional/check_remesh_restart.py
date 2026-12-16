@@ -17,7 +17,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
-from des_test_utils import checkpoint_file, fields, physical_differences, read_config, run_des, runtime_key
+from des_test_utils import checkpoint_file, fields, physical_differences, read_config, run_des, runtime_key, simplex_volumes
 
 
 def configuration():
@@ -167,6 +167,9 @@ def check_flattened_bottom(exe, out):
     cfg = configuration()
     cfg['sim']['modelname'] = 'floor'
     cfg['mesh'].update(resolution='.2', remeshing_option='1')
+    cfg['control']['has_hydraulic_diffusion'] = 'false'
+    mantle_density = 3300.
+    cfg['mat'].update(rho0=f'[{mantle_density}]', alpha='[0]')
     cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_x0='0', vbc_val_x1='0',
                      vbc_val_z0='.1', vbc_val_z1='0')
     run_des(exe, out, 'input', cfg)
@@ -175,6 +178,15 @@ def check_flattened_bottom(exe, out):
     before_z = model.read_field(rows[-2]['frame'], 'coordinate')[:, -1].min()
     after_z = model.read_field(rows[-1]['frame'], 'coordinate')[:, -1].min()
     assert after_z < before_z, (before_z, after_z)
+    area = cfg.getfloat('mesh', 'xlength')
+    if model.ndims == 3:
+        area *= cfg.getfloat('mesh', 'ylength')
+    mass = []
+    for row in rows[-2:]:
+        x, cells, density = (model.read_field(row['frame'], field) for field in ('coordinate', 'connectivity', 'density'))
+        np.testing.assert_array_equal(density, mantle_density)
+        mass.append(float(simplex_volumes(x, cells) @ density))
+    np.testing.assert_allclose(mass[1] - mass[0], area*(before_z - after_z)*mantle_density, rtol=0, atol=1e-11)
 
 
 def check_continuation(exe, out, cfg):

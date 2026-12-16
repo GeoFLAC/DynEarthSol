@@ -2406,7 +2406,7 @@ static void test_darcy_gravity_limit() {
             strain[e][0]=.002;
             for(int d=0;d<NSTR;++d) m->stress[e][d]=0;
         }
-        remap.restore(m->param,m->var,*rate);
+        remap.restore(m->param,m->var,*rate,{});
         for(int n=0;n<nn;++n) {
             check("remap physical content independent of strain interpolation",
                   (storage*(m->pressure[n]-1e5)+.6*.001)/(.6*.001),0);
@@ -2424,7 +2424,7 @@ static void test_darcy_gravity_limit() {
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
         std::fill(flags->begin(),flags->end(),BOUNDZ1); m->param.bc.hbc_type[iboundz1] = hbc_hold_initial_pressure;
-        fixed.restore(m->param,m->var,*rate);
+        fixed.restore(m->param,m->var,*rate,{});
         for(int n=0;n<nn;++n)
             check("all-Dirichlet remap preserves held pressure",m->pressure[n],fixed_pressure);
 
@@ -2438,7 +2438,7 @@ static void test_darcy_gravity_limit() {
             m->stress[e][0] = -1e6;
         ContentRemap prescribed(m->param,m->var);
         prescribed.transfer(m->param,m->var,m->coord,m->connectivity);
-        prescribed.restore(m->param,m->var,*rate);
+        prescribed.restore(m->param,m->var,*rate,{});
         check("remap sets the prescribed pressure exactly",m->pressure[0] == 2e5,1);
         double content_change = 0;
         for (int e = 0; e < ne; ++e) {
@@ -2558,7 +2558,7 @@ static void test_darcy_gravity_limit() {
                 for (int e = 0; e < ne; ++e)
                     for (int d = 0; d < NSTR; ++d) m->stress[e][d] = 0;
                 stressyy.assign(ne,0.0);
-                remap.restore(m->param,m->var,*rate);
+                remap.restore(m->param,m->var,*rate,{});
                 check("unsaturated remap preserves Dirichlet pressure",m->pressure[0],target);
                 for (int n = 1; n < nn; ++n) {
                     check("unsaturated remap restores free-node content",m->pressure[n],target);
@@ -2751,7 +2751,7 @@ static void test_heat_remap() {
             };
         remap.transfer(m->param, m->var, old_coordinate, old_connectivity, false, scalar_transfer);
         double_vec pressure_change(m->var.nnode, 0);
-        remap.restore(m->param,m->var,pressure_change);
+        remap.restore(m->param,m->var,pressure_change,{});
         check("scalar remapping visits the heated target once", visits, mode == 1 ? 1 : 0);
         check("pending heat uses current cell count",energy.size(),1);
         const double retained = mode == 0 ? 2 : (mode == 1 ? 2*std::pow(.5,NDIMS) : 0);

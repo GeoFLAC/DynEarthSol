@@ -649,6 +649,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Basal restoration continues capillary pressure into newly added material
+  that is unsaturated at the donor pressure. Saturated extensions retain the
+  hydrostatic pressure increase. Prescribed face pressure is applied separately.
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
   meet at a shared vertex. The shared overlap clipping also applies to
   hydraulic remapping ([#188]).

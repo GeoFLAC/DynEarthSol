@@ -52,6 +52,10 @@ struct RemeshScratch {
     // found" warning.
     std::vector<char> affected_old_node;
 
+    enum class BasalDonor : char { none, saturated, unsaturated };
+    std::vector<BasalDonor> basal_donor;  // per old node on a porous bottom facet
+    double_vec inlet_pressure;           // per NEW exterior node, closed against its receiving support
+
     // Per NEW node: 1 if barycentric_node_interpolation found it outside the old mesh and copied
     // the nearest old node's fields. restore_side_fields (option 13) and remesh() overwrite some
     // of those copies (see there); the rest stay.

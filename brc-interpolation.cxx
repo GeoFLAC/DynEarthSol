@@ -3,6 +3,7 @@
 #include "unordered_set"
 #include <memory>
 #include <numeric>
+#include <limits>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -489,6 +490,8 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
     int_vec el(n);
     brc_t brc(n);
     rs.node_outside.assign(n, 0);
+    if (!rs.basal_donor.empty())
+        rs.inlet_pressure.assign(n, std::numeric_limits<double>::infinity());
     double_vec *new_ppressure = new double_vec(n);
     const double gravity = param.control.has_hydraulic_diffusion ? param.control.gravity : 0;
     prepare_interpolation(var, bary, old_coord, old_connectivity, var.support, brc, el,
@@ -499,6 +502,12 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         if (initial_porosity(param.ic, markers) == 0) return;
         const double dz = old_coord[donor_node][NDIMS-1] - (*var.coord)[i][NDIMS-1];
         if (dz == 0) return;
+        if (dz > 0 && !rs.basal_donor.empty()) {
+            using Donor = RemeshScratch::BasalDonor;
+            const auto donor = rs.basal_donor[donor_node];
+            if (donor != Donor::none) rs.inlet_pressure[i] = (*var.ppressure)[donor_node];
+            if (donor == Donor::unsaturated) return;
+        }
         // Extend constant Darcy potential with the donor element's fluid weight.
         const double density = MatProps::rho_fluid_reference(param.mat.fluid_rho0, markers,
                                                             &param.ic.porosity);

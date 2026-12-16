@@ -717,7 +717,13 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
             report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
         reports.append(report)
         print('PASS',kind,worst,exact,flush=True)
-    if not partly_saturated and not repeated:
+    if partly_saturated:
+        for hbc in (0, 1, 3):
+            reports.append(c.unsaturated_bottom_remap(exe, out/f'unsaturated-bottom-{hbc}', int(model.ndims),
+                                                     finite_density=True, hbc=hbc))
+        reports.append(c.mixed_basal_remap(exe, out/'mixed-basal', int(model.ndims), finite_density=True))
+        print('PASS sealed unsaturated bottom extension', flush=True)
+    elif not repeated:
         reports.append(c.local_pressure_remap(exe, out/'two-repairs', int(model.ndims), None, 0,
                                               thermal=True, finite_density=True))
         print('PASS finite-density local water and heat recovery',flush=True)
