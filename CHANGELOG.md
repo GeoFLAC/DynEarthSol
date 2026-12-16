@@ -21,7 +21,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   users: the user builds a case in stages and predicts what each cfg value
   does, and the agent questions and checks the predictions against the run.
   It builds on Jane Street's `socratic-tutor` skill and comes with a reading
-  list by stage and a walkthrough of `examples/core-complex.cfg` ([#206]).
+  list by stage and a walkthrough of `examples/core-complex.cfg` ([#208]).
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
@@ -1273,4 +1273,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
-[#206]: https://github.com/GeoFLAC/DynEarthSol/issues/206
+[#208]: https://github.com/GeoFLAC/DynEarthSol/pull/208
