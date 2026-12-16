@@ -2868,7 +2868,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // x_phi; Dymkova & Gerya 2013): melt at or below the percolation threshold is DISCONNECTED
         // and its pressure does not reduce the frictional confinement -- the Terzaghi shift applies
         // only to a connected pore fluid. Armed only when phi_c > 0 (otherwise the shift applies at
-        // every phi).
+        // every phi). cf_phi_c only under compaction flow: the list is the compaction-flow one.
         const bool cf_eff_stress = param.control.is_compaction_flow()
                                   && (param.mat.rheol_type & MatProps::rh_plastic)
                                   && !(cf_phi_c(param) > 0.0 && (*var.porosity)[e] <= cf_phi_c(param));

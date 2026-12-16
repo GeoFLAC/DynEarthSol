@@ -324,6 +324,30 @@ REJECTED += [
      EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness"),
 ]
 
+# Compaction flow takes its fluid and its permeability law from the hydraulic lists.
+TWO_PHASE = replace("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = no\nporosity_evolution_option = 3")
+REJECTED += [
+    ("the compaction-flow permeability law without compaction flow", mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]"),
+     EXIT_CONFIG_VALUE, "is the compaction-flow permeability law"),
+    ("compaction flow without its permeability law", TWO_PHASE,
+     EXIT_CONFIG_VALUE, "is the compaction-flow permeability law"),
+    ("a permeability law that has no code", mat_lines("permeability_evolution_option = 4"),
+     EXIT_CONFIG_VALUE, "mat.permeability_evolution_option must be 0, 1, 2 or 3"),
+    ("a zero permeability exponent", mat_lines("permeability_exponent = [0]"),
+     EXIT_CONFIG_VALUE, "mat.permeability_exponent must be positive and finite"),
+    ("compaction flow without the reference porosity of its permeability",
+     chain(TWO_PHASE, mat_lines("permeability_evolution_option = 3")),
+     EXIT_CONFIG_VALUE, "Compaction flow requires mat.permeability_reference_porosity"),
+    ("a permeability reference porosity at the percolation threshold",
+     chain(TWO_PHASE, mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.02]",
+                                "percolation_threshold = [0.02]")),
+     EXIT_CONFIG_VALUE, "must lie above mat.percolation_threshold"),
+    ("two fluid viscosities under compaction flow",
+     chain(TWO_PHASE, replace("num_materials = 1", "num_materials = 2"),
+           mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]", "fluid_visc = [1e-3, 2e-3]")),
+     EXIT_CONFIG_VALUE, "mat.fluid_visc takes one value for all materials under compaction flow"),
+]
+
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("unchanged config", lambda t: t, None),

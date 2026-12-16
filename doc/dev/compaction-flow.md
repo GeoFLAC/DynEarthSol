@@ -207,7 +207,6 @@ Default flips and renames (the `Migration (DEV, ...)` lines; each becomes a CHAN
 | Option | Change | Where stated |
 |---|---|---|
 | `control.porosity_evolution_option` | compaction flow was 2, is 3; 2 with `permeability_evolution_option = 3` stops the run | input.cxx `validate_parameters`, defaults.cfg |
-| renamed fluid keys (`melt_rho`, `hydraulic_perm`, `permeability_exponent`, `percolation_threshold`, `fluid_visc`, `fluid_bulk_modulus`, `fluid_heat_capacity`) | exit 11 with the successor; old defaults (basaltic melt) differ from the new ones (water) | defaults.cfg |
 | `control.has_rock_melting` | removed: `fluid_source.melting_law = katz`; `mattype_partial_melting_mantle` -> `mattype_meltable` | `--help` `fluid_source.melting_law` |
 | `control.compaction_substep_max` | default 0 -> 2000 | `--help` |
 | `control.compaction_pt_relax` | default 0.7 -> 1 | `--help` |

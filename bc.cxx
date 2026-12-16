@@ -16,6 +16,7 @@
 #include "barycentric-fn.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
+#include "compaction_flow.hpp"
 #include "utils.hpp"
 #ifdef HAS_GOSPL_CPP_INTERFACE
 #include "gospl_driver/gospl-driver.hpp"
@@ -23,7 +24,6 @@
 
 
 #include "bc.hpp"
-#include "compaction_flow.hpp"
 
 
 namespace {

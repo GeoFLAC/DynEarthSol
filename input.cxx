@@ -738,7 +738,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.mmg_metric_refine_phi", opt::value<bool>(&p.mesh.mmg_metric_refine_phi)->default_value(false),
          "Melt-fraction refinement of the MMG metric: an element's target volume is divided by "
          "max(1 + mmg_metric_refine_coeff*plastic_strain, 1 + mmg_metric_phi_coeff*max(phi - "
-         "phi_c, 0)), phi_c = mat.percolation_threshold. R9 splits an element larger than "
+         "phi_c, 0)), phi_c = the damage-lowered percolation threshold "
+         "(mat.percolation_threshold_damaged under mat.damage_strain_scale). R9 splits an element larger than "
          "mmg_size_trigger_ratio x its melt target in place, the free-surface band included; R5 "
          "coarsens it back when the melt leaves (not in the band). Arm mmg_size_trigger_frac for "
          "the mesh to follow moving melt. Default no.")

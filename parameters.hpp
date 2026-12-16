@@ -1598,6 +1598,10 @@ struct Variables {
     // so any function in the loop can read it instead of averaging nodal coords itself.
     // Valid until the mesh moves (update_mesh at the end of the step).
     array_t *coord_e = nullptr;
+    // Reference pressure at each element centroid (update_ref_pressure_e): refreshed at init, after
+    // each remesh's stress restore, after each frame write, at restart and, on compaction-flow runs, at the top
+    // of every step.
+    double_vec *ref_pressure_e = nullptr;
     double_vec *mass = nullptr, *tmass = nullptr;
     double_vec *hmass = nullptr;
     double_vec *ymass = nullptr; // Young's modulus for nodes
@@ -1692,11 +1696,6 @@ struct Variables {
     double_vec *zeta = nullptr;
     double_vec *compaction = nullptr;
     double_vec *pf_target = nullptr;
-    // Reference pressure at each element centroid (update_ref_pressure_e) on the mesh of the last
-    // init, remesh or frame write; restart() recomputes it on the frame's mesh, so a restart holds
-    // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
-    // nothing reads it during a step yet. MPI: rank zero's full mesh only.
-    double_vec *ref_pressure_e = nullptr;
     // Frozen substep-start pf for the PT sweeps (control.compaction_pt_sweeps > 1); lives one substep.
     double_vec *cf_pf_start = nullptr;
     double_vec *cf_phi_vap = nullptr;        // mat.cavitation: vapour (void) porosity per element -- the pore
