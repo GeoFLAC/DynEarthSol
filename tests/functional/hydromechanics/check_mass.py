@@ -183,8 +183,14 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
         mass = model.read_field(f, 'fluid mass')
         filling = model.read_field(f, 'created pore saturation')
         assert np.all(mass >= 0) and np.all((filling >= 0) & (filling <= 1))
-        return np.array([mass.sum(), volume @ model.read_field(f, 'porosity'),
-                         volume @ model.read_field(f, 'storage porosity')])
+        storage = model.read_field(f, 'storage porosity')
+        # These isothermal cells have incompressible host grains. Compare
+        # occupied volume from the corner quadrature and the water inventory.
+        kf = 2.2e9 if connected is None else 1e6
+        rho = 1000*np.exp(model.read_field(f, 'pore pressure')/kf)
+        saturation = model.read_field(f, 'pore saturation')
+        np.testing.assert_allclose(volume @ (storage*saturation), (mass/rho).sum(), rtol=3e-11)
+        return np.array([mass.sum(), volume @ model.read_field(f, 'porosity'), volume @ storage])
 
     original = inventory(before, last)
     assert np.all(original > 0)
@@ -252,6 +258,8 @@ def pore_cycle_checks(exe, out, timeout=600):
     for frame in dry.frames:
         phi = check_frame(dry, frame, slice(None))
         np.testing.assert_array_equal(dry.read_field(frame, 'fluid mass'), 0.)
+        np.testing.assert_array_equal(dry.read_field(frame, 'pore saturation'), 0.)
+        np.testing.assert_array_equal(dry.read_field(frame, 'relative permeability'), phi > 0)
         np.testing.assert_array_equal(dry.read_field(frame, 'pore pressure'), 0.)
     assert phi.max() > 0
     result = dict(dry_opening=float(phi.max()))
@@ -388,8 +396,24 @@ def pore_cycle_checks(exe, out, timeout=600):
         received = float(initial[interior].sum())
         assert received > 0 if connected else received == 0
         result[name+'_kg_per_m'] = received
+        moving = copy.deepcopy(case)
+        if connected:
+            # The reservoir stays saturated. Neither its retention law nor
+            # a law on a material absent from the mesh can block the front.
+            moving['mat'].update(pore_saturation_option='[3,0,0]', pore_saturation_alpha='[1e-5]')
+            unused = copy.deepcopy(moving)
+            unused['ic']['porosity_by_mattype'] = '[.2,0,0,.2]'
+            unused['mat'].update(num_materials='4', biot_coeff='[1,0,0,1]',
+                                 hydraulic_perm=repr([1e-9,kref,kref,1e-9]),
+                                 pore_saturation_option='[0,0,0,3]')
+            for label, trial in (('retention', moving), ('unused', unused)):
+                other = run_model(exe, folder, trial, label, timeout=timeout)
+                for field in ('fluid mass', 'pore pressure', 'stress', 'created pore saturation'):
+                    np.testing.assert_allclose(other.read_field(start, field), m.read_field(start, field),
+                                               rtol=2e-11, atol=1e-11)
+                np.testing.assert_array_equal(other.read_field(start, 'relative permeability')[intact], k > 0)
         result[name+'_remap_relative_error'] = check_opening_remap(
-            exe, folder/'moving', case, timeout, connected)
+            exe, folder/'moving', moving, timeout, connected)
         if connected:
             partial_samples = 0
             for frame in m.frames:

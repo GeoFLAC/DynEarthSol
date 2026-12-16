@@ -56,6 +56,7 @@ struct FluidState {
     double porosity, density, water_fraction; // host porosity, water density and total liquid fraction
     double pressure_slope, temperature_slope; // derivatives of mass per bulk volume
     double opened_water = 0; // occupied fraction of bulk volume in newly created pores
+    double host_effective = 1; // effective saturation of the pre-existing pores
 };
 
 // Range of the Eulerian Biot porosity law.
@@ -83,7 +84,7 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
                                        -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
     if (mat.has_partial_saturation) {
         double sat, derivative;
-        element_effective_saturation(mat,e,p,&sat,&derivative);
+        state.host_effective = element_effective_saturation(mat,e,p,&sat,&derivative);
         state.water_fraction *= sat;
         state.pressure_slope = sat*state.pressure_slope + density*next*derivative;
         state.temperature_slope *= sat;
@@ -289,7 +290,7 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
 {
     auto state = fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
                              var.fluid_reference_temperature,var.mat->existing_porosity(e),p,t);
-    if (var.created_pores) {
+    if (var.mat->can_open(e)) {
         const auto frame = var.mat->pore_frame(e);
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             if ((*var.connectivity)[e][i] != n) continue;
@@ -315,7 +316,7 @@ inline double hydraulic_wave_storage(const Variables &var, int e, double inverse
     double storage = inverse_biot;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         const auto state = nodal_fluid_state(var,e,conn[j],p,t);
-        if (state.pressure_slope > 0 || !var.created_pores)
+        if (state.pressure_slope > 0 || !var.mat->can_open(e))
             storage = std::min(storage,state.pressure_slope/state.density);
     }
     return storage;
@@ -343,10 +344,11 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
 // Owned nodal solid mass and actual fluid content determine physical weight.
 // volume_n is the sum of patch volumes (without simplex lumping).
 #pragma acc routine seq
-inline double hydraulic_bulk_density(const Param &param, const Variables &var, int e, double sat = 1)
+inline double hydraulic_bulk_density(const Param &param, const Variables &var, int e, double sat = 1,
+                                     double *water_sat = nullptr, double *effective = nullptr)
 {
     if (!var.fluid_split) return hydraulic_bulk_density(*var.mat,e,sat);
-    double p, t, strain = 0, density = 0;
+    double p, t, strain = 0, density = 0, capacity = 0, water = 0, mobile = 0;
     for (int d = 0; d < NDIMS; ++d) strain += (*var.strain)[e][d];
     const double ratio = param.control.has_moving_mesh ? 1 : std::exp(strain);
     const auto conn = (*var.connectivity)[e];
@@ -356,6 +358,17 @@ inline double hydraulic_bulk_density(const Param &param, const Variables &var, i
         const auto state = nodal_fluid_state(var,e,n,p,t);
         density += (*var.solid_mass)[n]/(*var.volume_n)[n]+
                    ratio*state.density*state.water_fraction/NODES_PER_ELEM;
+        // Use the corner volumes of the mass balance for both saturations.
+        // Created space has zero residual water and no capillary entry pressure.
+        if (water_sat && var.mat->can_open(e)) {
+            capacity += state.porosity + (*var.created_pores)[e*NODES_PER_ELEM+j];
+            water += state.water_fraction;
+            mobile += state.porosity*state.host_effective + state.opened_water;
+        }
+    }
+    if (water_sat && var.mat->can_open(e)) {
+        *water_sat = capacity > 0 ? water/capacity : 0;
+        if (effective) *effective = capacity > 0 ? mobile/capacity : 0;
     }
     return density;
 }
@@ -426,7 +439,9 @@ inline double element_relative_permeability(const MatProps &mat, int e, const La
     if (pores == 0) {
         if (effective) *effective = 1;
         if (sat) *sat = 1;
-        return 0;
+        // Gas vents from created space without capillary entry resistance.
+        // The donor inventory limits outflow even when the receiver is empty.
+        return mat.created_porosity(e) > 0 ? 1 : 0;
     }
     if (effective) *effective = se / pores;
     if (sat) *sat = s / pores;

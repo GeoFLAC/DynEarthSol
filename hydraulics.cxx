@@ -1439,8 +1439,7 @@ void fluid_point_source(int point, int n, double volume_rate, void *context)
 
 namespace {
 // P1 mass lumping samples the same initially intact constituent at each
-// corner. Plastic volume changes its relaxed pore space. A compressive
-// trial may cross zero, but trapped liquid can keep it open through dp.
+// corner. Trapped liquid can hold a compacting pore open through dp.
 #pragma acc routine seq
 double opened_volume(const Variables &var, int e, int i, double fraction, double dilation,
                      double pressure_change, double &slope)
@@ -1451,7 +1450,9 @@ double opened_volume(const Variables &var, int e, int i, double fraction, double
     const auto frame = var.mat->pore_frame(e);
     if (!frame.weight) return 0;
     const double plastic = fraction*(*var.pore_plastic_increment)[e];
-    const double trial = biot_porosity(old,frame.plastic,plastic);
+    // Compaction can consume at most the existing void. A negative trial
+    // would require a positive pressure just to reach zero storage.
+    const double trial = std::max(0.,biot_porosity(old,frame.plastic,plastic));
     const double alpha = frame.biot(std::max(old,trial));
     if (alpha == 0) return 0;
     const double strain = fraction*dilation-plastic+frame.beta*pressure_change;
@@ -1480,7 +1481,7 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
             r[fluid_pressure],r[fluid_temperature],fraction*r[fluid_pore_motion],fraction*r[fluid_recovery]);
         if (!valid_fluid(*var.mat,e,state)) return std::numeric_limits<double>::quiet_NaN();
         const double weight = r[fluid_volume]*std::exp(fraction*r[fluid_log_volume])/NODES_PER_ELEM;
-        if (var.created_pores) {
+        if (var.mat->can_open(e)) {
             const double sat = fill < 0 ? (*var.pore_fill)[n] : fill;
             const double p0 = initial_p && (*var.pore_fill)[n] == 1 ? (*initial_p)[n] : 0;
             double derivative;
@@ -1524,7 +1525,12 @@ double invert_patch_fluid_mass(const Variables &var, const Reference &reference,
                                double reference_mass, double lag, const double_vec *initial_p,
                                double &fill)
 {
-    if (var.created_pores && (*var.pore_fill)[n] < 1) {
+    const int *patch = var.support.patch(n);
+    bool vented = false;
+    if (var.mat->has_opening_material && (*var.pore_fill)[n] < 1)
+        for (int k = 0; k < var.support.size(n) && !vented; ++k)
+            vented = var.mat->can_open(patch[k]);
+    if (vented) {
         // At zero gas pressure H is the liquid held in existing pores.
         // Only the local capacity above H admits a continuum of fillings.
         double slope;
@@ -1536,7 +1542,6 @@ double invert_patch_fluid_mass(const Variables &var, const Reference &reference,
         }
         fill = value > full ? 1 : 0;
     }
-    const int *patch = var.support.patch(n);
     const int first = patch[0];
     const double beta = var.mat->beta_fluid(first);
     // Keep exp itself normal as well as the resulting density. Some math
@@ -1671,7 +1676,7 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
     pressure = *var.ppressure;
     temperature = *var.temperature;
     initial_split = *var.fluid_split;
-    if (var.created_pores) {
+    if (var.mat->has_opening_material) {
         candidate_fill.resize(var.nnode);
         initial_load.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e)
@@ -1855,9 +1860,9 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                         flux += face*q[d];
                         gravity_flux += face*gravity_velocity[d];
                     }
-                    if (var.created_pores && step->mass[conn[flux >= 0 ? i : j]] == 0) flux = 0;
+                    if (var.mat->has_opening_material && step->mass[conn[flux >= 0 ? i : j]] == 0) flux = 0;
                     flux *= flux >= 0 ? rho[i] : rho[j];
-                    if (var.created_pores) step->aux_transport[e][j*(j-1)/2+i] = flux;
+                    if (var.mat->has_opening_material) step->aux_transport[e][j*(j-1)/2+i] = flux;
                     work[i] += flux; work[j] -= flux;
                     work[2*NODES_PER_ELEM+i] += std::max(0.0,flux);
                     work[2*NODES_PER_ELEM+j] += std::max(0.0,-flux);
@@ -1932,7 +1937,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             // solve below controls its first wetting increment.
             if (row > 0 && slope+lag > 0) limit = std::min(limit,.5*(slope+lag)/row);
             if (outgoing > 0 && mass > 0) {
-                if (var.created_pores && source == 0 && (*var.pore_fill)[n] < 1 &&
+                if (var.mat->has_opening_material && source == 0 && (*var.pore_fill)[n] < 1 &&
                     (*var.ppressure)[n] == 0 && pressure_boundary(n,var,faces,porous_tags) < 0)
                     drain = std::min(drain,mass/outgoing);
                 else
@@ -1977,7 +1982,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         // each transfer by the donor's draining time, so a vanishing film
         // cannot drive the global step to zero. Reassemble from the pairs
         // to avoid subtracting nearly equal rates at a dry front.
-        if (dt >= drain && var.created_pores) {
+        if (dt >= drain && var.mat->has_opening_material) {
             constexpr double safety = 1-64*std::numeric_limits<double>::epsilon();
             std::fill(rate.begin(),rate.end(),0.);
             for (int e = 0; e < var.nelem; ++e) {
@@ -2063,7 +2068,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                         const double predicted_capacity = (*var.solid_capacity)[n]+cf*predicted_mass;
                         step->candidate_temperature[n] = predicted_capacity > 0 ? predicted_energy/predicted_capacity : -1;
                     }
-                    if (var.created_pores && step->candidate[n] < 0 && (*var.pore_fill)[n] < 1) fill = 0;
+                    if (var.mat->has_opening_material && step->candidate[n] < 0 && (*var.pore_fill)[n] < 1) fill = 0;
                 } else {
                     if (thermal && !fixed) {
                         // The mass equation fixes M + R. Use that same capacity
@@ -2084,7 +2089,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     }
                 }
                 double slope;
-                if (var.created_pores) step->candidate_fill[n] = fill;
+                if (var.mat->has_opening_material) step->candidate_fill[n] = fill;
                 step->candidate_mass[n] = patch_fluid_content(var,step->reference,n,step->candidate[n],
                     step->candidate_temperature[n],next_fraction,slope,nullptr,&step->pressure,fill);
                 const double split = side < 0 ? step->lag[n]*(step->candidate[n]-step->pressure[n]) : 0.;
@@ -2144,7 +2149,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (++steps > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
             die(EXIT_RUNTIME_RESOURCE,"Finite-density transport needs too many explicit substeps.");
     }
-    if (var.created_pores) {
+    if (var.mat->has_opening_material) {
         // Commit the same corner volumes used by the local mass inverse.
         // A fully filled patch loses gas access until its pores close.
         for (int n = 0; n < var.nnode; ++n) {
@@ -2153,6 +2158,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             double volume = 0;
             for (int k = 0; k < var.support.size(n); ++k) {
                 const int e = var.support.patch(n)[k], i = var.support.local(n)[k];
+                if (!var.mat->can_open(e)) continue;
                 double derivative;
                 const double pore = opened_volume(var,e,i,1,reference[e][fluid_log_volume],dp,derivative);
                 (*var.created_pores)[e*NODES_PER_ELEM+i] = pore;
@@ -2405,7 +2411,7 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
     for (int e = 0; e < var.nelem; ++e) {
         double increment = element_pressure<false>(var,e,*var.ppressure,*var.dppressure,true,false).equivalent_increment;
         increment *= var.mat->existing_biot(e);
-        if (var.created_pores)
+        if (var.mat->can_open(e))
             increment += initial_load[e]-var.mat->created_load(e,*var.ppressure,*var.pore_fill);
         for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] += increment;
         const bool plane_strain = NDIMS == 2 && var.mat->is_plane_strain;

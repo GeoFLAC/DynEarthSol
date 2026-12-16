@@ -835,6 +835,7 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
     if (int(cache_props.size()) != nelem * MP_STRIDE) {
         elements = nullptr;
         cache_props.resize(std::size_t(nelem) * MP_STRIDE);
+        if (created_pores) pore_frames.resize(nelem);
         if (material_fractions)
             cache_fractions.assign(std::size_t(nelem) * nmat, -1.);
         else
@@ -870,6 +871,7 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
         c[MPC_BULKM]      = harmonic_property(bulk_modulus, e);
         c[MPC_SHEARM]     = harmonic_property(shear_modulus, e);
         c[MPC_PHI0]      = arithmetic_property(porosity0, e);
+        if (created_pores) pore_frames[e] = intact_frame(e);
         c[MPC_ALPHA_BIOT] = arithmetic_property(biot_coeff, e);
         c[MPC_FAILURE_PRESSURE] = arithmetic_property(failure_pressure_coefficients, e);
         c[MPC_CP]         = arithmetic_property(heat_capacity, e);
@@ -878,6 +880,9 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
         c[MPC_BETA_FLUID] = 1.0 / harmonic_property(fluid_bulk_modulus, e,
             has_nonporous_material ? &porosity0 : nullptr);
     }
+    if (changed && created_pores)
+        has_opening_material = std::any_of(pore_frames.begin(), pore_frames.end(),
+                                            [](const PoreFrame &f) { return f.weight > 0; });
     if (changed && anisotropy) refresh_anisotropy(nelem);
     return changed;
 }
@@ -1561,10 +1566,9 @@ double MatProps::k(int e) const
 }
 
 // hydraulic parameters
-MatProps::PoreFrame MatProps::pore_frame(int e) const
+MatProps::PoreFrame MatProps::intact_frame(int e) const
 {
     PoreFrame frame;
-    if (!created_pores) return frame;
     double total = 0;
     for (int m = 0; m < nmat; ++m) {
         const double w = material_weight(e,m);
@@ -1586,7 +1590,7 @@ MatProps::PoreFrame MatProps::pore_frame(int e) const
 
 double MatProps::created_porosity(int e) const
 {
-    if (!created_pores) return 0;
+    if (!can_open(e)) return 0;
     double pore = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j)
         pore += (*created_pores)[e*NODES_PER_ELEM+j];
@@ -1629,7 +1633,7 @@ double MatProps::phi0(int e) const
 double MatProps::perm(int e) const
 {
     const double k0 = harmonic_property(hydraulic_perm,e);
-    if (k0 == 0 || (created_pores && phi(e) == 0)) return 0;
+    if (k0 == 0 || (has_opening_material && phi(e) == 0)) return 0;
     if (!permeability_evolution_option) return k0;
     const double ref = permeability_reference_porosity.empty() ? phi0(e) :
         arithmetic_property(permeability_reference_porosity,e);
@@ -1714,7 +1718,7 @@ double MatProps::mu_fluid(int e) const
 
 double MatProps::alpha_biot(int e) const
 {
-    if (!created_pores) return existing_biot(e);
+    if (!can_open(e)) return existing_biot(e);
     const auto frame = pore_frame(e);
     return existing_biot(e)+frame.biot(created_porosity(e));
 }

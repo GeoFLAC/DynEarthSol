@@ -103,7 +103,8 @@ compliance at the same porosity. See [Selvadurai and Suvorov
 The solver stores the created pore volume per bulk volume at each simplex
 corner for the lumped mass calculation. For an initially intact share $w$,
 that volume fraction is $wu$. During a step it first integrates
-$du=(b-u)d\epsilon_v^p$ to obtain a trial fraction. It then integrates
+$du=(b-u)d\epsilon_v^p$ and stops plastic closure at zero void volume.
+From this nonnegative trial fraction it integrates
 $du=(\alpha-u)(d\epsilon_v^e+dp/K_s)$ using the larger of the initial and
 trial fractions to evaluate $\alpha$. The pressure increment applies to
 filled pores. The final volume has a lower bound of zero. Pressure can
@@ -193,7 +194,16 @@ zero and $k_{\rm ref}>0$. With permeability option `0`, permeability
 is constant when open. A pore-free element has zero permeability.
 
 `created pore saturation` is nodal and is saved as zero when there is no
-created space. `Biot coefficient` and `drained bulk modulus` are element
+created space. In elements containing an initially intact constituent,
+`pore saturation` and `effective pore saturation` weight the host and
+created pores by their current storage volumes at the corners. Both
+outputs use zero for a cell with no space. The created volume has zero
+residual saturation. Its relative permeability factor is one while
+open because the vented model neglects capillary entry resistance.
+An empty pore can receive water. The donor inventory limits outflow.
+Existing pore constituents retain their own relative permeability laws.
+
+`Biot coefficient` and `drained bulk modulus` are element
 fields. Restart preserves the filling state and corner volumes.
 
 Run both checks on a compute host with an unused output directory for
@@ -211,7 +221,10 @@ permeability laws, elastic compression and extension after filling, and
 dry opening without a water source. In 2D an 8 kPa reservoir supplies
 a three-column domain. An impermeable middle column must keep the
 interior dry. The connected case must admit water and conserve the
-total inventory during subsequent sealed compaction.
+total inventory during subsequent sealed compaction. The contractive
+plasticity case checks mass conservation. Its local peak pressure and
+water distribution are sensitive to the mechanical step size after
+localization and should not be used as converged reference values.
 
 The moving-mesh test also uses $K_f=2.2$ GPa in a homogeneous solid.
 It seals the inlet before remeshing. At each rebuild it compares the

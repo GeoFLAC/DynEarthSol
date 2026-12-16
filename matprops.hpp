@@ -162,7 +162,10 @@ public:
         }
     };
     #pragma acc routine seq
-    PoreFrame pore_frame(int e) const;
+    PoreFrame pore_frame(int e) const { return has_opening_material ? pore_frames[e] : PoreFrame{}; }
+    #pragma acc routine seq
+    bool can_open(int e) const { return has_opening_material && pore_frames[e].weight > 0; }
+    bool has_opening_material = false;
     #pragma acc routine seq
     double created_porosity(int e) const;
     #pragma acc routine seq
@@ -381,6 +384,9 @@ private:
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
                            MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
+    std::vector<PoreFrame> pore_frames;
+    #pragma acc routine seq
+    PoreFrame intact_frame(int e) const;
 
     // Flat copy of elemmarkers, or of the material volume fractions, kept ONLY to
     // detect that it moved. A version counter bumped by each mutation site would go

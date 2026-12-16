@@ -383,7 +383,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(*var.porosity, "porosity");
     if (var.matrix_pressure)
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
-    if (param_.control.has_hydraulic_diffusion && var.mat->has_partial_saturation) {
+    if (param_.control.has_hydraulic_diffusion && (var.mat->has_partial_saturation || var.created_pores)) {
         double_vec pore_saturation(var.nelem), effective_pore_saturation(var.nelem), relperm(var.nelem), density(var.nelem);
         const Param &param = param_;
 #ifndef ACC
@@ -394,10 +394,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             ConstConnAccessor conn = (*var.connectivity)[e];
             double se, s;
             const double kr = element_mean_relative_permeability(*var.mat, e, conn, PressureLaws{*var.ppressure}, &se, &s);
+            density[e] = hydraulic_bulk_density(param, var, e, s, &s, &se);
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;
-            density[e] = hydraulic_bulk_density(param, var, e, s);
         }
         bin.write_cell_array(pore_saturation, "pore saturation");
         bin.write_cell_array(effective_pore_saturation, "effective pore saturation");
