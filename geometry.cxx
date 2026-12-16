@@ -1265,10 +1265,17 @@ double SurfaceReference::pressure(const Param& param, const double* p) const
 
 void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e)
 {
-    PROFILE_RANGE_DETAIL(__FUNCTION__);
     SurfaceReference surface;
     surface.build(param, var);
-    // A host loop: it runs at most once per frame write, so it needs no device copy of the local surface.
+    update_ref_pressure_e(param, var, surface, ref_pressure_e);
+}
+
+void update_ref_pressure_e(const Param &param, const Variables &var,
+                           const SurfaceReference &surface, double_vec &ref_pressure_e)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    // A host loop: it runs once per frame write, remesh or restart, so it needs no device copy of
+    // the local surface.
     #pragma acc wait
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, surface, ref_pressure_e)

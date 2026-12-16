@@ -387,7 +387,6 @@ void initial_stress_state(const Param &param, const Variables &var,
         check_prem_depth(param, var);
 
     // lithostatic condition for stress and strain
-    double rho = var.mat->rho(0);
     double ks = var.mat->bulkm(0);
 
     // The reference pressure (rock and loading water) at each centroid, from update_ref_pressure_e.

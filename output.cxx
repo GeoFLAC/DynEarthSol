@@ -560,6 +560,8 @@ void Output::write(Variables& var)
 {
     ScopedTimer timer(var.func_time.output_time);
     _write(var, true);
+    // On the frame's mesh, as restart() recomputes it; after _write, which collects it under MPI.
+    update_ref_pressure_e(param_, var, *var.ref_pressure_e);
     var.noutput += 1;
 }
 
@@ -568,6 +570,7 @@ void Output::write_exact(Variables& var, CheckpointStage stage)
 {
     ScopedTimer timer(var.func_time.output_time);
     _write(var, true, true, stage);
+    update_ref_pressure_e(param_, var, *var.ref_pressure_e);   // as in write()
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);

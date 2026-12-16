@@ -1177,8 +1177,10 @@ struct Variables {
     // init_elem_size_n must rescale it, as restore_side_fields does.
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
-    // Reference pressure at each element centroid (update_ref_pressure_e), set at init for
-    // initial_stress_state; nothing reads it after.
+    // Reference pressure at each element centroid (update_ref_pressure_e) on the mesh of the last
+    // init, remesh or frame write; restart() recomputes it on the frame's mesh, so a restart holds
+    // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
+    // nothing reads it during a step yet. MPI: rank zero's full mesh only.
     double_vec *ref_pressure_e = nullptr;
 
     // For hydraulic processes

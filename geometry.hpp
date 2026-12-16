@@ -152,8 +152,11 @@ struct SurfaceReference {
     double pressure(const Param& param, const double* p) const;   // p: double[NDIMS]
 };
 
-// SurfaceReference::pressure() at each element centroid into ref_pressure_e.
+// SurfaceReference::pressure() at each element centroid into ref_pressure_e; the first form
+// builds the surface of the current mesh.
 void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e);
+void update_ref_pressure_e(const Param &param, const Variables &var,
+                           const SurfaceReference &surface, double_vec &ref_pressure_e);
 
 // The remesh stress remap, in call order. center_/restore_ are the reference
 // round trip and always run; the spr_* pair is the recovery and is skipped when

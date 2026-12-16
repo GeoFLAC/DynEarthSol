@@ -7267,6 +7267,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy);
         if (averages)
             restore_stress_from_ref(param, var, surface_new, rs, &averages->stress, nullptr, true);
+        update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.

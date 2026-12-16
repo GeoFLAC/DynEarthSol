@@ -610,6 +610,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.temperature, "temperature");
         bin.read_array(*var.strain, "strain");
         bin.read_array(*var.stress, "stress");
+        // Derived from the mesh, as the run's write of this frame refreshed it: not in the checkpoint.
+        update_ref_pressure_e(param, var, *var.ref_pressure_e);
         bin.read_array(*var.plstrain, "plastic strain");
         const bool plastic_content = bin.has_array("plastic pore content");
         const bool plastic_pending = bin.has_array("pending plastic pore content");
