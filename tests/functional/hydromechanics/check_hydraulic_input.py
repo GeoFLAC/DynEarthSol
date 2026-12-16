@@ -136,8 +136,8 @@ def main():
                     message='Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.')
         extra = [
             ('mat', {'permeability_evolution_option': '3'}, None),
-            ('mat', {'permeability_evolution_option': '1'}, 'Evolving permeability requires evolving porosity'),
-            ('mat', {'permeability_evolution_option': '2'}, 'Evolving permeability requires evolving porosity'),
+            ('mat', {'permeability_evolution_option': '1'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
+            ('mat', {'permeability_evolution_option': '2'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
             ('mat', {'permeability_exponent': '[0]'}, None),
             ('mat', {'permeability_exponent': '[-1]'}, None),
             ('mat', {'permeability_exponent': '[nan]'}, None),

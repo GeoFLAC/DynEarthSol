@@ -1,7 +1,6 @@
 #ifndef DYNEARTHSOL3D_HYDRAULICS_HPP
 #define DYNEARTHSOL3D_HYDRAULICS_HPP
 
-#include <array>
 #include <cmath>
 #include <functional>
 #include <optional>
@@ -62,8 +61,7 @@ struct FluidState {
 #pragma acc routine seq
 inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
 {
-    const double alpha = mat.alpha_biot(e);
-    return alpha == 0. ? phi == 0. : phi > 0. && phi < 1. && phi <= alpha;
+    return phi > 0 && phi < 1 && phi <= mat.alpha_biot(e);
 }
 
 // The saved element porosity anchors pressure/temperature at their element
@@ -105,30 +103,6 @@ inline bool hydraulic_element(const MatProps &mat, int e)
 {
     return mat.phi0(e) > 0;
 }
-
-// Use the same mechanical trace before and after wetting opens a material.
-#pragma acc routine seq
-inline bool hydraulic_stress_element(const Variables &var, int e)
-{
-    return hydraulic_element(*var.mat,e) ||
-        (var.fault_water_mass && var.mat->pore_creation_fraction(e) > 0.);
-}
-
-constexpr int fault_plastic_opening_history_version = 7;
-constexpr int fault_total_opening_history_version = 8;
-
-inline int fault_opening_history_version(const Param &param)
-{
-    return param.control.porosity_evolution_option == 1
-        ? fault_total_opening_history_version : fault_plastic_opening_history_version;
-}
-
-double fault_porosity(const Param &param, const Variables &var, int e);
-double fault_permeability(const Param &param, const Variables &var, int e);
-double fault_output_porosity(const Param &param, const Variables &var, int e);
-void initialize_fault_wetting(const Param &param, Variables &var);
-void validate_saved_fault_wetting(const Param &param, const Variables &var);
-double_vec fault_wetting_reference(const Param &param);
 
 inline int hydraulic_reference_material(const Param &param)
 {
@@ -250,8 +224,7 @@ inline bool hydraulic_explicit_coupling(const Param &param)
 
 inline bool hydraulic_strain_form(const Param &param)
 {
-    return !param.mat.has_vented_flow && param.control.fluid_mass_option == 0 &&
-           hydraulic_explicit_coupling(param);
+    return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
 }
 
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)
@@ -309,7 +282,6 @@ inline void fluid_means(const Variables &var, int e, double &p, double &t)
 #pragma acc routine seq
 inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
 {
-    if (!hydraulic_element(*var.mat,e)) return {};
     return fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
                        var.fluid_reference_temperature,var.mat->phi(e),p,t);
 }
@@ -319,7 +291,7 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
 #pragma acc routine seq
 inline double hydraulic_wave_storage(const Variables &var, int e, double inverse_biot)
 {
-    if (!var.fluid_split || !(var.fluid_reference_temperature > 0) || !hydraulic_element(*var.mat,e))
+    if (!var.fluid_split || !(var.fluid_reference_temperature > 0))
         return inverse_biot;
     const auto conn = (*var.connectivity)[e];
     double p, t;
@@ -598,23 +570,8 @@ public:
     void advance(const Param &param, Variables &var);
     void correct_mechanics(const Param &param, Variables &var) const;
 private:
-    struct WettingEdge {
-        int a, b;
-        double conductance;
-        std::size_t end;
-    };
-    struct WettingEdgeTerm {
-        int element;
-        double unit_conductance;
-    };
-    std::vector<WettingEdge> wetting_edges;
-    std::vector<WettingEdgeTerm> wetting_edge_terms;
-    double_vec wetting_pressure_increment, wetting_initial_strain, wetting_initial_volume;
-    void prepare_wetting_edges(const Variables &var);
-    void advance_wetting(const Param &param, Variables &var);
     double interval = 0;
     elem_cache reference, transport, heat_transport;
-    double_vec initial_geometry_strain;
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
     double_vec candidate, candidate_mass;
@@ -633,19 +590,9 @@ struct CellOverlap;
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
-    // Reconstruct bulk shares from solid fractions and the pores each group holds.
-    enum PoreGroup { host_pores, opening_pores, no_pores };
-    using PoreVolumes = std::array<double,2>;
-    struct PoreOverlap {
-        PoreVolumes volume = {};
-        bool reconstructed = false;
-    };
-    PoreGroup pore_group(const Param &param, int m) const;
-    double_vec2D bulk_fractions(const Param &param, const double_vec2D &solid);
-    double pore_fraction(int donor, PoreGroup group) const;
     using CellTransfer = std::function<std::optional<double>(
         int cell, const std::vector<CellOverlap> &overlaps, double covered_volume,
-        double uncovered_volume, const double_vec &old_porosity, std::vector<PoreOverlap> &pores)>;
+        double uncovered_volume, const double_vec &old_porosity)>;
     // Other transfers can share the overlap pass, including the shape products if needed.
     // The callback can supply porosity when pore and solid volumes are transferred together.
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
@@ -653,7 +600,7 @@ public:
                   const CellTransfer &transfer_cells = {});
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
-    bool fluid, nonlinear, wetting;
+    bool fluid, nonlinear;
     elem_cache old_content;
     double_vec old_volumetric_strain;
     shapefn outside;
@@ -665,17 +612,10 @@ private:
     Array2D<double,inventory_channels> projected;
     Array2D<double,4> retained_cell_inventory;
     double_vec old_pore_fraction;
-    std::vector<PoreVolumes> old_pore_support;
     Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
-    shapefn old_wetting_density;
-    std::vector<PoreVolumes> old_wetting_group_density;
-    Array2D<double,3> old_wetting_pores, retained_wetting_pores;
-    double_vec projected_wetting_mass;
-    long double old_wetting_mass = 0.;
-    void restore_wetting(const Param &param, Variables &var) const;
     void restore_inventory(const Param &param, Variables &var) const;
 };
 

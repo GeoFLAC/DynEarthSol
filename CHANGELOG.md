@@ -153,26 +153,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   `bc.hbc_period_*`) for prescribed pressure or flux, and a checkpointed
   fluid balance. Large fixed timesteps use stable hydraulic substeps.
   If too many substeps are needed, the run stops with exit 52.
-- The `plastic-dilation` derived field writes cumulative plastic dilation and signed
-  plastic volume increments. Checkpoints keep the history needed for pore
-  recovery and fault wetting. If a diagnostic-only restart has no saved
-  opening history, the diagnostic starts accumulating at the restart.
-- `control.porosity_evolution_option` selects fixed porosity (0), total
-  volumetric strain (1), or plastic volumetric strain (2). The choice
-  controls output porosity and permeability. Biot water storage uses
-  total strain in both evolving modes.
-  `mat.permeability_evolution_option` selects the Kozeny–Carman or power-law
-  relation for both initially porous and initially pore-free material.
-  `mat.hydraulic_perm` gives the permeability at
-  `mat.permeability_reference_porosity`, which defaults to initial porosity.
-  Initially pore-free conducting materials supply a positive reference
-  porosity when permeability evolves.
-  The vented solver transports water into newly conducting pores in
-  isothermal, gravity-free 2D meshes, including moving meshes with remeshing.
-  Finite-density and vented remapping transfer water and solid material
-  using the reconstructed material boundaries. Moving meshes with
-  initially pore-free materials enable conservative material remapping
-  when the setting is omitted and report an error if it is disabled explicitly.
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.

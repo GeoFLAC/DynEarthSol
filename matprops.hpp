@@ -27,14 +27,6 @@ inline double kozeny_carman(double k0, double phi0, double phi)
     return k0 * pore * pore * pore * solid * solid;
 }
 
-#pragma acc routine seq
-inline double porosity_dependent_permeability(int model, double k_ref, double phi_ref,
-                                             double phi, double exponent)
-{
-    if (model == 0 || k_ref == 0.) return k_ref;
-    return model == 2 ? k_ref*std::pow(phi/phi_ref,exponent) : kozeny_carman(k_ref,phi_ref,phi);
-}
-
 // Depth of the last row of the PREM tables behind control.ref_pressure_option 1 and 2;
 // ref_pressure() extrapolates their last segment below it.
 constexpr double prem_max_depth = 2891e3;
@@ -152,8 +144,6 @@ public:
     #pragma acc routine seq
     double phi(int e) const;
     #pragma acc routine seq
-    double geometric_porosity(int e) const;
-    #pragma acc routine seq
     double phi0(int e) const;
     #pragma acc routine seq
     double perm(int e) const;
@@ -181,8 +171,6 @@ public:
     double alpha_biot(int e) const;
     #pragma acc routine seq
     double failure_pressure_coeff(int e) const;
-    #pragma acc routine seq
-    double existing_pore_plastic_coefficient(int e) const;
     #pragma acc routine seq
     double beta_mineral(int e) const;
     bool has_nonporous_material = false;
@@ -319,10 +307,6 @@ public:
     // conservative material remap keeps fractions, else its marker count.
     #pragma acc routine seq
     double material_weight(int e, int material) const;
-    #pragma acc routine seq
-    double material_weight_sum(int e) const;
-    #pragma acc routine seq
-    double pore_creation_fraction(int e) const;
     // The fractions table the means weight by, fixed at construction; null while
     // they weight by marker counts.
     const double_vec2D* fractions() const { return material_fractions; }
@@ -350,6 +334,7 @@ private:
     double_vec rho0, alpha;
     double_vec bulk_modulus, shear_modulus;
     MaterialAnisotropy *anisotropy = nullptr;  // null without TI rheology or per-material shapes
+    double material_weight_sum(int e) const;
     void refresh_anisotropy(int nelem);
     struct CreepState { double temperature, pressure, rate; };
     #pragma acc routine seq
@@ -395,9 +380,9 @@ private:
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec dual_porosity_storage, dual_porosity_exchange;
-    double_vec permeability_exponent, permeability_reference_porosity;
+    double_vec permeability_exponent;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
-    const double_vec *pore_strain, *pore_geometry_strain;
+    const double_vec *pore_strain;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;

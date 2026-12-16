@@ -553,11 +553,11 @@ def heat_checks(exe, out, timeout=600):
     return write_summary(out,dict(passed=True,cases=reports))
 
 
-def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, pore_free=False):
+def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False):
     out.mkdir(parents=True,exist_ok=False)
     c = remap_tests
     reports=[]
-    kinds = ('sealed',) if partly_saturated or pore_free else (
+    kinds = ('sealed',) if partly_saturated else (
         'sealed', 'drained', 'thermal', 'explicit', 'gvs', 'domain-add', 'domain-remove',
         'domain-prescribed', 'domain-prescribed-thermal')
     if repeated:
@@ -569,11 +569,6 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, 
         cfg['control'].update(fluid_mass_option='1',inertial_scaling='1e5',surface_process_option='0',has_thermal_diffusion='false',has_darcy_heat_advection='false')
         cfg['control']['porosity_evolution_option']='1'
         reset_boundaries(cfg['bc'], tbc='0')
-        if pore_free:
-            cfg['sim'].update(max_steps='8', max_time_in_yr='1')
-            cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-15,0]')
-            cfg['ic'].update(porosity_by_mattype='[.3,0]', mattype_option='1',
-                             num_mattype_layers='2', layer_mattypes='[0,1]', mattype_layer_depths='[.5]')
         if repeated:
             cfg['sim'].update(max_steps='40', max_time_in_yr='1', has_marker_output='false')
         if kind in ('thermal', 'uniform-thermal'):
@@ -600,11 +595,6 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, 
             cfg['ic'].update(pore_pressure_option='2',pore_pressure_value='-50000',has_body_force_adjustment='false')
             cfg['mat'].update(pore_saturation_option='[3]',pore_saturation_alpha='[1e-5]',pore_saturation_residual='[.1]')
             cfg['bc']['stress_val_z1'] = '-1000'
-        if pore_free:
-            disabled = copy.deepcopy(cfg)
-            disabled['mesh']['conservative_material_remap'] = 'false'
-            expect_exit(exe, folder, 'disabled-material-remap', disabled, 11, timeout=timeout,
-                        message='requires mesh.conservative_material_remap=true')
         run_des(exe,folder,'input',cfg,timeout=timeout)
         model=Dynearthsol(str(folder/'flow'));rows=scan_frames(model.modelname)
         log=(folder/'input.log').read_text()
@@ -617,9 +607,6 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, 
                 if before is not None:
                     pairs.append((by_frame[before],by_frame[last]));before=None
         assert pairs
-        if pore_free:
-            assert len(pairs) >= 4
-            assert 'Enabling mesh.conservative_material_remap' in log
         if repeated:
             assert len(pairs) == rows[-1]['steps'] == cfg['sim'].getint('max_steps'), len(pairs)
         masses=re.findall(r'Fluid mass remap: removed/added/boundary \[kg\] = (\S+) (\S+) (\S+); numerical reset \[kg\] = (\S+)',log)
@@ -638,7 +625,6 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, 
             limit = .1 if repeated and kind == 'drained' else 5
             assert max_pressure_shift < limit*abs(cfg['bc'].getfloat('stress_val_z1')), shifts
         worst=0.;topologies=0
-        interface_width = None
         boundary_remaps = []
         thermal=cfg['control'].getboolean('has_thermal_diffusion')
         def state(frame):
@@ -679,20 +665,6 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, 
                 for row in (before,after):
                     saturation = model.read_field(row['frame'],'pore saturation')
                     assert ((saturation > .1) & (saturation < 1)).all()
-            if pore_free:
-                frame = after['frame']
-                host = model.read_field(frame,'material volume fractions').reshape(len(y['cells']),2)[:,0]
-                phi = model.read_field(frame,'porosity')
-                np.testing.assert_array_equal(phi[host == 0.], 0.)
-                dry = np.ones(len(y['nodes']), dtype=bool)
-                dry[y['cells'][host > 0.].ravel()] = False
-                assert dry.any(), 'the remeshed fixture must retain a pore-free interior'
-                np.testing.assert_array_equal(model.read_field(frame,'fluid mass')[dry], 0.)
-                np.testing.assert_array_equal(model.read_field(frame,'hydraulic split buffer')[dry], 0.)
-                area = cfg['mesh'].getfloat('xlength')
-                if y['nodes'].shape[1] == 3:
-                    area *= cfg['mesh'].getfloat('ylength')
-                interface_width = float(simplex_volumes(y['nodes'],y['cells'])@(4*host*(1-host))/area)
             mass_error=abs(y['mass']-x['mass']+removed-added-boundary)/x['mass']
             heat_error=abs(heat_residual)/x['energy']
             assert mass_error<3e-12,(kind,mass_error)
@@ -733,12 +705,9 @@ def remap_checks(exe, out, timeout=600, partly_saturated=False, repeated=False, 
             report.update(min_temperature_k=float(min_t),max_temperature_k=float(max_t))
         if prescribed:
             report.update(pressure_pa=boundary_pressures, boundary_remaps=boundary_remaps)
-        if pore_free:
-            assert 0 < interface_width < cfg['mesh'].getfloat('resolution'), interface_width
-            report['interface_width_m'] = interface_width
         reports.append(report)
         print('PASS',kind,worst,exact,flush=True)
-    if not (partly_saturated or repeated or pore_free):
+    if not partly_saturated and not repeated:
         reports.append(c.local_pressure_remap(exe, out/'two-repairs', int(model.ndims), None, 0,
                                               thermal=True, finite_density=True))
         print('PASS finite-density local water and heat recovery',flush=True)
@@ -786,14 +755,13 @@ def main():
     parser.add_argument('output',type=Path)
     names = ('mass','heat','remap','lag','shear','transport','hydrostatic',
              'unsaturated','unsaturated-flux','unsaturated-remap')
-    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap','pore-free-remap'),default=names)
+    parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap'),default=names)
     parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
     args = parser.parse_args()
     if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
     output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
     checks = {'mass':mass_checks,'heat':heat_checks,'remap':remap_checks,
               'repeated-remap':partial(remap_checks,repeated=True),
-              'pore-free-remap':partial(remap_checks,pore_free=True),
               'large-remap':large_remap_check,'long-substeps':long_substeps_check,'lag':lag_checks,'shear':shear_checks,
             'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,
             'unsaturated-flux':unsaturated_flux_check,

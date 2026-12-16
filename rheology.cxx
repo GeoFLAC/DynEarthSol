@@ -2459,25 +2459,20 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         double plastic_work_pressure = 0;
         double plastic_pore_coefficient = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
-        bool porous = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat,e);
-#ifndef ACC
-        if (var.fault_water_mass) porous = fault_porosity(param,var,e) > 0.;
-#endif
+        const bool porous = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const bool coupled = has_hydraulic_diffusion && porous;
         const bool increment = coupled && !viscous_material && !var.fluid_pressure_consumed;
         const bool strength = porous && (var.mat->rheol_type & MatProps::rh_plastic);
         const bool mean = strength || (coupled && viscous_material);
-        const bool strain_volume = trial_reference_geometry || coupled ||
-            (var.fault_water_mass && hydraulic_stress_element(var,e));
+        const bool strain_volume = trial_reference_geometry || coupled;
         if (increment || mean) {
             const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
             dpp = pressure.equivalent_increment * alpha;
             const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
             pore_pressure_shift = pressure.equivalent * failure;
-            if (coupled && strength && var.pending_plastic_pore_content)
-                plastic_pore_coefficient = var.fault_water_mass
-                    ? var.mat->existing_pore_plastic_coefficient(e) : failure-alpha;
+            if (coupled && var.pending_plastic_pore_content)
+                plastic_pore_coefficient = failure - alpha;
             if (shear_heating && strength && coupled) {
                 const double coefficient = param.control.has_poroelastic_pressure_feedback &&
                     !var.mat->has_partial_saturation ? failure : alpha;
