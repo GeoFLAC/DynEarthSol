@@ -21,6 +21,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
   diffusion and `control.fixed_dt = 0` ([#197]).
+- Prescribed-pressure faces can use `bc.hbc_reference_depth_*` to specify
+  reservoir pressure at a reference depth in metres below `z=0`. The pressure
+  at each boundary node follows its current depth ([#190]).
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -66,6 +69,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
   properties to the initial mantle adiabat and can move the initial
   asthenosphere material boundary ([#188]).
+- Linear Biot and Richards pressure remapping corrects water content and the
+  fixed-stress buffer on local patches. Prescribed face values are reapplied,
+  and the immobile reservoir's content is recovered by cell ([#190]).
 - Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
@@ -1291,6 +1297,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
+[#190]: https://github.com/GeoFLAC/DynEarthSol/pull/190
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202

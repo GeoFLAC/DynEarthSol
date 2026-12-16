@@ -154,6 +154,8 @@ def main():
             ('mat', {'dual_porosity_exchange': '[1]', 'dual_porosity_storage': '[0]'}, None),
             ('mat', {'dual_porosity_exchange': '[-1]'}, None),
             ('bc', {'hbc_z1': '4'}, 'Hydraulic boundary types must be 0, 1, 2 or 3'),
+            ('bc', {'hbc_z1': '0', 'hbc_reference_depth_z1': '0'}, 'requires boundary type 2'),
+            ('bc', {'hbc_z1': '2', 'hbc_reference_depth_z1': 'inf'}, 'finite depth'),
             ('bc', {'num_hbc_period_z1': '2', 'hbc_period_z1_time_in_yr': '[1,0]',
                     'hbc_period_z1_ratio': '[1,1]'}, 'bc.hbc_period_z1_time_in_yr must be non-decreasing'),
             ('control', {'has_thermal_pressurization': 'true', 'has_thermal_diffusion': 'false'}, None),

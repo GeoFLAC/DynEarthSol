@@ -125,10 +125,8 @@ def free_pressure_nodes(model, frame, cfg):
     return (model.read_field(frame, 'bcflag').astype(int) & fixed) == 0
 
 
-def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, correction=0.):
-    """Volumes and mobile content of a frame. After an unsaturated remesh,
-    correction is the pressure shift of the free nodes; it leaves the strain
-    unchanged, so the dilatation keeps the Bishop weight from before it."""
+def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, frozen_dilatation=None):
+    """Integrate water content with the remap's frozen Bishop-weighted dilatation, if supplied."""
     dim = int(model.ndims)
     x, cells = (model.read_field(frame, key) for key in ('coordinate', 'connectivity'))
     volume = simplex_volumes(x, cells) if cell_volumes is None else cell_volumes
@@ -168,11 +166,12 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
         if cfg.getint('mat', 'pore_saturation_storage_option', fallback=0) == 1:
             content -= phi0*compressibility('fluid_bulk_modulus')*((1-saturation)*nodal_pressure).mean(axis=1)
         free = free_pressure_nodes(model, frame, cfg)[cells]
-        chi = saturation_law.se(nodal_pressure-correction*free).mean(axis=1)
+        chi = saturation_law.se(nodal_pressure).mean(axis=1)
     if feedback:
         strain = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)
-        content += alpha*chi*strain
-    mobile = float(volume@content)
+        if frozen_dilatation is None:
+            content += alpha*chi*strain
+    mobile = float(volume@content) + (frozen_dilatation if frozen_dilatation is not None else 0.)
     if cfg.getboolean('control', 'has_thermal_pressurization', fallback=False):
         expansion = average(json.loads(cfg['mat']['alpha']))
         fluid_expansion = average(json.loads(cfg['mat']['fluid_alpha']))
@@ -715,6 +714,11 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
         r'(?:Biot|Unsaturated) content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+); '
         r'dp \[Pa\] = (\S+);', log)]
     mobile_changes = [added-removed+reaction for removed, added, reaction, _ in budgets]
+    if law is None:
+        frozen = [None] * len(budgets)
+    else:
+        frozen = list(map(float, re.findall(r'Unsaturated remap frozen dilatation \[m\^\d\] = (\S+)', log)))
+        assert len(frozen) == len(budgets), log
     matrix_changes = [added-removed for removed, added in (map(float, m) for m in re.findall(
                           r'Matrix content remap: removed/added \[m\^\d\] = (\S+) (\S+)', log))]
     assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
@@ -723,7 +727,7 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
     defects, pore_defects, slopes = [], [], []
     for i, (a, b) in enumerate(remeshes):
         before = inventories(model, a['frame'], cfg, saturation_law=law)
-        after = inventories(model, b['frame'], cfg, saturation_law=law, correction=budgets[i][3])
+        after = inventories(model, b['frame'], cfg, saturation_law=law, frozen_dilatation=frozen[i])
         if case in ('drained', 'sealed') and law is not None:
             assert before['wet'], (case, a['frame'])
         if 'moving_weight_slope' in before:
@@ -985,6 +989,14 @@ def main():
         record, dim = remap_case(exe, output/case, case, law, args.ndims, args.storage_option)
         records.append(record)
         print('PASS fluid remap', case, flush=True)
+    records.append(local_pressure_remap(exe, output/'local-pressure-remap', dim,
+                                        saturation_law, args.storage_option))
+    print('PASS two local pressure remaps', flush=True)
+    if saturation_law is None:
+        records.append(local_pressure_remap(exe, output/'thermal-pressure-remap', dim, None, 0, thermal=True))
+        print('PASS two local pressure remaps with thermal pressurization', flush=True)
+        records.append(local_pressure_remap(exe, output/'matrix-pressure-remap', dim, None, 0, matrix=True))
+        print('PASS two local matrix pressure remaps', flush=True)
     if args.storage_option:
         write_json(output/'summary.json', dict(passed=True, storage_option=args.storage_option, cases=records))
         return
