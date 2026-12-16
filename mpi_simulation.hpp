@@ -2,6 +2,7 @@
 #define DES_MPI_SIMULATION_HPP
 #include "parameters.hpp"
 struct PTResult;
+struct ShearHeatReport;
 struct MpiNodeRows {const int* ids; int count;};
 #ifndef USEMPI
 enum class MpiEntity { Node, Element };
@@ -19,7 +20,7 @@ void mpi_select_device();
 // World rank set by the MPI launcher, readable before MPI_Init; 0 if unknown.
 int mpi_launcher_rank();
 enum class MpiOp {
-    State, Temperature, PorePressure, StrainRate, Stress, Force, Velocity,
+    State, Temperature, PorePressure, PoreStart, Porosity, FluidStep, ShearHeat, StrainRate, Stress, Force, Velocity,
     Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, Mass, MassFixedHydraulics, TimeStep,
     OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceTopography,
     Remesh, PhaseChange, PrescribedSlip, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
@@ -41,6 +42,7 @@ public:
     bool dispatch(MpiOp, const Variables&, double argument = 0);
     double result() const;
     PTResult pt_result() const;
+    ShearHeatReport shear_heat_report() const;
     int owned_nodes() const;
     int owned_elements() const;
     // The whole mesh's number of one of this rank's elements, and back (-1: not on this rank).

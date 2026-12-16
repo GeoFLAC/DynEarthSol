@@ -165,6 +165,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
+- MPI supports evolving porosity and permeability, pore recovery, finite-density
+  flow, thermal pressurization, shear heating, Darcy heat transport and
+  buoyancy, heat sources, injection temperature and Darcy flux output.
 - Initially intact solids can open, fill and compact in explicit, isothermal
   finite-density runs. Remeshing transfers water and pore volumes locally
   on moving meshes. Set `mat.permeability_reference_porosity`
@@ -331,7 +334,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   ([#165]).
 - `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
   flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
-  It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
+  It needs `has_hydraulic_diffusion` ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
 - `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular

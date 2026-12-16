@@ -827,7 +827,7 @@ void check_saturation_phase_change(const Variables &var, const double_vec &befor
     }
 }
 
-void prepare_pore_recovery(const Variables &var)
+static void prepare_pore_recovery(const Variables &var)
 {
     if (!var.pore_dilation) return;
     // Recovery reads temperatures from the asynchronous heat update.
@@ -883,12 +883,16 @@ static void commit_plastic_pore_content(const Variables &var)
 void update_porosity(const Param &param, const Variables &var)
 {
     if (!var.pore_strain) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::Porosity, var)) return;
+#endif
+    const int owned = mpi_element_end(var);
     int invalid = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(|:invalid)
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid)
-    for (int e = 0; e < var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid)
+    for (int e = 0; e < owned; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         double dp = 0;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -910,15 +914,21 @@ void update_porosity(const Param &param, const Variables &var)
     if (invalid)
         die(EXIT_RUNTIME_NAN, "Porosity leaves the Biot model range; reduce loading or the physical timestep.");
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var)
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-    for (int e = 0; e < var.nelem; ++e)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned)
+    for (int e = 0; e < owned; ++e)
     {
         (*var.pore_strain)[e] = (*var.etmp)[e];
         update_plastic_porosity(var,e);
         if (var.pore_dilation) update_pore_dilation(var, e, (*var.pore_recovery)[e]);
     }
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel())
+        var.mpi->exchange(MpiEntity::Element, {{var.pore_strain->data(),1},
+            {var.plastic_porosity ? var.plastic_porosity->data() : nullptr, var.plastic_porosity ? 1 : 0},
+            {var.pore_dilation ? var.pore_dilation->data() : nullptr, var.pore_dilation ? 1 : 0}});
+#endif
     // In explicit coupling the pressure solve precedes the mechanical step.
     // Preserve this step's contribution until the next pressure solve consumes it.
     if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
@@ -1685,6 +1695,11 @@ double HydraulicStep::content(const Param &param, const Variables &var, int n, d
 
 void HydraulicStep::begin(const Param &param, const Variables &var)
 {
+    if (!var.fluid_split && !var.pore_dilation) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::PoreStart, var)) return;
+#endif
+    prepare_pore_recovery(var);
     if (!var.fluid_split) return;
     #pragma acc wait
     interval = var.dt;
@@ -1718,13 +1733,19 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         r[fluid_recovery] = var.pore_recovery ? (*var.pore_recovery)[e] : 0;
         r[fluid_pore_motion] = 0;
     }
+#ifdef USEMPI
+    // On a fixed mesh only the owner has the current total strain.
+    if (var.mpi && var.mpi->in_kernel() && !param.control.has_moving_mesh)
+        var.mpi->exchange(MpiEntity::Element, {{reference.data()+fluid_volume*var.nelem,1}});
+#endif
     initial_mass.resize(var.nnode);
     initial_energy.resize(var.nnode);
     lag.assign(var.nnode,0);
-    for (int n = 0; n < var.nnode; ++n) {
+    const int owned_nodes = mpi_node_end(var);
+    for (int n = 0; n < owned_nodes; ++n) {
         double slope;
         initial_mass[n] = content(param,var,n,pressure[n],temperature[n],0,slope);
-        initial_energy[n] = ((*var.solid_capacity)[n]+var.mat->cp_fluid(0)*initial_mass[n])*temperature[n];
+        initial_energy[n] = ((*var.solid_capacity)[n]+param.mat.fluid_heat_capacity[0]*initial_mass[n])*temperature[n];
         if (!(initial_mass[n] >= 0 && std::isfinite(initial_mass[n]) && temperature[n] > 0))
             die(EXIT_RUNTIME_NAN,"Invalid finite-density physical-start state.");
         if (!param.control.has_PT) continue;
@@ -1742,6 +1763,11 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
 void HydraulicStep::advance(const Param &param, Variables &var)
 {
     if (!var.fluid_split) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::FluidStep, var)) return;
+    auto *mpi = var.mpi && var.mpi->in_kernel() ? var.mpi : nullptr;
+#endif
+    const int owned_nodes = mpi_node_end(var);
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
@@ -1749,6 +1775,21 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     var.fluid_pressure_consumed = false;
     if (pressure.size() != static_cast<std::size_t>(var.nnode) || reference.size() != static_cast<std::size_t>(var.nelem))
         die(EXIT_INTERNAL_ASSERT,"Finite-density physical step requires fixed topology until transport accepts.");
+#ifdef USEMPI
+    if (mpi) {
+        // The owner of a node needs its full patch for storage and the
+        // final mass check. Moving meshes already exchanged their volumes.
+        if (!param.control.has_moving_mesh || var.pending_shear_heat ||
+            var.pending_plastic_pore_content || var.pore_plastic_increment)
+            mpi->exchange(MpiEntity::Element, {{var.strain->data(),param.control.has_moving_mesh ? 0 : NSTR},
+            {var.pending_shear_heat ? var.pending_shear_heat->data() : nullptr, var.pending_shear_heat ? 1 : 0},
+            {var.pending_plastic_pore_content ? var.pending_plastic_pore_content->data() : nullptr,
+             var.pending_plastic_pore_content ? 1 : 0},
+            {var.pore_plastic_increment ? var.pore_plastic_increment->data() : nullptr,
+             var.pore_plastic_increment ? 1 : 0}});
+        if (var.mat->has_opening_material) mpi_sync(var,initial_mass,MpiEntity::Node);
+    }
+#endif
     double deformation = 0;
     for (int e = 0; e < var.nelem; ++e) {
         auto r = reference[e];
@@ -1773,14 +1814,14 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     target_roundoff.assign(var.nnode, 0.);
     energy = initial_energy;
     const bool thermal = has_temperature_transport(param);
-    const double cf = var.mat->cp_fluid(0);
+    const double cf = param.mat.fluid_heat_capacity[0];
     if (thermal) {
         double_vec solid_weight(var.nelem);
         for (int e = 0; e < var.nelem; ++e)
             solid_weight[e] = reference[e][fluid_volume] * (1-reference[e][fluid_phi]) *
                               var.mat->rho(e) / NODES_PER_ELEM;
         internal_heat.assign(var.nnode,0);
-        for (int n = 0; n < var.nnode; ++n) {
+        for (int n = 0; n < owned_nodes; ++n) {
             double solid = 0, power = 0, shear = 0;
             const int *patch = var.support.patch(n);
             for (int k = 0; k < var.support.size(n); ++k) {
@@ -1911,13 +1952,13 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         int invalid_coefficients = 0, invalid_capacity = 0;
 #ifndef ACC
         #pragma omp parallel for default(none) shared(param,var) \
-            firstprivate(step,fraction,thermal,cf,faces,porous_tags,wells,well_peak) \
+            firstprivate(owned_nodes,step,fraction,thermal,cf,faces,porous_tags,wells,well_peak) \
             reduction(min:limit,drain) reduction(|:invalid_coefficients,invalid_capacity) if(var.nnode >= 256)
 #endif
-        #pragma acc parallel loop gang vector firstprivate(fraction,thermal,cf,faces,wells,well_peak) \
+        #pragma acc parallel loop gang vector firstprivate(owned_nodes,fraction,thermal,cf,faces,wells,well_peak) \
             deviceptr(porous_tags) copyin(step[0:1]) reduction(min:limit,drain) \
             reduction(|:invalid_coefficients,invalid_capacity) if(des_acc_offload_enabled() && var.nnode >= 256)
-        for (int n = 0; n < var.nnode; ++n) {
+        for (int n = 0; n < owned_nodes; ++n) {
             double &rate = step->rate[n], &row = step->row[n], &outgoing = step->outgoing[n];
             double &energy_rate = step->energy_rate[n], &heat_row = step->heat_row[n];
             const double mass = step->mass[n], lag = step->lag[n];
@@ -1984,6 +2025,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             const double volume_rate = boundary_peak[side]*area/NODES_PER_FACET;
             for (int j = 0; j < NODES_PER_FACET; ++j) {
                 const int n = nodes[j];
+                if (n >= owned_nodes) continue;
                 const double flux = volume_rate*nodal_fluid_density(var,e,n);
                 if (flux > 0 && mass[n] > 0) {
                     double slope; content(param,var,n,(*var.ppressure)[n],(*var.temperature)[n],fraction,slope);
@@ -1991,25 +2033,47 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 }
             }
         });
+#ifdef USEMPI
+        if (mpi) {
+            double bounds[] = {limit,drain};
+            mpi->minimum(bounds,var.mat->has_opening_material ? 2 : 1);
+            limit = bounds[0];
+            drain = bounds[1];
+        }
+#endif
         double dt = std::min(limit,interval-elapsed), next_fraction = 0;
         // A vented patch can drain at zero pressure. Bound both sides of
         // each transfer by the donor's draining time, so a vanishing film
         // cannot drive the global step to zero. Reassemble from the pairs
         // to avoid subtracting nearly equal rates at a dry front.
         if (dt >= drain && var.mat->has_opening_material) {
+            // The total outgoing rate is known only on the donor's owner.
+            mpi_sync(var,outgoing,MpiEntity::Node);
             constexpr double safety = 1-64*std::numeric_limits<double>::epsilon();
-            std::fill(rate.begin(),rate.end(),0.);
-            for (int e = 0; e < var.nelem; ++e) {
-                const auto conn = (*var.connectivity)[e];
-                for (int j = 1; j < NODES_PER_ELEM; ++j)
-                    for (int i = 0; i < j; ++i) {
-                        double flux = aux_transport[e][j*(j-1)/2+i];
+            // Compact element IDs put ghosts last. Gather in the global
+            // element order of each node's support, then in local pair order.
+#ifndef ACC
+            #pragma omp parallel for default(none) shared(var) firstprivate(owned_nodes,dt,step) if(owned_nodes >= 256)
+#endif
+            #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned_nodes,dt) \
+                if(des_acc_offload_enabled() && owned_nodes >= 256)
+            for (int n = 0; n < owned_nodes; ++n) {
+                double limited = 0;
+                const int *patch = var.support.patch(n), *local = var.support.local(n);
+                for (int k = 0; k < var.support.size(n); ++k) {
+                    const int e = patch[k], a = local[k];
+                    const auto conn = (*var.connectivity)[e];
+                    for (int b = 0; b < NODES_PER_ELEM; ++b) {
+                        if (a == b) continue;
+                        const int i = std::min(a,b), j = std::max(a,b);
+                        double flux = step->aux_transport[e][j*(j-1)/2+i];
                         const int donor = conn[flux >= 0 ? i : j];
-                        if (outgoing[donor]*dt >= mass[donor] && flux != 0)
-                            flux *= safety*mass[donor]/(outgoing[donor]*dt);
-                        rate[conn[i]] -= flux;
-                        rate[conn[j]] += flux;
+                        if (step->outgoing[donor]*dt >= step->mass[donor] && flux != 0)
+                            flux *= safety*step->mass[donor]/(step->outgoing[donor]*dt);
+                        limited += a == i ? -flux : flux;
                     }
+                }
+                step->rate[n] = limited;
             }
         }
         bool accepted = false;
@@ -2030,7 +2094,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             if (thermal) {
                 if (param.heat_point_sources.enabled) {
                     assemble_point_sources(param.heat_point_sources,var.heat_points,var,var.time,time,stop,heat_source);
-                    for (int n = 0; n < var.nnode; ++n) heat_source[n] += internal_heat[n];
+                    for (int n = 0; n < owned_nodes; ++n) heat_source[n] += internal_heat[n];
                 } else {
                     heat_source = internal_heat;
                 }
@@ -2050,12 +2114,12 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             accepted = true;
 #ifndef ACC
             #pragma omp parallel for default(none) shared(param,var) \
-                firstprivate(step,cf,thermal,wells,well_ratio,dt,next_fraction,boundary_value,faces,porous_tags) \
+                firstprivate(owned_nodes,step,cf,thermal,wells,well_ratio,dt,next_fraction,boundary_value,faces,porous_tags) \
                 reduction(&&:accepted) if(var.nnode >= 256)
 #endif
             #pragma acc parallel loop firstprivate(faces) deviceptr(porous_tags) copyin(step[0:1],boundary_value[0:nbdrytypes_hydro]) \
                 reduction(&&:accepted) if(des_acc_offload_enabled() && var.nnode >= 256)
-            for (int n = 0; n < var.nnode; ++n) {
+            for (int n = 0; n < owned_nodes; ++n) {
                 const int e = var.support.patch(n)[0];
                 const double t = (*var.temperature)[n];
                 const double density = nodal_fluid_density(var,e,n);
@@ -2115,10 +2179,11 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                       step->candidate_temperature[n] > 0 && std::isfinite(step->candidate_temperature[n]) &&
                       std::isfinite(step->candidate_energy[n]))) accepted = false;
             }
+            accepted = !mpi_any(var,!accepted);
             if (!accepted) dt *= .5;
         }
         if (!accepted) die(EXIT_RUNTIME_NAN,"Finite-density transport leaves its physical state; reduce loading or the physical timestep.");
-        for (int n = 0; n < var.nnode; ++n) {
+        for (int n = 0; n < owned_nodes; ++n) {
             const double change = dt*(rate[n]+source_rate[n]+boundary_rate[n]);
             CompensatedSum inventory{target[n],target_roundoff[n]};
             inventory.add(change);
@@ -2148,6 +2213,14 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             (*var.ppressure)[n] = candidate[n];
             (*var.temperature)[n] = candidate_temperature[n];
         }
+#ifdef USEMPI
+        // All compact elements, including boundary ghosts, use the same
+        // endpoint pressures. Mass is needed only at a draining front.
+        if (mpi)
+            mpi->exchange(MpiEntity::Node, {{var.ppressure->data(),1}, {var.temperature->data(),thermal ? 1 : 0},
+                {mass.data(),var.mat->has_opening_material && next_fraction < 1 ? 1 : 0},
+                {candidate_fill.data(),var.mat->has_opening_material && next_fraction == 1 ? 1 : 0}});
+#endif
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var) firstprivate(step,next_fraction) if(var.nelem >= 256)
 #endif
@@ -2165,7 +2238,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     }
     if (var.mat->has_opening_material) {
         // Commit the same corner volumes used by the local mass inverse.
-        // A fully filled patch loses gas access until its pores close.
+        // The accepted nodal fill determines the corner on every local
+        // copy of a simplex. Only the node owner sees the full volume.
         for (int n = 0; n < var.nnode; ++n) {
             const double p0 = (*var.pore_fill)[n] == 1 ? pressure[n] : 0;
             const double dp = candidate_fill[n] == 1 ? (*var.ppressure)[n]-p0 : 0;
@@ -2180,18 +2254,21 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             }
             (*var.pore_fill)[n] = volume > 0 ? candidate_fill[n] : 0;
         }
+        mpi_sync(var,*var.pore_fill,MpiEntity::Node);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        (*var.dppressure)[n] = pressure[n]-(*var.ppressure)[n];
+        (*var.pending_temperature)[n] = (*var.temperature)[n]-temperature[n];
     }
     double stored = 0, buffer = 0, reset = 0, scale = 0;
-    if (var.steps == 1 && steps > 1)
+    if (var.steps == 1 && steps > 1 && mpi_reports(var))
         std::printf("    Finite-density transport: %llu substeps in %.17g s\n",
                     static_cast<unsigned long long>(steps),interval);
-    for (int n = 0; n < var.nnode; ++n) {
+    for (int n = 0; n < owned_nodes; ++n) {
         const bool free = pressure_boundary(n, var, faces, porous_tags) < 0;
         const double next_split = free ? lag[n]*((*var.ppressure)[n]-pressure[n]) : 0;
         if (!free) reset -= initial_split[n];
         (*var.fluid_split)[n] = next_split;
-        (*var.dppressure)[n] = pressure[n]-(*var.ppressure)[n];
-        (*var.pending_temperature)[n] = (*var.temperature)[n]-temperature[n];
         stored += nodal_fluid_mass(param,var,n)-initial_mass[n];
         buffer += next_split-initial_split[n];
         scale += initial_mass[n];
@@ -2200,6 +2277,14 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         update_plastic_porosity(var,e);
         if (var.pore_dilation) update_pore_dilation(var,e,reference[e][fluid_recovery]);
     }
+#ifdef USEMPI
+    if (mpi) {
+        double sums[] = {stored,buffer,extraction,boundary,reset,scale};
+        mpi->sum(sums,6);
+        stored = sums[0]; buffer = sums[1]; extraction = sums[2];
+        boundary = sums[3]; reset = sums[4]; scale = sums[5];
+    }
+#endif
     const double residual = stored+buffer+extraction-boundary-reset;
     const double tolerance = 512*std::numeric_limits<double>::epsilon()*scale+
         1e-10*(std::fabs(stored)+std::fabs(buffer)+std::fabs(extraction)+std::fabs(boundary)+std::fabs(reset));
@@ -2208,7 +2293,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     *var.fluid_balance = {stored,buffer,extraction,boundary,reset,residual};
     if (thermal) {
         CompensatedSum change, magnitude, buffer_heat_change, buffer_heat_reset;
-        for (int n = 0; n < var.nnode; ++n) {
+        for (int n = 0; n < owned_nodes; ++n) {
             const double actual = ((*var.solid_capacity)[n]+cf*nodal_fluid_mass(param,var,n))*(*var.temperature)[n];
             const double old_buffer_heat = cf*initial_split[n]*temperature[n];
             const double new_buffer_heat = cf*(*var.fluid_split)[n]*(*var.temperature)[n];
@@ -2219,6 +2304,16 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             magnitude.add(std::fabs(actual)+std::fabs(initial_energy[n])+
                           std::fabs(old_buffer_heat)+std::fabs(new_buffer_heat));
         }
+#ifdef USEMPI
+        if (mpi) {
+            double sums[] = {change.sum,magnitude.sum,buffer_heat_change.sum,buffer_heat_reset.sum,
+                             supplied_heat,well_heat,carried_heat,thermal_reaction};
+            mpi->sum(sums,8);
+            change.sum = sums[0]; magnitude.sum = sums[1];
+            buffer_heat_change.sum = sums[2]; buffer_heat_reset.sum = sums[3];
+            supplied_heat = sums[4]; well_heat = sums[5]; carried_heat = sums[6]; thermal_reaction = sums[7];
+        }
+#endif
         const double numerical_heat = buffer_heat_change.sum-buffer_heat_reset.sum;
         const double error = change.sum+numerical_heat-supplied_heat-well_heat-carried_heat-thermal_reaction;
         const double roundoff = 1024*std::numeric_limits<double>::epsilon()*magnitude.sum+
@@ -2235,6 +2330,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (var.pending_shear_heat) std::fill(var.pending_shear_heat->begin(),var.pending_shear_heat->end(),0.0);
     }
     if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
+    if (!param.control.has_PT) correct_mechanics(param,var);
 }
 
 namespace {
@@ -2415,14 +2511,31 @@ double unsaturated_remap_offset(const Variables &var, PressureFaces faces, const
 void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 {
     #pragma acc wait
+    const int owned_nodes = mpi_node_end(var);
+    if (param.control.has_moving_mesh && (param.control.gravity != 0 || param.control.is_using_mixed_stress)) {
+        // The pressure corrector uses the new nodal volumes for gravity and
+        // mixed stress. The momentum update still uses the start-of-step mass.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(owned_nodes)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned_nodes)
+        for (int n = 0; n < owned_nodes; ++n) {
+            const int *patch = var.support.patch(n);
+            double volume = 0;
+            for (int i = 0; i < var.support.size(n); ++i)
+                volume += (*var.volume)[patch[i]];
+            (*var.volume_n)[n] = volume;
+        }
+    }
+    const int owned_elements = mpi_element_end(var);
     var.dt = interval;
     if (param.control.has_moving_mesh)
         std::copy(initial_velocity.begin(),initial_velocity.end(),var.vel->begin());
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, param)
+    #pragma omp parallel for default(none) shared(var, param) firstprivate(owned_elements)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-    for (int e = 0; e < var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned_elements)
+    for (int e = 0; e < owned_elements; ++e) {
         const double a = var.mat->existing_biot(e);
         const double old = pore_coupling(var.mat->phi0(e),a,reference[e][fluid_phi]);
         const double current = var.mat->host_coupling(e);

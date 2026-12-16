@@ -590,7 +590,6 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 void assemble_well_source(const Param &param, const Variables &var);
 // Advance only accepted physical strain and pressure increments; etmp is scratch.
 void update_porosity(const Param &param, const Variables &var);
-void prepare_pore_recovery(const Variables &var);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
 void initialize_fluid_content(const Param &param, Variables &var);
 double_vec hydraulic_reference(const Param &param);
@@ -601,8 +600,8 @@ class HydraulicStep {
 public:
     void begin(const Param &param, const Variables &var);
     void advance(const Param &param, Variables &var);
-    void correct_mechanics(const Param &param, Variables &var) const;
 private:
+    void correct_mechanics(const Param &param, Variables &var) const;
     double interval = 0;
     // The auxiliary rows hold either heat transport or isothermal edge fluxes.
     elem_cache reference, transport, aux_transport;

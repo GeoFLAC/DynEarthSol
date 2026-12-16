@@ -2211,6 +2211,9 @@ static void check_mpi_support(const Param& p)
     const Checked options[] = {
         {"control.damping_option", p.control.damping_option, 0, 4},
         {"control.PT_option", p.control.PT_option, 0, 1},
+        {"control.fluid_mass_option", p.control.fluid_mass_option, 0, 1},
+        {"control.porosity_evolution_option", p.control.porosity_evolution_option, 0, 2},
+        {"mat.permeability_evolution_option", p.mat.permeability_evolution_option, 0, 2},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
         {"slip_source.slip_option", p.source.slip_option, 0, 3},
     };
@@ -2221,30 +2224,12 @@ static void check_mpi_support(const Param& p)
                       option.last, ".");
         }
     }
-    // Pore pressure, saturated or partly saturated, wells, fluid point sources,
-    // hydraulic boundaries, anisotropic permeability and matrix exchange run
-    // distributed. The coupled models below advance fields that only the
-    // serial kernels update.
-    const auto any_positive = [](const double_vec& v) {
-        return std::any_of(v.begin(), v.end(), [](double x) { return x > 0; });
-    };
     const int stress_bc[] = {p.bc.stress_bc_x0, p.bc.stress_bc_x1, p.bc.stress_bc_y0,
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
     const Feature features[] = {
-        {"control.fluid_mass_option = 1", p.control.fluid_mass_option != 0},
-        {"control.has_thermal_pressurization", p.control.has_thermal_pressurization},
-        {"control.has_shear_heating", p.control.has_shear_heating},
-        {"control.has_darcy_heat_advection", p.control.has_darcy_heat_advection},
-        {"control.has_darcy_thermal_buoyancy", p.control.has_darcy_thermal_buoyancy},
-        {"heat point sources", p.heat_point_sources.enabled},
-        {"fluid injected at a temperature", !p.fluid_point_sources.temperature.empty()},
-        {"control.porosity_evolution_option", p.control.porosity_evolution_option != 0},
-        {"mat.permeability_evolution_option", p.mat.permeability_evolution_option != 0},
-        {"mat.pore_recovery_time", any_positive(p.mat.pore_recovery_time)},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
-        {"sim.derived_fields = darcy-flux", (p.sim.derived_fields & derived_darcy_flux) != 0},
     };
     for (const Feature& feature : features) {
         if (feature.used) {

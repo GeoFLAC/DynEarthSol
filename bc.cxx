@@ -2284,6 +2284,34 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 
 }
 
+void restore_surface_porosity(const Variables& var, const double_vec& surface_pores)
+{
+    // Encode the mixed pore fractions against the receiving material, after refreshing it.
+    for (int i = 0; i < var.ntop_elems; ++i) {
+        const int e = (*var.top_elems)[i];
+        const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
+        const double alpha = var.mat->alpha_biot(e);
+        if (phi != var.mat->phi(e)) {
+            const double reference = var.mat->phi0(e);
+            if (!(phi > 0. && phi < alpha && reference < alpha))
+                die(EXIT_RUNTIME_NAN, "Deposited pore volume is outside the receiving Biot porosity range.");
+            (*var.pore_strain)[e] = biot_pore_strain(reference,alpha,phi);
+        }
+        if (var.pore_dilation) {
+            const double gap = alpha-phi;
+            double &dilation = (*var.pore_dilation)[e];
+            const double ref = var.mat->phi0(e);
+            if (recoverable != recovered_porosity(ref,alpha,phi,dilation)) {
+                if (!(gap > 0. && recoverable < phi))
+                    die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
+                dilation = phi-recoverable >= pore_transition(ref,alpha)
+                    ? std::log1p(recoverable/gap)
+                    : biot_pore_strain(ref,alpha,phi)-biot_pore_strain(ref,alpha,phi-recoverable);
+            }
+        }
+    }
+}
+
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
 {
 #ifndef ACC

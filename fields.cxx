@@ -605,6 +605,7 @@ void update_temperature(const Param &param, const Variables &var,
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
+    if (var.old_temperature) *var.old_temperature = temperature;
     int steps = 1;
     const bool advect_heat = param.control.has_darcy_heat_advection;
     const bool check_fixed_conduction = param.control.has_thermal_diffusion && param.control.fixed_dt > 0 &&
@@ -654,15 +655,25 @@ void ShearHeatReport::warn(int step)
 void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
 {
     if (!var.pending_shear_heat) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::ShearHeat, var)) {
+        const auto step = var.mpi->shear_heat_report();
+        report.count += step.count;
+        report.minimum = std::min(report.minimum, step.minimum);
+        report.omitted_energy += step.omitted_energy;
+        return;
+    }
+#endif
+    const int owned = mpi_element_end(var);
     #pragma acc wait
     int invalid = 0;
     int negative = 0;
     double minimum = 0, omitted_energy = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
-    for (int e = 0; e < var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    for (int e = 0; e < owned; ++e) {
         const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;
         const double energy = density * (*var.volume)[e];
@@ -676,6 +687,15 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
         if (!(std::isfinite(energy) && std::isfinite((*var.pending_shear_heat)[e]))) invalid = 1;
     }
     if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        negative = var.mpi->sum(negative);
+        if (negative) {
+            var.mpi->minimum(&minimum, 1);
+            omitted_energy = var.mpi->sum(omitted_energy);
+        }
+    }
+#endif
     report.count += negative;
     report.minimum = std::min(report.minimum, minimum);
     report.omitted_energy += omitted_energy;

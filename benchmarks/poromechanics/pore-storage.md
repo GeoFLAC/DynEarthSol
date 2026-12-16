@@ -154,6 +154,10 @@ decreases with the compliant pore fraction. At zero porosity shear
 can still create space, while further pore collapse is impossible.
 
 Positive shear dilation tapers to zero at a critical porosity $\phi_c$.
+This is the critical state of shear flow. Grains can still carry a load at
+that state. The dilation limit imposes no endpoint on $K_d$, $G$ or
+$\alpha$. In particular, an initially intact solid at the dilation limit
+still follows the spherical-void bulk law above at its storage porosity.
 The CNS model relates $\tan\psi$ to the remaining pore space
 ([van den Ende et al., 2020, Eq. 2](https://se.copernicus.org/articles/11/2245/2020/index.html)).
 DES uses the pore deficit to scale $\sin\psi$ because a single plane-strain
@@ -260,7 +264,10 @@ solid bulk and positive shear moduli, and use $K_d=K_s$ and $\alpha=0$
 if supplying grain modulus or Biot coefficient. Pore recovery requires
 pre-existing porosity. With multiple materials on a moving mesh, DES
 enables `mesh.conservative_material_remap` when omitted and rejects an
-explicit false setting. MPI does not support evolving porosity.
+explicit false setting. These input conditions also apply under MPI.
+Each node owner advances its own water inventory. A restart can use a
+different partition because the checkpoint stores the original simplex
+corner order. See [MPI execution](../../doc/mpi.md#distributed-and-central-work).
 
 `control.porosity_evolution_option` selects the geometry $\phi_k$ used
 for permeability and the `porosity` output.

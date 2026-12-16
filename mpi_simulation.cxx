@@ -113,6 +113,7 @@ struct Fields {
     struct Field {
         double* data;
         int stride, columns;
+        bool corners;
     };
     std::array<Field,64> list{};
     int nfields = 0, columns = 0;
@@ -122,9 +123,9 @@ struct Fields {
     template<int N> void add(Array2D<double,N>* values) {
         if (values) add(values->data(), values->size(), N);
     }
-    void add(double* data, int rows, int cols) {
+    void add(double* data, int rows, int cols, bool corners = false) {
         if (nfields == int(list.size())) die(EXIT_INTERNAL_ASSERT, "too many MPI fields");
-        list[nfields++] = {data, rows, cols};
+        list[nfields++] = {data, rows, cols, corners};
         columns += cols;
     }
 };
@@ -144,6 +145,9 @@ Fields element_fields(Variables& var) {
     MPI_ELEMENT_VECTORS(ADD_FIELD)
     MPI_ELEMENT_ARRAYS(ADD_FIELD)
 #undef ADD_FIELD
+#define ADD_CORNERS(x) if (var.x) fields.add(var.x->data(), var.nelem, NODES_PER_ELEM, true);
+    MPI_ELEMENT_CORNERS(ADD_CORNERS)
+#undef ADD_CORNERS
     return fields;
 }
 
@@ -153,7 +157,11 @@ void pack(const Fields& fields, const int_vec& rows, mpi_host_vector<double>& ou
     if (rows.empty()) return;
     for (int i=0; i<fields.nfields; ++i) {
         const auto& field = fields.list[i];
-        mpi_pack_columns(field.data, field.stride, field.columns, rows.data(), rows.size(), out.data() + offset);
+        if (field.corners) {
+            for (std::size_t j = 0; j < rows.size(); ++j)
+                std::copy_n(field.data + rows[j]*field.columns, field.columns, out.data() + offset + j*field.columns);
+        } else
+            mpi_pack_columns(field.data, field.stride, field.columns, rows.data(), rows.size(), out.data() + offset);
         offset += std::size_t(rows.size()) * field.columns;
     }
 }
@@ -163,7 +171,11 @@ void unpack(const Fields& fields, const int* rows, int nrows, const double* in) 
     if (!nrows) return;
     for (int i=0; i<fields.nfields; ++i) {
         const auto& field = fields.list[i];
-        mpi_unpack_columns(field.data, field.stride, field.columns, rows, nrows, in + offset);
+        if (field.corners) {
+            for (int j = 0; j < nrows; ++j)
+                std::copy_n(in + offset + j*field.columns, field.columns, field.data + rows[j]*field.columns);
+        } else
+            mpi_unpack_columns(field.data, field.stride, field.columns, rows, nrows, in + offset);
         offset += std::size_t(nrows) * field.columns;
     }
 }
@@ -249,8 +261,12 @@ void metadata(MpiState& state, Variables& var) {
     ARCHIVE(vbc_vertical_ratio_x0);
     ARCHIVE(vbc_vertical_ratio_x1);
     state.value(var.surfinfo.max_surf_vel);
-    // Fluid volume balance of the last accepted step; every rank holds the reduced sums.
+    // Each rank holds the fluid and energy sums of the last accepted step.
     ARCHIVE(fluid_balance);
+    ARCHIVE(energy_balance);
+    ARCHIVE(split_energy_balance);
+    ARCHIVE(fluid_reference_temperature);
+    ARCHIVE(fluid_pressure_consumed);
     // Sources fixed in the material, in elements of the whole mesh; each rank finds its own.
     for (PointSourceOwners* owners : {&var.fluid_points, &var.heat_points}) {
         state.value(owners->element);
@@ -266,6 +282,7 @@ void local_archive(MpiState& state, Variables& var) {
     MPI_NODE_ARRAYS(ARCHIVE)
     MPI_ELEMENT_VECTORS(ARCHIVE)
     MPI_ELEMENT_ARRAYS(ARCHIVE)
+    MPI_ELEMENT_CORNERS(ARCHIVE)
     MPI_IMMUTABLE_ELEMENT_TABLES(ARCHIVE)
     ARCHIVE(connectivity)
     ARCHIVE(elemmarkers)
@@ -293,6 +310,7 @@ void release(Variables& var) {
     MPI_NODE_ARRAYS(RELEASE)
     MPI_ELEMENT_VECTORS(RELEASE)
     MPI_ELEMENT_ARRAYS(RELEASE)
+    MPI_ELEMENT_CORNERS(RELEASE)
     MPI_IMMUTABLE_ELEMENT_TABLES(RELEASE)
     RELEASE(connectivity)
     RELEASE(elemmarkers)
@@ -308,7 +326,9 @@ void release(Variables& var) {
     RELEASE(surfinfo.total_dx)
     RELEASE(surfinfo.total_slope)
     RELEASE(fluid_balance)
+    RELEASE(energy_balance)
     RELEASE(connectivity_surface)
+    RELEASE(old_temperature)
     RELEASE(ntmp)
     RELEASE(etmp)
     RELEASE(etmp_int)
@@ -380,6 +400,9 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
     COPY(vbc_vertical_ratio_x0);
     COPY(vbc_vertical_ratio_x1);
     COPY(surfinfo.max_surf_vel);
+    COPY(fluid_reference_temperature);
+    COPY(fluid_pressure_consumed);
+    COPY(split_energy_balance);
     COPY(fluid_points);
     COPY(heat_points);
 #undef COPY
@@ -392,6 +415,13 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
 #define SELECT_ELEMENTS(x) select(global.x, var.x, partition.elements);
     MPI_ELEMENT_VECTORS(SELECT_ELEMENTS)
     MPI_ELEMENT_ARRAYS(SELECT_ELEMENTS)
+    if (global.created_pores) {
+        if (!var.created_pores) var.created_pores = new double_vec;
+        var.created_pores->resize(std::size_t(var.nelem)*NODES_PER_ELEM);
+        for (int e = 0; e < var.nelem; ++e)
+            std::copy_n(global.created_pores->data() + partition.elements[e]*NODES_PER_ELEM,
+                        NODES_PER_ELEM, var.created_pores->data() + e*NODES_PER_ELEM);
+    }
     MPI_IMMUTABLE_ELEMENT_TABLES(SELECT_ELEMENTS)
     SELECT_ELEMENTS(connectivity)
     SELECT_ELEMENTS(elemmarkers)
@@ -425,12 +455,15 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
             var.surfinfo.edvacc_surf->push_back((*global.surfinfo.edvacc_surf)[g]);
     }
     select(global.surfinfo.dhacc, var.surfinfo.dhacc, partition.nodes);
-    if (global.fluid_balance) {
-        if (!var.fluid_balance) var.fluid_balance = new double_vec;
-        *var.fluid_balance = *global.fluid_balance;
-    } else {
-        delete var.fluid_balance;
-        var.fluid_balance = nullptr;
+    for (auto field : {&Variables::fluid_balance, &Variables::energy_balance}) {
+        auto &dst = var.*field;
+        if (global.*field) {
+            if (!dst) dst = new double_vec;
+            *dst = *(global.*field);
+        } else {
+            delete dst;
+            dst = nullptr;
+        }
     }
     std::copy(global.edge_slot, global.edge_slot + nbdrytypes*nbdrytypes, var.edge_slot);
     // Copy each support in GLOBAL element order, including full stars of owned nodes.
@@ -485,6 +518,10 @@ const char* op_name(MpiOp op) {
         OP_NAME(State);
         OP_NAME(Temperature);
         OP_NAME(PorePressure);
+        OP_NAME(PoreStart);
+        OP_NAME(Porosity);
+        OP_NAME(FluidStep);
+        OP_NAME(ShearHeat);
         OP_NAME(StrainRate);
         OP_NAME(Stress);
         OP_NAME(Force);
@@ -598,6 +635,8 @@ struct MpiSimulation::Impl {
     MpiOp current = MpiOp::State;
     double scalar = 0, measurements[2] = {};
     PTResult pt;
+    HydraulicStep hydraulic_step;
+    ShearHeatReport heat_report;
     std::uint64_t version = 0, root_version = 0, surface_version = ~std::uint64_t(0);
     std::uint64_t calls[int(MpiOp::Count)] = {}, payload_bytes = 0, state_bytes = 0, root_bytes = 0, all_payload_bytes = 0;
     double elapsed[int(MpiOp::Count)] = {}, communication_s = 0;
@@ -616,7 +655,7 @@ struct MpiSimulation::Impl {
     // simple_diffusion() keeps a term per top facet (3D) or segment (2D) in var.etmp and
     // var.tmp_result rows. A rank's top facets can outnumber its elements, an element having
     // two, and halo exchanges read those arrays as element fields, so a rank lends it these.
-    double_vec surface_etmp;
+    double_vec surface_etmp, surface_pores;
     elem_cache surface_terms;
     mpi_host_vector<unsigned char> bytes;
     mpi_host_vector<double> send, recv, scatter, reduced;
@@ -678,8 +717,9 @@ struct MpiSimulation::Impl {
                 report_partitions();
             }
         }
-        int extent[] = {global_n, global_e, rank == 0 && !ranks_hold_top_neighbors()};
-        MPI_Bcast(extent, 3, MPI_INT, 0, MPI_COMM_WORLD);
+        int extent[] = {global_n, global_e, rank == 0 && !ranks_hold_top_neighbors(),
+                        rank == 0 && master->mat->has_opening_material, rank == 0 && master->old_temperature};
+        MPI_Bcast(extent, 5, MPI_INT, 0, MPI_COMM_WORLD);
         global_n = extent[0];
         global_e = extent[1];
         surface_on_root = extent[2];
@@ -712,6 +752,12 @@ struct MpiSimulation::Impl {
                     part = parts[0];
                     make_local(*master, part, local);
                 }
+                // The step baseline is local scratch. After remeshing the
+                // old node IDs no longer index the current temperature.
+                if (extent[4]) {
+                    if (!local.old_temperature) local.old_temperature = new double_vec;
+                    *local.old_temperature = *local.temperature;
+                }
                 if (!local.ntmp) local.ntmp = new double_vec;
                 if (!local.etmp) local.etmp = new double_vec;
                 if (!local.etmp_int) local.etmp_int = new int_vec;
@@ -728,6 +774,9 @@ struct MpiSimulation::Impl {
                 }
                 if (!local.mat) local.mat = new MatProps(param, local);
                 else local.mat->refresh_elem_cache();
+                // All ranks participate in draining-time reductions, including
+                // those without a local opening and those with no owned rows.
+                local.mat->has_opening_material = extent[3];
                 local.mpi = master ? master->mpi : local.mpi;
                 if (param.control.surface_process_option == 1 && !surface_on_root) index_local_surface();
             }
@@ -886,6 +935,11 @@ struct MpiSimulation::Impl {
         if (surface_on_ranks) collect_surface();
         if (rank == 0) {
             if (master->fluid_balance && local.fluid_balance) *master->fluid_balance = *local.fluid_balance;
+            master->fluid_pressure_consumed = local.fluid_pressure_consumed;
+            if (master->energy_balance) {
+                *master->energy_balance = *local.energy_balance;
+                master->split_energy_balance = local.split_energy_balance;
+            }
         }
         root_version = version;
     }
@@ -1011,6 +1065,9 @@ struct MpiSimulation::Impl {
         fields.add(var.strain_rate);
         if (var.material_fractions && param.control.surface_process_option == 1) {
             fields.add(var.porosity);
+            fields.add(var.pore_strain);
+            fields.add(var.plastic_porosity);
+            fields.add(var.pore_dilation);
             fields.add(var.stressyy);
         }
         return fields;
@@ -1021,14 +1078,19 @@ struct MpiSimulation::Impl {
     // of their owners. The caller saves the top volumes before the move.
     void correct_surface() {
         Variables& var = local;
+        if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);
         correct_surface_element(param, var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
-                                *var.plstrain);
+                                *var.plstrain, surface_pores.empty() ? nullptr : surface_pores.data());
         restore_top_volumes(var, *var.volume);
+        if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
             {var.stress->data(), NSTR}, {var.stressyy->data(), 1}, {var.strain->data(), NSTR},
-            {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0}});
+            {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0},
+            {var.pore_strain ? var.pore_strain->data() : nullptr, var.pore_strain ? 1 : 0},
+            {var.plastic_porosity ? var.plastic_porosity->data() : nullptr, var.plastic_porosity ? 1 : 0},
+            {var.pore_dilation ? var.pore_dilation->data() : nullptr, var.pore_dilation ? 1 : 0}});
     }
 
     void boundary() {
@@ -1226,6 +1288,19 @@ struct MpiSimulation::Impl {
         case MpiOp::State:
             distribute(true);
             break;
+        case MpiOp::ShearHeat:
+            heat_report = {};
+            accumulate_shear_heat(var, heat_report);
+            break;
+        case MpiOp::PoreStart:
+            hydraulic_step.begin(param, var);
+            break;
+        case MpiOp::Porosity:
+            update_porosity(param, var);
+            break;
+        case MpiOp::FluidStep:
+            hydraulic_step.advance(param, var);
+            break;
         case MpiOp::Temperature:
             update_temperature(param, var, *var.temperature, *var.tmp_result);
             exchange(MpiEntity::Node, {{var.temperature->data(), 1}});
@@ -1355,11 +1430,17 @@ struct MpiSimulation::Impl {
                 (param.control.surface_process_option != 0 && !surface_fractions);
             if (whole) full();
             else boundary();
-            if (rank == 0)
+            if (rank == 0) {
+                const bool mix = master->pore_strain && param.control.surface_process_option != 0;
+                if (mix) surface_pores.resize(2*master->ntop_elems);
                 surface_processes(param, *master, *master->coord, *master->stress, *master->strain,
                                   *master->strain_rate, *master->plstrain, *master->volume,
                                   master->surfinfo, master->markersets, *master->elemmarkers,
-                                  *master->markers_in_elem);
+                                  *master->markers_in_elem, mix ? surface_pores.data() : nullptr);
+                if (surface_fractions || mix)
+                    master->mat->refresh_elem_cache(master->material_fractions ? master->top_elems : nullptr);
+                if (mix) restore_surface_porosity(*master, surface_pores);
+            }
             if (whole) distribute(false);
             else {
                 Fields root_node_fields, root_element_fields;
@@ -1370,7 +1451,6 @@ struct MpiSimulation::Impl {
                 scatter_rows(true, true, root_node_fields, surface_node_fields(var));
                 scatter_rows(false, true, root_element_fields, surface_element_fields(var));
                 if (surface_fractions) {
-                    if (rank == 0) master->mat->refresh_elem_cache(master->top_elems);
                     scatter_material_fractions(true);
                     var.mat->refresh_elem_cache(var.top_elems);
                 }
@@ -1699,6 +1779,10 @@ int MpiSimulation::global_nodes() const {
 
 double MpiSimulation::result() const {
     return impl_->scalar;
+}
+
+ShearHeatReport MpiSimulation::shear_heat_report() const {
+    return impl_->heat_report;
 }
 
 PTResult MpiSimulation::pt_result() const {

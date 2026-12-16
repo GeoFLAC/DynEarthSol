@@ -49,6 +49,7 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain);
 // surface_processes and the MPI surface steps.
 void save_surface_element_volumes(const Variables& var, double_vec& volume);
 void restore_top_volumes(const Variables& var, double_vec& volume);
+void restore_surface_porosity(const Variables& var, const double_vec& surface_pores);
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume,
                              tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
                              double *pore_volume_fractions = nullptr);

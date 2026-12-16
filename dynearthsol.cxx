@@ -1148,6 +1148,9 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
     double_vec surface_pores;
+#ifdef USEMPI
+    if (!var.mpi || !var.mpi->distributed())
+#endif
     if (var.pore_strain && param.control.surface_process_option != 0)
         surface_pores.resize(2 * var.ntop_elems);
     {
@@ -1189,51 +1192,12 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
             material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
     }
 
-    if (!surface_pores.empty()) {
-        // Encode the mixed pore fractions against the receiving material, after refreshing it.
-        for (int i = 0; i < var.ntop_elems; ++i) {
-            const int e = (*var.top_elems)[i];
-            const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
-            const double alpha = var.mat->alpha_biot(e);
-            if (phi != var.mat->phi(e)) {
-                const double reference = var.mat->phi0(e);
-                if (!(phi > 0. && phi < alpha && reference < alpha))
-                    die(EXIT_RUNTIME_NAN, "Deposited pore volume is outside the receiving Biot porosity range.");
-                (*var.pore_strain)[e] = biot_pore_strain(reference,alpha,phi);
-            }
-            if (var.pore_dilation) {
-                const double gap = alpha-phi;
-                double &dilation = (*var.pore_dilation)[e];
-                const double ref = var.mat->phi0(e);
-                if (recoverable != recovered_porosity(ref,alpha,phi,dilation)) {
-                    if (!(gap > 0. && recoverable < phi))
-                        die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
-                    dilation = phi-recoverable >= pore_transition(ref,alpha)
-                        ? std::log1p(recoverable/gap)
-                        : biot_pore_strain(ref,alpha,phi)-biot_pore_strain(ref,alpha,phi-recoverable);
-                }
-            }
-        }
-    }
+    if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
 
     if (assemble_mass) {
         if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                      *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-    } else if (!param.control.has_PT && (param.control.gravity != 0 || param.control.is_using_mixed_stress)) {
-        // The pressure corrector uses the new nodal volumes for gravity and
-        // mixed stress. The momentum update still uses the start-of-step mass.
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int n = 0; n < var.nnode; ++n) {
-            const int *patch = var.support.patch(n);
-            double volume = 0;
-            for (int i = 0; i < var.support.size(n); ++i)
-                volume += (*var.volume)[patch[i]];
-            (*var.volume_n)[n] = volume;
-        }
     }
 
     #pragma acc wait
@@ -1614,10 +1578,8 @@ int main(int argc, const char* argv[])
         const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
-        if (var.old_temperature) *var.old_temperature = *var.temperature;
         if (has_temperature_transport(param) && !finite_density)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
-        prepare_pore_recovery(var);
         hydraulic_step.begin(param,var);
         const bool current_pressure = finite_density && !param.control.has_PT;
 
@@ -1737,7 +1699,6 @@ int main(int argc, const char* argv[])
         if (finite_density) {
             hydraulic_step.advance(param,var);
             if (current_pressure) {
-                hydraulic_step.correct_mechanics(param,var);
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr, true);
