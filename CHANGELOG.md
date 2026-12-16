@@ -168,10 +168,20 @@ For a release, the full auto-generated list of merged pull requests is in its
 - MPI supports evolving porosity and permeability, pore recovery, finite-density
   flow, thermal pressurization, shear heating, Darcy heat transport and
   buoyancy, heat sources, injection temperature and Darcy flux output.
+- `mat.reference_porosity` gives one measurement state for the drained
+  moduli, Biot coefficient and intrinsic permeability. The initial porosity
+  defaults to that state. In finite-density runs, calibrated isotropic
+  materials now follow spherical modified DEM at the current storage
+  porosity. This changes pressure and stress even for existing inputs
+  that use the initial porosity as their measurement. Restart requires
+  the same frame law. The legacy `mat.permeability_reference_porosity`
+  still calibrates permeability alone. Intact solids without a porous
+  measurement use ordinary spherical DEM, including shear softening.
+  Mixed elements evaluate saturated and unsaturated hydraulic resistance
+  at the transport porosity and weight retention by current pore volumes.
 - Initially intact solids can open, fill and compact in explicit, isothermal
   finite-density runs. Remeshing transfers water and pore volumes locally
-  on moving meshes. Set `mat.permeability_reference_porosity`
-  to normalize evolving permeability and `control.porosity_evolution_option=2`
+  on moving meshes. Set `control.porosity_evolution_option=2`
   to let only plastic deformation change transport porosity while preserving
   elastic water storage. As pores close, compaction and negative dilation
   angles now tend to zero. With evolving porosity, positive shear dilation

@@ -12,6 +12,7 @@ from pathlib import Path
 import sys
 
 import numpy as np
+from scipy.optimize import brentq
 
 import check_plastic_content as plastic
 from check_heat_restart import checkpoint_copy, reject
@@ -25,6 +26,8 @@ T0, TAU = 293., .25
 
 from des_case import reset_boundaries, restart_check, run_model, write_json
 from des_test_utils import compare_continuation, simplex_volumes
+from mass_reference import Cell
+
 
 def configuration(method, psi, *, sealed=False, temperature=T0, energy=0.):
     cfg = plastic.configuration(method, psi)
@@ -143,6 +146,8 @@ def check_finite_density(exe, folder, method):
     conn = model.read_field(0, 'connectivity')
     assert len(model.frames) == 101
     initial_mass = model.read_field(0, 'fluid mass').sum()
+    cell = Cell(phi0=PHI, alpha=ALPHA, grain_bulk=GRAIN, shear=plastic.SHEAR)
+    x = np.zeros(len(conn))
     cumulative = np.zeros(len(conn))
     porosity_error = mass_error = largest_increment = 0.
     old = None
@@ -152,11 +157,19 @@ def check_finite_density(exe, folder, method):
         pressure = model.read_field(frame, 'pore pressure')[conn].mean(axis=1)
         dilation = model.read_field(frame, 'pore dilation')
         if old is not None:
-            old_phi, old_strain, old_pressure, old_dilation, old_time = old
+            old_strain, old_pressure, old_dilation, old_time = old
             recovery = old_dilation*(-np.expm1(-(time-old_time)/TAU))
-            increment = (1-ALPHA)*model.read_field(frame, 'plastic volume increment')
-            gap = (ALPHA-old_phi)*np.exp(-(strain-old_strain)+recovery) - increment
-            reference = ALPHA-gap*np.exp(-(pressure-old_pressure)/GRAIN)
+            # b = 1, so the extra volume is weighted by the previous Kd/Ks.
+            bulk = cell.frame(x)[1]
+            increment = (bulk/GRAIN)*model.read_field(frame, 'plastic volume increment')
+            x += strain-old_strain-recovery
+            trial = cell.frame(x)[0]
+            for e in np.flatnonzero(increment):
+                target = trial[e]+increment[e]
+                x[e] = brentq(lambda z: cell.frame(z)[0]-target, cell.path[0].t_min,
+                              cell.path[1].t_max, xtol=1e-17)
+            x += (pressure-old_pressure)/GRAIN
+            reference = cell.frame(x)[0]
             porosity_error = max(porosity_error, float(np.max(abs(phi-reference))))
             cumulative += increment
             largest_increment = max(largest_increment, float(np.max(abs(increment))))
@@ -166,7 +179,7 @@ def check_finite_density(exe, folder, method):
         mass = model.read_field(frame, 'fluid mass').sum()
         buffer = model.read_field(frame, 'hydraulic split buffer').sum()
         mass_error = max(mass_error, abs((mass+buffer)/initial_mass-1))
-        old = phi, strain, pressure, dilation, time
+        old = strain, pressure, dilation, time
     assert largest_increment > 1e-9, largest_increment
     assert porosity_error < 3e-13 and mass_error < 3e-12, (porosity_error, mass_error)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,

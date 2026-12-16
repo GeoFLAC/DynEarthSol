@@ -82,7 +82,45 @@ The smaller cell porosity reduces initial water mass and pressure loading
 by a factor of 2,000 at the same pressure. A finite limiting pressure slope
 therefore does not imply finite storage at zero porosity.
 
-## Compaction at small pore volume
+## Storage and stiffness on a common curve
+
+For a calibrated isotropic material with finite-density water, use the
+[frame measured at the reference porosity](#frame-calibration) for both
+initialization and subsequent loading. At fixed plastic history let
+$x$ be the pore strain, zero at the initial porosity. For isothermal
+elastic loading,
+
+$$
+dx=d\epsilon_v+dp/K_s,\qquad
+\frac{d\phi}{dx}=\alpha(\phi)-\phi,\qquad
+\alpha(\phi)=1-K_d(\phi)/K_s.
+$$
+
+Evaluate $K_d$, $G$ and $\alpha$ at the **storage porosity** even when
+only plastic deformation changes the permeability. The explicit mechanical
+increment uses the starting moduli. The pressure correction uses the
+change in the full pressure load. In a saturated element that load is
+$\alpha p$. In a partially filled element the saturation law also enters
+the load. The mass balance uses the same pore-volume derivative.
+
+For $G_s/K_s=3/4$, both moduli scale as $(1-\phi/\phi_r)^2$ and the
+pore-strain equation is logistic. Otherwise DES tabulates
+$\int d\phi/(\alpha-\phi)$ per material using four-point Gauss quadrature
+and interpolates its inverse and slope together. As $\phi$ tends to zero,
+$K_d$ and $G$ tend to the grain moduli and $\alpha$ tends to zero.
+As $\phi$ approaches $\phi_r$ from below, both moduli vanish and
+$\alpha$ tends to one. The solid mechanics equations require positive
+stiffness. An accepted state must remain below $\phi_r$.
+
+Recovery subtracts the recovered dilation from $x$. The pre-existing
+porous share receives the extra plastic volume
+$\delta=(b-\alpha)d\epsilon_v^p$ at fixed pressure and temperature.
+For a trial fraction $u$, DES uses $u+\delta$ for opening and
+$u\exp(\delta/u)$ for closure to preserve positivity. Both increments
+have the same first derivative at zero. Inverting the storage curve gives
+the strain increment distributed over the transport substeps.
+
+## Compaction without a calibrated frame
 
 For a pre-existing pore fraction $\phi_0$ with $\alpha_0>\phi_0>0$,
 let $x$ denote the pore strain. For isothermal elastic loading,
@@ -117,18 +155,24 @@ a small-strain approximation even when the transport geometry evolves.
 
 ## Initially intact material
 
-For the first constitutive test, use the Mori–Tanaka estimate for spherical
-voids in an isotropic solid with grain moduli $K_s,G_s$. With $u$ the
-current pore fraction of that constituent,
+A positive frame measurement also determines the curve when the initial
+porosity is zero. After plastic opening, the elastic increment follows
+the same curve as a pre-existing pore at that fraction. If only the
+intact moduli $K_s,G_s$ are known, the rigidity endpoint is undetermined.
+DES uses ordinary spherical DEM in that case, setting $\phi_r=1$ in
+the same [frame equations](#frame-calibration). This leaves porosity
+unscaled. Estimating a lower rigidity endpoint requires a measurement
+at positive porosity. Both moduli evolve. At small pore fraction $u$,
 
 $$
-K_d(u)=K_s\frac{1-u}{1+3K_s u/(4G_s)},\qquad
-\alpha(u)=1-K_d(u)/K_s.
+K_d/K_s=1-\left(1+\frac{3K_s}{4G_s}\right)u+O(u^2),\qquad
+\alpha=1-K_d/K_s .
 $$
 
-This updates the drained bulk modulus and scalar pressure coupling together.
-The shear modulus stays fixed. At $u=0$ the intact solid has $K_d=K_s$ and
-$\alpha=0$, so purely elastic strain cannot create the first pore.
+The initial bulk slope agrees with the spherical Mori–Tanaka estimate.
+At $u=0$, $K_d=K_s$, $G=G_s$ and $\alpha=0$, so elastic strain alone
+cannot create the first pore. As $u$ approaches $\phi_r$ from below,
+both moduli approach zero and $\alpha$ approaches one.
 The spherical shape is a test assumption. Thin cracks can have a different
 compliance at the same porosity. See [Selvadurai and Suvorov
 (2020)](https://doi.org/10.1038/s41598-020-75979-6).
@@ -138,12 +182,12 @@ corner for the lumped mass calculation. For an initially intact share $w$,
 that volume fraction is $wu$. The first plastic dilation opens a pore
 according to $du=(b-u)d\epsilon_v^p$. For an open pore, integrate this
 law with the compaction limit above using the starting $u$ and $b$
-as the reference pair. Use the trial $u$ and its Mori–Tanaka coefficient
-as the reference pair for $du=(\alpha-u)(d\epsilon_v^e+dp/K_s)$.
+as the reference pair. Starting at this trial $u$, apply
+$du=(\alpha(u)-u)(d\epsilon_v^e+dp/K_s)$ along the same DEM curve.
 The pressure increment applies to filled pores. Trapped water resists
 further closure. In a mixed element, only the initially porous constituents
-enter the separate $(b-\alpha_0)d\epsilon_v^p$ correction. The element
-uses harmonic bulk stiffness and volume-weighted coupling.
+enter the separate $(b-\alpha)d\epsilon_v^p$ correction. The element
+uses harmonic bulk and shear moduli and volume-weighted coupling.
 
 ## Limits on plastic shear flow
 
@@ -255,13 +299,73 @@ Darcy step. Repeated remeshing can broaden that front. Resolve barriers
 with several elements and check sensitivity to mesh size and remesh
 frequency when interpreting water penetration.
 
+## Measurement and initial porosity
+
+Use `mat.reference_porosity` for the porosity at which the drained bulk
+and shear moduli, Biot coefficient and intrinsic permeability were measured.
+The initial porosity defaults to this value. If only the initial porosity
+is given, it also sets the reference. Both default to zero. Supply one
+value for all materials or one value per material.
+
+These two inputs describe the same initial state. The first gives the
+properties at the start. The second gives measurements at 10% porosity
+and starts at 20%. Both use evolving porosity and Kozeny–Carman permeability.
+
+| Input | At the start | At the measurement |
+|---|---|---|
+| `ic.porosity_by_mattype` | [0.2] | [0.2] |
+| `mat.reference_porosity` | omitted | [0.1] |
+| `mat.bulk_modulus` (Pa) | [1.8e7] | [3.2e7] |
+| `mat.shear_modulus` (Pa) | [1.35e7] | [2.4e7] |
+| `mat.biot_coeff` | [0.64] | [0.36] |
+| `mat.hydraulic_perm` (m²) | [1.0125e-13] | [1e-14] |
+
+### Frame calibration
+
+DES calibrates the isotropic frame at input. This assumes spherical
+voids, a single solid for each material and comparable pressure
+and temperature at both states. The [modified differential effective medium
+model](https://doi.org/10.1029/95GL00164) uses $c=\phi/\phi_r$, where
+$\phi_r$ is the extrapolated loss of rigidity. This is independent of
+`mat.critical_porosity`, which limits shear dilation. The conversion
+requires positive drained moduli, a positive measurement porosity and
+a finite $K_s$ supplied directly or inferred from $K_d/(1-\alpha)$.
+An intact measurement alone cannot determine $\phi_r$.
+
+For [spherical pores](https://escholarship.org/content/qt49c0w00v/qt49c0w00v.pdf#page=13),
+write $\beta=G/K_d$, $B=3/4$, $x=\log(G_s/G_{ref})$. Solve
+
+$$
+\beta_s=B+(\beta_{ref}-B)e^{3x/5},\qquad
+1-\alpha_{ref}=e^{-x}\beta_s/\beta_{ref}.
+$$
+
+Then $t_{ref}=x/2-\log[(\beta_s+B)/(\beta_{ref}+B)]/6$ gives
+$\phi_r=\phi_{ref}/(1-e^{-t_{ref}})$. Require $0\le\phi_0<\phi_r\le1$.
+At $t=-\log(1-\phi_0/\phi_r)$, solve for $y=\log(G_s/G)$ using
+
+$$
+\beta=B+(\beta_s-B)e^{-3y/5},\qquad
+y-2t+\tfrac13\log[(\beta+B)/(\beta_s+B)]=0.
+$$
+
+This gives $K_d=G/\beta$ and $\alpha=1-K_d/K_s$ at the start.
+For finite-density flow, substitute the current storage porosity for
+$\phi_0$ to evaluate both moduli and coupling during deformation. Even
+when no reference key is supplied, a positive starting porosity with
+$\phi_0<\alpha_0<1$ and positive isotropic moduli provides a calibration.
+If that same-state fit gives $\phi_r>1$, DES warns and retains the
+reference Biot law. Changing the initial state requires a valid fit.
+Incompressible grains and linear storage retain their respective laws.
+
 ## Inputs and diagnostics
 
 Use `control.fluid_mass_option=1` with coupled quasistatic hydraulics,
 `control.has_PT=false`, and isothermal conditions for
-initially intact materials. Set their initial porosity to zero, give the
-solid bulk and positive shear moduli, and use $K_d=K_s$ and $\alpha=0$
-if supplying grain modulus or Biot coefficient. Pore recovery requires
+initially intact materials. Set the initial porosity to zero. With a
+positive measurement porosity DES infers the solid moduli. With an
+intact measurement, give the solid bulk and positive shear moduli and
+use $K_d=K_s$ and $\alpha=0$. Pore recovery requires
 pre-existing porosity. With multiple materials on a moving mesh, DES
 enables `mesh.conservative_material_remap` when omitted and rejects an
 explicit false setting. These input conditions also apply under MPI.
@@ -287,10 +391,18 @@ but cannot reconstruct the elastic part of the earlier history.
 For `mat.permeability_evolution_option` equal to `1` or `2`, use
 $k=k_{\rm ref}F(\phi_k)/F(\phi_{\rm ref})$ with $F(x)=x^3/(1-x)^2$
 or $F(x)=x^n$, respectively. `mat.hydraulic_perm` gives $k_{\rm ref}$
-in m². `mat.permeability_reference_porosity` defaults to the initial
-porosity. Supply a positive value below one when the initial porosity is
-zero and $k_{\rm ref}>0$. With permeability option `0`, permeability
+in m². A positive evolving permeability requires a positive measurement
+porosity below one. DES first evaluates each material at the element's
+transport porosity, then takes the harmonic mean weighted by material
+fraction. This also applies when the exponents differ. Initially intact
+materials retain the positive reference for reopening. With option `0`, permeability
 is constant when open. A pore-free element has zero permeability.
+
+For a permeability measured at another porosity $p$, enter
+$k_{\rm ref}=k(p)F(\phi_{\rm ref})/F(p)$. Legacy inputs with
+`mat.permeability_reference_porosity` keep the original permeability-only
+normalization and supply the frame properties at the initial state.
+Do not combine the two reference keys.
 
 `created pore saturation` is nodal and is saved as zero when there is no
 created space. In elements containing an initially intact constituent,
@@ -301,9 +413,19 @@ residual saturation. Its relative permeability factor is one while
 open because the vented model neglects capillary entry resistance.
 An empty pore can receive water. The donor inventory limits outflow.
 Existing pore constituents retain their own relative permeability laws.
+When several frames evolve in one element, the host contribution to
+water volume per bulk volume is $\sum_m w_m \phi_m S_m$ for material
+volume fractions $w_m$. Evaluate each $\phi_m S_m$ and its derivative at
+the trial pressure. Flow uses a common transport porosity to evaluate
+each $k_m$ before forming the ratio of the harmonic means of $k_m k_{r,m}$
+and $k_m$. A change of measurement point preserves both means when
+the same physical permeability curve is supplied.
 
 `Biot coefficient` and `drained bulk modulus` are element
-fields. Restart preserves the filling state and corner volumes.
+fields. DEM runs also output `drained shear modulus`. Restart
+preserves the filling state and corner volumes. Finite-density checkpoints
+must match the saved frame law, including its grain moduli and rigidity
+endpoint. A checkpoint from a different frame law cannot be continued.
 Checkpoints store a pore closure version with the strain. For a checkpoint
 without this version, DES converts the strain at fixed pore volume and
 checks saved nodal water masses when available. If the conversion would
@@ -326,9 +448,10 @@ a three-column domain. An impermeable middle column must keep the
 interior dry. The connected case must admit water and conserve the
 total inventory during subsequent sealed compaction. A drained cell
 with $\phi_0=0.02$ and $\alpha_0=0.6$ checks the compaction curve and
-elastic unloading. A further sealed compression of 0.001 in the
-exponential regime with $K_s=50$ MPa must produce 19,375 Pa. A
-separate cell checks shear at $-5^\circ$ before opening and after filling
+elastic unloading. After 8% drained compression a further sealed
+compression of 0.001 with $K_s=50$ MPa tests the pressure and axial
+stress against the independently integrated equations in
+[mass_reference.py](mass_reference.py). A separate cell checks shear at $-5^\circ$ before opening and after filling
 at 8 kPa. The latter checks mass and pressure under time-step refinement.
 
 The moving-mesh test also uses $K_f=2.2$ GPa in a homogeneous solid.

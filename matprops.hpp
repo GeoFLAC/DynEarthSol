@@ -205,6 +205,38 @@ public:
     double existing_biot(int e) const;
     #pragma acc routine seq
     double host_coupling(int e) const;
+    struct StoragePoint { double phi, coupling; };
+    #pragma acc routine seq
+    StoragePoint host_state(int e, double strain) const;
+    #pragma acc routine seq
+    StoragePoint material_state(int m, double strain) const;
+    #pragma acc routine seq
+    bool mixed_frame(int e) const { return !frames.empty() && nmat > 1 && sole_material[e] < 0; }
+    #pragma acc routine seq
+    double pore_coordinate(int e, double phi) const;
+    #pragma acc routine seq
+    double strain_at(int e) const { return pore_strain ? (*pore_strain)[e] : 0; }
+    #pragma acc routine seq
+    bool evolving_frame() const { return !frames.empty(); }
+    #pragma acc routine seq
+    double opened_biot(int e, double pore) const;
+    #pragma acc routine seq
+    StoragePoint opened_state(int e, double pore, double dx) const;
+    #pragma acc routine seq
+    DrainedFrame drained_frame(int e) const;
+    #pragma acc routine seq
+    void elastic_moduli(int e, double &bulk, double &shear) const
+    {
+        if (evolving_frame()) {
+            const auto f = drained_frame(e);
+            bulk = f.bulk;
+            shear = f.shear;
+        } else {
+            bulk = bulkm(e);
+            shear = shearm(e);
+        }
+    }
+    bool frame_valid(int e) const;
     #pragma acc routine seq
     double compaction_factor(int e) const;
     #pragma acc routine seq
@@ -214,14 +246,7 @@ public:
 
     // Volume-weighted properties of the initially intact constituents.
     struct PoreFrame {
-        double weight = 0, plastic = 0, beta = 0, shear_compliance = 0;
-        // Mori-Tanaka spherical voids, Selvadurai & Suvorov (2020).
-        #pragma acc routine seq
-        double biot(double pore) const
-        {
-            if (pore == 0 || weight == 0) return 0;
-            return pore*(beta+shear_compliance)/(beta+shear_compliance*pore/weight);
-        }
+        double weight = 0, plastic = 0, beta = 0;
     };
     #pragma acc routine seq
     PoreFrame pore_frame(int e) const { return has_opening_material ? pore_frames[e] : PoreFrame{}; }
@@ -265,16 +290,23 @@ public:
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
-    // Unnormalized pore share: the material weight times its reference porosity.
+    // Unnormalized share of host pores. A common factor cancels for a single material.
     #pragma acc routine seq
-    double pore_weight(int e, int m) const { return material_weight(e, m) * porosity0[m]; }
+    double pore_weight(int e, int m) const
+    {
+        const double w = material_weight(e,m);
+        if (!w || !porosity0[m]) return 0;
+        return w*(mixed_frame(e) ? material_state(m,strain_at(e)).phi : porosity0[m]);
+    }
     // Intrinsic permeability of material m (m^2).
     #pragma acc routine seq
-    double material_permeability(int m) const { return hydraulic_perm[m]; }
+    double material_permeability(int m, double pore) const;
     // Saturation law of material m; has_partial_saturation when any law is unsaturated.
     #pragma acc routine seq
     const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
     const bool has_partial_saturation;
+    // Communication and pressure assembly use the same active laws on every rank.
+    bool active_retention = false;
     const bool use_saturated_heat_capacity;
     // Partly saturated pores store fluid compressibility only in their water.
     const bool saturation_weighted_storage;
@@ -417,6 +449,8 @@ private:
 
     // A porosity table excludes nonporous materials from fluid property means.
     #pragma acc routine seq
+    int single_value(const double_vec &values, int e, const double_vec *porosity) const;
+    #pragma acc routine seq
     double arithmetic_property(const double_vec &values, int e,
                                const double_vec *porosity = nullptr) const;
     #pragma acc routine seq
@@ -450,6 +484,15 @@ private:
                            MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
     std::vector<PoreFrame> pore_frames;
+    std::vector<FrameCurve> frames;
+    struct PoreSample { double x, phi, slope, curvature; };
+    std::vector<PoreSample> samples;
+    int_vec offsets;
+    void prepare_storage();
+    #pragma acc routine seq
+    StoragePoint curve_state(int m, double strain) const;
+    #pragma acc routine seq
+    double curve_coordinate(int m, double phi) const;
     #pragma acc routine seq
     PoreFrame intact_frame(int e) const;
 
@@ -457,6 +500,8 @@ private:
     // detect that it moved. A version counter bumped by each mutation site would go
     // stale the first time one is added.
     int_vec cache_markers;
+    // A single constituent needs no averaging in the transport substeps.
+    int_vec sole_material;
     double_vec cache_fractions;
     double_vec heat_capacity, therm_cond;
     double_vec fluid_heat_capacity;

@@ -979,7 +979,8 @@ def main():
     # a fixed mesh in 2D and 3D, MMG remeshing, which remaps the water content
     # on root, the saturation-weighted storage, and physical inertia, which
     # rebuilds the mass from the pressure at every step.
-    unsaturated = [("fixed", 2), ("remesh", 2), ("weighted", 2), ("inertia", 2)]
+    unsaturated = [("fixed", 2), ("remesh", 2), ("weighted", 2), ("inertia", 2),
+                   ("layer", 2), ("unused", 2)]
     if args.serial3d:
         unsaturated.append(("fixed", 3))
     for variant, ndims in unsaturated:
@@ -991,6 +992,14 @@ def main():
                           pore_saturation_alpha="[1e-6]", pore_saturation_n="[1.6]",
                           pore_saturation_residual="[0.1]")
         cfg["bc"].update(hbc_z1="3", hbc_val_z1="-1e-10")
+        if variant in ("layer", "unused"):
+            # One partition can be entirely saturated. Both ranks must
+            # exchange the same hydraulic fields, even when the layer is absent.
+            cfg["mesh"].update(xlength="4000", zlength="20000")
+            cfg["ic"].update(mattype_option="1", num_mattype_layers="2",
+                             layer_mattypes="[1,0]" if variant == "layer" else "[0,0]",
+                             mattype_layer_depths="[0.1]", porosity_by_mattype="[0.1,0.1]")
+            cfg["mat"].update(num_materials="2", pore_saturation_option="[0,1]")
         if variant == "weighted":
             cfg["mat"]["pore_saturation_storage_option"] = "1"
         if variant == "inertia":

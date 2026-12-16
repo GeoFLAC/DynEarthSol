@@ -1310,7 +1310,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.porosity_option", opt::value<int>()->default_value(0),
          "Porosity initialization: 0 by material type.")
         ("ic.porosity_by_mattype", opt::list()->default_value("[0.0]"),
-         "Initial pore volume fraction, one value for all materials or one per material.")
+         "Initial pore volume fraction, one value for all materials or one per material. "
+         "Defaults to mat.reference_porosity when supplied, otherwise zero.")
         ("ic.hydrostatic_head", opt::value<double>(&p.ic.hydrostatic_head)->default_value(0),
          "Hydrostatic zero-pressure elevation in m for pore_pressure_option=0. Pressure is rho_f*g*(hydrostatic_head - z).")
          ("ic.has_body_force_adjustment", opt::value<bool>(&p.ic.has_body_force_adjustment)->default_value(false),
@@ -1557,12 +1558,16 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
          "Models 1 and 2 require evolving porosity.")
+        ("mat.reference_porosity", opt::list()->default_value("[]"),
+         "Measurement porosity for bulk_modulus, shear_modulus, biot_coeff and hydraulic_perm. "
+         "Defaults to the initial porosity. A different initial state requires a positive reference "
+         "and finite grain modulus. Finite-density flow updates calibrated isotropic moduli and "
+         "Biot coupling with storage porosity using spherical modified DEM.")
         ("mat.permeability_reference_porosity", opt::list()->default_value("[]"),
-         "Porosity at which hydraulic_perm is measured. Defaults to ic.porosity_by_mattype. "
-         "Supply a positive reference for evolving positive permeability at zero initial porosity.")
+         "Legacy permeability-only measurement porosity. Cannot be combined with mat.reference_porosity.")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),
          "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2. "
-         "Material exponents use material volume fractions when available and marker counts otherwise.")
+         "Evaluate each material at the transport porosity before taking the harmonic mean.")
         ("mat.pore_recovery_time", opt::list()->default_value("[0]"),
          "Recovery time in seconds at pore_recovery_temperature; 0 disables recovery. "
          "Recovery acts on the Biot porosity change from plastic volumetric strain. "
@@ -1792,6 +1797,87 @@ static void get_numbers(const opt::Registry &vm, const char *name,
                   (len == 1 ? " number (" : " numbers ("), len_name, ")",
                   (one_for_all && len != 1 ? " or 1 for all" : ""), " as '[d0, d1, ...]', got '",
                   str, "'.");
+    }
+}
+
+
+static double checked_biot(int m, double kd, double ks, bool supplied, double alpha)
+{
+    if (!(kd > 0 && kd <= ks && std::isfinite(ks)))
+        die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < bulk_modulus <= bulk_modulus_s, both finite.");
+    const double derived = (ks-kd)/ks;
+    if (supplied && !(std::fabs(alpha-derived) <= 8*std::numeric_limits<double>::epsilon()))
+        die_error(EXIT_CONFIG_VALUE, "Inconsistent Biot coefficient for material ", m,
+                  ". mat.biot_coeff and mat.bulk_modulus_s must satisfy alpha = 1 - Kd/Ks.");
+    return derived;
+}
+
+
+// Spherical modified DEM. Invert the drained measurement for the solid
+// shear modulus and the rigidity endpoint, then evaluate at the initial
+// porosity. See benchmarks/poromechanics/pore-storage.md for the equations.
+static void initialize_reference_material(Param &p, int m, double ref, bool has_biot,
+                                          const double_vec &grain_bulk)
+{
+    Mat &mat = p.mat;
+    const double phi = p.ic.porosity[m];
+    double &kd = mat.bulk_modulus[m], &g = mat.shear_modulus[m], &a = mat.biot_coeff[m];
+    if (!grain_bulk.empty()) a = checked_biot(m, kd, grain_bulk[m], has_biot, a);
+    if (!(ref > 0 && ref <= a && a < 1 && kd > 0 && g > 0 && mat.ti_stiffness.empty()))
+        die_error(EXIT_CONFIG_VALUE, "Material ", m, " needs positive isotropic K, G and "
+                  "0 < mat.reference_porosity <= biot_coeff < 1 to change the initial porosity.");
+    const double ks = grain_bulk.empty() ? kd/(1-a) : grain_bulk[m];
+    const double b = g/kd, B = .75;
+    // x = log(Gs/Gref). Kref/Ks decreases monotonically from 1 to
+    // at most 1-alpha on this interval. Use expm1 near the dense end.
+    double lo = 0, hi = -2.5*std::log1p(-a);
+    for (;;) {
+        const double x = (lo+hi)/2;
+        if (x == lo || x == hi) break;
+        const double change = (B/b)*std::expm1(-.6*x);
+        const double residual = a < .5 ? -std::expm1(-.4*x)-std::exp(-.4*x)*change-a :
+                                         (1-a)-std::exp(-.4*x)*(1+change);
+        if (residual < 0) lo = x;
+        else hi = x;
+    }
+    const double x = (lo+hi)/2;
+    const double gs = b == B ? B*ks : g*std::exp(x), bs = gs/ks;
+    const double t_ref = .5*x-std::log1p((b-B)*std::expm1(.6*x)/(b+B))/6;
+    double limit = ref/(-std::expm1(-t_ref));
+    if (std::fabs(limit-1) <= 32*std::numeric_limits<double>::epsilon()) limit = 1;
+    if (phi == ref && limit > 1) {
+        std::cerr << "Warning: material " << m << " has inferred DEM rigidity limit " << limit
+                  << " > 1. Retaining the reference Biot law.\n";
+        return;
+    }
+    if (!(phi < limit && limit <= 1 && bs > 0 && std::isfinite(bs)))
+        die_error(EXIT_CONFIG_VALUE, "Material ", m, " requires initial porosity below the "
+                  "modified DEM rigidity limit and a limit at most one. Inferred limit: ", limit);
+
+    const FrameCurve curve{ks,gs,limit};
+    if (p.control.fluid_mass_option == 1) {
+        if (mat.frames.empty()) mat.frames.resize(mat.nmat);
+        mat.frames[m] = curve;
+    }
+    if (phi == ref) return;
+    const auto initial = curve.at(phi);
+    kd = initial.bulk;
+    g = initial.shear;
+    a = initial.biot;
+    if (!(kd > 0 && g > 0 && phi <= a && a < 1 && std::isfinite(kd) && std::isfinite(g)))
+        die_error(EXIT_CONFIG_VALUE, "Material ", m, " has an unrepresentable initial DEM state.");
+
+    // Mix the permeabilities at the actual start, before any element
+    // averaging. A closed solid needs a positive anchor to reopen.
+    double &k = mat.hydraulic_perm[m];
+    if (phi > 0 && mat.permeability_evolution_option) {
+        if (k > 0) {
+            k = mat.permeability_evolution_option == 1 ? kozeny_carman(k,ref,phi) :
+                k*std::pow(phi/ref, mat.permeability_exponent[m]);
+            if (!(k > 0 && std::isfinite(k)))
+                die_error(EXIT_CONFIG_VALUE, "Unrepresentable initial permeability for material ", m);
+        }
+        mat.permeability_reference_porosity[m] = phi;
     }
 }
 
@@ -3321,20 +3407,26 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type).");
         if (legacy_porosity && !vm.defaulted("ic.porosity_by_mattype"))
             die(EXIT_CONFIG_VALUE, "Specify only ic.porosity_by_mattype or mat.porosity.");
-        get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity_by_mattype",
-                    p.ic.porosity, p.mat.nmat, nmat_key, true);
+        auto &reference = p.mat.permeability_reference_porosity;
+        const bool common = read_numbers(vm.str("mat.reference_porosity"), reference, 0) != 0;
+        const bool perm_only = read_numbers(vm.str("mat.permeability_reference_porosity"), reference, 0) != 0;
+        if (common && perm_only)
+            die(EXIT_CONFIG_VALUE, "Specify only mat.reference_porosity or mat.permeability_reference_porosity.");
+        if (common || perm_only)
+            get_numbers(vm, common ? "mat.reference_porosity" : "mat.permeability_reference_porosity",
+                        reference, p.mat.nmat, nmat_key, true);
+        if (common && !legacy_porosity && vm.defaulted("ic.porosity_by_mattype"))
+            p.ic.porosity = reference;
+        else
+            get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity_by_mattype",
+                        p.ic.porosity, p.mat.nmat, nmat_key, true);
+        if (reference.empty()) reference = p.ic.porosity;
         if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
                          [](double phi) { return phi >= 0 && phi <= 1; }))
             die(EXIT_CONFIG_VALUE, "Initial porosity must be between 0 and 1.");
         if (p.control.has_hydraulic_diffusion)
             check_phase_transition_porosity(p);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
-        if (read_numbers(vm.str("mat.permeability_reference_porosity"),
-                         p.mat.permeability_reference_porosity, 0) == 0)
-            p.mat.permeability_reference_porosity = p.ic.porosity;
-        else
-            get_numbers(vm, "mat.permeability_reference_porosity", p.mat.permeability_reference_porosity,
-                        p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
@@ -3375,6 +3467,17 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         double_vec grain_bulk;
         if (has_grain_bulk)
             get_numbers(vm, "mat.bulk_modulus_s", grain_bulk, p.mat.nmat, nmat_key, true);
+        for (int m = 0; m < p.mat.nmat; ++m) {
+            const double phi = p.ic.porosity[m];
+            const double a = has_grain_bulk ? 1-p.mat.bulk_modulus[m]/grain_bulk[m] : p.mat.biot_coeff[m];
+            if (common && reference[m] != phi) {
+                initialize_reference_material(p,m,reference[m],has_biot,grain_bulk);
+            } else if (p.control.fluid_mass_option == 1 && phi > 0 && phi < a && a < 1 &&
+                       p.mat.shear_modulus[m] > 0 && p.mat.ti_stiffness.empty()) {
+                // A permeability-only measurement cannot set the frame calibration.
+                initialize_reference_material(p,m,phi,has_biot,grain_bulk);
+            }
+        }
         for (int m = 0; m < p.mat.nmat; ++m)
             if (p.control.has_thermal_pressurization &&
                 !(std::isfinite(p.mat.alpha[m]) && std::isfinite(p.mat.fluid_alpha[m])))
@@ -3450,7 +3553,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     die(EXIT_CONFIG_VALUE, "Evolving porosity requires initial porosity below one.");
                 if (p.mat.permeability_evolution_option &&
                     (!(ref >= 0 && ref < 1) || (ref == 0 && p.mat.hydraulic_perm[m] > 0)))
-                    die(EXIT_CONFIG_VALUE, "Evolving positive permeability requires 0 < mat.permeability_reference_porosity < 1.");
+                    die(EXIT_CONFIG_VALUE, "Evolving positive permeability requires 0 < mat.reference_porosity < 1.");
                 if (!positive(kd) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
                     !positive(p.mat.fluid_bulk_modulus[m]) ||
@@ -3482,6 +3585,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                         die(EXIT_CONFIG_VALUE,"An intact zero-porosity material requires biot_coeff=0 and Kd=Ks.");
                     alpha = 0;
                     p.mat.grain_compressibility[m] = 1/kd;
+                    // Without a porous measurement, ordinary spherical DEM
+                    // is the unscaled member of the same family.
+                    if (p.mat.frames.empty()) p.mat.frames.resize(p.mat.nmat);
+                    auto &curve = p.mat.frames[m];
+                    if (!curve.limit) curve = FrameCurve{kd,p.mat.shear_modulus[m],1.};
                     continue;
                 }
                 if (phi == 0) {
@@ -3499,15 +3607,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 double &beta_s = p.mat.grain_compressibility[m];
                 if (has_grain_bulk) {
                     const double ks = grain_bulk[m];
-                    if (!positive(ks) || ks < kd)
-                        die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < bulk_modulus <= bulk_modulus_s, both finite.");
-                    const double derived_alpha = (ks - kd) / ks;
-                    const double roundoff = 8 * std::numeric_limits<double>::epsilon();
-                    if (has_biot && !(std::fabs(alpha - derived_alpha) <= roundoff)) {
-                        std::cerr << "Inconsistent Biot coefficient for material " << m << ".\n";
-                        die(EXIT_CONFIG_VALUE, "mat.biot_coeff and mat.bulk_modulus_s must satisfy alpha = 1 - Kd/Ks.");
-                    }
-                    alpha = derived_alpha;
+                    alpha = checked_biot(m, kd, ks, has_biot, alpha);
                     beta_s = 1 / ks;
                 } else {
                     beta_s = (1 - alpha) / kd;

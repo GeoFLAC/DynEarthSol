@@ -9,9 +9,15 @@ from dataclasses import dataclass
 import json
 import math
 
-from scipy.integrate import quad
+from functools import cached_property
+from scipy.integrate import quad, solve_ivp
 from scipy.optimize import brentq
 import numpy as np
+
+
+def spherical_factors(k, g):
+    r = k/g
+    return 1+.75*r, 5*(3*r+4)/(9*r+8)
 
 
 class Transport:
@@ -66,14 +72,15 @@ class Transport:
 
     def state(self, p, t, fraction):
         c = self.cell
-        phi = c.alpha-(c.alpha-self.phi0[:,None])*np.exp(-fraction*self.de[:,None]-
+        phi, k, _ = c.frame(fraction*self.de[:,None]+
             (p[self.conn]-self.p0[self.conn].mean(axis=1)[:,None])/c.grain_bulk)
+        alpha = 1-k/c.grain_bulk
         rho = self.density(p,t)[self.conn]
         weight = self.v0[:,None]*np.exp(fraction*self.de[:,None])/self.conn.shape[1]
         mass = self.scatter(weight*rho*phi)
-        mp = self.scatter(weight*rho*(phi/c.fluid_bulk+(c.alpha-phi)/c.grain_bulk))
+        mp = self.scatter(weight*rho*(phi/c.fluid_bulk+(alpha-phi)/c.grain_bulk))
         mt = self.scatter(-weight*rho*phi*c.fluid_expansion)
-        moving = self.scatter(weight*rho*c.alpha*self.de[:,None])/self.duration
+        moving = self.scatter(weight*rho*alpha*self.de[:,None])/self.duration
         return mass,mp,mt,moving
 
     def darcy_fluxes(self, p, t, retention=None):
@@ -144,6 +151,64 @@ class Cell:
     solid_density: float = 2650.
     solid_heat: float = 1000.
     fluid_heat: float = 4180.
+    shear: float = 1e7
+
+    @cached_property
+    def path(self):
+        """Independently integrate spherical DEM in log bulk modulus and
+        then the three coupled incremental equations in volume strain."""
+        k0 = self.grain_bulk*(1-self.alpha)
+        def backward(u, y):
+            p, q = spherical_factors(k0*math.exp(u),y[0])
+            return y[0]*q/p, 1/p
+        def solve(f, x, y):
+            sol = solve_ivp(f,(0,x),y,method='DOP853',rtol=3e-14,atol=1e-17,dense_output=True)
+            assert sol.success, sol.message
+            return sol.sol
+        u = -math.log1p(-self.alpha)
+        _, t = solve(backward,u,[self.shear,0])(u)
+        limit = self.phi0/(-math.expm1(-t))
+        if limit > 1+1e-12:
+            return None
+        def rate(x, state):
+            phi,k,g = state
+            p,q = spherical_factors(k,g)
+            slope = 1-k/self.grain_bulk-phi
+            return slope, -k*p*slope/(limit-phi), -g*q*slope/(limit-phi)
+        start = [self.phi0,k0,self.shear]
+        return solve(rate,-.1,start), solve(rate,min(.05,.8*(limit-self.phi0)),start)
+
+    def frame(self, x):
+        if self.path is None:
+            return (self.alpha-(self.alpha-self.phi0)*np.exp(-x),
+                    (1-self.alpha)*self.grain_bulk, self.shear)
+        if np.min(x) < self.path[0].t_min or np.max(x) > self.path[1].t_max:
+            raise ValueError('Reference strain outside the integrated path')
+        if np.ndim(x) == 0:
+            return self.path[int(x>0)](x)
+        values = np.asarray(x).ravel()
+        result = np.empty((3,len(values)))
+        for sol, mask in zip(self.path, (values <= 0, values > 0)):
+            if mask.any():
+                result[:,mask] = sol(values[mask])
+        return result.reshape((3,)+x.shape)
+
+    def lag(self, dim, x):
+        _, k, g = self.frame(x)
+        return (1-k/self.grain_bulk)**2/(k+(g/3 if dim==2 else 0))
+
+    def axial(self, strain, steps):
+        """Explicit strain increments use the previous mechanical tangent."""
+        stress = 0.
+        for i in range(steps):
+            eps = strain*i/steps
+            p = self.sealed_pressure(self.reference_temperature,eps)
+            _, k, g = self.frame(eps+p/self.grain_bulk)
+            stress += (k+4*g/3)*strain/steps
+        p = self.sealed_pressure(self.reference_temperature,strain)
+        _, k, _ = self.frame(strain+p/self.grain_bulk)
+        return stress-(1-k/self.grain_bulk)*p
+
 
     @property
     def initial_mass(self):
@@ -155,8 +220,7 @@ class Cell:
 
     def porosity(self, pressure, temperature, strain=0., closure=0.):
         theta = temperature-self.reference_temperature
-        return self.alpha-(self.alpha-self.phi0)*math.exp(
-            -strain-pressure/self.grain_bulk+self.solid_expansion*theta+closure)
+        return self.frame(strain+pressure/self.grain_bulk-self.solid_expansion*theta-closure)[0]
 
     def density(self, pressure, temperature):
         return self.rho0*math.exp(pressure/self.fluid_bulk-
@@ -171,13 +235,10 @@ class Cell:
             pressure, temperature, strain, closure))*temperature
 
     def sealed_pressure(self, temperature, strain=0., closure=0.):
-        theta = temperature-self.reference_temperature
-        if self.fluid_bulk == self.grain_bulk:
-            return self.fluid_bulk*(math.log((self.phi0*math.exp(self.fluid_expansion*theta)+
-                (self.alpha-self.phi0)*math.exp(self.solid_expansion*theta+closure))/self.alpha)-strain)
-        lower = self.grain_bulk*(math.log((self.alpha-self.phi0)/self.alpha)-strain+
-                                 self.solid_expansion*theta+closure)
-        upper = max(0., self.fluid_bulk*.1, lower+self.fluid_bulk)
+        lower = -min(.02*self.grain_bulk,.1*self.fluid_bulk)
+        upper = -lower
+        while self.mass(lower, temperature, strain, closure) > self.initial_mass:
+            lower *= 2
         while self.mass(upper, temperature, strain, closure) < self.initial_mass:
             upper = lower+2*(upper-lower)
         return brentq(lambda p: self.mass(p, temperature, strain, closure)-self.initial_mass,
@@ -220,8 +281,9 @@ def checks():
             worst['sealed_mass'] = max(worst['sealed_mass'], abs(
                 cell.mass(p, temperature, strain)/cell.initial_mass-1))
             phi = cell.porosity(p, temperature, strain)
+            alpha = 1-cell.frame(strain+p/cell.grain_bulk)[1]/cell.grain_bulk
             tangent = cell.reference_volume*math.exp(strain)*cell.density(p, temperature)*(
-                phi/cell.fluid_bulk+(cell.alpha-phi)/cell.grain_bulk)
+                phi/cell.fluid_bulk+(alpha-phi)/cell.grain_bulk)
             numeric = (cell.mass(p+10., temperature, strain)-cell.mass(p-10., temperature, strain))/20
             worst['mass_tangent'] = max(worst['mass_tangent'], abs(numeric/tangent-1))
     for theta in (1., 10., 50.):
@@ -229,7 +291,7 @@ def checks():
         residual = cell.energy(0., t)-cell.energy(0., cell.reference_temperature)+\
                    cell.drained_outflow_heat(t)-cell.drained_heat(t)
         worst['energy_identity'] = max(worst['energy_identity'], abs(residual)/cell.drained_heat(t))
-    equal = Cell(grain_bulk=1e8)
+    equal = Cell(grain_bulk=1e8, shear=1e6)
     for eps in (-.01, 0., .01):
         p = equal.sealed_pressure(equal.reference_temperature, eps)
         assert abs(p+equal.fluid_bulk*eps) < 3e-8

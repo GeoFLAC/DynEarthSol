@@ -584,6 +584,19 @@ struct TIStiffness {
     }
 };
 
+// Spherical modified DEM, calibrated once from a drained measurement.
+struct DrainedFrame {
+    double bulk, shear, biot;
+};
+
+struct FrameCurve {
+    double ks = 0, gs = 0, limit = 0;
+    #pragma acc routine seq
+    DrainedFrame at(double phi) const;
+    #pragma acc routine seq
+    bool quadratic() const { return gs == .75*ks; }
+};
+
 struct Mat {
     int rheol_type;
     int phase_change_option;
@@ -629,6 +642,7 @@ struct Mat {
     // averages of each material's TI stiffness.
     double_vec bulk_modulus;
     double_vec shear_modulus;
+    std::vector<FrameCurve> frames;
     // Transverse isotropy, empty for isotropic laws: one unit symmetry axis in
     // model x, y, z, one Love stiffness and three Maxwell viscosity ratios per
     // material.

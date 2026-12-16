@@ -416,12 +416,17 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->phi(e);
             bin.write_cell_array(phi,"storage porosity");
         }
-        if (var.created_pores) {
+        if (var.created_pores)
             bin.write_point_array(*var.pore_fill,"created pore saturation");
+        if (var.created_pores || var.mat->evolving_frame()) {
             for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->alpha_biot(e);
             bin.write_cell_array(phi,"Biot coefficient");
             for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->bulkm(e);
             bin.write_cell_array(phi,"drained bulk modulus");
+            if (var.mat->evolving_frame()) {
+                for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->shearm(e);
+                bin.write_cell_array(phi,"drained shear modulus");
+            }
         }
     }
     if (var.pore_dilation) {

@@ -718,8 +718,9 @@ struct MpiSimulation::Impl {
             }
         }
         int extent[] = {global_n, global_e, rank == 0 && !ranks_hold_top_neighbors(),
-                        rank == 0 && master->mat->has_opening_material, rank == 0 && master->old_temperature};
-        MPI_Bcast(extent, 5, MPI_INT, 0, MPI_COMM_WORLD);
+                        rank == 0 && master->mat->has_opening_material, rank == 0 && master->old_temperature,
+                        rank == 0 && master->mat->active_retention};
+        MPI_Bcast(extent, 6, MPI_INT, 0, MPI_COMM_WORLD);
         global_n = extent[0];
         global_e = extent[1];
         surface_on_root = extent[2];
@@ -774,6 +775,7 @@ struct MpiSimulation::Impl {
                 }
                 if (!local.mat) local.mat = new MatProps(param, local);
                 else local.mat->refresh_elem_cache();
+                local.mat->active_retention = extent[5];
                 // All ranks participate in draining-time reductions, including
                 // those without a local opening and those with no owned rows.
                 local.mat->has_opening_material = extent[3];
@@ -1012,6 +1014,15 @@ struct MpiSimulation::Impl {
             const int e = surface_only ? part.surface_elements[i] : i;
             std::copy_n(recv.begin() + std::size_t(i) * nmat, nmat, (*local.material_fractions)[e].begin());
         }
+    }
+
+    // A change confined to one partition can change the width of every
+    // hydraulic halo. Agree on it at material updates, outside subcycling.
+    void refresh_retention() {
+        if (!local.mat->has_partial_saturation) return;
+        int active = rank == 0 && master->mat->active_retention;
+        MPI_Bcast(&active, 1, MPI_INT, 0, MPI_COMM_WORLD);
+        local.mat->active_retention = active;
     }
 
     // Send every rank root's material counts for the elements it holds, ghosts included.
@@ -1453,6 +1464,7 @@ struct MpiSimulation::Impl {
                 if (surface_fractions) {
                     scatter_material_fractions(true);
                     var.mat->refresh_elem_cache(var.top_elems);
+                    refresh_retention();
                 }
             }
             break;
@@ -1470,6 +1482,7 @@ struct MpiSimulation::Impl {
             // scatter_elemmarkers() refreshes the ranks' property caches from both.
             if (local.material_fractions) scatter_material_fractions();
             scatter_elemmarkers();
+            refresh_retention();
             break;
         case MpiOp::PrescribedSlip: {
             const bool build = arg != 0;

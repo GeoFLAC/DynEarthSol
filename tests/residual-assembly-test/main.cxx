@@ -2679,13 +2679,16 @@ static void test_thermal_subcycling() {
     m->param.control.has_darcy_heat_advection = true;
     reset_material(*m);
     for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    const double_vec start_temperature = m->temperature;
+    std::fill(old_temperature.begin(), old_temperature.end(), 273.);
     update_temperature(m->param, m->var, m->temperature, m->tmp_result);
     #pragma acc wait
     check("heat row bound", m->var.mat->thermal_step_limit, bound);
     double heat = 0;
     for (int n=0; n<nn; ++n) {
         check("subcycled heat eigenmode", m->temperature[n], 273 + decay*(n == 0 ? -NDIMS : 1));
-        check("thermal pressurization baseline untouched", old_temperature[n], 273);
+        check("thermal pressurization uses the start of the physical step",
+              old_temperature[n], start_temperature[n]);
         heat += capacity[n] * (m->temperature[n] - 273);
     }
     check("insulated heat conservation", heat, 0);

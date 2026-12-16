@@ -1764,7 +1764,9 @@ double compute_dt(const Param& param, Variables& var)
         }
 
         if (hydraulic && hydraulic_explicit_coupling(param)) {
-            double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
+            double bulk, shear;
+            var.mat->elastic_moduli(e,bulk,shear);
+            double modulus = bulk + 4.0/3.0*shear;
 #ifndef ACC
             if (uses_ti) modulus = ti_modulus;
 #endif
@@ -1785,9 +1787,9 @@ double compute_dt(const Param& param, Variables& var)
                 // rho_fict = K/(S*v)^2. Divide this length by S*v after
                 // reducing the global velocity, using the same GVS mass floor.
                 hydro_wave_length = std::min(hydro_wave_length,
-                    minh*std::sqrt(var.mat->bulkm(e)/modulus)/5);
+                    minh*std::sqrt(bulk/modulus)/5);
                 if (param.control.use_global_velocity_scaling) {
-                    const double density_floor = dry_density*var.mat->bulkm(e) / inertial_modulus;
+                    const double density_floor = dry_density*bulk / inertial_modulus;
                     hydro_wave_floor = std::min(hydro_wave_floor,
                         minh*std::sqrt(density_floor/modulus)/5);
                 }
@@ -1956,6 +1958,8 @@ void compute_mass(const Param &param, const Variables &var,
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             ElemCacheAccessor tr = tmp_result[e];
+            double bulk, shear;
+            var.mat->elastic_moduli(e,bulk,shear);
             double rho;
 
             if (param.control.is_quasi_static) {
@@ -1963,7 +1967,7 @@ void compute_mass(const Param &param, const Variables &var,
                     ? std::min(pseudo_speed_ATP,
                                std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
                     : pseudo_speed;
-                rho = var.mat->bulkm(e) / (speed * speed);
+                rho = bulk / (speed * speed);
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.
                 rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
@@ -1990,7 +1994,7 @@ void compute_mass(const Param &param, const Variables &var,
                     tr[hydraulic_check_slot] = 0;
                 }
             }
-            double ym = 9 * (*var.mat).bulkm(e) * (*var.mat).shearm(e) / (3 * (*var.mat).bulkm(e) + (*var.mat).shearm(e)) / NODES_PER_ELEM; // Young's modulus
+            const double ym = 9 * bulk * shear / (3 * bulk + shear) / NODES_PER_ELEM; // Young's modulus
 
             tr[0] = (*var.volume)[e];
             tr[1] = m;
@@ -2174,8 +2178,8 @@ void compute_pt_factors(const Param& param, const Variables& var,
             maxgrad2 = std::max(maxgrad2, g2);
         }
         const double h = 1/std::sqrt(maxgrad2);
-        const double shear = var.mat->shearm(e);
-        const double bulk = var.mat->bulkm(e);
+        double bulk, shear;
+        var.mat->elastic_moduli(e,bulk,shear);
         double effective = shear*var.dt;
         if (param.mat.rheol_type & MatProps::rh_viscous) {
             const double visc = (*var.viscosity)[e];

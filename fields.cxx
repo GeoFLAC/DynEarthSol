@@ -117,7 +117,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         (param.mat.rheol_type & MatProps::rh_plastic) &&
         (!var.mat->has_partial_saturation || var.fluid_split)) {
         for (int m = 0; m < param.mat.nmat; ++m) {
-            if (param.ic.porosity[m] > 0 && param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m]) {
+            if (param.ic.porosity[m] > 0 && (param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m] ||
+                (!param.mat.frames.empty() && param.mat.frames[m].limit > 0))) {
                 var.plastic_pore_content = new double_vec(e, 0);
                 var.pending_plastic_pore_content = new double_vec(e, 0);
                 break;

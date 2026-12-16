@@ -2535,7 +2535,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             }
             if (coupled && var.pending_plastic_pore_content) {
                 // The newly opened share already receives its own b*d(eps_p).
-                plastic_pore_coefficient = failure - var.mat->existing_biot(e);
+                plastic_pore_coefficient = failure - var.mat->host_coupling(e);
                 if (var.mat->can_open(e)) plastic_pore_coefficient -= var.mat->pore_frame(e).plastic;
             }
             if (shear_heating && strength && coupled) {
@@ -2570,9 +2570,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         TensorAccessor es = strain[e];
         TensorAccessor edot = strain_rate[e];
         const double old_s = use_stressyy ? trace(s) + syy : trace(s);
+        double bulkm, shearm;
+        var.mat->elastic_moduli(e,bulkm,shearm);
         if (has_hydraulic_diffusion && param.control.has_thermal_pressurization && var.old_temperature) {
             // alpha_solid is volumetric, consistent with the density law.
-            const double thermal = var.mat->bulkm(e) * var.mat->alpha_solid(e) *
+            const double thermal = bulkm * var.mat->alpha_solid(e) *
                                    hydraulic_temperature_change(var, e);
             for (int d = 0; d < NDIMS; ++d) s[d] -= thermal;
             if (var.mat->is_plane_strain) syy -= thermal;
@@ -2640,7 +2642,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 #ifndef ACC
         if (uses_ti) {
             const double bulk_shift = maxwell_material && param.mat.ti_stiffness.empty()
-                ? var.mat->bulkm(e) * (maxwell_dv - trace(de)) : 0;
+                ? bulkm * (maxwell_dv - trace(de)) : 0;
             double viscous_work = 0;
             const auto increment = var.mat->ti_stress_increment(
                 e, kelvin_components(de, 0), kelvin_components(s, syy),
@@ -2661,8 +2663,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
             {
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 if (coupled)
                 {
                     if (var.mat->is_plane_strain)
@@ -2682,7 +2682,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_viscous:
             {
                 heat_has_syy = use_stressyy;
-                double bulkm = var.mat->bulkm(e);
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
@@ -2692,8 +2691,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_maxwell:
             {
                 heat_has_syy = use_stressyy;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 maxwell(bulkm, shearm, viscosity[e], strain_dt, maxwell_dv, de, s,
                         use_stressyy ? &syy : nullptr, dpp);
@@ -2702,8 +2699,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_ep:
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
                                                       pore_pressure_shift, start_angles,
@@ -2725,8 +2720,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_evp:
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 // stress due to maxwell rheology
                 double sv[NSTR];
@@ -2778,8 +2771,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_ep_rsf: // rate-and-state frition model
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
 
                 // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
@@ -2817,8 +2808,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_evp_rsf: // rate-and-state frition model
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 // stress due to maxwell rheology
                 double sv[NSTR];
@@ -2890,8 +2879,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         const bool yielded = delta_plstrain[e] > 0;
         if (yielded && (plastic_pore_coefficient != 0 || var.pore_plastic_increment)) {
             const int dim = var.mat->is_plane_strain ? 3 : NDIMS;
-            const double shear = var.mat->shearm(e);
-            const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
+            const double bulk = dim * (bulkm - 2.0/3.0*shearm) + 2*shearm;
             const double final_trace = trace(s) + (var.mat->is_plane_strain ? syy : 0);
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
             double plastic_volume = trace(de) - elastic_volume;
@@ -2914,7 +2902,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,
                                     heat_maxwell, heat_has_syy, heat_syy_start, syy);
             else if (yielded)
-                heat = plastic_heat(var.mat->bulkm(e), var.mat->shearm(e), heat_start, s,
+                heat = plastic_heat(bulkm, shearm, heat_start, s,
                                     de, dpp, heat_has_syy, heat_syy_start, syy,
                                     plastic_work_pressure);
             (*var.shear_heating_rate)[e] = heat / var.dt;
