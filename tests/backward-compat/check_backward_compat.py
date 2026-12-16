@@ -30,10 +30,11 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, 'utils'))
+from convert_checkpoint import PAIR_REVISION   # the revisions' one place
 MODEL = 'compat'
 CFG = os.path.join(HERE, 'compat-2d.cfg')
 TIMEOUT = 900       # seconds per command; the case runs in seconds
-REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
 
 
 def fail(msg):
@@ -103,7 +104,7 @@ def check_first_frame(old, work, last, is_vtkhdf, yielding):
     pair = True
     if is_vtkhdf:
         with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
-            pair = int(h.attrs['revision']) != REVISION
+            pair = int(h.attrs['revision']) <= PAIR_REVISION
     with h5py.File(converted, 'r') as c, h5py.File(first, 'r') as r:
         for name in ('strain-rate', 'viscosity', 'stress', 'plastic strain'):
             if not np.array_equal(c[name][()].reshape(-1), r[name][()].reshape(-1)):

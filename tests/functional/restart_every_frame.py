@@ -55,6 +55,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))   # Dynearthsol.py
 from des_test_utils import check_same_fields, read_config, run_des
 CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
+sys.path.insert(0, str(CONVERTER.parent))
+from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION  # the revisions' one place
 
 
 # These differ between two processes; every other dataset must be equal.
@@ -268,7 +270,7 @@ def check_failed_replace_restores(output, names):
 
 
 def check_info_keeps_destination(output):
-    '''A .vtkhdf pair of revision 4 made from fresh's frame 1, without its step and mesh sizes,
+    '''A .vtkhdf pair (PAIR_REVISION) made from fresh's frame 1, without its step and mesh sizes,
     which the converter takes from .info: converted once, then again with a .info of another
     time, which must stop and leave the first conversion.'''
     import h5py
@@ -277,13 +279,13 @@ def check_info_keeps_destination(output):
     save = d / 'pair.save.000001.vtkhdf'
     shutil.copyfile(output / 'fresh.save.000001.vtkhdf', save)
     with h5py.File(save, 'r+') as stream:
-        stream.attrs['revision'] = 4
+        stream.attrs['revision'] = PAIR_REVISION
         for name in ('steps', 'nnode', 'nelem', 'nseg'):
             del stream[name]
     with h5py.File(save, 'r') as stream:
         ndims = stream.attrs['ndims']
     with h5py.File(d / 'pair.chkpt.000001.vtkhdf', 'w') as stream:
-        stream.attrs['revision'] = 4
+        stream.attrs['revision'] = PAIR_REVISION
         stream.attrs['ndims'] = ndims
     shutil.copyfile(output / 'fresh.info', d / 'pair.info')
     assert convert(output, 'pair/pair', 1, 'pair-converted').returncode == 0
@@ -308,38 +310,50 @@ def check_mixed_pair_refused(output):
     chkpt = output / 'pair' / 'pair.chkpt.000001.vtkhdf'
     with h5py.File(output / 'pair' / 'pair.save.000001.vtkhdf', 'r') as stream:
         ndims, time = int(stream.attrs['ndims']), float(stream['time_sec'][0])
-    edits = {'revision': lambda stream: stream.attrs.__setitem__('revision', 3),
+    edits = {'revision': lambda stream: stream.attrs.__setitem__('revision', PAIR_REVISION - 1),
              'ndims': lambda stream: stream.attrs.__setitem__('ndims', 5 - ndims),
              'time': lambda stream: stream.create_dataset('time', data=[2 * time + 1])}
     messages = {'revision': 'this tool reads a pair of revision', 'ndims': 'they are not one pair',
                 'time': 'they are not one pair'}
     for name, edit in edits.items():
         with h5py.File(chkpt, 'w') as stream:
-            stream.attrs['revision'] = 4
+            stream.attrs['revision'] = PAIR_REVISION
             stream.attrs['ndims'] = ndims
             edit(stream)
         converted = convert(output, 'pair/pair', 1, 'pair-mixed')
         assert converted.returncode != 0 and messages[name] in converted.stderr, (name, converted)
 
 
+def check_converter_revisions(output):
+    '''The converter stamps the revisions of the frames this DES writes, so that a converted
+    frame restarts: a bump in binaryio.hpp needs one in utils/convert_checkpoint.py.'''
+    import h5py
+    with h5py.File(output / 'fresh.save.000001.vtkhdf', 'r') as stream:
+        written = int(stream.attrs['revision']), int(stream.attrs['restart_revision'])
+    assert written == (FILE_REVISION, RESTART_REVISION), (
+        f'DES writes frames of revision {written[0]}.{written[1]}, utils/convert_checkpoint.py '
+        f'those of {FILE_REVISION}.{RESTART_REVISION}: set its revisions and give it the new records')
+
+
 def check_later_revision_refused(executable, cfg, output, timeout):
-    '''Split frame 1 with restart revision 3, one above this build's, in both files and in the
+    '''Split frame 1 with a restart revision one above this build's, in both files and in the
     marker file alone.'''
     import h5py
+    later = RESTART_REVISION + 1
     for name, edited in (('laterboth', ('save', 'marker')), ('latermarker', ('marker',))):
         for kind in ('save', 'marker'):
             shutil.copyfile(output / f'split.{kind}.000001.vtkhdf',
                             output / f'{name}.{kind}.000001.vtkhdf')
         for kind in edited:
             with h5py.File(output / f'{name}.{kind}.000001.vtkhdf', 'r+') as stream:
-                stream.attrs.create('restart_revision', 3, dtype='int32')   # as DES writes it
+                stream.attrs.create('restart_revision', later, dtype='int32')   # as DES writes it
         code = run(executable, cfg, output, name + '1', timeout, is_restarting='yes',
                    restarting_from_modelname=str(output / name), restarting_from_frame='1',
                    has_separate_marker_file='yes')
         assert code == 22, f'A restart from {name} exited with {code}'
         assert 'mismatching revision' in (output / (name + '1.log')).read_text()
         converted = convert(output, name, 1, name + '-converted')
-        assert converted.returncode != 0 and 'restart revision 3' in converted.stderr, converted
+        assert converted.returncode != 0 and f'restart revision {later}' in converted.stderr, converted
         assert not (output / (name + '-converted')).exists(), f'The converter wrote {name}'
 
 
@@ -440,6 +454,7 @@ def main():
         with h5py.File(output / f'tosplit.save.{f:06d}.vtkhdf', 'r') as stream:
             assert 'markerset.nmarkers' not in stream, f'tosplit.save.{f:06d} holds the markers'
     result.update(differences(output, 'fresh', 'tosplit', later, root_only=True))
+    check_converter_revisions(output)
     converted = convert(output, 'split', 1, 'converted')
     assert converted.returncode == 0, converted
     assert (output / 'converted' / 'split.marker.000001.vtkhdf').exists()

@@ -49,9 +49,12 @@ import h5py
 import numpy as np
 
 HEADERLEN = 4096    # the ASCII header of a des-binary file
-PAIR_REVISION = 4   # the layout of a .save/.chkpt pair, in both formats
-REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
-RESTART_REVISION = 2    # RESTART_REVISION in binaryio.hpp: the data that a restart reads
+# The frame revisions, for the Python tools and tests, which take them from here. FILE_REVISION
+# and RESTART_REVISION are those of binaryio.hpp: DES restarts only from a frame of its own two
+# (tests/functional/restart_every_frame.py checks this tool against a frame DES wrote).
+PAIR_REVISION = 4       # the layout of a .save/.chkpt pair, in both formats
+FILE_REVISION = 5       # one frame holds the checkpoint
+RESTART_REVISION = 2    # the data that a restart reads
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 
@@ -151,7 +154,7 @@ def write_hdf5(path, ndims, arrays):
     reads it, and assert that every array reads back unchanged.'''
     with h5py.File(path, 'w') as f:
         f.attrs['ndims'] = np.int32(ndims)
-        f.attrs['revision'] = np.int32(REVISION)
+        f.attrs['revision'] = np.int32(FILE_REVISION)
         for name, a in arrays.items():
             f.create_dataset(name, data=a)
     with h5py.File(path, 'r') as f:
@@ -300,7 +303,7 @@ def main():
             save_revision = int(save.attrs['revision'])
     # A frame of this revision decides: a .chkpt file beside it is of an earlier run under the
     # same name, as a build of this revision writes none.
-    if save_revision == REVISION:
+    if save_revision == FILE_REVISION:
         kind = 'checkpoint frame'
         with h5py.File(src['save'] + '.vtkhdf', 'r') as save:
             if 'segment' not in save:
@@ -348,7 +351,7 @@ def main():
         kind = 'des-binary pair'
     elif save_revision is not None:
         die('%s.vtkhdf has layout revision %d and no checkpoint file beside it; this tool reads '
-            'a pair or a frame of revision %d' % (src['save'], save_revision, REVISION))
+            'a pair or a frame of revision %d' % (src['save'], save_revision, FILE_REVISION))
     else:
         die('none of %s.vtkhdf, %s and %s.vtkhdf exists' % (src['chkpt'], src['chkpt'], src['save']))
     os.makedirs(args.outdir, exist_ok=True)
@@ -400,7 +403,7 @@ def build_frame(kind, src, out, model, frame):
         # The save file keeps its VTKHDF layout; the checkpoint's records join it at the root.
         shutil.copyfile(src['save'] + '.vtkhdf', out)
         with h5py.File(src['chkpt'] + '.vtkhdf', 'r') as chkpt, h5py.File(out, 'r+') as save:
-            save.attrs['revision'] = np.int32(REVISION)     # int32, as DES writes it
+            save.attrs['revision'] = np.int32(FILE_REVISION)     # int32, as DES writes it
             for name in chkpt:
                 if isinstance(chkpt[name], h5py.Dataset) and name not in save:
                     save.create_dataset(name, data=chkpt[name][()])

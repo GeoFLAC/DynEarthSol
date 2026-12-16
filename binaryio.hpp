@@ -19,6 +19,8 @@
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
 #define RESTART_REVISION 2
+// utils/convert_checkpoint.py holds both for the Python tools and tests; a bump goes there too,
+// with the record it gives an earlier frame (tests/functional/restart_every_frame.py checks it).
 
 struct BuildInfo;
 struct CpuInfo;
