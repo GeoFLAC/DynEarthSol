@@ -2736,8 +2736,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }
-        if ( p.control.highpass_damping_rate < 0 || p.control.highpass_averaging_time < 0 ) {
-            die(EXIT_CONFIG_VALUE, "control.highpass_damping_rate and control.highpass_averaging_time must be >= 0.");
+        if ( !(p.control.highpass_damping_rate >= 0 && std::isfinite(p.control.highpass_damping_rate)) ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_damping_rate must be finite and nonnegative.");
+        }
+        if ( !(p.control.highpass_averaging_time >= 0 && std::isfinite(p.control.highpass_averaging_time)) ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_averaging_time must be finite and nonnegative.");
         }
         if ( p.control.has_highpass_damping ) {
 #ifdef ACC
