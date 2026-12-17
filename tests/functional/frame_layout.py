@@ -70,7 +70,7 @@ def run_box(executable, source, output, name, resolution, timeout):
     cfg = read_config(source)
     cfg['sim'].update(modelname=name, max_steps='0', has_derived_fields='yes',
                       derived_fields='[initial-position, invariants, tensor-components, '
-                                     'principal-stress, heat-flux]')
+                                     'principal-stress, heat-flux, reference-pressure]')
     cfg['mesh'].update(meshing_option='1', xlength='2e3', zlength='1e3', resolution=resolution)
     run_des(executable, output, name, cfg, timeout)
     check_vectors(output / (name + '.save.000000.vtkhdf'), name, ('s1', 's3', 'heat flux'))

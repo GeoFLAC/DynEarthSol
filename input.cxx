@@ -141,7 +141,7 @@ static void declare_parameters(opt::Registry &cfg,
          "file of any other write; the marker properties may be edited before a restart.")
         ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
          "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
-         "2vtk.py -u can add them later.")
+         "2vtk.py -u can add them later, except heat-flux, darcy-flux and reference-pressure.")
         ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
          "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
          "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
@@ -157,6 +157,10 @@ static void declare_parameters(opt::Registry &cfg,
          "With control.fluid_mass_option=1, rho_f is the element mean of the nodal densities from the "
          "equation of state. Otherwise it is the reference density, adjusted for temperature with "
          "control.has_darcy_thermal_buoyancy. Requires control.has_hydraulic_diffusion.\n"
+         "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame, "
+         "below the frame's surface as control.ref_pressure_option says, with the water of "
+         "bc.has_water_loading: the background the initial stress starts from, at the frame's state. "
+         "The overpressure is -(stress I) minus it, as the stress is tension positive.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -707,7 +711,23 @@ static void declare_parameters(opt::Registry &cfg,
          "1: computing reference pressure from the PREM model.\n"
          "2: computing reference pressure from the PREM model, modified for continent.\n"
          "Options 1 and 2 need mesh.zlength, and the depth of the mesh, <= 2891 km, the depth of the last row of the PREM table.\n"
-         "Any other value is rejected at startup.\n")
+         "Any other value is rejected at startup.\n"
+         "The initial stress, the derived \"reference pressure\" and the stress remap at remeshing\n"
+         "read it at the depth below the current surface z_surf(x), with the load of the relief\n"
+         "attenuated with the depth d below the local surface by the elastic half-space mean-stress\n"
+         "kernel, h_eff = sum_k h_k exp(-k d). With bc.has_water_loading, they also add the weight\n"
+         "of the water above a surface below control.surf_base_level, attenuated by the same kernel,\n"
+         "so the initial stress at the seafloor matches the water load, and a remesh moves the stress\n"
+         "relative to the same rule on the current surface. A flat, dry initial surface at z = 0\n"
+         "starts from the lithostat below z = 0. Under relief the start is still out of balance:\n"
+         "an isotropic stress cannot balance the horizontal gradient of the reference, so the\n"
+         "first steps carry that transient.\n"
+         "The support of a side wall with a free normal is this reference below the initial\n"
+         "surface, fixed for the run, so the wall starts on the stress next to it. The Winkler\n"
+         "compensation_pressure carries a reference column whose rock surface lies at z = 0; with\n"
+         "water loading, also the water above z = 0 when the sea level lies above it. So the base\n"
+         "sinks from the first step under a mean rock elevation above z = 0, or under more water\n"
+         "than that column carries.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
          "If use Nodal Mixed Discretization For Stress")
         ("control.iterative_return_mapping_option",
@@ -925,7 +945,10 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
-         "water load and for the free-surface stress pin that must match it.")
+         "water load, for the free-surface stress pin that must match it, and for the water "
+         "in the initial stress, the side-wall supports and the Winkler base's reference column "
+         "(control.ref_pressure_option), and for the water above the surface in "
+         "mat.phase_change_pressure_option 1.")
         ;
 
     // pore pressure boundary condition
@@ -1004,9 +1027,9 @@ static void declare_parameters(opt::Registry &cfg,
          "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
          "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
          "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
-         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
-         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
-         "is the whole normal traction, without the support. On a side wall, only a held normal value "
+         "free. A free normal carries the side's support: on a side wall the reference pressure below "
+         "the initial surface (control.ref_pressure_option), on z0 the Winkler foundation and on z1 "
+         "water loading. A normal traction is the whole normal traction, without the support. On a side wall, only a held normal value "
          "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
          "over the bottom shear zone. With letters, "
          "bc.stress_bc_* is refused; give a traction as t.")
@@ -1425,7 +1448,9 @@ static void declare_parameters(opt::Registry &cfg,
          "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
          "over- and underpressure move the reaction boundaries.\n"
          "1: the reference pressure, ref_pressure() (control.ref_pressure_option), at the marker's depth below "
-         "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one.")
+         "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one. With "
+         "bc.has_water_loading it adds the weight of the water above that surface, unattenuated, as that "
+         "depth is columnar.")
         ("mat.num_materials", opt::value<int>(&p.mat.nmat)->default_value(1),
          "Number of material types")
         ("mat.mattype_ref", opt::value<int>(&p.mat.mattype_ref)->default_value(0),
@@ -2467,7 +2492,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {"tensor-components", derived_tensor_components},
             {"principal-stress", derived_principal_stress},
             {"heat-flux", derived_heat_flux},
-            {"darcy-flux", derived_darcy_flux}};
+            {"darcy-flux", derived_darcy_flux},
+            {"reference-pressure", derived_reference_pressure}};
         p.sim.derived_fields = 0;
         for (const std::string& name : vm.tokens("sim.derived_fields")) {
             unsigned bit = 0;

@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- The derived output field `reference-pressure` writes the reference
+  pressure of each element below the frame's surface; at the start, the one
+  the initial stress starts from ([#210]).
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs. The damping rate is derived from the model unless set; the averaging
@@ -394,6 +397,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** Frames hold the support of the free-normal side walls of a
+  run with gravity, and their revision is 5.2. A frame of revision 5.1
+  restarts directly while no side wall has a free normal, or without
+  gravity; other earlier
+  frames, and 5.1 frames with one, restart only after
+  `utils/convert_checkpoint.py` (a direct restart stops with exit 22), and
+  free-normal walls then take the support below that frame's surface, not the
+  one its stress started from ([#210]).
 - **Breaking.** In 2D the root arrays `s1`, `s3` and `heat flux` hold two
   columns, as `velocity` does, and so do the 2D vectors that `2vtk.py -u`
   writes; ParaView's arrays keep three, the third a virtual 0 ([#204]).
@@ -695,6 +706,15 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- The initial stress starts from the reference pressure below the actual top
+  surface, with the load of the relief attenuated with depth as in the stress
+  remap at remeshing, instead of the lithostat below z = 0. Free-normal side
+  walls carry that initial reference for the whole run. Runs whose initial top
+  has relief start from another stress and wall support ([#210]).
+- With `bc.has_water_loading`, the initial stress and the stress remap at
+  remeshing carry the water above the surface, and the Winkler base,
+  free-normal side walls and `mat.phase_change_pressure_option = 1` count it
+  too. Runs with a surface below the sea level change ([#210]).
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
   meet at a shared vertex. The shared overlap clipping also applies to
   hydraulic remapping ([#188]).
@@ -1355,3 +1375,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
+[#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210

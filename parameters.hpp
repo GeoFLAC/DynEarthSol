@@ -71,6 +71,7 @@ using ConstRegularAccessor = regular_t::ConstAccessor;
 using ConstArrayIndirectAccessor = array_t::ConstIndirectAccessor;
 
 class Output;
+struct SurfaceReference;
 #ifdef USEMPI
 class MpiSimulation;
 #endif
@@ -147,7 +148,8 @@ enum DerivedField : unsigned {
     derived_tensor_components = 4,
     derived_principal_stress = 8,
     derived_heat_flux = 16,
-    derived_darcy_flux = 32
+    derived_darcy_flux = 32,
+    derived_reference_pressure = 64
 };
 
 struct Sim {
@@ -1197,6 +1199,16 @@ struct Variables {
     // init_elem_size_n must rescale it, as restore_side_fields does.
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
+    // Reference pressure at each element centroid (update_ref_pressure_e) on the mesh of the last
+    // init, remesh or frame write; restart() recomputes it on the frame's mesh, so a restart holds
+    // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
+    // nothing reads it during a step yet. MPI: rank zero's full mesh only.
+    double_vec *ref_pressure_e = nullptr;
+    // The support of a side wall with a free normal (apply_stress_bcs): the reference pressure
+    // below the initial surface, built at init when gravity is on and fixed for the run. In the
+    // checkpoint, as a restart's mesh no longer holds the initial surface. MPI: rank zero's
+    // compute copy shares rank zero's; the metadata rebuilds it on the other ranks.
+    SurfaceReference *side_reference = nullptr;
 
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element

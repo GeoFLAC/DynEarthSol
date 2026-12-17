@@ -102,6 +102,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
 
     var.ntmp = new double_vec(n);
     var.dpressure = new double_vec(e, 0);
+    var.ref_pressure_e = new double_vec(e, 0);
 
     var.viscosity = new double_vec(e,param.mat.visc_max);
 
@@ -173,6 +174,7 @@ void reallocate_variables(const Param& param, Variables& var)
 
 
     renew(var.dpressure, e, 0);
+    renew(var.ref_pressure_e, e, 0);
     renew(var.viscosity, e,param.mat.visc_max);
     renew(var.force, n, 0);
 

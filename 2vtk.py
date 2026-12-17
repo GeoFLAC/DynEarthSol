@@ -307,7 +307,7 @@ def frame_derived_fields(des, frame):
     (point_data, cell_data) of {name: (values, components)}.'''
     point_names = ('horizon', 'location_x', 'location_y')
     cell_names = ['strain I', 'strain II', 'strain-rate II log10', 'stress I', 'stress II',
-                  'effective viscosity', 's1', 's3', 'heat flux', 'darcy flux']
+                  'effective viscosity', 's1', 's3', 'heat flux', 'darcy flux', 'reference pressure']
     if frame != getattr(des, '_header_frame', None):
         des.read_header(frame)
     cell_names += [q + ' ' + c for q in ('strain', 'strain-rate', 'stress')

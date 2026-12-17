@@ -13,6 +13,8 @@ either format; EXE is the current dynearthsol2d. The check
   3. restarts EXE from it for one more frame, whose datasets must be finite; the run's first
      frame, which repeats the checkpoint's step, must hold the checkpoint's strain rate,
      viscosity, stress, plastic strain and plastic strain rate (with -y, a non-zero one);
+  3a. for a frame of revision 5.1, restarts EXE from the unconverted frame too, which
+     compat-2d.cfg's velocity walls allow, and requires the frames of step 3's restart;
   4. converts that frame with 2vtk.py.
 It stops at the first step that fails. WORK (default: a new temporary directory)
 receives the converted files and the restarted run.
@@ -30,10 +32,12 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(ROOT, 'utils'))
+from convert_checkpoint import FILE_REVISION, PAIR_REVISION   # the revisions' one place
+SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
 MODEL = 'compat'
 CFG = os.path.join(HERE, 'compat-2d.cfg')
 TIMEOUT = 900       # seconds per command; the case runs in seconds
-REVISION = 5        # FILE_REVISION in binaryio.hpp: one frame holds the checkpoint
 
 
 def fail(msg):
@@ -103,7 +107,7 @@ def check_first_frame(old, work, last, is_vtkhdf, yielding):
     pair = True
     if is_vtkhdf:
         with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
-            pair = int(h.attrs['revision']) != REVISION
+            pair = int(h.attrs['revision']) <= PAIR_REVISION
     with h5py.File(converted, 'r') as c, h5py.File(first, 'r') as r:
         for name in ('strain-rate', 'viscosity', 'stress', 'plastic strain'):
             if not np.array_equal(c[name][()].reshape(-1), r[name][()].reshape(-1)):
@@ -196,6 +200,35 @@ def main():
     print('3. %s restarted from frame %d (step %d) and wrote frame %d, all fields finite'
           % (os.path.basename(exe), last, step, last + 1))
     print('   ' + check_first_frame(old, work, last, is_vtkhdf, args.yielding))
+
+    # 3a. a frame of restart revision 1 restarts directly, to the converted restart's bits
+    if is_vtkhdf:
+        with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
+            revision = (int(h.attrs['revision']), int(h.attrs.get('restart_revision', 0)))
+        if revision == (FILE_REVISION, SIDE_SUPPORT_DIRECT):
+            direct = cfg
+            for a, b in (('modelname = rst', 'modelname = direct'),
+                         ('restarting_from_modelname = %s' % os.path.join(work, 'restart', MODEL),
+                          'restarting_from_modelname = %s' % os.path.join(old, MODEL))):
+                if a not in direct:
+                    fail('the restart cfg has no "%s" for the direct restart' % a)
+                direct = direct.replace(a, b, 1)
+            with open(os.path.join(work, 'run', 'direct.cfg'), 'w') as f:
+                f.write(direct)
+            run([exe, 'direct.cfg'], os.path.join(work, 'run'), os.path.basename(exe))
+            for frame in (last, last + 1):
+                a, b = (os.path.join(work, 'run', '%s.save.%06d.vtkhdf' % (m, frame))
+                        for m in ('rst', 'direct'))
+                with h5py.File(a, 'r') as x, h5py.File(b, 'r') as y:
+                    names = []
+                    x.visititems(lambda n, o: names.append(n) if isinstance(o, h5py.Dataset) else None)
+                    differ = [n for n in names if n.split('/')[-1] not in ('walltime_sec', 'frame id')
+                              and (n not in y or x[n][()].tobytes() != y[n][()].tobytes())]
+                if differ:
+                    fail('the direct restart differs from the converted one in frame %d: %s'
+                         % (frame, ', '.join(differ)))
+            print('3a. %s restarted directly from the frame of revision %d.%d, to the bits of '
+                  'the converted restart' % (os.path.basename(exe), *revision))
 
     # 4. the current 2vtk.py converts the restarted run's new frame
     convert('2vtk.py', os.path.join(work, 'run', 'rst'), os.path.join(work, 'vtk-rst'), [last + 1])
