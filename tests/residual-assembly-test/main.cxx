@@ -336,6 +336,71 @@ static void test_facet_pressure_moments()
     delete m;
 }
 
+// A free-normal side wall above its initial surface, where that surface lay below the sea,
+// carries the water above it: the load that the z1 water loading puts on the same facet.
+static void test_side_wall_above_seafloor()
+{
+    std::printf("[side wall above the initial seafloor]\n");
+    Fixture* m = new Fixture();
+    build_mesh(*m);
+    bind_fields(*m, 273.);
+    m->etmp_int.resize(m->var.nelem);
+    m->var.etmp_int = &m->etmp_int;
+    m->param.control.gravity = 1.;
+    m->param.bc.has_water_loading = true;
+    m->param.bc.sea_water_density = 100.;
+    m->param.control.surf_base_level = 1.;
+    constexpr int facet = NDIMS;
+    std::vector<std::pair<int,int>> facets{{0,facet}};
+    int_vec nodes;
+    for (int j=0; j<NODES_PER_FACET; ++j) {
+        const int n = m->connectivity[0][NODE_OF_FACET[facet][j]];
+        nodes.push_back(n);
+        for (int d=0; d<NDIMS; ++d) m->coord[n][d] = 0.;
+    }
+    m->coord[nodes[1]][NDIMS-1] = -1.;
+#ifdef THREED
+    m->coord[nodes[2]][1] = 1.;
+#endif
+    // The initial rock surface, flat at z = -2: below the facet and below the sea. Its rock is
+    // denser than the water, so the wall's reference pressure differs from the water's.
+    m->param.mat.mattype_ref = 0;
+    m->param.mat.rho0.assign(1, 300.);
+    m->var.side_reference = new SurfaceReference;
+    SurfaceTopo& rock = m->var.side_reference->rock;
+    rock.on = true;
+#ifdef THREED
+    rock.mg = rock.mgy = 2;
+    rock.x0g = rock.y0g = -10.;
+    rock.Lg = rock.Lyg = 20.;
+    rock.gh.assign(4, -2.);
+#else
+    rock.x = {-10., 10.};
+    rock.z = {-2., -2.};
+#endif
+    for (int i : {iboundx1, iboundz1}) {
+        m->var.bfacets[i] = &facets;
+        m->var.bnodes[i] = &nodes;
+    }
+    for (bool consistent : {false, true}) {
+        m->param.bc.consistent_pressure_load = consistent;
+        array_t water(m->var.nnode, 0.), wall(m->var.nnode, 0.);
+        for (int free_side : {iboundz1, iboundx1}) {
+            for (int i=0; i<nbdrytypes; ++i) m->param.bc.*side_vbc_code[i] = i == free_side ? 0 : 1;
+            convert_bc_codes(m->param);
+            apply_stress_bcs(m->param, m->var, free_side == iboundz1 ? water : wall);
+            #pragma acc wait
+        }
+        for (int n : nodes)
+            for (int d=0; d<NDIMS; ++d)
+                check(consistent ? "consistent wall load above the seafloor" : "wall load above the seafloor",
+                      wall[n][d], water[n][d]);
+    }
+    delete m->var.side_reference;
+    delete m->var.mat;
+    delete m;
+}
+
 // Case 2: Neumann traction on facet away from shared node.
 // Facet 0 of element 0 (nodes 1..NDIMS): positive outward normal components.
 // type 1 -> x-direction only. Each facet node gets T*normal[d]/NODES_PER_FACET.
@@ -3753,6 +3818,7 @@ int main(int argc, char** argv) {
 #endif
     test_body_force();
     test_facet_pressure_moments();
+    test_side_wall_above_seafloor();
     std::printf("\n%d passed, %d failed\n", npass, nfail);
     return nfail == 0 ? 0 : 1;
 }

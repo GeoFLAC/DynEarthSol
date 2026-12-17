@@ -33,6 +33,10 @@ constexpr double prem_max_depth = 2891e3;
 
 #pragma acc routine seq
 double ref_pressure(const Param& param, double z);
+// The weight of the water above a surface at height z_surf, rho_w g max(sea level - z_surf, 0),
+// with bc.has_water_loading; else 0.
+#pragma acc routine seq
+double loading_water_pressure(const Param& param, double z_surf);
 double initial_porosity(const IC &ic, const int_vec &marker_counts);
 double initial_porosity(const IC &ic, const double_vec &fractions);
 void initialize_porosity(const Param &param, Variables &var);

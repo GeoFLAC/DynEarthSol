@@ -55,6 +55,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))   # Dynearthsol.py
 from des_test_utils import check_same_fields, read_config, run_des
 CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
+sys.path.insert(0, str(CONVERTER.parent))
+from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION  # the revisions' one place
+SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
 
 
 # These differ between two processes; every other dataset must be equal.
@@ -268,7 +271,7 @@ def check_failed_replace_restores(output, names):
 
 
 def check_info_keeps_destination(output):
-    '''A .vtkhdf pair of revision 4 made from fresh's frame 1, without its step and mesh sizes,
+    '''A .vtkhdf pair (PAIR_REVISION) made from fresh's frame 1, without its step and mesh sizes,
     which the converter takes from .info: converted once, then again with a .info of another
     time, which must stop and leave the first conversion.'''
     import h5py
@@ -277,13 +280,13 @@ def check_info_keeps_destination(output):
     save = d / 'pair.save.000001.vtkhdf'
     shutil.copyfile(output / 'fresh.save.000001.vtkhdf', save)
     with h5py.File(save, 'r+') as stream:
-        stream.attrs['revision'] = 4
+        stream.attrs['revision'] = PAIR_REVISION
         for name in ('steps', 'nnode', 'nelem', 'nseg'):
             del stream[name]
     with h5py.File(save, 'r') as stream:
         ndims = stream.attrs['ndims']
     with h5py.File(d / 'pair.chkpt.000001.vtkhdf', 'w') as stream:
-        stream.attrs['revision'] = 4
+        stream.attrs['revision'] = PAIR_REVISION
         stream.attrs['ndims'] = ndims
     shutil.copyfile(output / 'fresh.info', d / 'pair.info')
     assert convert(output, 'pair/pair', 1, 'pair-converted').returncode == 0
@@ -308,38 +311,125 @@ def check_mixed_pair_refused(output):
     chkpt = output / 'pair' / 'pair.chkpt.000001.vtkhdf'
     with h5py.File(output / 'pair' / 'pair.save.000001.vtkhdf', 'r') as stream:
         ndims, time = int(stream.attrs['ndims']), float(stream['time_sec'][0])
-    edits = {'revision': lambda stream: stream.attrs.__setitem__('revision', 3),
+    edits = {'revision': lambda stream: stream.attrs.__setitem__('revision', PAIR_REVISION - 1),
              'ndims': lambda stream: stream.attrs.__setitem__('ndims', 5 - ndims),
              'time': lambda stream: stream.create_dataset('time', data=[2 * time + 1])}
     messages = {'revision': 'this tool reads a pair of revision', 'ndims': 'they are not one pair',
                 'time': 'they are not one pair'}
     for name, edit in edits.items():
         with h5py.File(chkpt, 'w') as stream:
-            stream.attrs['revision'] = 4
+            stream.attrs['revision'] = PAIR_REVISION
             stream.attrs['ndims'] = ndims
             edit(stream)
         converted = convert(output, 'pair/pair', 1, 'pair-mixed')
         assert converted.returncode != 0 and messages[name] in converted.stderr, (name, converted)
 
 
-def check_later_revision_refused(executable, cfg, output, timeout):
-    '''Split frame 1 with restart revision 2, in both files and in the marker file alone.'''
+def check_converter_revisions(output):
+    '''The converter stamps the revisions of the frames this DES writes, so that a converted
+    frame restarts: a bump in binaryio.hpp needs one in utils/convert_checkpoint.py.'''
     import h5py
+    with h5py.File(output / 'fresh.save.000001.vtkhdf', 'r') as stream:
+        written = int(stream.attrs['revision']), int(stream.attrs['restart_revision'])
+    assert written == (FILE_REVISION, RESTART_REVISION), (
+        f'DES writes frames of revision {written[0]}.{written[1]}, utils/convert_checkpoint.py '
+        f'those of {FILE_REVISION}.{RESTART_REVISION}: set its revisions and give it the new records')
+
+
+def check_later_revision_refused(executable, cfg, output, timeout):
+    '''Split frame 1 with a restart revision one above this build's, in both files and in the
+    marker file alone.'''
+    import h5py
+    later = RESTART_REVISION + 1
     for name, edited in (('laterboth', ('save', 'marker')), ('latermarker', ('marker',))):
         for kind in ('save', 'marker'):
             shutil.copyfile(output / f'split.{kind}.000001.vtkhdf',
                             output / f'{name}.{kind}.000001.vtkhdf')
         for kind in edited:
             with h5py.File(output / f'{name}.{kind}.000001.vtkhdf', 'r+') as stream:
-                stream.attrs.create('restart_revision', 2, dtype='int32')   # as DES writes it
+                stream.attrs.create('restart_revision', later, dtype='int32')   # as DES writes it
         code = run(executable, cfg, output, name + '1', timeout, is_restarting='yes',
                    restarting_from_modelname=str(output / name), restarting_from_frame='1',
                    has_separate_marker_file='yes')
         assert code == 22, f'A restart from {name} exited with {code}'
-        assert 'mismatching revision' in (output / (name + '1.log')).read_text()
+        log = (output / (name + '1.log')).read_text()
+        assert 'mismatching revision' in log and 'A later build wrote it' in log, log
         converted = convert(output, name, 1, name + '-converted')
-        assert converted.returncode != 0 and 'restart revision 2' in converted.stderr, converted
+        assert converted.returncode != 0 and f'restart revision {later}' in converted.stderr, converted
         assert not (output / (name + '-converted')).exists(), f'The converter wrote {name}'
+
+
+def check_direct_revision(executable, cfg, output, timeout, later):
+    '''Split frame 1 as a frame of SIDE_SUPPORT_DIRECT, which lacks the side wall support
+    reference: it restarts without the converter, to the bits of its converted copy and, but for
+    that record, which it builds below frame 1's surface, of the run; with a side wall of a free
+    normal it exits 22 and names the converter, and converted it restarts.'''
+    import h5py
+    record = 'side wall support reference'
+    for kind in ('save', 'marker'):
+        path = output / f'direct.{kind}.000001.vtkhdf'
+        shutil.copyfile(output / f'split.{kind}.000001.vtkhdf', path)
+        with h5py.File(path, 'r+') as stream:
+            stream.attrs.create('restart_revision', SIDE_SUPPORT_DIRECT, dtype='int32')
+            for name in (record, 'Checkpoint/' + record):
+                if name in stream:
+                    del stream[name]
+    with h5py.File(output / 'split.save.000001.vtkhdf', 'r') as stream:
+        assert record in stream, f'split.save.000001 holds no {record}: the run had no gravity'
+    converted = convert(output, 'direct', 1, 'direct-converted')
+    assert converted.returncode == 0, converted
+    restart = dict(is_restarting='yes', restarting_from_frame='1', has_separate_marker_file='yes')
+    assert run(executable, cfg, output, 'direct1', timeout,
+               restarting_from_modelname=str(output / 'direct'), **restart) == 0
+    assert run(executable, cfg, output, 'direct2', timeout,
+               restarting_from_modelname=str(output / 'direct-converted' / 'direct'), **restart) == 0
+    for name in ('direct1', 'direct2'):   # direct and converted: both say where the support comes from
+        assert "takes the support below this frame's surface" in (output / (name + '.log')).read_text(), name
+    assert "takes the support below" not in (output / 'tosplit.log').read_text()   # a 5.2 frame with its record
+    # A frame with a marker file of restart revision 0, which no build after it restarts directly.
+    shutil.copyfile(output / 'split.save.000001.vtkhdf', output / 'oldmarker.save.000001.vtkhdf')
+    shutil.copyfile(output / 'split.marker.000001.vtkhdf', output / 'oldmarker.marker.000001.vtkhdf')
+    with h5py.File(output / 'oldmarker.marker.000001.vtkhdf', 'r+') as stream:
+        del stream.attrs['restart_revision']
+    code = run(executable, cfg, output, 'oldmarker1', timeout,
+               restarting_from_modelname=str(output / 'oldmarker'), **restart)
+    assert code == 22, f'A restart with a marker file of revision 0 exited with {code}'
+    log = (output / 'oldmarker1.log').read_text()
+    assert 'mismatching revision' in log and 'oldmarker.marker' in log, log
+    result = differences(output, 'direct2', 'direct1', later)
+    for key, diff in differences(output, 'split', 'direct1', later).items():
+        diff = [d for d in diff if d.split('/')[-1] != record]
+        if diff:
+            result[key + '-run'] = diff
+    # x1 with a free normal: a side wall that reads the support.
+    held = cfg['bc'].get('vbc_x1')
+    cfg['bc']['vbc_x1'] = '0'
+    try:
+        code = run(executable, cfg, output, 'direct3', timeout,
+                   restarting_from_modelname=str(output / 'direct'), **restart)
+        assert code == 22, f'A restart of revision {SIDE_SUPPORT_DIRECT} on a free wall exited with {code}'
+        log = (output / 'direct3.log').read_text()
+        assert 'convert_checkpoint.py' in log and 'free normal' in log, log
+        assert run(executable, cfg, output, 'direct4', timeout,
+                   restarting_from_modelname=str(output / 'direct-converted' / 'direct'), **restart) == 0
+        # Without gravity nothing reads the support: the free wall restarts directly.
+        gravity = cfg['control'].get('gravity')
+        cfg['control']['gravity'] = '0'
+        try:
+            code = run(executable, cfg, output, 'direct5', timeout,
+                       restarting_from_modelname=str(output / 'direct'), **restart)
+            assert code == 0, f'A restart of revision {SIDE_SUPPORT_DIRECT} without gravity exited with {code}'
+        finally:
+            if gravity is None:
+                del cfg['control']['gravity']
+            else:
+                cfg['control']['gravity'] = gravity
+    finally:
+        if held is None:
+            del cfg['bc']['vbc_x1']
+        else:
+            cfg['bc']['vbc_x1'] = held
+    return result
 
 
 def main():
@@ -439,6 +529,7 @@ def main():
         with h5py.File(output / f'tosplit.save.{f:06d}.vtkhdf', 'r') as stream:
             assert 'markerset.nmarkers' not in stream, f'tosplit.save.{f:06d} holds the markers'
     result.update(differences(output, 'fresh', 'tosplit', later, root_only=True))
+    check_converter_revisions(output)
     converted = convert(output, 'split', 1, 'converted')
     assert converted.returncode == 0, converted
     assert (output / 'converted' / 'split.marker.000001.vtkhdf').exists()
@@ -450,6 +541,7 @@ def main():
     check_info_keeps_destination(output)
     check_mixed_pair_refused(output)
     check_later_revision_refused(executable, cfg, output, args.timeout)
+    result.update(check_direct_revision(executable, cfg, output, args.timeout, later))
 
     # 3. No marker output: no frame holds the markers.
     assert run(executable, cfg, output, 'nomarkers', args.timeout, is_restarting='no',
@@ -503,7 +595,8 @@ def main():
     assert not result, result
     print(f'PASS: restart from each of frames {starts[0]}-{starts[-1]} reproduces the run; '
           'frames without markers or checkpoint data, with the marker file of another write, '
-          'or of a later restart revision are refused; a failed conversion keeps the earlier one; '
+          'or of a later restart revision are refused; a frame from before the side-wall record restarts '
+          'directly, but not on a free-normal side wall; a failed conversion keeps the earlier one; '
           'a frame without .info restarts; '
           'Dynearthsol.py lists the frames of .info with the frames\' values')
 
