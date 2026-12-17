@@ -4,6 +4,8 @@
 NDIMS=${NDIMS:-2}                # or 3
 CXXVERSION=${CXXVERSION:-gcc-11} # or clang-14
 GOSPL=${GOSPL:-0}                # 1: GoSPL coupling, 3D only
+# The base image; unset: the Dockerfile's, from Amazon ECR Public.
+UBUNTU=${UBUNTU:-}
 HOST_TZ=$(readlink /etc/localtime | sed 's|.*/zoneinfo/||')
 # Your uid, so the container can write ./runs. Under sudo, 1000: uid 0 exists.
 USER_ID=${USER_ID:-$(id -u)}
@@ -49,7 +51,8 @@ docker build --rm -t $TAG . \
     --build-arg NDIMS=$NDIMS \
     --build-arg GOSPL=$GOSPL \
     --build-arg TZ=$HOST_TZ \
-    --build-arg USER_ID=$USER_ID
+    --build-arg USER_ID=$USER_ID \
+    ${UBUNTU:+--build-arg UBUNTU=$UBUNTU}
 
 # A failed build keeps the previous image under the tag.
 if [ $? -ne 0 ]; then
