@@ -324,34 +324,25 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 }
 
 
-// Put both mean-stress increments on the in-plane scale for a mixed stencil.
-#pragma acc routine seq
-static double nmd_pressure_increment(const Variables &var, int e, bool mixed_trace)
-{
-    const double dp = (*var.dpressure)[e];
-    return mixed_trace && hydraulic_element(*var.mat, e) ? dp * (double(NDIMS) / (NDIMS + 1)) : dp;
-}
-
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
-                double_vec *stressyy, bool porous_only)
+                double_vec *stressyy)
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 + porous_only : 0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 : 0)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-    const bool mixed_trace = stressyy && porous_only && var.mat->has_nonporous_material;
 
     PROFILE_RANGE(__FUNCTION__);
     // dp_nd is the pressure change, weighted by the element volume,
     // lumped onto the nodes.
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,etmp) firstprivate(mpi_eb,mpi_ee,mixed_trace)
+    #pragma omp parallel for default(none) shared(var,etmp) firstprivate(mpi_eb,mpi_ee)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mixed_trace)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee;e++) {
-        etmp[e] = nmd_pressure_increment(var, e, mixed_trace) * (*var.volume)[e];
+        etmp[e] = (*var.dpressure)[e] * (*var.volume)[e];
     }
 
     mpi_sync(var, etmp, MpiEntity::Element);
@@ -374,10 +365,10 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, dp_nd, stress, stressyy) \
-        firstprivate(mpi_eb,mpi_ee,porous_only,mixed_trace)
+        firstprivate(mpi_eb,mpi_ee)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-        firstprivate(mpi_eb,mpi_ee,porous_only,mixed_trace)
+        firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         double dp = 0;
@@ -388,12 +379,11 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
         double dp_el = dp / NODES_PER_ELEM;
 
         TensorAccessor s = stress[e];
-        const double dp_orig = nmd_pressure_increment(var, e, mixed_trace);
-        const bool use_stressyy = stressyy && (!porous_only || hydraulic_element(*var.mat, e));
-        const double ddp = (dp_el - dp_orig) / (stressyy && !mixed_trace ? NDIMS + 1 : NDIMS);
+        const double dp_orig = (*var.dpressure)[e];
+        const double ddp = (dp_el - dp_orig) / (stressyy ? NDIMS + 1 : NDIMS);
         for (int i=0; i<NDIMS; ++i)
             s[i] += ddp;
-        if (use_stressyy) (*stressyy)[e] += ddp;
+        if (stressyy) (*stressyy)[e] += ddp;
     }
 
 }

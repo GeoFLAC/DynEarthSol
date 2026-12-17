@@ -2242,23 +2242,24 @@ static void test_mixed_stress_trace()
     m.markers = {{1, 0}, {0, 1}};
     reset_material(m);
 
-    double_vec &trace_increment = *new double_vec{8, 12}, &stressyy = *new double_vec(2, 0);
+    // Every plane-strain trace has three normal stresses, porous or not.
+    double_vec &trace_increment = *new double_vec{12, 12}, &stressyy = *new double_vec(2, 0);
     double_vec &volume_n = *new double_vec(m.var.nnode, m.volume[0]);
     double_vec element_work(2), nodal_work(m.var.nnode);
     volume_n[0] += m.volume[1];
     m.var.dpressure = &trace_increment;
     m.var.volume_n = &volume_n;
-    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy, true);
+    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy);
     #pragma acc wait
     for (int e = 0; e < m.var.nelem; ++e)
         for (int d = 0; d < NDIMS; ++d)
             check("equal mean stress across porous and nonporous elements", m.stress[e][d], 0);
 
     trace_increment = {0, 18};
-    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy, true);
+    NMD_stress(m.var, m.stress, nodal_work, element_work, &stressyy);
     #pragma acc wait
     check("in-plane correction in nonporous element", m.stress[0][0], 1);
-    check("out-of-plane stress in nonporous element", stressyy[0], 0);
+    check("out-of-plane correction in nonporous element", stressyy[0], 1);
     check("in-plane correction in porous element", m.stress[1][0], -1);
     check("out-of-plane correction in porous element", stressyy[1], -1);
     delete &trace_increment; delete &stressyy; delete &volume_n;
@@ -3340,7 +3341,7 @@ static void test_stress_rotation() {
 }
 
 // The activation volume raises the viscosity under compression: exp(P*V/(n*R*T)),
-// with P = -trace(stress)/NDIMS.
+// with P = -(mean stress); in plane strain the mean is of the three normal stresses.
 static void test_activation_volume() {
     std::printf("[activation volume]\n");
     MaterialFixture f(MatProps::rh_maxwell, 0.);
@@ -3354,7 +3355,20 @@ static void test_activation_volume() {
     for (int k=0; k<2; ++k) {
         for (int d=0; d<NDIMS; ++d) f.m->stress[0][d] = -P[k];
         for (int d=NDIMS; d<NSTR; ++d) f.m->stress[0][d] = 0;
+        (*f.m->var.stressyy)[0] = -P[k];
         visc[k] = f.m->var.mat->visc(0);
+        // Plane strain reads syy: with syy = 0 the pressure is 2P/3, against an in-plane P.
+        if (NDIMS == 2 && k == 1) {
+            (*f.m->var.stressyy)[0] = 0;
+            const double ratio = f.m->var.mat->visc(0) / visc[0];
+            const double expected = std::exp(2 * P[1] * V / (3 * R * T));
+            if (std::fabs(ratio - expected) <= 1e-12 * expected) ++npass;
+            else {
+                ++nfail;
+                std::printf("FAIL plane-strain activation volume: viscosity ratio %.17g, "
+                            "expected %.17g\n", ratio, expected);
+            }
+        }
     }
     const double ratio = visc[1] / visc[0], expected = std::exp(P[1] * V / (R * T));
     if (std::fabs(ratio - expected) <= 1e-12 * expected) ++npass;
