@@ -1225,7 +1225,9 @@ struct Variables {
     double_vec *pore_fill = nullptr; // nodal liquid fraction of newly formed pore space
     double_vec *pore_strain = nullptr; // porosity history; physical steps only
     double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
-    double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain
+    // Signed plastic volume strain for opening and recovery. Phase transfer
+    // changes the solid and fluid masses without adding plastic strain.
+    double_vec *pore_plastic_increment = nullptr;
     double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
     double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
     bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress

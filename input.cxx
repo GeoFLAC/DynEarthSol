@@ -834,6 +834,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Both evolving models retain elastic water storage. Initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
+         "Repeated remeshing can broaden a wet/dry front even without Darcy flow. "
          "Linear Biot storage (control.fluid_mass_option=0) evaluates 1/M at the initial porosity. "
          "With a retention law this requires control.fluid_mass_option=1. "
          "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "

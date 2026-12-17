@@ -63,6 +63,20 @@ contribution from an intact solid. For a calibrated frame, integrate
 $-\alpha\,dp$ along the pore-strain path. This avoids an extra
 $-p\,d\alpha$ when the stiffness evolves at fixed pressure.
 
+### Counting compaction once
+
+Follow a volume of solid with constant grain density and no mass transfer
+between phases. Conservation of solid volume gives
+$d[(1-\phi)V]=0$, hence $d\phi=(1-\phi)d\epsilon_v$. The equations above
+give the same result for incompressible grains and $\alpha=b=1$.
+If the measured volume change already includes compaction, adding that
+compaction again as a pore source would change the amount of solid.
+For general $b$, the term $(b-\alpha)d\epsilon_v^p$ corrects the part
+already counted in $\alpha\,d\epsilon_v$.
+
+The plastic increment also drives structural porosity and dilation recovery.
+A change in liquid inventory alone cannot supply that strain history.
+
 ## Reproduce the limit
 
 Run `tests/functional/hydromechanics/check_mass.py` with `--cases biot-limit`

@@ -1501,6 +1501,8 @@ double opened_volume(const Variables &var, int e, int i, double fraction, double
     if (fraction == 0) return old;
     const auto frame = var.mat->pore_frame(e);
     if (!frame.weight) return 0;
+    // Total dilation already includes the plastic strain. Only the remainder
+    // loads the elastic frame after the plastic change in pore volume.
     const double plastic = fraction*(*var.pore_plastic_increment)[e];
     const double strain = fraction*dilation-plastic+frame.beta*pressure_change
                          -var.mat->alpha_solid(e)*temperature_change;
@@ -2600,6 +2602,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (var.pore_dilation) update_pore_dilation(var,e,step->reference[e][fluid_recovery]);
     }
     #pragma acc exit data delete(param,var,step[0:1]) if(des_acc_offload_enabled() && (var.nelem >= 256 || var.nnode >= 256))
+    // This solver requires a load-bearing solid. A suspension law would need
+    // to select its regime per material before evaluating the solid response.
     if (invalid) die(EXIT_RUNTIME_NAN,"Accepted pore state outside the DEM rigidity range.");
     if (var.steps == 1 && steps > 1 && mpi_reports(var))
         std::printf("    Finite-density transport: %llu substeps in %.17g s\n",

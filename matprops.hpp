@@ -226,6 +226,8 @@ public:
     double opened_biot(int e, double pore) const;
     #pragma acc routine seq
     StoragePoint opened_state(int e, double pore, double dx) const;
+    // Frame evaluation is element-local. The caller supplies pressure effects
+    // through pore strain and opening, independent of the pressure discretization.
     #pragma acc routine seq
     DrainedFrame drained_frame(int e) const;
     // Shear slope is dG/dphi at fixed plastic history.
