@@ -1071,8 +1071,13 @@ static void declare_parameters(opt::Registry &cfg,
          "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
-         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability, 3 compaction flow. "
-         "Both evolving models retain elastic water storage. Initially zero porosity requires "
+         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability, 3 compaction flow "
+         "melt transport (McKenzie compaction flow: buoyancy-driven Darcy segregation flux, pore-pressure "
+         "evolution, porosity transport and the solid/mixture-stress velocity split, solved each "
+         "timestep; it excludes has_hydraulic_diffusion. Its fluid is mat.fluid_rho0, "
+         "fluid_bulk_modulus, fluid_visc and fluid_heat_capacity, its permeability law "
+         "mat.permeability_evolution_option = 3: each list takes one value for all materials). "
+         "Options 1 and 2 retain elastic water storage. Initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
          "Repeated remeshing can broaden a wet/dry front even without Darcy flow. "
@@ -1086,8 +1091,6 @@ static void declare_parameters(opt::Registry &cfg,
          "The pressure solver uses its assembled diffusion limit to choose its substep count. "
          "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
          "Check coupling accuracy during rapid transients by reducing the multiplier or timestep.")
-
-
 
 
         ("control.has_PT", opt::value<bool>(&p.control.has_PT)->default_value(false),
@@ -3247,6 +3250,20 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
     parse_point_source(vm,p,"heat_source",p.heat_point_sources,false);
+    // Compaction-flow melt transport is porosity option 3 (porosity_evolution_compaction_flow).
+    // Migration (DEV, 2026-12-18): it was option 2, which master now uses for plastic transport porosity.
+    // Option 2 with the compaction-flow permeability law 3 is a cfg on the old number.
+    if (p.control.porosity_evolution_option == porosity_evolution_plastic &&
+        p.mat.permeability_evolution_option == 3)
+        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option = 2 with mat.permeability_evolution_option = 3: "
+            "compaction flow is now porosity_evolution_option = 3.");
+    if (p.control.porosity_evolution_option < porosity_evolution_fixed ||
+        p.control.porosity_evolution_option > porosity_evolution_compaction_flow)
+        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3.");
+    // has_shear_heating (accepted nonelastic work) is unverified with compaction flow.
+    if (p.control.has_shear_heating && (p.control.is_compaction_flow()))
+        die(EXIT_CONFIG_VALUE, "control.has_shear_heating is the accepted nonelastic work and is not "
+                               "checked with compaction flow.");
     if (p.bc.datum_relax_steps > 0 && (!p.bc.has_winkler_foundation || !p.control.has_moving_mesh))
         die(EXIT_CONFIG_VALUE, "bc.datum_relax_steps > 0 needs bc.has_winkler_foundation = yes and "
                                "control.has_moving_mesh = yes: the continuous datum reset relaxes the deflection "
@@ -3792,17 +3809,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "mat.permeability_evolution_option = 3 is the compaction-flow permeability law: "
                 "control.porosity_evolution_option = 3 requires it, and it requires compaction flow. The fluid lists "
                 "(mat.fluid_rho0, fluid_visc, ...) default to water.");
+        const bool cflow = p.control.is_compaction_flow();
         // Compaction flow reads entry 0 of each fluid list (compaction_flow.hpp). A melt blob (the mixture
         // density, the Winkler anchor in ic.cxx) reads that of fluid_rho0.
-        const char* one_fluid_mode = p.control.is_compaction_flow() ? "compaction flow" : "ic.has_porosity_blob";
+        const char* one_fluid_mode = cflow ? "compaction flow" : "ic.has_porosity_blob";
         auto one_value = [&](const char* key, const double_vec& v) {
             if (std::any_of(v.begin(), v.end(), [&v](double x) { return !(x == v[0]); }))
                 die_error(EXIT_CONFIG_VALUE, key, " takes one value for all materials under ", one_fluid_mode,
                           "; got '", vm.str(key), "'.");
         };
-        if (p.control.is_compaction_flow() || p.ic.has_porosity_blob)
+        if (cflow || p.ic.has_porosity_blob)
             one_value("mat.fluid_rho0", p.mat.fluid_rho0);
-        if (p.control.is_compaction_flow()) {
+        if (cflow) {
             one_value("mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus);
             one_value("mat.fluid_visc", p.mat.fluid_visc);
             one_value("mat.fluid_heat_capacity", p.mat.fluid_heat_capacity);
@@ -3964,6 +3982,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
              p.control.compaction_checkerboard_stop > 0.0 )
             die(EXIT_CONFIG_VALUE, "control.compaction_checkerboard_stop needs control.porosity_evolution_option = 3: it reads "
                 "the compaction flow .compaction column res_cb_rms.");
+        // The 0.01 default fires on small meshes, so a run that does not set it gets no warning.
+        if ( vm.defaulted("control.compaction_checkerboard_warn") )
             p.control.compaction_checkerboard_warn = 0.0;
         if ( p.control.strain_inert > 0 && p.control.use_global_velocity_scaling ) {
             std::cerr << "Warning: control.strain_inert is ignored when "
@@ -5677,8 +5697,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.has_thermal_pressurization &&
             !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
             die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
-        if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 3)
-            die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3.");
         // Option 3, the compaction-flow law, is checked with the fluid lists above.
         if (p.mat.hydraulic_permeability_evolves() && !p.control.hydraulic_porosity_evolves())
             die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");

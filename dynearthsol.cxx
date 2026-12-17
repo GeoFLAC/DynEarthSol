@@ -272,20 +272,22 @@ static void init_fields(const Param& param, Variables& var)
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
+    // initial_temperature() reassigns mantle to asthenosphere, moving elemmarkers.
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     if (var.plastic_porosity)
         for (int e = 0; e < var.nelem; ++e) (*var.plastic_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);
     {
-        SurfaceReference surface;
-        surface.build(param, var);
-        update_ref_pressure_e(param, var, surface, *var.ref_pressure_e);
+        // The reference pressure (rock and loading water) at each centroid. The compaction-flow kernels
+        // read the same per-step instance, var.surf_ref.
+        var.surf_ref->build(param, var);
+        update_ref_pressure_e(param, var, *var.surf_ref, *var.ref_pressure_e);
         // A free-normal side wall is supported by the reference the interior starts on, kept
         // under gravity whether or not a wall is free, as a restart may free one.
         if (param.control.gravity != 0) {
             delete var.side_reference;   // init_fields reruns after the initial melt refinement
-            var.side_reference = new SurfaceReference(std::move(surface));
+            var.side_reference = new SurfaceReference(*var.surf_ref);
         }
     }
     // Optional Gaussian melt-fraction blob (circle/sphere) IC; self-gated on porosity_blob_amplitude.
@@ -1573,8 +1575,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // on the fallback path above it may fire.
     // The unit is the configured solver's substep bound (the main loop's count; under anderson also
     // compute_dt's ceiling): the Picard dt_cf would clamp a legal Anderson dt.
-    const double dt_unit = param.control.is_compaction_flow() ? cf_substep_limit(param, var) : 0.0;
-    if (param.control.is_compaction_flow() && param.control.compaction_substep_max != 0
+    const bool cflow = param.control.is_compaction_flow();
+    const double dt_unit = cflow ? cf_substep_limit(param, var) : 0.0;
+    if (cflow && param.control.compaction_substep_max != 0
         && dt_unit > 0.0 && dt_unit < std::numeric_limits<double>::max()) {
         const int nsub_max = std::max(param.control.compaction_substep_max, 1);
         const double dt_bound = nsub_max * dt_unit * param.control.dt_fraction;
@@ -1653,15 +1656,17 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     update_element_volumes(var);
 
     // Surface marker maintenance, at a mesh check, and deposition into material
-    // volume fractions, at each step, can change the element composition.
+    // volume fractions, at each step, can change the element composition; so can the
+    // per-step marker updates of compaction flow (Katz depletion). compute_mass below
+    // reads the cache, so it is refreshed every step; on most steps nothing moved.
+    // DEV(open, 2026-12-14): master refreshes only at a mesh check or a deposit; gate this
+    //   to the features that move markers per step (doc/dev/compaction-flow.md, open-limits).
     bool material_changed = false;
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
-    if (var.steps != 0 && (deposits_fractions || var.steps % param.mesh.quality_check_step_interval == 0)) {
 #ifdef USEMPI
-        if (!var.mpi || !var.mpi->distributed())
+    if (!var.mpi || !var.mpi->distributed())
 #endif
-            material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
-    }
+        material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
 
     if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
 
@@ -2174,7 +2179,6 @@ int main(int argc, const char* argv[])
                 smooth_elem_field(var, rate_nmd, *var.ntmp, *var.etmp);
             }
         }
-
         hydraulic_step.begin(param,var);
         const bool current_pressure = finite_density && !param.control.has_PT;
 
@@ -2346,41 +2350,43 @@ int main(int argc, const char* argv[])
             }
 
             if (!current_pressure || param.control.has_moving_mesh) {
-            update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-            // Under compaction flow the integrated momentum state is the SOLID velocity
-            // and the mixture vel is DERIVED at the end of the step by
-            // adjust_mixture_velocity (vel = vel_s + phi_n*v_d, below). Between here and there
-            // var.vel holds the previous step's value -- its only reader in that window is the
-            // debug.dt diagnostic (the PT loop and update_pore_pressure also sit in the window but
-            // compaction-flow excludes both by validation). Integrating the mixture and deriving vel_s by
-            // subtraction feeds the pair-mode velocity instability.
-            update_velocity(var, param.control.is_compaction_flow() ? *var.vel_s : *var.vel);
-            apply_platen_velocity(param, var, param.control.is_compaction_flow() ? *var.vel_s : *var.vel);
-            // debug.dt: per-step vmax / max nodal acceleration and their nodes -- traces where and
-            // how fast an instability grows.
-            if (param.debug.dt) {
-                double vmax2 = 0; int nmax = -1;
-                for (int n=0; n<var.nnode; ++n) {
-                    double v2 = 0;
-                    for (int d=0; d<NDIMS; ++d) v2 += (*var.vel)[n][d]*(*var.vel)[n][d];
-                    if (v2 > vmax2) { vmax2 = v2; nmax = n; }
+                update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+                // Under compaction flow the integrated momentum state is the SOLID velocity
+                // and the mixture vel is DERIVED at the end of the step by
+                // adjust_mixture_velocity (vel = vel_s + phi_n*v_d, below). Between here and there
+                // var.vel holds the previous step's value -- its only reader in that window is the
+                // debug.dt diagnostic (the PT loop and update_pore_pressure also sit in the window but
+                // compaction-flow excludes both by validation). Integrating the mixture and deriving vel_s by
+                // subtraction feeds the pair-mode velocity instability.
+                array_t& v_state = param.control.is_compaction_flow()
+                    ? *var.vel_s : *var.vel;
+                update_velocity(var, v_state);
+                apply_platen_velocity(param, var, v_state);
+                // debug.dt: per-step vmax / max nodal acceleration and their nodes -- traces where and
+                // how fast an instability grows.
+                if (param.debug.dt) {
+                    double vmax2 = 0; int nmax = -1;
+                    for (int n=0; n<var.nnode; ++n) {
+                        double v2 = 0;
+                        for (int d=0; d<NDIMS; ++d) v2 += (*var.vel)[n][d]*(*var.vel)[n][d];
+                        if (v2 > vmax2) { vmax2 = v2; nmax = n; }
+                    }
+                    double fmax2 = 0; int nfmax = -1;
+                    for (int n=0; n<var.nnode; ++n) {
+                        double f2 = 0;
+                        for (int d=0; d<NDIMS; ++d) f2 += (*var.force)[n][d]*(*var.force)[n][d];
+                        double fm = f2 / ((*var.mass)[n]*(*var.mass)[n]);
+                        if (fm > fmax2) { fmax2 = fm; nfmax = n; }
+                    }
+                    char buf[512];
+                    snprintf(buf, sizeof(buf), "DIAG step %d dt %.4e vmax %.4e @node %d (%.1f,%.1f,%.1f)"
+                             " maxF/m %.4e @node %d mass %.4e\n",
+                             var.steps, var.dt, std::sqrt(vmax2), nmax,
+                             (*var.coord)[nmax][0], (*var.coord)[nmax][1],
+                             (NDIMS==3) ? (*var.coord)[nmax][NDIMS-1] : 0.0,
+                             std::sqrt(fmax2), nfmax, (*var.mass)[nfmax]);
+                    std::cout << buf;
                 }
-                double fmax2 = 0; int nfmax = -1;
-                for (int n=0; n<var.nnode; ++n) {
-                    double f2 = 0;
-                    for (int d=0; d<NDIMS; ++d) f2 += (*var.force)[n][d]*(*var.force)[n][d];
-                    double fm = f2 / ((*var.mass)[n]*(*var.mass)[n]);
-                    if (fm > fmax2) { fmax2 = fm; nfmax = n; }
-                }
-                char buf[512];
-                snprintf(buf, sizeof(buf), "DIAG step %d dt %.4e vmax %.4e @node %d (%.1f,%.1f,%.1f)"
-                         " maxF/m %.4e @node %d mass %.4e\n",
-                         var.steps, var.dt, std::sqrt(vmax2), nmax,
-                         (*var.coord)[nmax][0], (*var.coord)[nmax][1],
-                         (NDIMS==3) ? (*var.coord)[nmax][NDIMS-1] : 0.0,
-                         std::sqrt(fmax2), nfmax, (*var.mass)[nfmax]);
-                std::cout << buf;
-            }
                 var.l2_residual = calculate_residual_force(var, *var.force_residual);
             }
         }

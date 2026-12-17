@@ -329,6 +329,13 @@ TWO_PHASE = replace("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = n
 REJECTED += [
     ("the compaction-flow permeability law without compaction flow", mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]"),
      EXIT_CONFIG_VALUE, "is the compaction-flow permeability law"),
+    ("a porosity option that has no code", replace("has_hydraulic_diffusion = no",
+                                                   "has_hydraulic_diffusion = no\nporosity_evolution_option = 4"),
+     EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3"),
+    ("compaction flow on its old porosity option 2",
+     chain(replace("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = no\nporosity_evolution_option = 2"),
+           mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]")),
+     EXIT_CONFIG_VALUE, "compaction flow is now porosity_evolution_option = 3"),
     ("compaction flow without its permeability law", TWO_PHASE,
      EXIT_CONFIG_VALUE, "is the compaction-flow permeability law"),
     ("a permeability law that has no code", mat_lines("permeability_evolution_option = 4"),

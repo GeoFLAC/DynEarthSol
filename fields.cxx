@@ -12,6 +12,7 @@
 #include "mpi_simulation.hpp"
 #include "hydraulics.hpp"
 #include "utils.hpp"
+#include "geometry.hpp"
 #include "compaction_flow.hpp"
 #include "point_sources.hpp"
 
@@ -38,6 +39,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.volume_n = new double_vec(n);
     // element centroids, refreshed by update_elem_centroid() at the top of every step
     var.coord_e = new array_t(e, 0);
+    // reference pressure per element; parameters.hpp says when it is refreshed
+    var.ref_pressure_e = new double_vec(e, 0.0);
     // the per-step surface reference of the compaction-flow kernels (parameters.hpp)
     var.surf_ref = new SurfaceReference();
 
@@ -208,7 +211,6 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
 
     var.ntmp = new double_vec(n);
     var.dpressure = new double_vec(e, 0);
-    var.ref_pressure_e = new double_vec(e, 0);
 
     var.force = new array_t(n, 0);
     var.force_residual = new array_t(n, 0);
@@ -271,6 +273,8 @@ void reallocate_variables(const Param& param, Variables& var)
 
     renew(var.coord_e, e, 0);
 
+    renew(var.ref_pressure_e, e, 0.0);
+
     renew(var.mass, n);
     renew(var.tmass, n);
 
@@ -285,8 +289,6 @@ void reallocate_variables(const Param& param, Variables& var)
 
 
     renew(var.dpressure, e, 0);
-    renew(var.ref_pressure_e, e, 0);
-    renew(var.viscosity, e,param.mat.visc_max);
 
     // barycentric_node_interpolation already sized force to n and filled it with the stress
     // projection's target (the pre-remesh residual density) -- keep it.
@@ -483,8 +485,10 @@ static double temperature_boundary_at_node(const Param &param, const Variables &
 #pragma acc routine seq
 bool prescribed_temperature(const Param &param, const Variables &var, int n, double &value)
 {
+    // Compaction flow carries heat with the melt, also with conduction off.
     if (!param.bc.has_nondefault_temperature_boundary && !param.control.has_thermal_diffusion &&
-        !param.control.has_darcy_heat_advection) return false;
+        !param.control.has_darcy_heat_advection &&
+        !param.control.is_compaction_flow()) return false;
     const uint flags = (*var.bcflag)[n];
     for (int i = 0; i < nbdrytypes_hydro; ++i)
         if (param.bc.tbc[i] == 1 && (flags & (1u << i))) {
@@ -622,6 +626,8 @@ double nodal_step_limit(const Variables &var, const elem_cache &work, const doub
     return limit;
 }
 
+// pe_max_out takes the largest cell Peclet (Courant without conduction) of the melt-borne heat;
+// heat_adv adds this substep's energy of that term.
 static void temperature_step(const Param &param, const Variables &var,
                              double_vec &temperature, elem_cache &tmp_result,
                              double dt, double time, const ThermalOperator *prepared,
@@ -805,7 +811,7 @@ static void temperature_step(const Param &param, const Variables &var,
                     // quantities: cell Peclet with conduction on, Courant with it off. The
                     // startup warning in validate_parameters names which.
                     const double c_adv = rhocf * std::sqrt(q2) / var.mat->rhocp_mix(e)
-                                         * var.dt / h_e;
+                                         * dt / h_e;
                     if (c_adv > pe_max) pe_max = c_adv;
                 }
                 if (q2 > 0.0) {
@@ -882,13 +888,7 @@ static void temperature_step(const Param &param, const Variables &var,
                 double fixed_temperature = 0;
                 if (prescribed_temperature(param, var, n, fixed_temperature))
                     temperature[n] = fixed_temperature;
-                else if (((*var.bcflag)[n] & BOUNDZ0) &&
-                         (param.bc.has_bottom_temperature_bc ||
-                          param.bc.vbc_z0 == 1 || param.bc.vbc_z0 == 3))
-                    temperature[n] = param.bc.has_bottom_temperature_bc
-                                     ? param.bc.mantle_temperature
-                                     : var.bottom_temperature;
-                else {
+                else if (!is_held_base_temperature(param, (*var.bcflag)[n])) {
                     double tdot = 0;
 
                     // Sum the element rows through the node's support patch (element, local index).
@@ -976,9 +976,6 @@ double update_temperature(const Param &param, const Variables &var,
     // res_dc_h_min). stderr gets only a RARE nudge, one line per 100k steps: a vigorous run can
     // exceed the threshold for tens of thousands of consecutive steps, and a per-step warning
     // buries every other message. No static/global state -- var.steps is the clock.
-    // pe_max is reduced by the async kernel above: drain before the host reads it (and before the
-    // automatic goes out of scope at return).
-    #pragma acc wait
     if (cf_adv && pe_max > 2.0 && var.steps % 100000 == 0)
         std::fprintf(stderr, "Warning: melt-borne-heat cell Peclet = %.2f > 2 at "
                      "step %d -- streamline upwinding is carrying the term; watch the res_pe_fmax "
