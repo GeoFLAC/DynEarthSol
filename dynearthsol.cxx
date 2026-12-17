@@ -1701,8 +1701,7 @@ int main(int argc, const char* argv[])
             // Nodal Mixed Discretization For Stress
             if (param.control.is_using_mixed_stress && !current_pressure)
                 NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
-                           param.control.has_hydraulic_diffusion && param.mat.is_plane_strain
-                               ? var.stressyy : nullptr, true);
+                           param.mat.is_plane_strain ? var.stressyy : nullptr);
 
             if (!current_pressure || param.control.has_moving_mesh) {
                 update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
@@ -1789,7 +1788,7 @@ int main(int argc, const char* argv[])
             if (current_pressure) {
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
-                               param.mat.is_plane_strain ? var.stressyy : nullptr, true);
+                               param.mat.is_plane_strain ? var.stressyy : nullptr);
                 update_force(param,var,*var.force,*var.force_residual,*var.tmp_result);
                 update_velocity(var,*var.vel);
                 apply_platen_velocity(param,var,*var.vel);

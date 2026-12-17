@@ -227,6 +227,14 @@ static double trace(T s)
 #endif
 }
 
+// Mean normal stress, tension positive. In plane strain, syy is the out-of-plane stress.
+#pragma acc routine seq
+template <typename T>
+static double mean_normal_stress(T s, const double* syy)
+{
+    return syy ? (trace(s) + *syy) / 3 : trace(s) / NDIMS;
+}
+
 template <typename T>
 static double second_invariant2(T t)
 {

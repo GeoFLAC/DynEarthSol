@@ -675,6 +675,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   connectivity(*var.connectivity),
   temperature(*var.temperature),
   stress(*var.stress),
+  stressyy(p.mat.is_plane_strain ? var.stressyy : nullptr),
   strain_rate(*var.strain_rate),
   elemmarkers(*var.elemmarkers),
   material_fractions(var.material_fractions),
@@ -1379,7 +1380,7 @@ MatProps::CreepState MatProps::creep_state(int e) const
     T /= NODES_PER_ELEM;
 
     // pressure, positive in compression
-    const double pressure = -trace(stress[e]) / NDIMS;
+    const double pressure = -mean_normal_stress(stress[e], stressyy ? &(*stressyy)[e] : nullptr);
 
     // strain-rate
     double edot = second_invariant(strain_rate[e]);

@@ -2756,8 +2756,7 @@ void restore_remapped_stress(const Variables &var, PressureFaces faces, bool vis
             const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
                                                    lagged, true);
             const double bulk = var.mat->bulkm(e) * trace((*var.strain)[e]);
-            const double mean = plane_strain ? (trace(stress) + (*var.stressyy)[e]) / 3
-                                             : trace(stress) / NDIMS;
+            const double mean = mean_normal_stress(stress, plane_strain ? &(*var.stressyy)[e] : nullptr);
             shift = bulk - alpha * (p.equivalent + p.equivalent_increment) - mean;
         } else {
             // Preserve effective stress when free or prescribed pressures change.
