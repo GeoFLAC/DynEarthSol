@@ -9,6 +9,7 @@
 #include "parameters.hpp"
 
 #include "barycentric-fn.hpp"
+#include "geometry.hpp"
 #include "utils.hpp"
 #include "knn.hpp"
 #include "brc-interpolation.hpp"
@@ -303,7 +304,13 @@ void prepare_interpolation(const Variables &var,
             ConstArrayAccessor q = (*var.coord)[i];
 
             int nn = neighbors[local_i].idx;
-            double dd = neighbors[local_i].dist2;
+#ifdef ACC
+            // The GPU search rounds positions to float. Decide coincidence
+            // from the mesh coordinates before snapping interpolation weights.
+            const double dd = dist2(q, old_coord[nn]);
+#else
+            const double dd = neighbors[local_i].dist2;
+#endif
 
             double r[NDIMS];
             const int e = enclosing_old_element(i, q, nn, dd, (*var.bcflag)[i] == 0, bary, old_coord,

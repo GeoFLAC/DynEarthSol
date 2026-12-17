@@ -163,6 +163,28 @@ def check_curved_surface(exe, out, ndims):
     check_sloped_reference(exe, out/'sloped-reference', cfg, model, row)
 
 
+def check_close_nodes(exe, out):
+    # The right wall moves 7e-8 m. The new middle plane lies 3.5e-8 m
+    # left of x=0.5. Its distance squared exceeds the coincidence limit
+    # in double precision but falls below it after rounding to float.
+    cfg = configuration()
+    cfg['mesh'].update(meshing_elem_shape='1', smallest_size='.01', largest_size='1',
+                       max_boundary_distortion='1e-9')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='-7e-5', vbc_val_z0='0', vbc_val_z1='0')
+    run_des(exe, out, 'input', cfg)
+    rows = scan_frames(str(out/'reset'))
+    before, after = rows[-2:]
+    assert before['steps'] == after['steps'] == 1
+    model = Dynearthsol(str(out/'reset'))
+    x = model.read_field(after['frame'], 'coordinate')[:, 0]
+    middle = (x > .25) & (x < .75)
+    assert middle.any()
+    np.testing.assert_allclose(x[middle], .5-3.5e-8, rtol=0, atol=1e-14)
+    # The old left half has zero displacement throughout.
+    u = model.read_field(after['frame'], 'displacement')
+    np.testing.assert_allclose(u[middle, 0], 0., rtol=0, atol=1e-14)
+
+
 def check_flattened_bottom(exe, out):
     cfg = configuration()
     cfg['sim']['modelname'] = 'floor'
@@ -313,6 +335,7 @@ def main():
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
+    check_close_nodes(exe, out/'close-nodes')
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'

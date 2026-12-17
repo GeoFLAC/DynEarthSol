@@ -660,6 +660,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- GPU remeshing now checks node coincidence in mesh precision. Nearby
+  distinct nodes use the same interpolation as on the CPU ([#209]).
 - Basal restoration continues capillary pressure into newly added material
   that is unsaturated at the donor pressure. Saturated extensions retain the
   hydrostatic pressure increase. Prescribed face pressure is applied
