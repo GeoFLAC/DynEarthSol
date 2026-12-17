@@ -14,7 +14,9 @@ and the mixed-stress smoothing moves the three normal stresses together, so none
 of them changes d. The two EVP materials, with and without rate-and-state
 friction, are too strong to yield; each stores whichever of the Maxwell and elastic
 stresses has the smaller J2, and in this loading that is the Maxwell stress (the
-check fails otherwise).
+check fails otherwise). A last Maxwell run holds finite-density pore water
+(control.fluid_mass_option = 1): its pore-pressure correction and the mixed-stress
+smoothing after it also move the three normal stresses together.
 """
 
 import configparser
@@ -47,7 +49,19 @@ def read(path: Path, dataset: str):
         return output[dataset][...]
 
 
-def run(rheology: str, mixed_stress: bool, run_dir: Path):
+# Finite-density pore water: one porous material, Ks = K / (1 - biot) as the input requires.
+PORE_WATER = {
+    "control": dict(has_hydraulic_diffusion="yes", fluid_mass_option="1",
+                    has_poroelastic_pressure_feedback="yes", is_quasi_static="yes",
+                    porosity_evolution_option="1", has_darcy_heat_advection="no"),
+    "ic": dict(porosity_by_mattype="[0.3]", pore_pressure_option="2", pore_pressure_value="0"),
+    "mat": dict(biot_coeff="[0.6]", bulk_modulus_s="[5e8]", hydraulic_perm="[1e-12]",
+                fluid_bulk_modulus="[2e9]", rho0="[2650]", alpha="[0]", fluid_alpha="[2e-4]",
+                heat_capacity="[1000]", fluid_heat_capacity="[4180]"),
+}
+
+
+def run(rheology: str, mixed_stress: bool, run_dir: Path, pore_water: bool = False):
     cfg = configparser.ConfigParser()
     cfg.optionxform = str
     cfg.read(CFG)
@@ -58,6 +72,9 @@ def run(rheology: str, mixed_stress: bool, run_dir: Path):
     # 1e12 Pa is about six orders above the ~1 MPa stresses of this loading.
     cfg["mat"].update(rheology_type=rheology, min_viscosity=str(VISCOSITY),
                       max_viscosity=str(VISCOSITY), cohesion0="[1e12]", cohesion1="[1e12]")
+    if pore_water:
+        for section, values in PORE_WATER.items():
+            cfg[section].update(values)
     cfg_path = run_dir / "input.cfg"
     with cfg_path.open("w") as stream:
         cfg.write(stream)
@@ -66,7 +83,7 @@ def run(rheology: str, mixed_stress: bool, run_dir: Path):
     subprocess.run([str(EXE), str(cfg_path)], cwd=run_dir, env=env, check=True)
 
 
-def check(rheology: str, mixed_stress: bool, run_dir: Path):
+def check(rheology: str, mixed_stress: bool, run_dir: Path, pore_water: bool = False):
     half_step = 0.5 * SHEAR * DT / VISCOSITY
     f1, f2 = 1 - half_step, 1 / (1 + half_step)
     def deviator(path):
@@ -86,9 +103,11 @@ def check(rheology: str, mixed_stress: bool, run_dir: Path):
         largest = max(largest, float(np.abs(read(new, "stress")).max()))
         largest_trace = max(largest_trace, float(np.abs(trace).max()))
         worst = max(worst, float(np.abs(deviator(new) - expected).max()))
-    label = f"{rheology}, mixed stress {'on' if mixed_stress else 'off'}"
+    label = f"{rheology}{', pore water' if pore_water else ''}, mixed stress {'on' if mixed_stress else 'off'}"
     if largest_trace == 0.0:
         raise AssertionError(f"{label}: no in-plane volume change")
+    if pore_water and not np.abs(read(new, "pore pressure")).max() > 0:
+        raise AssertionError(f"{label}: no pore pressure")
     if worst > RTOL * largest:
         raise AssertionError(f"{label}: the out-of-plane deviator is {worst:.3e} Pa from "
                              f"the update, largest stress {largest:.3e} Pa")
@@ -104,5 +123,10 @@ for rheology in ("maxwell", "viscous", "elasto-visco-plastic",
         with tempfile.TemporaryDirectory(prefix="des-plane-strain-viscous-") as tmp:
             run(rheology, mixed_stress, Path(tmp))
             check(rheology, mixed_stress, Path(tmp))
+
+# Finite density takes the mixed-stress smoothing after the pore-pressure correction.
+with tempfile.TemporaryDirectory(prefix="des-plane-strain-viscous-") as tmp:
+    run("maxwell", True, Path(tmp), pore_water=True)
+    check("maxwell", True, Path(tmp), pore_water=True)
 
 print("viscous plane-strain stress update: PASS")
