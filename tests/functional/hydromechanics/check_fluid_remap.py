@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check fluid content, Biot stress, and exact continuation across remeshes.
 
-Fixed saturated material properties only. Across each remesh the mobile
+Fixed saturated properties include optional matrix storage. Across each remesh the mobile
 content changes only by what the domain change removes and adds, as DES
 reports it; a remesh that is not meant to change the domain changes its
 volume by at most 1e-6, and the moving-domain controls, a rigid translation,
@@ -19,12 +19,14 @@ which takes phi0/K_f*(1 - S)*p from the inventory.
 """
 import argparse
 import json
+from itertools import combinations
 from math import comb
 from pathlib import Path
 import re
 import sys
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional'), str(ROOT/'benchmarks/poromechanics')]
@@ -71,6 +73,8 @@ def configuration(case, saturation_law=None):
     if case in ('explicit', 'gvs'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
+    if case == 'matrix':
+        cfg['mat'].update(dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
     if case in ('uncoupled', 'uncoupled-thermal'):
         cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
     if saturation_law is not None:
@@ -178,7 +182,11 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
             beta -= alpha*bulk*expansion/mean_stress_modulus(dim, bulk, shear)
         temperature = model.read_field(frame, 'temperature')[cells].mean(axis=1)
         mobile -= float(volume@(beta*(temperature-cfg.getfloat('bc', 'surface_temperature'))))
-    result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile,
+    matrix = 0.
+    if cfg.has_option('mat', 'dual_porosity_storage'):
+        matrix = float(volume@(model.read_field(frame, 'matrix pressure') *
+                                average(json.loads(cfg['mat']['dual_porosity_storage']))))
+    result = dict(volume=float(volume.sum()), pore_volume=float(volume@phi), mobile=mobile, matrix=matrix,
                   max_pressure=float(np.max(np.abs(pressure))), nodes=len(x), cells=len(cells))
     if saturation_law is not None:
         result['wet'] = bool(np.any(saturation == 1))
@@ -191,8 +199,9 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, co
     return result
 
 
-def continuation(exe, folder, cfg, rows):
-    checkpoint = next(r['frame'] for r in rows if r['steps'] == 1)
+def continuation(exe, folder, cfg, rows, checkpoint=None):
+    if checkpoint is None:
+        checkpoint = next(r['frame'] for r in rows if r['steps'] == 1)
     cfg['sim'].update(modelname='continued', is_restarting='true',
         restarting_from_modelname=str(folder/'flow'), restarting_from_frame=str(checkpoint))
     run_des(exe, folder, 'restart', cfg)
@@ -706,6 +715,8 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
         r'(?:Biot|Unsaturated) content remap: removed/added/Dirichlet \[m\^\d\] = (\S+) (\S+) (\S+); '
         r'dp \[Pa\] = (\S+);', log)]
     mobile_changes = [added-removed+reaction for removed, added, reaction, _ in budgets]
+    matrix_changes = [added-removed for removed, added in (map(float, m) for m in re.findall(
+                          r'Matrix content remap: removed/added \[m\^\d\] = (\S+) (\S+)', log))]
     assert remeshes and len(remeshes) == len(mobile_changes), (case, len(remeshes), len(mobile_changes))
     if case in ('porosity', 'stiff-fluid'):
         assert np.ptp(model.read_field(rows[0]['frame'], 'porosity')) > 0.2
@@ -735,6 +746,9 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
         defect = after['mobile']-before['mobile']-mobile_changes[i]
         defects.append(abs(defect)/scale)
         assert defects[-1] < 1e-10, (case, a['frame'], b['frame'], defect)
+        matrix_change = matrix_changes[i] if matrix_changes else 0.
+        np.testing.assert_allclose(after['matrix']-before['matrix'], matrix_change,
+                                   rtol=0, atol=1e-10*abs(before['matrix'])+1e-15)
     if case == 'compacted':
         # The remesh reaches a state where the content would fall as the
         # free pressure rises if the dilatation weight followed it.
@@ -755,6 +769,199 @@ def remap_case(exe, folder, case, law, ndims=None, storage_option=0):
     return record, dim
 
 
+def repair_quality(x, cells):
+    volume = simplex_volumes(x, cells)
+    v = x[cells]
+    if x.shape[1] == 2:
+        edges = sum(np.sum((v[:, i] - v[:, j])**2, axis=1)
+                    for i, j in combinations(range(3), 2))
+        return 4*np.sqrt(3)*volume/edges
+    area = sum(.5*np.linalg.norm(np.cross(v[:, j] - v[:, i], v[:, k] - v[:, i]), axis=1)
+               for i, j, k in combinations(range(4), 3))
+    return np.cbrt(216*np.sqrt(3)*volume**2/area**3)
+
+
+def damage_repair_neighborhood(x, cells, flags, center, threshold):
+    # Distort an interior simplex without inverting any incident simplex.
+    distance = np.linalg.norm(x - center, axis=1)
+    for n in np.argsort(distance)[:20]:
+        if flags[n] or distance[n] > .4:
+            continue
+        incident = cells[np.any(cells == n, axis=1)]
+        neighbors = np.setdiff1d(incident, [n])
+        neighbors = neighbors[np.argsort(np.linalg.norm(x[neighbors] - x[n], axis=1))]
+        before = np.linalg.det(x[incident][:, 1:] - x[incident][:, :1])
+        original = x[n].copy()
+        for neighbor in neighbors:
+            if flags[neighbor]:
+                continue
+            for part in (.65, .72, .80, .86, .92, .96):
+                x[n] = original + part*(x[neighbor] - original)
+                after = np.linalg.det(x[incident][:, 1:] - x[incident][:, :1])
+                if (after/before).min() > .025 and .04 < repair_quality(x, incident).min() < .85*threshold:
+                    return
+            x[n] = original
+    raise AssertionError(f'could not create a local mesh repair near {center}')
+
+
+def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *, finite_density=False, matrix=False):
+    cfg = stationary_remesh_configuration(dim)
+    cfg['sim'].update(max_steps='0')
+    cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
+                       resolution='.23' if dim == 2 else '.28', smallest_size='.12',
+                       min_quality='.1', remeshing_option='13',
+                       mmg_remesh_defensive_quality_ratio='1.1', mmg_remesh_size_recovery_ratio='0')
+    cfg['control'].update(has_moving_mesh=str(finite_density).lower(), has_PT='true')
+    if thermal:
+        cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true')
+        cfg['mat'].update(alpha='[0]', fluid_alpha='[2e-4]')
+    if law is not None:
+        cfg['mat'].update(pore_saturation_options(law))
+        cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
+    if finite_density:
+        assert thermal
+        cfg['control'].update(fluid_mass_option='1', has_darcy_heat_advection='true',
+                              has_poroelastic_pressure_feedback='true', is_quasi_static='true')
+        cfg['control']['porosity_evolution_option'] = '1'
+        cfg['mat'].update(fluid_heat_capacity='[4180]', therm_cond='[0]')
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='30000', temperature_option='4',
+                         temperature_background='273', temperature_anomaly_amplitude='0')
+        reset_boundaries(cfg['bc'], tbc='0')
+    if matrix:
+        cfg['mat'].update(dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
+    seed = run_model(exe, folder, cfg, 'seed')
+    assert seed.ndims == dim
+    x, cells, flags = (seed.read_field(0, name) for name in ('coordinate', 'connectivity', 'bcflag'))
+    x = x.copy()
+    threshold = min(.36, .86*repair_quality(x, cells).min())
+    for horizontal in (1.2, 6.8):
+        center = np.full(dim, .7)
+        center[0], center[-1] = horizontal, -.7
+        damage_repair_neighborhood(x, cells, flags.ravel(), center, threshold)
+
+    pressure = (3e4 if law is None else -2e4) + 7e3*np.sin(4*x[:, 0])*np.cos(3*x[:, -1])
+    increment = 4e3*np.cos(3*x[:, 0])*np.sin(2*x[:, -1])
+    if finite_density:
+        increment.fill(0.)
+    mat = material_properties(cfg)
+    alpha = mat['biot']
+    mechanical = pressure + increment
+    equivalent = mechanical if law is None else law.se(mechanical)*mechanical
+    total = -alpha*equivalent[cells].mean(axis=1)
+    normal = np.zeros((len(cells), dim*(dim+1)//2))
+    normal[:, :dim] = total[:, None]
+    updates = {'coordinate': x, 'coord0': x, 'volume_old': simplex_volumes(x, cells),
+               'pore pressure': pressure, 'pending pore pressure increment': increment,
+               'steps': 1, 'strain': 0., 'stress': normal}
+    if matrix:
+        centers = x[cells].mean(axis=1)
+        updates['matrix pressure'] = 4e4 + 8e3*np.sin(3*centers[:, 0])*np.cos(4*centers[:, -1])
+    if thermal:
+        cfg['mat']['therm_cond'] = '[0]'
+        updates['temperature'] = cfg.getfloat('bc', 'surface_temperature') + \
+            30*np.sin(np.pi*x[:, -1]/1.4)**2*(1 + .5*np.sin(4*x[:, 0]))
+    if dim == 2:
+        updates['stressyy'] = total
+    edit_checkpoint(folder/'seed.save.000000', replace=updates)
+    cfg['mesh'].update(min_quality=repr(threshold), smallest_size='.04')
+    cfg['sim']['max_steps'] = '1'
+    cfg['control']['has_moving_mesh'] = 'true'
+    flow = resume_seed(exe, folder, cfg)
+    before, after = [r['frame'] for r in scan_frames(flow.modelname) if r['steps'] == 1][-2:]
+    for frame, stage in ((before, 1), (after, 2)):
+        checkpoint = folder/f'flow.save.{frame:06d}'
+        assert checkpoint_array(checkpoint, 'checkpoint stage').item() == stage
+    np.testing.assert_array_equal(flow.read_field(before, 'pore pressure'), pressure)
+    new_x, new_cells = (flow.read_field(after, name) for name in ('coordinate', 'connectivity'))
+    nodal_distance, donor = cKDTree(x).query(new_x, p=np.inf)
+    old_indices = {tuple(sorted(conn)): e for e, conn in enumerate(cells)}
+    repeated = np.array([old_indices.get(tuple(sorted(donor[conn])), -1) for conn in new_cells])
+    repeated[np.max(nodal_distance[new_cells], axis=1) > 1e-12] = -1
+    movable = np.zeros(len(new_x), dtype=bool)
+    movable[new_cells[repeated < 0]] = True
+    untouched = ~movable
+    assert untouched.any() and movable.any()
+    np.testing.assert_array_equal(nodal_distance[untouched] < 1e-12, True)
+    p_new = flow.read_field(after, 'pore pressure')
+    dp_new = flow.read_field(after, 'pending pore pressure increment')
+    np.testing.assert_array_equal(p_new[untouched], pressure[donor[untouched]])
+    np.testing.assert_array_equal(dp_new[untouched], increment[donor[untouched]])
+    kept = repeated >= 0
+    effective = p_new + dp_new
+    if law is not None:
+        effective = law.se(effective)*effective
+    stress = flow.read_field(after, 'stress')[kept, :dim]
+    np.testing.assert_allclose(stress + alpha*effective[new_cells[kept]].mean(axis=1)[:, None],
+                               0., rtol=0, atol=1e-6)
+
+    storage = mat['porosity']/mat['fluid_bulk'] + (alpha-mat['porosity'])/mat['grain_bulk']
+    lag = alpha**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
+
+    def side_content(points, connectivity, p, dp, temperature):
+        volumes = simplex_volumes(points, connectivity)
+        values = p[connectivity]
+        content = storage*values
+        if thermal:
+            beta = mat['porosity']*2e-4
+            content -= beta*(temperature[connectivity] - cfg.getfloat('bc', 'surface_temperature'))
+        if law is not None:
+            saturation = law.sat(values)
+            content += mat['porosity']*(saturation-1)
+            if storage_option:
+                content -= mat['porosity']/mat['fluid_bulk']*(1-saturation)*values
+        amounts = volumes[:, None]*np.column_stack((content.mean(axis=1), -lag*dp[connectivity].mean(axis=1)))
+        left = points[connectivity, 0].mean(axis=1) < 4
+        return np.array([amounts[left].sum(axis=0), amounts[~left].sum(axis=0)])
+
+    changed_cells = new_cells[np.any(movable[new_cells], axis=1)]
+    xs = new_x[changed_cells, 0]
+    assert np.all((xs.max(axis=1) < 4) | (xs.min(axis=1) > 4))
+    if finite_density:
+        temp_before = flow.read_field(before, 'temperature')
+        temp_after = flow.read_field(after, 'temperature')
+        np.testing.assert_array_equal(temp_after[untouched], temp_before[donor[untouched]])
+
+        def finite_inventory(frame, points):
+            mass = flow.read_field(frame, 'fluid mass')
+            capacity = flow.read_field(frame, 'solid heat capacity')
+            temperature = flow.read_field(frame, 'temperature')
+            buffer = flow.read_field(frame, 'hydraulic split buffer')
+            energy = (capacity + 4180*(mass+buffer))*temperature
+            left = points[:, 0] < 4
+            return np.array([[mass[region].sum(), energy[region].sum()] for region in (left, ~left)])
+
+        target = finite_inventory(before, x)
+        actual = finite_inventory(after, new_x)
+        np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
+        return dict(case='two-finite-density-repairs', untouched_nodes=int(untouched.sum()),
+                    nodes=len(new_x), water_and_heat_relative_residuals=((actual-target)/target).tolist())
+    target = side_content(x, cells, pressure, increment, flow.read_field(before, 'temperature') if thermal else None)
+    actual = side_content(new_x, new_cells, p_new, dp_new, flow.read_field(after, 'temperature') if thermal else None)
+    np.testing.assert_allclose(actual, target, rtol=1e-9, atol=1e-16)
+    if matrix:
+        old_matrix = flow.read_field(before, 'matrix pressure').ravel()
+        new_matrix = flow.read_field(after, 'matrix pressure').ravel()
+        np.testing.assert_array_equal(old_matrix, updates['matrix pressure'])
+        np.testing.assert_array_equal(new_matrix[kept], old_matrix[repeated[kept]])
+        assert kept.any() and (~kept).any()
+
+        def matrix_inventory(points, connectivity, p):
+            left = points[connectivity, 0].mean(axis=1) < 4
+            amounts = 1e-9 * simplex_volumes(points, connectivity) * p
+            return np.array([amounts[left].sum(), amounts[~left].sum()])
+
+        target = matrix_inventory(x, cells, old_matrix)
+        actual = matrix_inventory(new_x, new_cells, new_matrix)
+        np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
+        return dict(case='two-matrix-pressure-repairs', retained_cells=int(kept.sum()),
+                    untouched_mobile_nodes=int(untouched.sum()),
+                    matrix_relative_residuals=((actual-target)/target).tolist())
+    case = 'two-thermal-pressure-repairs' if thermal else 'two-local-pressure-repairs'
+    return dict(case=case, untouched_nodes=int(untouched.sum()),
+                nodes=len(new_x), mobile_residuals=(actual-target)[:, 0].tolist(),
+                buffer_residuals=(actual-target)[:, 1].tolist())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -770,7 +977,7 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     records = []
     saturation_law = SaturationLaw('van_genuchten', 2e-4, 1.6, 0.1) if args.unsaturated else None
-    cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs',
+    cases = ('drained', 'sealed', 'compacted') if saturation_law else ('drained', 'sealed', 'explicit', 'gvs', 'matrix',
                                                     'thermal', 'uncoupled', 'uncoupled-thermal', 'domain-add', 'domain-remove',
                                                     'domain-prescribed', 'porosity', 'stiff-fluid')
     for case in cases:

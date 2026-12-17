@@ -2182,7 +2182,8 @@ void restore_top_volumes(const Variables& var, double_vec& volume)
 }
 
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
-    tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
+    tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
+    double *pore_volume_fractions)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const bool hydraulic = param.control.has_hydraulic_diffusion;
@@ -2200,11 +2201,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
 #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain) \
+        shared(var, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        deviceptr(pore_volume_fractions) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<var.ntop_elems; i++) {
@@ -2218,10 +2220,18 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         (*var.volume_old)[e] = volume[e] * rdv;
         volume[e] = new_volumes;
         // Only volume added by the surface process contributes new pores and sediment.
+        const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
+        const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
+            (var.porosity ? (*var.porosity)[e] : 0.);
+        if (pore_volume_fractions) {
+            pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
+            const double recoverable = var.pore_dilation
+                ? (var.mat->alpha_biot(e) - phi0) * std::expm1((*var.pore_dilation)[e])
+                : 0.;
+            pore_volume_fractions[2*i+1] = recoverable * (1. - added);
+        }
         if (rdv > 1 && (mix_porosity || mix_fractions)) {
-            const double added = (rdv - 1) / rdv;
-            const double phi0 = var.porosity ? (*var.porosity)[e] : 0.;
-            if (mix_porosity) {
+            if (mix_porosity && !pore_volume_fractions) {
                 double& phi = (*var.porosity)[e];
                 if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
             }
@@ -2407,7 +2417,8 @@ void update_surface_topography(const Param& param, const Variables& var, array_t
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \
-                       int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+                       int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
+                       double *pore_volume_fractions)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Surface, var, 0.0)) return;
@@ -2425,7 +2436,9 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     if (correct) save_surface_element_volumes(var, *var.volume_old);
     update_surface_topography(param, var, coord, surfinfo);
 
-    if (correct) correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);
+    if (correct)
+        correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain,
+                                pore_volume_fractions);
 
     // The main loop rebuilds the serpentinization grid on marker maintenance steps.
     if (marker_step) {

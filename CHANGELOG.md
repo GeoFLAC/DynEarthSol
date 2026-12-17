@@ -166,6 +166,34 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
+- `mat.dual_porosity_storage` and `mat.dual_porosity_exchange` add an immobile pore reservoir
+  whose pressure is saved through checkpoint continuation and remeshing.
+  The exchange substep bounds the full coupled pressure operator.
+- `control.porosity_evolution_option=1` evolves Biot porosity. `mat.permeability_evolution_option` selects
+  Kozeny–Carman or power-law permeability, with the power set by
+  `mat.permeability_exponent`. The current porosity and permeability are output.
+  With linear Biot storage, 1/M uses the initial porosity throughout the run.
+  In linear-storage runs, grain thermal expansion enters the porosity update
+  whenever temperature evolves. Remeshing with evolving porosity and linear
+  storage interpolates pressure and porosity without conserving fluid content.
+- `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
+  porosity contribution. The additional pore content controlled by
+  `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.
+- `control.fluid_mass_option=1` evolves finite-density water mass and
+  retained sensible heat. It supports evolving porosity with isothermal
+  retention and saturation-dependent Darcy flow. Output reports physical water
+  and the numerical fixed-stress buffer separately. The buffer carries sensible
+  heat at the local fluid temperature during transport and remeshing.
+  The `fixed-stress energy balance` output reports the buffer's stored heat
+  change and any numerical reset at prescribed-pressure boundaries.
+  Remeshing distributes each
+  rebuilt cell's overlapped water, solid mass, heat capacity and sensible heat
+  over its nodes using the receiving fluid and solid state. It recovers pressure
+  and temperature at those nodes and records exchange with prescribed
+  boundaries. Hydrostatic initialization uses the
+  compressible fluid equation of state.
+  Finite-density remapping owns its heat budget and requires
+  `mesh.conservative_temperature_remap=false`.
 - Richards transport uses the pore saturation law selected by
   `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
   Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
@@ -302,6 +330,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   ([#165]).
 - `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
   flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
+  With `control.fluid_mass_option=1`, ρ_f is the element mean of the nodal
+  densities from the equation of state.
   It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).

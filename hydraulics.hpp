@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_HYDRAULICS_HPP
 #define DYNEARTHSOL3D_HYDRAULICS_HPP
 
+#include <cmath>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -9,12 +10,84 @@
 #include "matprops.hpp"
 #include "fields.hpp"
 
+// Constant-compressibility fluid density; rho0 is referenced to p=0 and T0.
+#pragma acc routine seq
+inline double fluid_density(const MatProps &mat, int e, double p, double t, double t0)
+{
+    return mat.rho_fluid_reference(e)*std::exp(mat.beta_fluid(e)*p-mat.alpha_fluid(e)*(t-t0));
+}
+
 // phi*fluid + (alpha - phi)*solid: a fluid and a grain property weighted by
 // the pore fraction and the rest of the Biot coefficient.
 #pragma acc routine seq
 inline double pore_weighted(double phi, double alpha, double fluid, double solid)
 {
     return phi*fluid+(alpha-phi)*solid;
+}
+
+// Effective saturation Se of an element's materials at pressure p; sat, if
+// given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
+// its composition weight times its reference porosity, its share of the pores, so
+// that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
+// so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
+// present law is saturated.
+#pragma acc routine seq
+inline double element_effective_saturation(const MatProps &mat, int e, double p,
+                                            double *sat = nullptr, double *dsat = nullptr)
+{
+    double se = 0, s = 0, ds = 0, pores = 0;
+    for (int m = 0; m < mat.nmat; ++m) {
+        const double w = mat.pore_weight(e,m);
+        if (w == 0) continue;
+        const SaturationLaw &r = mat.saturation_law(m);
+        double derivative = 0.;
+        const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
+        se += w * se_m;
+        s += w * saturation_of_effective(r, se_m);
+        if (dsat) ds += w * (1 - r.sr) * derivative;
+        pores += w;
+    }
+    if (sat) *sat = pores > 0 ? s / pores : 1;
+    if (dsat) *dsat = pores > 0 ? ds / pores : 0;
+    return pores > 0 ? se / pores : 1;
+}
+
+struct FluidState {
+    double porosity, density, water_fraction;
+    double pressure_slope, temperature_slope; // derivatives of mass per bulk volume
+};
+
+// Range of the Eulerian Biot porosity law.
+#pragma acc routine seq
+inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
+{
+    return phi > 0 && phi < 1 && phi <= mat.alpha_biot(e);
+}
+
+// The saved element porosity anchors pressure/temperature at their element
+// means. Nodal storage samples this same law at each quadrature pressure/T.
+#pragma acc routine seq
+inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, double t0,
+                              double phi, double reference_p, double reference_t,
+                              double volume_strain = 0, double recovery = 0)
+{
+    const double alpha = mat.alpha_biot(e);
+    const double beta_s = mat.beta_mineral(e), beta_f = mat.beta_fluid(e);
+    const double alpha_s = mat.alpha_solid(e), alpha_f = mat.alpha_fluid(e);
+    const double increment = -volume_strain-beta_s*(p-reference_p)+
+                             alpha_s*(t-reference_t)+recovery;
+    const double next = phi-(alpha-phi)*std::expm1(increment);
+    const double density = fluid_density(mat,e,p,t,t0);
+    FluidState state = {next,density,next,density*pore_weighted(next,alpha,beta_f,beta_s),
+                                       -density*pore_weighted(next,alpha,alpha_f,alpha_s)};
+    if (mat.has_partial_saturation) {
+        double sat, derivative;
+        element_effective_saturation(mat,e,p,&sat,&derivative);
+        state.water_fraction *= sat;
+        state.pressure_slope = sat*state.pressure_slope + density*next*derivative;
+        state.temperature_slope *= sat;
+    }
+    return state;
 }
 
 // Compliance for the recorded mean total stress: in-plane mean in 2D,
@@ -64,11 +137,12 @@ inline double hydraulic_fluid_storage(const MatProps &mat, int e, double phi)
 #pragma acc routine seq
 inline double hydraulic_temperature_change(const Variables &var, int e)
 {
-    if (!var.old_temperature) return 0;
+    if (!var.old_temperature && !var.pending_temperature) return 0;
     double change = 0;
     for (int i = 0; i < NODES_PER_ELEM; ++i) {
         const int n = (*var.connectivity)[e][i];
-        change += ((*var.temperature)[n]-(*var.old_temperature)[n])/NODES_PER_ELEM;
+        change += (var.pending_temperature ? (*var.pending_temperature)[n] :
+                   (*var.temperature)[n]-(*var.old_temperature)[n])/NODES_PER_ELEM;
     }
     return change;
 }
@@ -141,11 +215,16 @@ inline double hydraulic_fixed_stress_lag(const MatProps &mat, int e)
 // Advance pressure before stress in physical-inertia or coupled explicit steps.
 // PT and the reduced quasistatic flow model advance pressure after mechanics.
 #pragma acc routine seq
-inline bool hydraulic_strain_form(const Param &param)
+inline bool hydraulic_explicit_coupling(const Param &param)
 {
     return param.control.has_hydraulic_diffusion && !param.control.has_PT &&
            (!param.control.is_quasi_static ||
             param.control.has_poroelastic_pressure_feedback);
+}
+
+inline bool hydraulic_strain_form(const Param &param)
+{
+    return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
 }
 
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)
@@ -169,7 +248,7 @@ inline double hydraulic_storage(const Param &param, const MatProps &mat, int e, 
 {
     // Without mechanical feedback, use the reduced fixed-stress capacity
     // at either inertia setting.
-    return hydraulic_strain_form(param) && param.control.has_poroelastic_pressure_feedback
+    return hydraulic_explicit_coupling(param) && param.control.has_poroelastic_pressure_feedback
         ? inverse_biot : inverse_biot + hydraulic_fixed_stress_lag(mat, e);
 }
 
@@ -183,6 +262,46 @@ inline double hydraulic_storage(const Param &param, const MatProps &mat, int e)
 inline double hydraulic_mobility(const MatProps &mat, int e)
 {
     return mat.perm(e) / mat.mu_fluid(e);
+}
+
+// Element means of the nodal pore pressure and temperature, the state at which
+// an element's fluid properties are evaluated.
+#pragma acc routine seq
+inline void fluid_means(const Variables &var, int e, double &p, double &t)
+{
+    p = t = 0;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = (*var.connectivity)[e][j];
+        p += (*var.ppressure)[n]/NODES_PER_ELEM;
+        t += (*var.temperature)[n]/NODES_PER_ELEM;
+    }
+}
+
+// fluid_state of element e at node n's pressure and temperature, about the
+// element means p, t (fluid_means) and the saved porosity.
+#pragma acc routine seq
+inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
+{
+    return fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
+                       var.fluid_reference_temperature,var.mat->phi(e),p,t);
+}
+
+// Minimum nodal tangent bounds the local undrained modulus. Density cancels
+// from the mass equation; the wave storage has units of inverse pressure.
+#pragma acc routine seq
+inline double hydraulic_wave_storage(const Variables &var, int e, double inverse_biot)
+{
+    if (!var.fluid_split || !(var.fluid_reference_temperature > 0))
+        return inverse_biot;
+    const auto conn = (*var.connectivity)[e];
+    double p, t;
+    fluid_means(var, e, p, t);
+    double storage = inverse_biot;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const auto state = nodal_fluid_state(var,e,conn[j],p,t);
+        storage = std::min(storage,state.pressure_slope/state.density);
+    }
+    return storage;
 }
 
 #pragma acc routine seq
@@ -202,6 +321,26 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
 {
     const double phi = mat.phi(e);
     return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * (phi * sat);
+}
+
+// Owned nodal solid mass and actual fluid content determine physical weight.
+// volume_n is the sum of patch volumes (without simplex lumping).
+#pragma acc routine seq
+inline double hydraulic_bulk_density(const Param &param, const Variables &var, int e, double sat = 1)
+{
+    if (!var.fluid_split) return hydraulic_bulk_density(*var.mat,e,sat);
+    double p, t, strain = 0, density = 0;
+    for (int d = 0; d < NDIMS; ++d) strain += (*var.strain)[e][d];
+    const double ratio = param.control.has_moving_mesh ? 1 : std::exp(strain);
+    const auto conn = (*var.connectivity)[e];
+    fluid_means(var, e, p, t);
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = conn[j];
+        const auto state = nodal_fluid_state(var,e,n,p,t);
+        density += (*var.solid_mass)[n]/(*var.volume_n)[n]+
+                   ratio*state.density*state.water_fraction/NODES_PER_ELEM;
+    }
+    return density;
 }
 
 // Relative permeability kr_m of material m at node n and, when se is given,
@@ -276,29 +415,6 @@ inline double element_relative_permeability(const MatProps &mat, int e, const La
     if (sat) *sat = s / pores;
     if (mat.nmat == 1) return kr;
     return resistance > 0 ? saturated_resistance / resistance : 0;
-}
-
-// Effective saturation Se of an element's materials at pressure p; sat, if
-// given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
-// its composition weight times its reference porosity, its share of the pores, so
-// that phi(e)*S is the water volume fraction of the mixture. Bishop's chi = Se,
-// so the element's equivalent pore pressure is Se*p. Both are exactly 1 where every
-// present law is saturated.
-#pragma acc routine seq
-inline double element_effective_saturation(const MatProps &mat, int e, double p, double *sat = nullptr)
-{
-    double se = 0, s = 0, pores = 0;
-    for (int m = 0; m < mat.nmat; ++m) {
-        const double w = mat.pore_weight(e, m);
-        if (w == 0) continue;
-        const SaturationLaw &r = mat.saturation_law(m);
-        const double se_m = effective_saturation(r, p);
-        se += w * se_m;
-        s += w * saturation_of_effective(r, se_m);
-        pores += w;
-    }
-    if (sat) *sat = pores > 0 ? s / pores : 1;
-    return pores > 0 ? se / pores : 1;
 }
 
 // Lowest saturation an element's materials reach, with the weights of
@@ -425,7 +541,7 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var);
 // After nodal remapping, reset derived assembly data without replacing the
 // transferred pressure or pending increment.
 void reset_hydraulic_assembly(const Param &param, Variables &var);
-// Physical Darcy volume flux (m/s); relative permeability and gravity conventions
+// Physical Darcy volume flux (m/s); tensor, relative permeability and gravity conventions
 // match pressure assembly. Reuse caller-owned gradients when supplied.
 #pragma acc routine seq
 void hydraulic_element_flux(const Param &param, const Variables &var, int e, double *q,
@@ -439,6 +555,34 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 // rate integrated exactly against the linear shape functions along its pieces.
 // The pieces move with the mesh, so it changes only when they are placed.
 void assemble_well_source(const Param &param, const Variables &var);
+// Advance only accepted physical strain and pressure increments; etmp is scratch.
+void update_porosity(const Param &param, const Variables &var);
+void prepare_pore_recovery(const Variables &var);
+double nodal_fluid_mass(const Param &param, const Variables &var, int n);
+void initialize_fluid_content(const Param &param, Variables &var);
+double_vec hydraulic_reference(const Param &param);
+
+// Reused physical-step workspace. The generating dt is captured before mesh
+// motion can select the following step's dt; PT trials never advance it.
+class HydraulicStep {
+public:
+    void begin(const Param &param, const Variables &var);
+    void advance(const Param &param, Variables &var);
+    void correct_mechanics(const Param &param, Variables &var) const;
+private:
+    double interval = 0;
+    elem_cache reference, transport, heat_transport;
+    double_vec pressure, temperature, initial_mass, initial_split;
+    double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
+    double_vec candidate, candidate_mass;
+    double_vec energy, initial_energy, energy_rate, heat_row, heat_source, source_heat, boundary_heat;
+    double_vec candidate_temperature, candidate_energy, internal_heat;
+    array_t initial_velocity;
+    double content(const Param &param, const Variables &var, int n, double p, double t,
+                   double fraction, double &slope, double *thermal_slope = nullptr) const;
+    double invert(const Param &param, const Variables &var, int n, double fraction,
+                  double value, double guess, double t) const;
+};
 
 struct CellOverlap;
 
@@ -456,14 +600,23 @@ public:
                   const CellTransfer &transfer_cells = {});
     void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
 private:
+    bool fluid, nonlinear;
     elem_cache old_content;
     double_vec old_volumetric_strain;
     shapefn outside;
-    double total = 0.0;
-    double magnitude[2] = {};
-    double mapped[2] = {};
+    double total[3] = {};
+    double magnitude[3] = {};
+    double mapped[3] = {};
+    static constexpr int inventory_channels = 7;
+    Array2D<double,inventory_channels*NODES_PER_ELEM> inventory;
+    Array2D<double,inventory_channels> projected;
+    Array2D<double,4> retained_cell_inventory;
+    double_vec old_pore_fraction;
+    Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
+    double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
+    void restore_inventory(const Param &param, Variables &var) const;
 };
 
 // Hydraulic state changes belong to initialization or accepted physical steps;

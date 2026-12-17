@@ -42,13 +42,38 @@ void allocate_variables(const Param &param, Variables& var)
     var.edvoldt = new double_vec(e);
 
     allocate_hydraulic_state(var);
+    if (param.control.fluid_mass_option == 1) {
+        var.fluid_reference_temperature = param.bc.surface_temperature;
+        var.fluid_split = new double_vec(n,0);
+        var.solid_mass = new double_vec(n,0);
+        var.solid_capacity = new double_vec(n,0);
+        var.pending_temperature = new double_vec(n,0);
+        if (has_temperature_transport(param)) {
+            var.energy_balance = new double_vec(6,0);
+            var.split_energy_balance.assign(2,0);
+        }
+        var.fluid_balance->assign(6,0);
+    }
     allocate_source_fields(param, var);
     if (!var.porosity) initialize_porosity(param, var);
-    if (param.control.has_thermal_pressurization)
+    if (std::any_of(param.mat.dual_porosity_exchange.begin(), param.mat.dual_porosity_exchange.end(),
+                    [](double h) { return h > 0; }))
+        var.matrix_pressure = new double_vec(e, 0);
+    if (param.control.has_thermal_pressurization ||
+        (param.control.porosity_evolution_option && param.control.fluid_mass_option == 0 &&
+         has_temperature_transport(param)))
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
+    }
+    if (param.control.porosity_evolution_option)
+        var.pore_strain = new double_vec(e, 0);
+    if (std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
+                    [](double t) { return t > 0; })) {
+        var.pore_dilation = new double_vec(e,0);
+        var.pore_plastic_increment = new double_vec(e,0);
+        var.pore_recovery = new double_vec(e,0);
     }
 
     {
@@ -84,7 +109,8 @@ void allocate_variables(const Param &param, Variables& var)
 
     var.mat = new MatProps(param, var);
     if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
-        (param.mat.rheol_type & MatProps::rh_plastic) && !var.mat->has_partial_saturation) {
+        (param.mat.rheol_type & MatProps::rh_plastic) &&
+        (!var.mat->has_partial_saturation || var.fluid_split)) {
         for (int m = 0; m < param.mat.nmat; ++m) {
             if (param.ic.porosity[m] > 0 && param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m]) {
                 var.plastic_pore_content = new double_vec(e, 0);
@@ -118,6 +144,13 @@ void reallocate_variables(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
+    if (var.fluid_split) {
+        var.fluid_split->resize(n);
+        var.solid_mass->resize(n);
+        var.solid_capacity->resize(n);
+        var.pending_temperature->resize(n);
+    }
+
     renew(var.volume_n, n);
 
     renew(var.mass, n);
@@ -128,6 +161,7 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.ymass, n);
   
     renew(var.edvoldt, e);
+    if (var.pore_recovery) var.pore_recovery->assign(e, 0.0);
 
 
     renew(var.dpressure, e, 0);
@@ -926,7 +960,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation;
+    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation && !var.fluid_split;
 
     PROFILE_RANGE(__FUNCTION__);
 
@@ -954,7 +988,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             if (param.control.gravity != 0) {
                 // Unsaturated pores carry only S of their water weight.
                 const double density = partial ? partial_bulk_density(var, e)
-                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(*var.mat, e)
+                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(param, var, e)
                     : var.mat->rho(e);
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }

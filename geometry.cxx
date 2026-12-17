@@ -1931,14 +1931,14 @@ double compute_dt(const Param& param, Variables& var)
                 dt_thermal_advection = std::min(dt_thermal_advection, 0.5*minh/speed);
         }
 
-        if (hydraulic && hydraulic_strain_form(param)) {
+        if (hydraulic && hydraulic_explicit_coupling(param)) {
             double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
 #ifndef ACC
             if (uses_ti) modulus = ti_modulus;
 #endif
             if (!drained_wave_limit) {
                 const double alpha = var.mat->alpha_biot(e);
-                modulus += alpha*alpha / inverse_biot;
+                modulus += alpha*alpha / hydraulic_wave_storage(var, e, inverse_biot);
             }
             // Use the same CFL safety factor (1/5) as global_dt_min below.
             if (!param.control.is_quasi_static) {
@@ -2030,7 +2030,7 @@ double compute_dt(const Param& param, Variables& var)
     double dt_advection = 0;
     double dt_elastic = 0;
 
-    if (hydraulic_strain_form(param) && param.control.is_quasi_static) {
+    if (hydraulic_explicit_coupling(param) && param.control.is_quasi_static) {
         const double scale = param.control.inertial_scaling *
             (param.control.use_global_velocity_scaling ? global_max_vem : max_vbc_val);
         dt_hydro_wave = hydro_wave_length/scale;
@@ -2149,7 +2149,8 @@ void compute_mass(const Param &param, const Variables &var,
                     const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
                     tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
                     tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
-                                              !std::isfinite(diffusivity) || diffusivity < 0;
+                                              !std::isfinite(diffusivity) || diffusivity < 0 ||
+                                              (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e)));
                 } else {
                     tr[hydraulic_mass_slot] = 0;
                     tr[hydraulic_check_slot] = 0;

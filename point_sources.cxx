@@ -203,12 +203,11 @@ static void add_requested_rate(PointSourceBalance &balance, double rate)
 
 // Visit each current-mesh contribution once. The rate has volume/time units
 // for fluid sources and energy/time units for heat sources.
-using PointSourceSink = void (*)(int point, int node, double rate, void *context);
 static void deposit_point_sources(const Injection &injection, const PointSourceOwners &owners,
                                   const Variables &var, double origin, double start, double stop,
                                   PointSourceSink sink, void *context,
                                   const double_vec *scale, bool peak_rate,
-                                  PointSourceBalance *totals = nullptr, const double_vec *point_weight = nullptr)
+                                  PointSourceBalance *totals, const double_vec *point_weight)
 {
     if (!injection.enabled) return;
     if (!std::isfinite(origin) || !std::isfinite(stop - start) || !(stop > start)) {
@@ -256,6 +255,13 @@ static void deposit_point_sources(const Injection &injection, const PointSourceO
                                "did not conserve its requested nodal source total");
         }
     }
+}
+
+void deposit_point_sources(const Injection &injection, const PointSourceOwners &owners,
+                           const Variables &var, double origin, double start, double stop,
+                           PointSourceSink sink, void *context, const double_vec *scale, bool peak_rate)
+{
+    deposit_point_sources(injection,owners,var,origin,start,stop,sink,context,scale,peak_rate,nullptr,nullptr);
 }
 
 namespace {

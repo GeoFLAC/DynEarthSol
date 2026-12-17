@@ -6807,6 +6807,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // Where the sources sit in the material, to place them again on the new mesh.
     const SourcePositions sources = source_positions(var);
 
+    if (var.fluid_pressure_consumed) {
+        #pragma acc wait
+        std::fill(var.dppressure->begin(),var.dppressure->end(),0.0);
+        var.fluid_pressure_consumed = false;
+    }
     ContentRemap fluid_remap(param,var);
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
@@ -7367,10 +7372,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
+    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
-    fluid_remap.restore(param, var, *var.ntmp);
+    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
 
     if (remap_stress)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,
