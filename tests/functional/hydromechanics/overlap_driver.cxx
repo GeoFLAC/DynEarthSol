@@ -25,6 +25,14 @@ int main(int argc, char **argv)
                 if (std::scanf("%lf",&first) != 1) return 1;
                 current[j][d] = first;
             }
+        if (mode == "--corners") {
+            double volume[NODES_PER_ELEM][NODES_PER_ELEM];
+            corner_overlaps(old.view_const(nodes),current.view_const(nodes),volume);
+            for (const auto &row : volume)
+                for (double v : row) std::printf(" %.17g",v);
+            std::puts("");
+            continue;
+        }
         if (mode == "--clipped-donor-moments") {
             HalfSpace cut{};
             cut.normal[0] = 1.;

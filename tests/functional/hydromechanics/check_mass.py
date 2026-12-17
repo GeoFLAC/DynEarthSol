@@ -331,8 +331,9 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
     cfg = copy.deepcopy(initial)
     steps = int(cfg['sim']['max_steps'])
     cfg['control']['has_moving_mesh'] = 'true'
-    if connected is None:
-        cfg['mat']['fluid_bulk_modulus'] = '[2.2e9]'
+    thermal = cfg['control'].getboolean('has_thermal_diffusion', fallback=False)
+    kf = 2.2e9 if connected is None and not thermal else 1e6
+    cfg['mat']['fluid_bulk_modulus'] = f'[{kf}]'
     cfg['sim'].update(output_step_interval='20', has_output_during_remeshing='true')
     cfg['mesh'].update(quality_check_step_interval='20', min_quality='.001',
                        max_boundary_distortion='1', smallest_size='.01', largest_size='1')
@@ -356,11 +357,20 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
         storage = model.read_field(f, 'storage porosity')
         # These isothermal cells have incompressible host grains. Compare
         # occupied volume from the corner quadrature and the water inventory.
-        kf = 2.2e9 if connected is None else 1e6
         rho = 1000*np.exp(model.read_field(f, 'pore pressure')/kf)
         saturation = model.read_field(f, 'pore saturation')
         np.testing.assert_allclose(volume @ (storage*saturation), (mass/rho).sum(), rtol=3e-11)
-        return np.array([mass.sum(), volume @ model.read_field(f, 'porosity'), volume @ storage])
+        # Between physical steps PT can exchange mass with the split
+        # buffer. A remesh at fixed time must preserve both separately.
+        totals = [mass.sum(), volume @ model.read_field(f, 'porosity'), volume @ storage]
+        if thermal:
+            water = mass + model.read_field(f, 'hydraulic split buffer')
+            totals.insert(0, water.sum())
+            temperature = model.read_field(f, 'temperature')
+            np.testing.assert_allclose(temperature, 273., atol=2e-9, rtol=0)
+            capacity = model.read_field(f, 'solid heat capacity')
+            totals.extend([capacity.sum(), (capacity + 4180*water) @ temperature])
+        return np.array(totals)
 
     original = inventory(before, last)
     assert np.all(original > 0)
@@ -780,6 +790,17 @@ def pore_cycle_checks(exe, out, timeout=600):
     assert minimum < 0
     result['elastic_minimum_Pa'] = minimum
     if dry.ndims == 3:
+        # Nearly repeated principal stresses must not stall PT as the
+        # tetrahedra deform. Keep the strict cell tolerances through restart.
+        warm = copy.deepcopy(cfg)
+        warm['control'].update(has_PT='true', PT_max_iter='5000', has_thermal_diffusion='true',
+                               has_darcy_heat_advection='true', has_thermal_pressurization='true')
+        warm['mat'].update(alpha='[3e-5]', fluid_alpha='[.0002]', heat_capacity='[1000]',
+                           therm_cond='[2]', fluid_heat_capacity='[4180]')
+        warm['ic'].update(temperature_option='4', temperature_background='273',
+                          temperature_anomaly_amplitude='0')
+        reset_boundaries(warm['bc'], tbc='0')
+        result['pt_remap_relative_error'] = check_opening_remap(exe, out/'moving-pt', warm, timeout)
         return write_summary(out, result)
 
     # Three columns. The first is a sealed or pressurized aquifer.

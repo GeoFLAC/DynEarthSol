@@ -2449,9 +2449,9 @@ static void integrate(const Simplex &piece, const Shape &old, const Shape &curre
 
 #ifdef THREED
 // The old simplex clipped by the planes, face by face: the faces of the current
-// simplex and any half-spaces. Use one tolerance-offset plane for both classifying
-// vertices and intersecting edges, so the clipped faces and their cap share the
-// same boundary.
+// simplex and any half-spaces. Use the same signed value for classifying
+// vertices and intersecting edges, so the clipped faces and their cap
+// share the same boundary.
 static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
                            const Shape &current_shape, const Plane *planes, const Real *tolerance,
                            int plane_count, Real scale, bool integrate_shape_products,
@@ -2486,7 +2486,12 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
             Real value[MAX_VERTEX];
             for (int j = 0; j < face.count; ++j) {
                 const Real distance = evaluate(planes[plane],face.vertex[j]);
-                value[j] = distance+tolerance[plane];
+                // Keep the outer simplex tolerance. Internal partition
+                // planes have a complementary side. Moving both sides
+                // outward can duplicate a nearly coincident cap after
+                // successive cuts. Classify shared vertices on the plane.
+                value[j] = plane < N ? distance+tolerance[plane] :
+                    (std::fabs(distance) <= tolerance[plane] ? 0 : distance);
                 inside |= distance > tolerance[plane];
                 outside |= value[j] < 0;
             }

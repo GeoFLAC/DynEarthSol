@@ -5,6 +5,7 @@
 
 #include "3x3-C/dsyevc3.h"
 #include "3x3-C/dsyevh3.h"
+#include "3x3-C/dsyevq3.h"
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -90,6 +91,14 @@ static void principal_stresses3(T s, double p[3], double v[3][3])
     double a[3][3];
     unflatten_stress3(deviator, a);
     dsyevh3(a, v, p);
+    // The hybrid solve normalizes the first two axes separately and
+    // forms the third by a cross product. Near repeated principal
+    // stresses both axes can pass its length check but lose orthogonality.
+    // That rotation error can exceed the PT force residual. Use the
+    // same QL fallback as the hybrid solver beyond dot-product roundoff.
+    const double dot = v[0][0]*v[0][1] + v[1][0]*v[1][1] + v[2][0]*v[2][1];
+    if (std::fabs(dot) > 32*std::numeric_limits<double>::epsilon())
+        dsyevq3(a, v, p);
     for (int i = 0; i < 3; ++i) p[i] += mean;
     sort_principal3(p, v);
 }

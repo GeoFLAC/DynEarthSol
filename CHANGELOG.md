@@ -698,6 +698,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
   meet at a shared vertex. The shared overlap clipping also applies to
   hydraulic remapping ([#188]).
+- In 3D, retry the principal stress solve with QL when the principal
+  directions lose orthogonality and stall plastic PT iterations. Shared
+  cuts in nearly coincident tetrahedra no longer double-count water or
+  sensible heat during remeshing ([#207]).
 - Material remapping folds fractions at or below `1e-9` of the solid volume
   into the dominant material to preserve total solid volume ([#188]).
 - Restarting a checkpoint that stores material volume fractions warns when

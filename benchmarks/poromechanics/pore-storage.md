@@ -633,4 +633,8 @@ The moving-mesh test also uses $K_f=2.2$ GPa in a homogeneous solid.
 It seals the inlet before remeshing. At each rebuild it compares the
 water mass and both pore volumes at the same physical time, then checks
 that continuation from the first rebuilt mesh reproduces the saved fields.
+A separate 3D PT run uses $K_f=1$ MPa with heat transport enabled and
+a uniform initial temperature of 273 K. It checks liquid mass separately
+at fixed time, mass including the splitting buffer between mechanical
+steps, and solid heat capacity and sensible heat through each rebuild.
 The mixed-material test checks water beyond the support of the barrier.
