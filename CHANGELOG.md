@@ -17,6 +17,13 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Optional high-pass mass damping (`control.has_highpass_damping`, default off)
+  removes the strain-rate noise that slipping faults radiate in quasi-static
+  runs. The damping rate is derived from the model unless set; the averaging
+  time `control.highpass_averaging_time` must be set. The startup line prints
+  the factor by which slow motion, gravity-driven adjustment included, is
+  slowed. It is refused with `control.use_global_velocity_scaling`, and so
+  with every RSF rheology ([#137]).
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
@@ -162,6 +169,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `control.porosity_evolution_option=1` evolves Biot porosity. `mat.permeability_evolution_option` selects
   Kozeny–Carman or power-law permeability, with the power set by
   `mat.permeability_exponent`. The current porosity and permeability are output.
+  With linear Biot storage, 1/M uses the initial porosity throughout the run.
   In linear-storage runs, grain thermal expansion enters the porosity update
   whenever temperature evolves. Remeshing with evolving porosity and linear
   storage interpolates pressure and porosity without conserving fluid content.
@@ -355,6 +363,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   ([#165]).
 - `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
   flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
+  With `control.fluid_mass_option=1`, ρ_f is the element mean of the nodal
+  densities from the equation of state.
   It needs `has_hydraulic_diffusion` ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
@@ -1304,6 +1314,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#129]: https://github.com/GeoFLAC/DynEarthSol/pull/129
 [#135]: https://github.com/GeoFLAC/DynEarthSol/pull/135
 [#136]: https://github.com/GeoFLAC/DynEarthSol/pull/136
+[#137]: https://github.com/GeoFLAC/DynEarthSol/pull/137
 [#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
 [#144]: https://github.com/GeoFLAC/DynEarthSol/issues/144
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145

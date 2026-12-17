@@ -664,6 +664,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         // the R2 baseline, so the first remesh after a restart refines as in a continuous run
         bin.read_array(*var.plstrain_remesh, "plstrain_remesh");
+        // a checkpoint from a run without the damping has none: the mean then starts from vel
+        if (var.vel_highpass_mean && bin.has_array("high-pass mean velocity")) {
+            bin.read_array(*var.vel_highpass_mean, "high-pass mean velocity");
+            bin.read_scalar(var.highpass_rate, "high-pass damping rate");
+            bin.read_scalar(var.highpass_averaging_time, "high-pass averaging time");
+            var.vel_highpass_mean_from_chkpt = true;
+        }
         read_prescribed_slip_checkpoint(param, var, bin);
         bin.read_array(*var.radiogenic_source, "radiogenic source");
         const bool heat_version = bin.has_array("shear heat version");
@@ -1522,6 +1529,10 @@ int main(int argc, const char* argv[])
     var.func_time.surface_time = 0;
     var.nsurface = 0;
 
+    // Before the first frame, so that its checkpoint, frame 0 included, holds the
+    // damping state; a restart keeps the values it read.
+    init_highpass_damping(param, var);
+
     // Before the frame: the frame holds the monitor point state.
     monitor_initialize(param, var, monitor_checkpoint_state);
     // A restart rewrites the frame it read.
@@ -1669,6 +1680,8 @@ int main(int argc, const char* argv[])
         const bool update_inertia = param.control.use_global_velocity_scaling ||
             (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
         if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+        // After the boundary conditions, so the mean relaxes toward the velocity the step keeps.
+        update_highpass_mean(var);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         // Whether this step already chose the next dt from the accepted state.
         bool dt_chosen = false;

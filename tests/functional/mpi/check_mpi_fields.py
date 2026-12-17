@@ -33,6 +33,7 @@ OUTSIDE = {
     # Accepted-step sums travel in the metadata and are reduced on all ranks.
     "fluid_balance": "reduced over the ranks",
     "energy_balance": "reduced over the ranks",
+    "vel_highpass_mean": "high-pass damping refused under MPI",
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"
