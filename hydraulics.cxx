@@ -2311,7 +2311,7 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var) const
 }
 
 ContentRemap::ContentRemap(const Param &param, const Variables &var) :
-    fluid(param.control.has_hydraulic_diffusion && !param.control.porosity_evolution_option),
+    fluid(param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0),
     nonlinear(param.control.fluid_mass_option == 1)
 {
     if (!param.control.has_hydraulic_diffusion && !var.pending_shear_heat) return;
@@ -2323,7 +2323,7 @@ ContentRemap::ContentRemap(const Param &param, const Variables &var) :
             heat_total += (*var.pending_shear_heat)[e];
         }
     }
-    if (nonlinear || (var.pore_strain && param.mesh.conservative_material_remap)) {
+    if (var.pore_strain) {
         old_pore_fraction.resize(var.nelem);
         for (int e = 0; e < var.nelem; ++e) old_pore_fraction[e] = var.mat->phi(e);
     }
@@ -2419,8 +2419,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     if (nonlinear) {
         projected.resize(var.nnode,0.0);
         retained_cell_inventory.resize(var.nelem,0.0);
-        retained_pore_volume.resize(var.nelem,0.0);
     }
+    if (var.pore_strain) retained_pore_volume.resize(var.nelem,0.0);
     if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
     if (transfer_matrix) matrix_overlap.resize(var.nelem);
     if (hydraulic) outside.resize(var.nelem,0.0);
@@ -2468,6 +2468,15 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
         const int repeated = hydraulic ? matching_cell_donor(overlaps,var.coord->view_const(nodes),
             old_coordinate,old_connectivity,nonlinear ? match : nullptr) : -1;
         if (fluid) budget[e].changed = repeated < 0;
+        const bool linear_pores = fluid && var.pore_strain && repeated < 0;
+        if (linear_pores) {
+            // The material projection includes inlet pores. Without it, only
+            // the uncovered part enters at the marker reference porosity.
+            retained_pore_volume[e][1] = volume;
+            if (porosity) retained_pore_volume[e][0] = volume * *porosity;
+            else if (uncovered > 0.)
+                retained_pore_volume[e][0] = uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
+        }
         const bool rebuilt_inventory = nonlinear && repeated < 0;
         if (rebuilt_inventory) retained_pore_volume[e][1] = covered_volume;
         if (nonlinear && repeated >= 0) {
@@ -2489,6 +2498,7 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                 strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
             double *target = nullptr, *magnitude = nullptr;
             if (fluid) {
+                if (linear_pores && !porosity) retained_pore_volume[e][0] += overlap.volume*old_pore_fraction[old];
                 auto &cell = budget[e];
                 DonorBudget *donor = !old_porous.empty() && old_porous[old] ? &donor_budget[old] : nullptr;
                 if (donor) {
@@ -2820,7 +2830,7 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     }
 }
 
-void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
+void ContentRemap::restore_pore_volume(const Variables &var) const
 {
     // Recover the pore fraction that anchors the fluid equation of state.
     // Material properties are available here, after material fractions have been remapped.
@@ -2846,6 +2856,10 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var, const d
     if (limited_cells != 0)
         std::printf("    Pore volume remap: %d cells outside the receiving Biot range; "
                     "absolute residual [m^%d] = %.17g\n",limited_cells,NDIMS,pore_volume_residual.sum);
+}
+
+void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
+{
     Array2D<double,inventory_channels> target(projected);
     const auto volume = lumped_volume(var);
     const double cf = var.mat->cp_fluid(0);

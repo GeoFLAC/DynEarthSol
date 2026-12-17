@@ -71,7 +71,9 @@ def configuration(case, saturation_law=None):
         cfg['mat'].update(biot_coeff='[0.125, 0.375]', bulk_modulus='[7e9, 5e9]',
                           shear_modulus='[3e9, 2e9]', bulk_modulus_s='[8e9]',
                           fluid_bulk_modulus='[1e12]', hydraulic_perm='[1e-22]')
-    if case in ('explicit', 'gvs'):
+    if case == 'evolving':
+        cfg['control']['porosity_evolution_option'] = '1'
+    if case in ('explicit', 'gvs', 'evolving'):
         cfg['control'].update(has_PT='false', fixed_dt='.001', inertial_scaling='1e5',
                               use_global_velocity_scaling=str(case == 'gvs'))
     if case == 'matrix':
@@ -920,7 +922,8 @@ def damage_repair_neighborhood(x, cells, flags, center, threshold):
     raise AssertionError(f'could not create a local mesh repair near {center}')
 
 
-def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *, finite_density=False, matrix=False):
+def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *,
+                         finite_density=False, matrix=False, evolving=False):
     cfg = stationary_remesh_configuration(dim)
     cfg['sim'].update(max_steps='0')
     cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
@@ -943,6 +946,8 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='30000', temperature_option='4',
                          temperature_background='273', temperature_anomaly_amplitude='0')
         reset_boundaries(cfg['bc'], tbc='0')
+    if evolving:
+        cfg['control']['porosity_evolution_option'] = '1'
     if matrix:
         cfg['mat'].update(dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
     seed = run_model(exe, folder, cfg, 'seed')
@@ -969,8 +974,11 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
     updates = {'coordinate': x, 'coord0': x, 'volume_old': simplex_volumes(x, cells),
                'pore pressure': pressure, 'pending pore pressure increment': increment,
                'steps': 1, 'strain': 0., 'stress': normal}
-    if matrix:
+    if evolving or matrix:
         centers = x[cells].mean(axis=1)
+    if evolving:
+        updates['pore strain'] = .06*np.sin(3*centers[:, 0])*np.cos(4*centers[:, -1])
+    if matrix:
         updates['matrix pressure'] = 4e4 + 8e3*np.sin(3*centers[:, 0])*np.cos(4*centers[:, -1])
     if thermal:
         cfg['mat']['therm_cond'] = '[0]'
@@ -1013,12 +1021,14 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
     storage = mat['porosity']/mat['fluid_bulk'] + (alpha-mat['porosity'])/mat['grain_bulk']
     lag = alpha**2/mean_stress_modulus(dim, mat['bulk'], mat['shear'])
 
-    def side_content(points, connectivity, p, dp, temperature):
+    def side_content(points, connectivity, p, dp, frame):
         volumes = simplex_volumes(points, connectivity)
         values = p[connectivity]
         content = storage*values
+        phi = flow.read_field(frame, 'porosity').ravel() if evolving else mat['porosity']
         if thermal:
-            beta = mat['porosity']*2e-4
+            temperature = flow.read_field(frame, 'temperature')
+            beta = np.asarray(phi).reshape(-1, 1)*2e-4
             content -= beta*(temperature[connectivity] - cfg.getfloat('bc', 'surface_temperature'))
         if law is not None:
             saturation = law.sat(values)
@@ -1026,8 +1036,10 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
             if storage_option:
                 content -= mat['porosity']/mat['fluid_bulk']*(1-saturation)*values
         amounts = volumes[:, None]*np.column_stack((content.mean(axis=1), -lag*dp[connectivity].mean(axis=1)))
+        if evolving:
+            amounts = np.column_stack((amounts, volumes*phi))
         left = points[connectivity, 0].mean(axis=1) < 4
-        return np.array([amounts[left].sum(axis=0), amounts[~left].sum(axis=0)])
+        return np.array([amounts[left].sum(axis=0), amounts[~left].sum(axis=0)]), phi
 
     changed_cells = new_cells[np.any(movable[new_cells], axis=1)]
     xs = new_x[changed_cells, 0]
@@ -1051,9 +1063,16 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
         return dict(case='two-finite-density-repairs', untouched_nodes=int(untouched.sum()),
                     nodes=len(new_x), water_and_heat_relative_residuals=((actual-target)/target).tolist())
-    target = side_content(x, cells, pressure, increment, flow.read_field(before, 'temperature') if thermal else None)
-    actual = side_content(new_x, new_cells, p_new, dp_new, flow.read_field(after, 'temperature') if thermal else None)
+    target, old_phi = side_content(x, cells, pressure, increment, before)
+    actual, new_phi = side_content(new_x, new_cells, p_new, dp_new, after)
     np.testing.assert_allclose(actual, target, rtol=1e-9, atol=1e-16)
+    if evolving:
+        assert np.ptp(old_phi) > .02
+        np.testing.assert_array_equal(new_phi[kept], old_phi[repeated[kept]])
+        np.testing.assert_allclose(actual[:, 2], target[:, 2], rtol=3e-12, atol=0.)
+        return dict(case='two-evolving-pressure-repairs', untouched_nodes=int(untouched.sum()),
+                    mobile_residuals=(actual-target)[:, 0].tolist(), buffer_residuals=(actual-target)[:, 1].tolist(),
+                    pore_volume_residuals=(actual-target)[:, 2].tolist())
     if matrix:
         old_matrix = flow.read_field(before, 'matrix pressure').ravel()
         new_matrix = flow.read_field(after, 'matrix pressure').ravel()

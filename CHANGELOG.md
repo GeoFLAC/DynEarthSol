@@ -181,7 +181,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mat.permeability_exponent`. The current porosity and permeability are output.
   With linear Biot storage, 1/M uses the initial porosity throughout the run.
   In linear-storage runs, grain thermal expansion enters the porosity update
-  whenever temperature evolves. Remeshing with evolving porosity and linear
+  whenever temperature evolves.
+- Remeshing transfers pore volume by cell overlap and balances linear Biot
+  content and the fixed-stress buffer on each connected patch. This fixes
+  a bug where remeshing with evolving porosity and linear Biot
   storage interpolates pressure and porosity without conserving fluid content.
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by

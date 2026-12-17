@@ -834,8 +834,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Option 1 requires 0 < ic.porosity_by_mattype < 1 for every material. "
          "Linear Biot storage (control.fluid_mass_option=0) evaluates 1/M at the initial porosity. "
          "With a retention law this requires control.fluid_mass_option=1. "
-         "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
-         "pressure without conserving fluid content.")
+         "Remeshing transfers pore volume by overlap. Linear storage conserves fluid content "
+         "on each connected remeshing patch.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier)->default_value(1),
          "Integer multiplier of the hydraulic diffusion limit for the automatic mechanics timestep, at least 1. "
          "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
@@ -3457,10 +3457,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1.");
         if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
             die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
-        if (p.control.porosity_evolution_option && p.control.fluid_mass_option == 0 &&
-            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh)
-            std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
-                         "interpolates pressure and porosity without conserving fluid content.\n";
         if (p.control.fluid_mass_option == 1) {
             if (p.mesh.conservative_temperature_remap)
                 die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "

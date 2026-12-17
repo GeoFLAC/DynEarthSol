@@ -7381,6 +7381,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
     #pragma acc wait
 
+    // Thermal capacity and the next diffusion limit use the remapped pore geometry.
+    if (var.pore_strain) fluid_remap.restore_pore_volume(var);
     validate_temperature_bcs(param, var, var.temperature);
     if (remap_temperature) {
         #pragma acc wait

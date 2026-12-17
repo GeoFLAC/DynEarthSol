@@ -2267,6 +2267,18 @@ static void test_mixed_stress_trace()
 }
 #endif
 
+static void bind_darcy_material(Fixture *m) {
+    auto& p=m->param.mat;
+    p.nmat=1; p.rheol_type=MatProps::rh_elastic;
+    p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
+    p.bulk_modulus={1e9}; p.shear_modulus={1e9};
+    p.visc_exponent={1}; p.visc_coefficient={1};
+    p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
+    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
+    p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
+    reset_material(*m);
+}
+
 static void test_darcy_gravity_limit() {
     std::printf("[Darcy zero-gravity and hydrostatic invariants]\n");
     auto* m = new Fixture();
@@ -2279,15 +2291,8 @@ static void test_darcy_gravity_limit() {
     auto* old_mean=new double_vec(ne,0.0);
     auto* flags=new uint_vec(nn,0);
     m->var.hmass=mass; m->var.bcflag=flags; m->var.dt=1;
+    bind_darcy_material(m);
     auto& p=m->param.mat;
-    p.nmat=1; p.rheol_type=MatProps::rh_elastic;
-    p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
-    p.bulk_modulus={1e9}; p.shear_modulus={1e9};
-    p.visc_exponent={1}; p.visc_coefficient={1};
-    p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
-    p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
-    reset_material(*m);
     double_vec reference(nn,0.0);
     for(int driven=0;driven<2;++driven) for(double gravity : {0.0,10.0}) {
         m->param.control.gravity=gravity;
@@ -2831,6 +2836,12 @@ static void test_evolving_porosity_plastic_remap() {
     auto* m = new Fixture(); build_mesh(*m);
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.porosity_evolution_option = 1;
+    bind_fields(*m,273.);
+    m->strain.resize(m->var.nelem, 0.);
+    m->var.strain = &m->strain;
+    double_vec pores(m->var.nelem, 0.);
+    m->var.pore_strain = &pores;
+    bind_darcy_material(m);
     const array_t old_coordinate(m->coord);
     const conn_t old_connectivity(m->connectivity);
     double_vec plastic(m->var.nelem, 2), pending(m->var.nelem, 3);
@@ -2846,7 +2857,7 @@ static void test_evolving_porosity_plastic_remap() {
     check("evolving porosity retains plastic content on the old cell", plastic[0], 2);
     check("evolving porosity remaps pending plastic content to the current mesh", pending.size(), 1);
     check("evolving porosity retains pending plastic content on the old cell", pending[0], 3);
-    delete m;
+    delete m->var.mat; delete m;
 }
 
 static void test_fluid_state() {
