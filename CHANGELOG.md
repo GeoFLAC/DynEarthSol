@@ -698,6 +698,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
   meet at a shared vertex. The shared overlap clipping also applies to
   hydraulic remapping ([#188]).
+- Empty regions of a reconstructed material interface no longer acquire
+  a wetting history from subtraction roundoff ([#207]).
 - In 3D, retry the principal stress solve with QL when the principal
   directions lose orthogonality and stall plastic PT iterations. Shared
   cuts in nearly coincident tetrahedra no longer double-count water or

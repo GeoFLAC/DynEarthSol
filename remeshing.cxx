@@ -5943,13 +5943,23 @@ std::optional<double> transfer_material_fractions(
                 half_spaces[k] = region.plane;
                 const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
                 const double change = (1. - phi) * (region.scale * inside - volume * shares[region.material]);
-                destination[region.material] += change;
+                // Coupled transfer has a separate buffer per overlap. Use
+                // the measured region directly so an empty cut stays empty.
+                if (coupled) destination[region.material] = region.scale * inside;
+                else destination[region.material] += change;
                 moved += change;
                 half_spaces[k] = complement(region.plane);
                 if (coupled && remap.pore_group(param,region.material) != remap.pore_group(param,last))
                     pores[o].reconstructed = true;
             }
             destination[last] -= moved;
+            // Subtraction can leave a positive residue on the empty side
+            // of a cut. A trace of intact solid would carry a filling
+            // history. Check its support before moving any water.
+            if (coupled && destination[last] > 0. &&
+                destination[last] <= 64 * std::numeric_limits<double>::epsilon() * volume &&
+                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) == 0.)
+                destination[last] = 0.;
         }
         if (coupled) {
             for (int m = 0; m < nmat; ++m) {

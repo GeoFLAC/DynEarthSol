@@ -385,6 +385,11 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
     for row in rows:
         current = inventory(mapped, row['frame'])
         np.testing.assert_allclose(current[0], original[0], rtol=3e-11)
+        if connected is not None and row['frame'] >= after:
+            # The three columns have resolved interfaces. An empty cut
+            # must not seed a trace material and a spurious filling history.
+            solid = mapped.read_field(row['frame'], 'material volume fractions')
+            assert not np.any((solid > 0.) & (solid <= np.finfo(float).eps))
         if row['steps'] == previous_step:
             np.testing.assert_allclose(current, previous, rtol=3e-11)
             worst = max(worst, float(np.max(np.abs(current/previous-1))))
