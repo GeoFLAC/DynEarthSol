@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Velocity and traction boundary conditions | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Velocity and traction boundary conditions | DynEarthSol Documentation"><meta data-rh="true" name="description" content="boundary-conditions}"><meta data-rh="true" property="og:description" content="boundary-conditions}"><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"User guide","item":"https://geoflac.github.io/DynEarthSol/docs/category/user-guide"},{"@type":"ListItem","position":2,"name":"Model setup","item":"https://geoflac.github.io/DynEarthSol/docs/category/model-setup"},{"@type":"ListItem","position":3,"name":"Velocity and traction boundary conditions","item":"https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.49eb6288.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.7975cb65.js" defer="defer"></script>
 <script src="/DynEarthSol/assets/js/main.10446328.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -53,8 +53,8 @@ conditions as <code>vbc_x0 = 1</code> with <code>vbc_val_x0 = -1e-9</code>, <cod
 <code>vbc_val_x1 = 1e-9</code>, and <code>vbc_y0 = vbc_y1 = 1</code> with zero values in the
 <a href="#integer-codes" class="">code tables</a>. In 2D the x walls are <code>vf</code> with <code>[1e-9, 0]</code>.</p>
 <p><strong>Normal component and support.</strong> A free normal (<code>f</code>) carries the side&#x27;s
-support: the lithostatic pressure of the rock beyond a side wall, the Winkler
-foundation on <code>z0</code> and water loading on <code>z1</code>. A normal traction (<code>t</code>) is the
+support: on a side wall the reference pressure of the rock beyond it, the
+Winkler foundation on <code>z0</code> and water loading on <code>z1</code>. A normal traction (<code>t</code>) is the
 whole normal traction, without the support, so <code>t</code> with 0 makes a side
 traction-free under gravity. With the Winkler foundation or water loading on
 (both are on by default), the normal of <code>z0</code> or <code>z1</code> must be <code>f</code>, and any
@@ -142,11 +142,16 @@ Where the velocity condition holds a component, the held velocity overrides
 the load on that component.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="automatic-boundary-support-under-gravity">Support under gravity<a href="#automatic-boundary-support-under-gravity" class="hash-link" aria-label="Direct link to Support under gravity" title="Direct link to Support under gravity" translate="no">​</a></h2>
 <p>With gravity on (<code>control.gravity != 0</code>), a side wall whose normal is free
-carries a lithostatic (&quot;Archimedes&quot;) pressure from the rock column beyond it
-(through <code>control.ref_pressure_option</code>). Without it, a free side wall would
-let material flow out under its own weight.</p>
+carries the pressure of the rock beyond it. Without it, a free side wall would
+let material flow out under its own weight. The pressure is the
+<a class="" href="/DynEarthSol/docs/user-guide/initial-stress#the-reference-pressure">reference pressure</a> that the
+interior starts from, below the <strong>initial</strong> surface and fixed for the run, so
+the wall starts on the stress next to it. Where the wall rises above the
+initial surface and that surface lay below the sea, the wall carries only the
+water above it. Where the surface at the wall later moves far, the support and
+the interior drift apart again.</p>
 <p><code>z0</code> and <code>z1</code> carry support only when their own option is on:</p>
-<table><thead><tr><th>Side</th><th>Support</th><th>Controlled by</th></tr></thead><tbody><tr><td><code>z0</code> (bottom)</td><td>Winkler foundation: hydrostatic pressure of a virtual fluid with the local material&#x27;s density (+ <code>winkler_delta_rho</code>) below the model</td><td><code>has_winkler_foundation</code> (default <strong>on</strong>), <code>winkler_delta_rho</code> (kg/m³)</td></tr><tr><td><code>z1</code> (top)</td><td>water load on any part of the surface below <code>control.surf_base_level</code></td><td><code>has_water_loading</code> (default <strong>on</strong>), <code>sea_water_density</code> (kg/m³, default 1030)</td></tr></tbody></table>
+<table><thead><tr><th>Side</th><th>Support</th><th>Controlled by</th></tr></thead><tbody><tr><td><code>z0</code> (bottom)</td><td>Winkler foundation: hydrostatic pressure of a virtual fluid with the local material&#x27;s density (+ <code>winkler_delta_rho</code>) below the model, balanced against a reference column whose rock surface lies at <code>z = 0</code> (with water loading, plus the water above <code>z = 0</code>)</td><td><code>has_winkler_foundation</code> (default <strong>on</strong>), <code>winkler_delta_rho</code> (kg/m³)</td></tr><tr><td><code>z1</code> (top)</td><td>water load on any part of the surface below <code>control.surf_base_level</code></td><td><code>has_water_loading</code> (default <strong>on</strong>), <code>sea_water_density</code> (kg/m³, default 1030)</td></tr></tbody></table>
 <div class="theme-admonition theme-admonition-caution admonition_xJq3 alert alert--warning"><div class="admonitionHeading_Gvgb"><span class="admonitionIcon_Rf37"><svg viewBox="0 0 16 16"><path fill-rule="evenodd" d="M8.893 1.5c-.183-.31-.52-.5-.887-.5s-.703.19-.886.5L.138 13.499a.98.98 0 0 0 0 1.001c.193.31.53.501.886.501h13.964c.367 0 .704-.19.877-.5a1.03 1.03 0 0 0 .01-1.002L8.893 1.5zm.133 11.497H6.987v-2.003h2.039v2.003zm0-3.004H6.987V5.987h2.039v4.006z"></path></svg></span>The Winkler foundation and water loading need a free normal</div><div class="admonitionContent_BuS1"><p>With <code>has_winkler_foundation</code> on, DES sets an integer <code>vbc_z0</code> code to <code>0</code>
 with a warning, and letters must give the <code>z0</code> normal as <code>f</code>. Water loading
 does the same to <code>vbc_z1</code>. Turn the option off to hold the normal velocity of

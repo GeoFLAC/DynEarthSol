@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Remeshing | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/theory/remeshing"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Remeshing | DynEarthSol Documentation"><meta data-rh="true" name="description" content="We assess the mesh quality at fixed temporal intervals and use specific"><meta data-rh="true" property="og:description" content="We assess the mesh quality at fixed temporal intervals and use specific"><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/theory/remeshing"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/theory/remeshing" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/theory/remeshing" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Theory","item":"https://geoflac.github.io/DynEarthSol/docs/category/theory"},{"@type":"ListItem","position":2,"name":"Remeshing","item":"https://geoflac.github.io/DynEarthSol/docs/theory/remeshing"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.49eb6288.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.7975cb65.js" defer="defer"></script>
 <script src="/DynEarthSol/assets/js/main.10446328.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -94,6 +94,15 @@ bit-exactly rather than being re-interpolated at all.</p>
 <p>If a node&#x27;s patch is geometrically degenerate (e.g., a boundary node
 with fewer neighbours than degrees of freedom), SPR falls back to a
 simple weighted average of the surrounding element centroid values.</p>
+<p>Both the NN and the SPR paths move only the stress relative to the
+<a class="" href="/DynEarthSol/docs/user-guide/initial-stress#the-reference-pressure">reference pressure</a>,
+not the large background pressure itself. Before the remap, each old element&#x27;s
+reference pressure below the old surface is added to its stress; after it,
+each new element&#x27;s reference below the new surface is subtracted again. The
+reference is the one the initial stress starts from: below the current
+surface, with the relief attenuated with depth and, with water loading, the
+water above the surface included. So a remesh under relief or under water
+does not smear the background stress across the moved surface.</p>
 <blockquote>
 <p>Zienkiewicz, O. C., &amp; Zhu, J. Z. (1992). The superconvergent patch
 recovery and a posteriori error estimates. Part 1: The recovery
