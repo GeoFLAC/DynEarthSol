@@ -61,6 +61,15 @@ def check_biot_inputs(exe, folder, base):
     np.testing.assert_array_equal(default_solid.read_field(1, 'pore pressure'), 0.)
     print('PASS: inconsistent pair rejected and zero-porosity solid runs without pressure')
 
+    cfg['control']['porosity_evolution_option'] = '1'
+    cfg['mat']['num_materials'] = '2'
+    for porosity in (0, 1):
+        cfg['ic']['porosity_by_mattype'] = f'[0.3,{porosity}]'
+        expect_exit(exe, folder, f'evolving-endpoint-{porosity}', cfg, 11, timeout=10,
+                    message='0 < ic.porosity_by_mattype < 1 for every material. '
+                            f'Material 1 has porosity {porosity}.')
+    print('PASS: evolving porosity rejects both endpoints and identifies the material')
+
 
 def check_saturation_inputs(exe, folder, base):
     """Hydrostatic initial pressure reaches into suction, and the undrained load applies only
