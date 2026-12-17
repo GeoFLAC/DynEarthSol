@@ -471,7 +471,7 @@ def main():
 
     for ndims in ((2, 3) if args.serial3d else (2,)):
         suffix = "" if ndims == 2 else "3d"
-        for case in ("recovery", "opening", "pt-frame"):
+        for case in ("recovery", "opening", "pt-opening-heat", "pt-frame"):
             if case == "recovery":
                 cfg = check_recovery.configuration("explicit", 10, sealed=True)
                 cfg["control"].update(has_thermal_diffusion="true", has_shear_heating="true",
@@ -487,7 +487,7 @@ def main():
                 cfg["bc"]["vbc_val_z1"] = "-.001"
                 required = {"PoreStart", "PhysicalPT", "FluidStep"}
             else:
-                cfg = check_plastic_content.configuration("explicit", 10)
+                cfg = check_plastic_content.configuration("pt" if case == "pt-opening-heat" else "explicit", 10)
                 cfg["control"].update(fluid_mass_option="1", porosity_evolution_option="2",
                                       is_using_mixed_stress="true")
                 cfg["bc"].update(vbc_val_z1="-.02", hbc_x0="2", hbc_val_x0="8000")
@@ -495,6 +495,15 @@ def main():
                 cfg["mat"].update(permeability_evolution_option="1", hydraulic_perm="[1e-9]",
                                   biot_coeff="[0]", permeability_reference_porosity="[0.2]")
                 required = {"PoreStart", "FluidStep"}
+                if case == "pt-opening-heat":
+                    cfg["control"].update(has_thermal_diffusion="true", has_darcy_heat_advection="true",
+                                          has_thermal_pressurization="true")
+                    cfg["ic"].update(temperature_option="4", temperature_background="273",
+                                     temperature_anomaly_amplitude="0")
+                    cfg["bc"].update(surface_temperature="273", mantle_temperature="273")
+                    cfg["mat"].update(alpha="[3e-5]", fluid_alpha="[.0002]", heat_capacity="[1000]",
+                                      fluid_heat_capacity="[4180]")
+                    required.add("PhysicalPT")
             cfg["sim"].update(modelname="result", max_steps="40", output_step_interval="10")
             label = f"pore-{case}-{ndims}d"
             reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
@@ -513,7 +522,13 @@ def main():
                 if not required.issubset(timing["kernels"]):
                     raise RuntimeError(f"{label}: missing distributed pore updates")
                 frames = range(1, 5) if ranks == 3 else (3, 4)
-                exact = all([compare(reference, current, frame, env) for frame in frames])
+                if case == "pt-opening-heat":
+                    # Use the PT force scale for residuals in this loaded plastic cell.
+                    from run_pt_mpi import compare_outputs
+                    report = compare_outputs(reference, current, rtol=1e-8, atol=1e-12, frames=frames)
+                    exact = report["bit_exact"]
+                else:
+                    exact = all([compare(reference, current, frame, env) for frame in frames])
                 results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
             print(f"{label}: MPI and repartitioned restart passed", flush=True)
 

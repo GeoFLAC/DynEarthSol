@@ -943,9 +943,18 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    // Source placement and the legacy inventory check read volumes on the host.
+    const bool check_inventory = var.fluid_split && !bin.has_array("pore closure version") &&
+                                 bin.has_array("fluid mass");
+#ifdef ACC
+    if (check_inventory || param.fluid_point_sources.enabled || param.heat_point_sources.enabled ||
+        param.bc.num_wells > 0) {
+        #pragma acc wait
+    }
+#endif
     // A legacy nodal pressure or temperature gradient may sample both
     // sides of the transition even if the mean pore volume is unchanged.
-    if (var.fluid_split && !bin.has_array("pore closure version") && bin.has_array("fluid mass")) {
+    if (check_inventory) {
         double_vec saved(var.nnode);
         bin.read_array(saved,"fluid mass");
         for (int n = 0; n < var.nnode; ++n) {
@@ -968,12 +977,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         if (hydraulic_order_changed && !initial)
             die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
     }
-#ifdef ACC
-    // Placing new sources on the host needs the reconstructed element volumes.
-    if (param.fluid_point_sources.enabled || param.bc.num_wells > 0) {
-        #pragma acc wait
-    }
-#endif
     validate_hydraulic_boundaries(param, var);
     validate_temperature_bcs(param, var);
     restore_sources(param, var, bin);

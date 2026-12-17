@@ -6,7 +6,7 @@ the split closes M+R, while sensible heat is (Cs+cf*M)*T. References use a
 constant-compressibility EOS and Eulerian Biot porosity, with explicit
 reservoir mass/enthalpy reactions and geometric loss/import at remeshing.
 
-    check_mass.py EXECUTABLE OUTPUT [--cases mass biot-limit pore-cycle heat remap repeated-remap lag shear transport hydrostatic
+    check_mass.py EXECUTABLE OUTPUT [--cases mass biot-limit pore-cycle opening-heat heat remap repeated-remap lag shear transport hydrostatic
                                       unsaturated unsaturated-flux unsaturated-remap]
 """
 import argparse
@@ -620,6 +620,71 @@ def check_remeasured_opening(exe, out, initial, timeout):
         assert phi.min()>0 and model.read_field(f,'fluid mass').sum()>0
     np.testing.assert_allclose(a.read_field(f,'fluid mass'), b.read_field(f,'fluid mass'),
                                atol=1e-10, rtol=1e-9)
+
+
+def opening_heat_checks(exe, out, timeout=600):
+    """Open dry or at fixed pressure, then seal and heat a confined specimen."""
+    out.mkdir()
+    results = {}
+    for method in ('explicit','pt'):
+        cfg = cell_tests.configuration(method,10)
+        cfg['mesh'].update(resolution='1',smallest_size='1',largest_size='1')
+        cfg['sim'].update(max_steps='40',output_step_interval='1',has_marker_output='true')
+        cfg['control'].update(fixed_dt='.01',fluid_mass_option='1',porosity_evolution_option='2',
+                              has_thermal_diffusion='true',has_darcy_heat_advection='true',
+                              has_thermal_pressurization='true',is_using_mixed_stress='false')
+        cfg['ic'].update(porosity_by_mattype='[0]',temperature_option='4',
+                         temperature_background='273',temperature_anomaly_amplitude='0')
+        cfg['mat'].update(biot_coeff='[0]',hydraulic_perm='[0]',alpha='[3e-5]',
+                          fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',
+                          therm_cond='[0]')
+        cfg['bc'].update(vbc_val_z1='-.02',surface_temperature='273',mantle_temperature='273')
+        reset_boundaries(cfg['bc'], tbc='0', hbc='0')
+        folder = out/method
+        folder.mkdir()
+        dry = run_model(exe,folder,cfg,'dry',timeout=timeout)
+        assert dry.read_field(40,'storage porosity').min() > 0
+        np.testing.assert_array_equal(dry.read_field(40,'fluid mass'),0.)
+        cfg['bc'].update(hbc_x0='2',hbc_x1='2',hbc_val_x0='8000',hbc_val_x1='8000')
+        wet = run_model(exe,folder,cfg,'filled',timeout=timeout)
+        initial = wet.read_field(40,'fluid mass')
+        assert initial.min() > 0
+        np.testing.assert_allclose(wet.read_field(40,'temperature'),273.,atol=2e-9,rtol=0)
+        supplied = sum(wet.read_field(f,'sensible energy balance')[3] for f in wet.frames[1:])
+        np.testing.assert_allclose(supplied,initial.sum()*4180*273,rtol=3e-12)
+        # Add the same power per initial bulk volume at each lumped node.
+        x,c = (wet.read_field(40,k) for k in ('coordinate','connectivity'))
+        watts = 2.65e7*lumped_volumes(x,c,simplex_volumes(x,c))
+        cfg['heat_source'] = dict(num_points=str(len(x)),point_rate=json.dumps(watts.tolist()),
+                                  point_x=json.dumps(x[:,0].tolist()),point_z=json.dumps(x[:,-1].tolist()))
+        if wet.ndims == 3:
+            cfg['heat_source']['point_y'] = json.dumps(x[:,1].tolist())
+        cfg['mat'].update(cohesion0='[1e9]',cohesion1='[1e9]')
+        cfg['bc'].update(vbc_val_z1='0',hbc_x0='0',hbc_x1='0',hbc_val_x0='0',hbc_val_x1='0')
+        cfg['sim'].update(is_restarting='true',restarting_from_modelname=wet.modelname,
+                          restarting_from_frame='40',max_steps='60')
+        sealed = run_model(exe,folder,cfg,'sealed',timeout=timeout)
+        capacity = wet.read_field(40,'solid heat capacity') + 4180*initial
+        for f,t in zip(sealed.frames,sealed.time):
+            mass = sealed.read_field(f,'fluid mass') + sealed.read_field(f,'hydraulic split buffer')
+            np.testing.assert_allclose(mass,initial,rtol=3e-12,atol=1e-14)
+            np.testing.assert_allclose(sealed.read_field(f,'temperature'),
+                                       273.+watts*(t-sealed.time[0])/capacity,atol=2e-8,rtol=0)
+        rise = sealed.read_field(60,'pore pressure')-8000.
+        # Independent sealed tangent at fixed strain. For spherical voids,
+        # dphi=(alpha-phi)*(dp/Ks-alpha_s*dT). Differentiate rho*phi
+        # at fixed mass, neglecting the second-order change in shear energy.
+        phi = wet.read_field(40,'storage porosity')
+        alpha = 1-wet.read_field(40,'drained bulk modulus')/cell_tests.BULK
+        chi = (alpha-phi)/phi
+        tangent = (2e-4+chi*3e-5)/(1/cell_tests.FLUID+chi/cell_tests.BULK)
+        heating = sealed.read_field(60,'temperature')-273.
+        np.testing.assert_allclose(rise,tangent.mean()*heating,rtol=2e-4,atol=0)
+        cfg['sim'].update(restarting_from_modelname=sealed.modelname,restarting_from_frame='50')
+        resumed = run_model(exe,folder,cfg,'resumed',timeout=timeout)
+        assert compare_continuation(folder,sealed.modelname,resumed) > 0
+        results[method] = dict(pressure_rise_Pa=float(rise.mean()),inlet_heat=float(supplied))
+    return write_summary(out,results)
 
 
 def pore_cycle_checks(exe, out, timeout=600):
@@ -1697,7 +1762,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable',type=Path)
     parser.add_argument('output',type=Path)
-    names = ('mass','biot-limit','pore-cycle','heat','remap','lag','shear','transport','hydrostatic',
+    names = ('mass','biot-limit','pore-cycle','opening-heat','heat','remap','lag','shear','transport','hydrostatic',
              'unsaturated','unsaturated-flux','unsaturated-remap')
     parser.add_argument('--cases',nargs='+',choices=(*names,'large-remap','long-substeps','repeated-remap'),default=names)
     parser.add_argument('--timeout',type=float,default=600,help='Wall-clock limit in seconds per solver case; does not change physical timesteps')
@@ -1705,7 +1770,7 @@ def main():
     if not (args.timeout>0 and math.isfinite(args.timeout)):parser.error('--timeout must be positive and finite')
     output = args.output.resolve();output.mkdir(parents=True,exist_ok=False)
     checks = {'mass':mass_checks,'biot-limit':biot_limit_checks,'pore-cycle':pore_cycle_checks,
-              'heat':heat_checks,'remap':remap_checks,
+              'opening-heat':opening_heat_checks,'heat':heat_checks,'remap':remap_checks,
               'repeated-remap':partial(remap_checks,repeated=True),
               'large-remap':large_remap_check,'long-substeps':long_substeps_check,'lag':lag_checks,'shear':shear_checks,
             'transport':transport_checks,'hydrostatic':hydrostatic_checks,'unsaturated':unsaturated_checks,

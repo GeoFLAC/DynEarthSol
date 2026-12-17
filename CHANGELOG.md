@@ -190,9 +190,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Deposition and finite-density remapping stop with exit 50 when the
   receiving material cannot represent the transferred host pore volume
   within roundoff ([#207]).
-- Initially intact solids can open, fill and compact in explicit, isothermal
-  finite-density runs. Remeshing transfers water and pore volumes locally
-  on moving meshes. Set `control.porosity_evolution_option=2`
+- OpenACC restarts wait for reconstructed volumes before placing a new
+  heat source ([#207]).
+- Initially intact solids can open, fill and compact with finite-density
+  water and heat in explicit and pseudo-transient runs. Remeshing transfers
+  water and pore volumes locally on moving meshes.
+  Set `control.porosity_evolution_option=2`
   to let only plastic deformation change transport porosity while preserving
   elastic water storage. As pores close, compaction and negative dilation
   angles now tend to zero. With evolving porosity, positive shear dilation
@@ -203,9 +206,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   volume and checks the saved water mass ([#207]).
 - With finite-density water and an evolving elastic frame, recoverable
   shear now changes pore storage and stress in both explicit and
-  pseudo-transient (PT) steps. The explicit step also applies this
-  correction to newly opened pores. PT evaluates each trial at fixed
-  pressure and applies the pressure correction once after transport.
+  pseudo-transient (PT) steps, including after first opening. PT
+  evaluates each trial at fixed pressure and applies the pressure
+  correction once after transport.
   A restart preserves whether the correction has been applied ([#207]).
 - With finite-density water, partial saturation now enters skeleton
   loading and pore strain through the integral of total saturation.

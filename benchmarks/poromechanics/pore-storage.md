@@ -285,7 +285,8 @@ according to $du=(b-u)d\epsilon_v^p$. For an open pore, integrate this
 law with the compaction limit above using the starting $u$ and $b$
 as the reference pair. Starting at this trial $u$, apply
 $du=(\alpha(u)-u)\,dy$ along the same DEM curve. Here $dy$ includes
-elastic volume strain, the recoverable shear shift and $dp/K_s$.
+elastic volume strain, the recoverable shear shift, $dp/K_s$ and
+$-\alpha_s\,dT$ for volumetric solid expansion $\alpha_s$.
 The mass inverse and the accepted corner volumes use the same shift.
 The pressure increment applies to filled pores. Trapped water resists
 further closure. In a mixed element, only the initially porous constituents
@@ -297,7 +298,9 @@ with zero gauge pressure at vented corners. This pressure and the
 effective pressure of the pre-existing pores can therefore differ.
 `check_mass.py --cases pore-cycle` fills initially intact material, freezes
 plastic history and checks unloading under both constant and varying
-pressure. First-pore creation still requires the explicit isothermal step.
+pressure. A PT trial uses projected openings at fixed pressure. Only the
+accepted physical step commits the corner volumes and liquid content.
+Hydraulic substeps remain explicit with either mechanical integrator.
 
 ## Limits on plastic shear flow
 
@@ -363,7 +366,11 @@ Assume that gas can escape from newly formed pores at zero gauge pressure
 with negligible capillary pressure. At each node let $H$ be the water
 mass in its pre-existing pores at zero pressure and $A$ the mass needed
 to fill the new space at that pressure. Both use the current substep
-deformation. For available mass $m$ on a patch with gas access,
+deformation and temperature. For available liquid mass $m$ on a patch
+with gas access, use the numerical inventory less the pressure buffer
+evaluated at the vent. If the inventory is $M$ and the split term is
+$L(p-p_0)$, this gives $m=M+Lp_0$. The opening contributes to the
+initial fixed-stress tangent only when full. Then apply these conditions.
 
 - If $m<H$, leave the new space empty and solve for the existing water.
 - If $H\leq m\leq H+A$ and $A>0$, set $p=0$ and fill the fraction
@@ -377,7 +384,10 @@ drain in less than a substep. In that case each outgoing transfer uses
 the same fraction of the substep, limited by available mass divided by
 total outgoing mass rate. The recipient gains exactly the amount removed
 from the donor. This adapts the [draining time method](https://www.igpm.rwth-aachen.de/Download/reports/pdf/IGPM313_2.pdf#page=14)
-to the lumped water balance.
+to the lumped water balance. A limited pair transfers the same fraction
+of the upstream sensible enthalpy $c_f T\,dm$. Conductive heat uses its
+own temperature gradient. The physical heat capacity excludes the volume
+of newly created pores from the solid share.
 The filling rule acts locally. Existing saturated pores retain their
 signed pressure response, and existing retention curves still apply.
 
@@ -385,6 +395,19 @@ Once full at the end of a physical step, a patch keeps the new space
 saturated, even in extension, until the created volume vanishes. This
 assumes no gas re-entry or cavitation. Gas mass, gas pressure dynamics
 and capillary entry into new pores are outside this approximation.
+
+## Explicit limits and parallel work
+
+The absolute row sum of the linearized flux operator bounds the explicit
+rate. Use half the storage-to-row ratio as a margin for changing mobility
+and capacity. Limit ordinary outgoing mass and natural-face withdrawals to
+half the available inventory, leaving a positive mass for the next inverse.
+Use the same margin on the heat capacity and its transport row. At the
+vented front, the pair limiter above instead leaves 64 machine epsilons of
+the donor inventory to cover summation roundoff. The separate bound of
+0.05 on log-volume change per substep keeps the constitutive inverse local
+(about 5% volume change). This is a heuristic. A failed inverse halves the
+substep before any state is committed.
 
 ## Moving meshes
 
@@ -478,9 +501,11 @@ Incompressible grains and linear storage retain their respective laws.
 
 ## Inputs and diagnostics
 
-Use `control.fluid_mass_option=1` with coupled quasistatic hydraulics,
-`control.has_PT=false`, and isothermal conditions for
-initially intact materials. Set the initial porosity to zero. With a
+Use `control.fluid_mass_option=1` with coupled quasistatic hydraulics
+for initially intact materials. Set the initial porosity to zero.
+Explicit and PT mechanics both support thermal coupling. Existing
+retention laws still require isothermal flow. Finite-density heat transfer
+requires Darcy heat advection and thermal pressurization. With a
 positive measurement porosity DES infers the solid moduli. With an
 intact measurement, give the solid bulk and positive shear moduli and
 use $K_d=K_s$ and $\alpha=0$. Pore recovery requires
@@ -559,10 +584,17 @@ each executable.
 python3 tests/functional/hydromechanics/check_unsaturated_header.py
 for dim in 2 3; do
     OMP_NUM_THREADS=1 python3 tests/functional/hydromechanics/check_mass.py \
-        "./dynearthsol${dim}d" "results-${dim}d" --cases biot-limit pore-cycle \
+        "./dynearthsol${dim}d" "results-${dim}d" --cases biot-limit pore-cycle opening-heat \
         unsaturated unsaturated-flux unsaturated-remap
 done
 ```
+
+`opening-heat` opens an intact specimen with and without an inlet. It then
+seals, heats and restarts the filled specimen. For a small temperature
+increment at fixed strain, differentiating $\rho\phi$ gives
+$dp/dT=(\alpha_f+\chi\alpha_s)/(1/K_f+\chi/K_s)$ with
+$\chi=(\alpha-\phi)/\phi$. The test compares both integrators with
+this tangent and checks injected heat, temperature and stored mass.
 
 The header test compares the pressure primitives with independent
 quadrature. Under suction, `biot-limit` checks both coupling derivatives

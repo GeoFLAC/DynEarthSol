@@ -812,7 +812,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
          "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability and output. "
          "Both evolving models retain elastic water storage. Initially zero porosity requires "
-         "explicit isothermal finite-density flow. Mixed materials with initially intact solids "
+         "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
          "Linear Biot storage (control.fluid_mass_option=0) evaluates 1/M at the initial porosity. "
          "With a retention law this requires control.fluid_mass_option=1. "
@@ -3639,9 +3639,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 }
                 double &alpha = p.mat.biot_coeff[m];
                 if (phi == 0 && p.control.porosity_evolution_option) {
-                    if (!p.control.fluid_mass_option || p.control.has_PT ||
-                        has_temperature_transport(p) || !p.mat.ti_stiffness.empty() || !(p.mat.shear_modulus[m] > 0))
-                        die_error(EXIT_CONFIG_VALUE,"Material ", m, " has porosity 0. Pore creation requires explicit isothermal finite-density flow "
+                    if (!p.control.fluid_mass_option || !p.mat.ti_stiffness.empty() || !(p.mat.shear_modulus[m] > 0))
+                        die_error(EXIT_CONFIG_VALUE,"Material ", m, " has porosity 0. Pore creation requires finite-density flow "
                             "and isotropic stiffness with positive shear modulus.");
                     if (p.control.has_moving_mesh && p.mat.nmat > 1 && !p.mesh.conservative_material_remap) {
                         if (!vm.defaulted("mesh.conservative_material_remap"))

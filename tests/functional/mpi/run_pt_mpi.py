@@ -26,9 +26,14 @@ from des_test_utils import digest, read_config, runtime_key
 CASES = ('elastic', 'maxwell', 'hydrostatic', 'remesh', 'mmg-remesh', 'dynamic', 'oblique', 'running-remesh', 'failure')
 
 
-def compare_outputs(reference, current, rtol, atol):
-    files = sorted(p.name for p in reference.glob('*.vtkhdf'))
-    assert files and files == sorted(p.name for p in current.glob('*.vtkhdf')), 'Output file sets differ'
+def compare_outputs(reference, current, rtol, atol, frames=None):
+    if frames is None:
+        files = sorted(p.name for p in reference.glob('*.vtkhdf'))
+        assert files and files == sorted(p.name for p in current.glob('*.vtkhdf')), 'Output file sets differ'
+    else:
+        # A repartitioned restart writes only the continuation.
+        files = [f'result.save.{frame:06d}.vtkhdf' for frame in frames]
+        assert files
     exact = True
     worst = 0.0
     checked = 0

@@ -402,7 +402,10 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
             const double pore = (*var.created_pores)[e*NODES_PER_ELEM+i];
             state.opened_water = pore*(*var.pore_fill)[n];
             state.water_fraction += state.opened_water;
-            state.pressure_slope += state.density*pore_weighted(pore,var.mat->opened_biot(e,pore),var.mat->beta_fluid(e),frame.beta);
+            const double coupling = var.mat->opened_biot(e,pore);
+            state.pressure_slope += state.density*pore_weighted(pore,coupling,var.mat->beta_fluid(e),frame.beta);
+            state.temperature_slope -= state.density*(*var.pore_fill)[n]*
+                pore_weighted(pore,coupling,var.mat->alpha_fluid(e),var.mat->alpha_solid(e));
         }
     }
     return state;
@@ -719,8 +722,7 @@ private:
         double row[NODES_PER_ELEM];
     };
     std::vector<TransportGeometry> geometry;
-    std::vector<std::array<double,NODES_PER_ELEM*(NODES_PER_ELEM-1)/2>> conduction;
-    // The auxiliary rows hold either heat transport or isothermal edge fluxes.
+    std::vector<std::array<double,NODES_PER_ELEM*(NODES_PER_ELEM-1)/2>> conduction, edge_flux;
     elem_cache reference, transport, aux_transport;
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;

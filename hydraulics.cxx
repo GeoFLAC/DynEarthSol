@@ -1494,7 +1494,7 @@ MatProps::StoragePoint opening_path(const MatProps &mat, int e, double pore, dou
 // corner. Trapped liquid can hold a compacting pore open through dp.
 #pragma acc routine seq
 double opened_volume(const Variables &var, int e, int i, double fraction, double dilation,
-                     double pressure_change, double &slope)
+                     double pressure_change, double temperature_change, double &slope)
 {
     slope = 0;
     const double old = (*var.created_pores)[e*NODES_PER_ELEM+i];
@@ -1502,9 +1502,10 @@ double opened_volume(const Variables &var, int e, int i, double fraction, double
     const auto frame = var.mat->pore_frame(e);
     if (!frame.weight) return 0;
     const double plastic = fraction*(*var.pore_plastic_increment)[e];
-    const double strain = fraction*dilation-plastic+frame.beta*pressure_change;
+    const double strain = fraction*dilation-plastic+frame.beta*pressure_change
+                         -var.mat->alpha_solid(e)*temperature_change;
     const auto s = opening_path(*var.mat,e,old,plastic,strain);
-    slope = (s.coupling-s.phi)*frame.beta;
+    slope = s.coupling-s.phi;
     return s.phi;
 }
 
@@ -1514,7 +1515,7 @@ double opened_volume(const Variables &var, int e, int i, double fraction, double
 template <class Reference>
 double patch_fluid_content(const Variables &var, const Reference &reference, int n, double p,
                            double t, double fraction, double &slope, double *thermal_slope,
-                           const double_vec *initial_p = nullptr, double fill = -1, double *held = nullptr)
+                           const double_vec *initial_p = nullptr, double delta_t = 0, double fill = -1, double *held = nullptr)
 {
     double value = 0;
     if (held) *held = 0;
@@ -1546,12 +1547,14 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
             double derivative;
             const double pore = opened_volume(var,e,var.support.local(n)[k],fraction,
                                               r[fluid_log_volume]+r[fluid_shear_motion],
-                                              sat == 1 ? p-p0 : 0,derivative);
+                                              sat == 1 ? p-p0 : 0,delta_t,derivative);
             value += weight*state.density*sat*pore;
             // The timestep uses the saturated tangent at an advancing front.
             // The pressure inverse differentiates only the occupied space.
             const double active = fill < 0 ? 1 : sat;
-            slope += weight*state.density*active*(derivative+var.mat->beta_fluid(e)*pore);
+            slope += weight*state.density*active*(derivative*var.mat->pore_frame(e).beta+var.mat->beta_fluid(e)*pore);
+            if (thermal_slope)
+                *thermal_slope -= weight*state.density*sat*(derivative*var.mat->alpha_solid(e)+var.mat->alpha_fluid(e)*pore);
         }
         value += weight*state.density*state.water_fraction;
         if (held) *held += weight*state.density*state.water_fraction;
@@ -1589,7 +1592,7 @@ template <class Reference>
 double invert_patch_fluid_mass(const Variables &var, const Reference &reference, int n, double fraction,
                                double value, double guess, double t, double reference_pressure,
                                double reference_mass, double lag, const double_vec *initial_p,
-                               double &fill)
+                               double &fill, double delta_t = 0)
 {
     const int *patch = var.support.patch(n);
     bool vented = false;
@@ -1600,12 +1603,14 @@ double invert_patch_fluid_mass(const Variables &var, const Reference &reference,
         // At zero gas pressure H is the liquid held in existing pores.
         // Only the local capacity above H admits a continuum of fillings.
         double slope, held;
-        const double full = patch_fluid_content(var,reference,n,0,t,fraction,slope,nullptr,initial_p,1,&held);
-        if (held <= value && value <= full) {
-            fill = full > held ? (value-held)/(full-held) : 0;
+        const double full = patch_fluid_content(var,reference,n,0,t,fraction,slope,nullptr,initial_p,delta_t,1,&held);
+        // The pressure split carries lag*(p-p_start) even at the vent.
+        const double liquid = value+lag*reference_pressure;
+        if (held <= liquid && liquid <= full) {
+            fill = full > held ? (liquid-held)/(full-held) : 0;
             return 0;
         }
-        fill = value > full ? 1 : 0;
+        fill = liquid > full ? 1 : 0;
     }
     const int first = patch[0];
     const double beta = var.mat->beta_fluid(first);
@@ -1636,7 +1641,7 @@ double invert_patch_fluid_mass(const Variables &var, const Reference &reference,
     }
     lower += roundoff*std::max(1.0,std::fabs(lower));
     auto residual = [&](double p, double &slope) {
-        const double m = patch_fluid_content(var,reference,n,p,t,fraction,slope,nullptr,initial_p,fill);
+        const double m = patch_fluid_content(var,reference,n,p,t,fraction,slope,nullptr,initial_p,delta_t,fill);
         slope += lag;
         return m+lag*(p-reference_pressure)-value;
     };
@@ -1785,7 +1790,7 @@ double_vec hydraulic_reference(const Param &param)
 double HydraulicStep::content(const Param &param, const Variables &var, int n, double p,
                               double t, double fraction, double &slope, double *thermal_slope) const
 {
-    return patch_fluid_content(var,reference,n,p,t,fraction,slope,thermal_slope,&pressure);
+    return patch_fluid_content(var,reference,n,p,t,fraction,slope,thermal_slope,&pressure,t-temperature[n]);
 }
 
 // D:D of the recoverable deviatoric strain, also after a plastic return.
@@ -1827,7 +1832,8 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
     if (reference.size() != static_cast<std::size_t>(var.nelem)) {
         reference.resize(var.nelem);
         transport.resize(var.nelem);
-        aux_transport.resize(var.nelem);
+        if (has_temperature_transport(param)) aux_transport.resize(var.nelem);
+        if (var.created_pores) edge_flux.resize(var.nelem);
     }
     auto *const step = this;
     const int owned_elements = mpi_element_end(var);
@@ -1865,7 +1871,8 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
                                                            true,false).equivalent_increment;
                 const double lag = beta*dp+var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
                 const double lag_open = pore > 0 ?
-                    var.mat->pore_frame(e).beta*filled_mean(var,e,*var.dppressure) : 0;
+                    var.mat->pore_frame(e).beta*filled_mean(var,e,*var.dppressure)+
+                    var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e) : 0;
                 if (lag != 0 || lag_open != 0) {
                     const double prior = lag_open != 0 ? var.mat->opened_state(e,pore,lag_open).phi : pore;
                     frame.initial_shear = var.mat->elastic_frame(e,x0+lag,prior).shear_slope*q0;
@@ -1901,7 +1908,9 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
         const int *patch = var.support.patch(n);
         for (int k = 0; k < var.support.size(n); ++k) {
             const int e = patch[k];
-            const double alpha = var.mat->alpha_biot(e);
+            // An unfilled opening has no liquid pressure load.
+            const double alpha = var.mat->can_open(e) && (*var.pore_fill)[n] < 1 ?
+                var.mat->host_coupling(e) : var.mat->alpha_biot(e);
             step->lag[n] += step->reference[e][fluid_volume]/NODES_PER_ELEM*
                 fluid_density(*var.mat,e,p,t,var.fluid_reference_temperature)*
                 alpha*alpha*hydraulic_mean_stress_compliance(*var.mat,e);
@@ -2004,10 +2013,11 @@ double HydraulicStep::prepare_motion(const Param &param, Variables &var, bool tr
                 r[fluid_shear_motion] = shift;
                 r[fluid_pore_motion] += shift;
             } else if (trial) {
-                end = var.mat->elastic_frame(e,x1,0);
+                const double opened = intact.weight ? opening_path(*var.mat,e,pore,plastic,
+                    r[fluid_log_volume]-plastic).phi : 0;
+                end = var.mat->elastic_frame(e,x1,opened);
             }
-            // PT currently admits pre-existing pores only. Apply the drained
-            // trial while the converged tangent and strain are still local.
+            // Evaluate the drained trial without advancing corner history.
             if (trial) step->correct_element(param,var,e,&end);
         }
         deformation = std::max(deformation,std::max(std::fabs(r[fluid_log_volume]),
@@ -2075,7 +2085,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             work->resize(var.nnode);
         double_vec solid_weight(var.nelem);
         for (int e = 0; e < var.nelem; ++e)
-            solid_weight[e] = reference[e][fluid_volume] * (1-reference[e][fluid_phi]) *
+            solid_weight[e] = reference[e][fluid_volume] * (1-reference[e][fluid_phi]-var.mat->created_porosity(e)) *
                               var.mat->rho(e) / NODES_PER_ELEM;
         internal_heat.assign(var.nnode,0);
         for (int n = 0; n < owned_nodes; ++n) {
@@ -2150,9 +2160,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             double q[NDIMS], rho[NODES_PER_ELEM], max_rho = 0, mean_rho = 0;
             const auto conn = (*var.connectivity)[e];
             auto work = step->transport[e];
-            auto heat = step->aux_transport[e];
             work = 0.;
-            if (thermal) heat = 0.;
+            if (thermal) step->aux_transport[e] = 0.;
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 rho[i] = nodal_fluid_density(var,e,conn[i]);
                 max_rho = std::max(max_rho,rho[i]);
@@ -2175,7 +2184,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     }
                     if (var.mat->has_opening_material && step->mass[conn[flux >= 0 ? i : j]] == 0) flux = 0;
                     flux *= flux >= 0 ? rho[i] : rho[j];
-                    if (var.mat->has_opening_material) step->aux_transport[e][j*(j-1)/2+i] = flux;
+                    if (var.mat->has_opening_material) step->edge_flux[e][j*(j-1)/2+i] = flux;
                     work[i] += flux; work[j] -= flux;
                     work[2*NODES_PER_ELEM+i] += std::max(0.0,flux);
                     work[2*NODES_PER_ELEM+j] += std::max(0.0,-flux);
@@ -2187,6 +2196,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                         const double advected = cf*flux*(flux >= 0 ? ti : tj);
                         const double conductance = conductance_rows ? conductance_rows[e][j*(j-1)/2+i] : 0.;
                         const double heat_flux = advected+conductance*(ti-tj);
+                        auto heat = step->aux_transport[e];
                         heat[i] += heat_flux; heat[j] -= heat_flux;
                         const double heat_bound = cf*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
                                                   2*std::fabs(conductance);
@@ -2204,6 +2214,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             FluidSource source{param,var,source_rate,source_heat,true};
             deposit_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,time,end,fluid_point_source,&source,nullptr,true);
         }
+        // Cap the log-volume change per inverse at 0.05 (about 5%
+        // volume change). This is a heuristic, not a diffusion CFL.
         double limit = deformation > .05 ? interval*.05/deformation : interval;
         double drain = std::numeric_limits<double>::max();
         int invalid_coefficients = 0, invalid_capacity = 0;
@@ -2244,8 +2256,11 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 invalid_coefficients = 1;
                 continue;
             }
-            // A zero-mass dry tail has no tangent timestep. The accepted mass
-            // solve below controls its first wetting increment.
+            // Explicit Euler: the absolute Jacobian row bounds the rate
+            // per unit pressure. Use half a row time for changing nonlinear
+            // coefficients and retain half the donor inventory. Apply the
+            // same margin to enthalpy and natural faces. A dry patch has
+            // no depletion time until the mass inverse accepts water.
             if (row > 0 && slope+lag > 0) limit = std::min(limit,.5*(slope+lag)/row);
             if (outgoing > 0 && mass > 0) {
                 if (var.mat->has_opening_material && source == 0 && (*var.pore_fill)[n] < 1 &&
@@ -2310,12 +2325,12 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             // Compact element IDs put ghosts last. Gather in the global
             // element order of each node's support, then in local pair order.
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(var) firstprivate(owned_nodes,dt,step) if(owned_nodes >= 256)
+            #pragma omp parallel for default(none) shared(var) firstprivate(owned_nodes,dt,step,thermal,cf) if(owned_nodes >= 256)
 #endif
-            #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned_nodes,dt) \
+            #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned_nodes,dt,thermal,cf) \
                 if(des_acc_offload_enabled() && owned_nodes >= 256)
             for (int n = 0; n < owned_nodes; ++n) {
-                double limited = 0;
+                double limited = 0, heat_change = 0;
                 const int *patch = var.support.patch(n), *local = var.support.local(n);
                 for (int k = 0; k < var.support.size(n); ++k) {
                     const int e = patch[k], a = local[k];
@@ -2323,14 +2338,20 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     for (int b = 0; b < NODES_PER_ELEM; ++b) {
                         if (a == b) continue;
                         const int i = std::min(a,b), j = std::max(a,b);
-                        double flux = step->aux_transport[e][j*(j-1)/2+i];
+                        double flux = step->edge_flux[e][j*(j-1)/2+i];
                         const int donor = conn[flux >= 0 ? i : j];
-                        if (step->outgoing[donor]*dt >= step->mass[donor] && flux != 0)
+                        if (step->outgoing[donor]*dt >= step->mass[donor] && flux != 0) {
+                            const double old = flux;
                             flux *= safety*step->mass[donor]/(step->outgoing[donor]*dt);
+                            // Advection follows the limited water flux. Leave conduction intact.
+                            if (thermal)
+                                heat_change += cf*(*var.temperature)[donor]*(a == i ? old-flux : flux-old);
+                        }
                         limited += a == i ? -flux : flux;
                     }
                 }
                 step->rate[n] = limited;
+                if (thermal) step->energy_rate[n] += heat_change;
             }
         }
         bool accepted = false;
@@ -2420,7 +2441,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                     if (next_t > 0. && std::isfinite(next_t))
                         step->candidate[n] = invert_patch_fluid_mass(var,step->reference,n,next_fraction,
                             augmented_target,step->candidate[n],next_t,step->pressure[n],step->initial_mass[n],
-                            step->lag[n],&step->pressure,fill);
+                            step->lag[n],&step->pressure,fill,next_t-step->temperature[n]);
                     else {
                         accepted = false;
                         continue;
@@ -2429,7 +2450,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 double slope;
                 if (var.mat->has_opening_material) step->candidate_fill[n] = fill;
                 step->candidate_mass[n] = patch_fluid_content(var,step->reference,n,step->candidate[n],
-                    next_t,next_fraction,slope,nullptr,&step->pressure,fill);
+                    next_t,next_fraction,slope,nullptr,&step->pressure,next_t-step->temperature[n],fill);
                 if (thermal) {
                     const double split = side < 0 ? step->lag[n]*(step->candidate[n]-step->pressure[n]) : 0.;
                     step->candidate_temperature[n] = next_t;
@@ -2526,7 +2547,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 if (!var.mat->can_open(e)) continue;
                 double derivative;
                 const auto r = reference[e];
-                const double pore = opened_volume(var,e,i,1,r[fluid_log_volume]+r[fluid_shear_motion],dp,derivative);
+                const double pore = opened_volume(var,e,i,1,r[fluid_log_volume]+r[fluid_shear_motion],dp,(*var.temperature)[n]-temperature[n],derivative);
                 (*var.created_pores)[e*NODES_PER_ELEM+i] = pore;
                 volume += pore;
             }
@@ -2838,8 +2859,11 @@ void HydraulicStep::correct_element(const Param &param, Variables &var, int e,
         const double dv = r[fluid_log_volume]-plastic;
         const double pore0 = intact.weight ? opening[e].pore : 0;
         const double pw = intact.weight && !trial ? opening[e].pressure-filled_mean(var,e,*var.ppressure) : 0;
-        const double motion = dv+r[fluid_shear_motion]-intact.beta*pw;
-        const double pore1 = var.mat->created_porosity(e);
+        const double thermal = !trial && param.control.has_thermal_pressurization ?
+            var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e) : 0;
+        const double motion = dv+r[fluid_shear_motion]-intact.beta*pw-thermal;
+        const double pore1 = trial ? (intact.weight ? opening_path(*var.mat,e,pore0,plastic,motion).phi : 0)
+                                   : var.mat->created_porosity(e);
         const auto end = trial ? *trial : var.mat->elastic_frame(e,x1,pore1);
         const double dx = x1-x0;
         // Integrate the volumetric tangent and its pressure conjugate
@@ -2889,8 +2913,7 @@ void HydraulicStep::correct_element(const Param &param, Variables &var, int e,
                  var.mat->opened_biot(e,ph))+var.mat->opened_biot(e,pore1))/12;
             increment += opened*(pw-dp);
         }
-        if (!trial && param.control.has_thermal_pressurization)
-            increment += (end.bulk-k)*var.mat->alpha_solid(e)*hydraulic_temperature_change(var,e);
+        increment += (end.bulk-k)*thermal;
         const double dg = end.shear_slope;
         increment += (end.shear+(1-end.phi)*dg)*frame.shear_norm
             -frame.mean_shear_load;
