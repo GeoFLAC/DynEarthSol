@@ -294,6 +294,12 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
 
     if (selected & derived_heat_flux) write_heat_flux(bin, var);
     if (selected & derived_darcy_flux) write_darcy_flux(bin, param, var);
+    if (selected & derived_reference_pressure) {
+        // Below the frame's own surface, at its own centroids.
+        double_vec ref(var.nelem);
+        update_ref_pressure_e(param, var, ref);
+        bin.write_cell_array(ref, "reference pressure");
+    }
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
@@ -554,6 +560,8 @@ void Output::write(Variables& var)
 {
     ScopedTimer timer(var.func_time.output_time);
     _write(var, true);
+    // On the frame's mesh, as restart() recomputes it; after _write, which collects it under MPI.
+    update_ref_pressure_e(param_, var, *var.ref_pressure_e);
     var.noutput += 1;
 }
 
@@ -562,6 +570,7 @@ void Output::write_exact(Variables& var, CheckpointStage stage)
 {
     ScopedTimer timer(var.func_time.output_time);
     _write(var, true, true, stage);
+    update_ref_pressure_e(param_, var, *var.ref_pressure_e);   // as in write()
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
@@ -735,6 +744,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 
     bin.write_scalar(var.info_display_next_step, "info_display_next_step");
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
+    if (var.side_reference)
+        bin.write_aux_array(var.side_reference->pack(), "side wall support reference");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");

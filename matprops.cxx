@@ -198,6 +198,15 @@ void initialize_porosity(const Param &param, Variables &var)
 }
 
 
+double loading_water_pressure(const Param& param, double z_surf)
+{
+    if (!param.bc.has_water_loading)
+        return 0.0;
+    return param.bc.sea_water_density * param.control.gravity
+           * std::max(param.control.surf_base_level - z_surf, 0.0);
+}
+
+
 double ref_pressure(const Param& param, double z)
 {
     // Get pressure at this depth

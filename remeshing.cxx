@@ -6913,11 +6913,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         rs.avg_stress_n = std::make_unique<tensor_t>(var.nnode);
 
     {
-        SurfaceTopo topo_old;
-        topo_old.build(param, var);   // old mesh: coord/bnodes still pre-remesh here
+        SurfaceReference surface_old;
+        surface_old.build(param, var);   // old mesh: coord/bnodes still pre-remesh here
         if (spr_stress)
             compute_spr_blend_weight(param, var, rs);   // before centering: visc() reads the trace
-        center_stress_to_ref(param, var, topo_old, rs);
+        center_stress_to_ref(param, var, surface_old, rs);
         if (averages)
             center_averaged_stress(var, rs);
         if (spr_stress) {
@@ -7261,12 +7261,13 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     update_surface_info(var, var.surfinfo);
 
     {
-        SurfaceTopo topo_new;
-        topo_new.build(param, var);   // new mesh: create_boundary_nodes already ran
+        SurfaceReference surface_new;
+        surface_new.build(param, var);   // new mesh: create_boundary_nodes already ran
         double_vec *stressyy = param.mat.is_plane_strain ? var.stressyy : nullptr;
-        restore_stress_from_ref(param, var, topo_new, rs, var.stress, stressyy);
+        restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy);
         if (averages)
-            restore_stress_from_ref(param, var, topo_new, rs, &averages->stress, nullptr, true);
+            restore_stress_from_ref(param, var, surface_new, rs, &averages->stress, nullptr, true);
+        update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
     }
 
     // Timescale reference for the next remesh's Deborah-number stress blend.

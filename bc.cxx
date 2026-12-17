@@ -1107,6 +1107,8 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     for (int i=0; i<nbdrytypes; i++) {
         // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading
         if (!param.bc.side[i].support) continue;
+        if (i != iboundz0 && i != iboundz1 && !var.side_reference)
+            die(EXIT_INTERNAL_ASSERT, "A supported side wall under gravity has no side_reference.");
 
         // Plain host reads of two vector sizes: an `acc kernels` block here becomes a serial device
         // kernel plus a synchronization per boundary per step (nvc++).
@@ -1143,19 +1145,31 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 const bool water = i==iboundz1 && param.bc.has_water_loading;
                 const double density = !winkler ? 0. : param.control.has_hydraulic_diffusion
                     ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
-                const auto pressure = [&](double z) {
+                // c: a point of the facet, at its candidate height.
+                const auto pressure = [&](const double* c) {
+                    const double z = c[NDIMS-1];
                     if (winkler) return var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
                         param.control.gravity * (z + param.mesh.zlength);
-                    if (water) return param.bc.sea_water_density * param.control.gravity * (param.control.surf_base_level - z);
-                    return ref_pressure(param, z);
+                    const double water_above = param.bc.sea_water_density * param.control.gravity *
+                        (param.control.surf_base_level - z);
+                    if (water) return water_above;
+                    // A side wall: the reference below the initial surface, as the interior began.
+                    // Above that surface, where it lay below the sea, only the water above c.
+                    if (param.bc.has_water_loading) {
+                        const double zs = var.side_reference->rock.elev(c);
+                        if (z > zs && zs < param.control.surf_base_level) return water_above;
+                    }
+                    return var.side_reference->pressure(param, c);
                 };
                 if (n == 0 || (*var.bfacets[i])[n-1].first != e) (*var.etmp_int)[e] = n;
                 ElemCacheAccessor tmp = (*var.tmp_result)[e];
                 if (consistent) {
                     double p[NODES_PER_FACET], weights[NODES_PER_FACET];
                     for (int j=0; j<NODES_PER_FACET; ++j) {
-                        const double z = facet_coord[j][NDIMS-1];
-                        p[j] = pressure(displacement_dt == 0. ? z : z + displacement_dt * (*var.vel)[idx[j]][NDIMS-1]);
+                        double c[NDIMS];
+                        for (int d=0; d<NDIMS; ++d) c[d] = facet_coord[j][d];
+                        if (displacement_dt != 0.) c[NDIMS-1] += displacement_dt * (*var.vel)[idx[j]][NDIMS-1];
+                        p[j] = pressure(c);
                     }
                     facet_pressure_weights(p, !winkler, weights);
                     for (int j=0; j<NODES_PER_FACET; ++j) tmp[f*NODES_PER_FACET + j] = weights[j];
@@ -1167,7 +1181,14 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                         for (int j=0; j<NODES_PER_FACET; ++j) vz += (*var.vel)[idx[j]][NDIMS-1];
                         zcenter += displacement_dt * vz / NODES_PER_FACET;
                     }
-                    double p = pressure(zcenter);
+                    double c[NDIMS];
+                    for (int d=0; d<NDIMS-1; ++d) {
+                        c[d] = 0;
+                        for (int j=0; j<NODES_PER_FACET; ++j) c[d] += facet_coord[j][d];
+                        c[d] /= NODES_PER_FACET;
+                    }
+                    c[NDIMS-1] = zcenter;
+                    double p = pressure(c);
                     if (!winkler && p < 0.) p = 0.;
                     for (int d=0; d<NDIMS; ++d) tmp[f*NDIMS + d] = p * normal[d] / NODES_PER_FACET;
                 }
