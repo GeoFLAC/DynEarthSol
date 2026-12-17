@@ -662,6 +662,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Maxwell elements, and the Maxwell candidate of the elasto-visco-plastic
+  rheologies, take their mean-stress change from the anti-locked volumetric
+  strain, as the elastic, plastic and viscous laws do, instead of from their
+  own volume change. Results of explicit Maxwell, elasto-visco-plastic and
+  TI-viscosity Maxwell runs change; on a fixed mesh such an element now has a
+  bulk response ([#217]).
 - In 2D plane strain, the viscous, Maxwell and elasto-visco-plastic updates and
   the mixed-stress correction carry the out-of-plane stress in every element,
   and the activation-volume viscosity and `phase_change_pressure_option = 0`
@@ -1337,3 +1343,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
+[#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
