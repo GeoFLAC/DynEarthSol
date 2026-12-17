@@ -19,6 +19,8 @@
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
 #define RESTART_REVISION 2
+// A file of an earlier restart revision opens too: restart() reads it or refuses it
+// (accepted_revisions in dynearthsol.cxx).
 // utils/convert_checkpoint.py holds both for the Python tools and tests; a bump goes there too,
 // with the record it gives an earlier frame (tests/functional/restart_every_frame.py checks it).
 
@@ -143,12 +145,16 @@ class HDF5Input
 {
 private:
     hid_t file_id = -1;
+    int restart_revision_ = -1;
 
     void read_header();
 
 public:
     HDF5Input(const char *filename);
     ~HDF5Input();
+
+    // The file's restart revision, at most RESTART_REVISION.
+    int restart_revision() const { return restart_revision_; }
 
     bool has_array(const char *name) const;
     // The rows of the array name; 0 if the file has no such array.

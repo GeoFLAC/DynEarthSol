@@ -766,11 +766,15 @@ void HDF5Input::read_header()
     // A file without the attribute is of a build before RESTART_REVISION: 0.
     const int restart_revision = H5Aexists(file_id, "restart_revision") > 0 ?
         read_int_attribute(file_id, "restart_revision") : 0;
-    if (revision != FILE_REVISION || restart_revision != RESTART_REVISION) {
+    // An earlier restart revision is restart()'s to read or refuse (accepted_revisions).
+    if (revision != FILE_REVISION || restart_revision > RESTART_REVISION) {
         die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file\n", "  Expect: ",
                   FILE_REVISION, ".", RESTART_REVISION, "  Got: ", revision, ".", restart_revision,
-                  "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
+                  (revision > FILE_REVISION || (revision == FILE_REVISION && restart_revision > RESTART_REVISION))
+                  ? "\n  A later build wrote it: restart it with that build."
+                  : "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
     }
+    restart_revision_ = restart_revision;
 }
 
 HDF5Input::~HDF5Input()

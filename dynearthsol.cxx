@@ -343,6 +343,43 @@ static void restore_sources(const Param &param, Variables &var, HDF5Input &bin)
     assemble_well_source(param, var);
 }
 
+// Revision 1 lacks the side wall support reference, which only a side wall with a free normal reads,
+// under gravity: restart() then builds it below the frame's surface.
+static const char *no_free_normal_side_wall(const Param &param)
+{
+    if (param.control.gravity == 0) return nullptr;
+    for (int i=0; i<nbdrytypes; ++i)
+        if (i != iboundz0 && i != iboundz1 && param.bc.side[i].support)
+            return "a side wall has a free normal";
+    return nullptr;
+}
+
+// The earlier restart revisions that a restart reads, each with what the run's keys must allow
+// (the function returns why they do not, or nullptr). Others need utils/convert_checkpoint.py.
+struct AcceptedRevision {
+    int revision;
+    const char *(*refusal)(const Param &param);
+};
+static const AcceptedRevision accepted_revisions[] = {
+    {1, no_free_normal_side_wall},
+};
+
+// Dies unless a restart of this run reads the file path, of restart revision rev.
+static void check_restart_revision(const Param &param, const std::string &path, int rev)
+{
+    if (rev == RESTART_REVISION) return;
+    for (const AcceptedRevision &a : accepted_revisions) {
+        if (a.revision != rev) continue;
+        if (const char *why = a.refusal(param))
+            die_error(EXIT_IO_RESTART, path, " is of restart revision ", rev, ", and ", why,
+                      ". Convert it with utils/convert_checkpoint.py.");
+        return;
+    }
+    die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file ", path, "\n  Expect: ", FILE_REVISION,
+              ".", RESTART_REVISION, "  Got: ", FILE_REVISION, ".", rev,
+              "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
+}
+
 void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
     std::cout << "Initializing mesh and field data from a checkpoint frame...\n";
@@ -350,6 +387,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     const std::string filename_save = frame_filename(param.sim.restarting_from_modelname, "save",
                                                      param.sim.restarting_from_frame);
     HDF5Input bin(filename_save.c_str());
+    check_restart_revision(param, filename_save, bin.restart_revision());
     std::cout << "  Reading " << filename_save << "...\n";
 
     // The step and the mesh sizes come from the frame, which holds them as every frame of
@@ -408,6 +446,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         std::fclose(exists);
         std::cout << "  Reading the markers from " << filename << "...\n";
         marker_file = std::make_unique<HDF5Input>(filename.c_str());
+        check_restart_revision(param, filename, marker_file->restart_revision());
         // A marker file of another step holds markers of another mesh.
         int marker_steps;
         marker_file->read_scalar(marker_steps, "steps");
@@ -622,16 +661,21 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         update_ref_pressure_e(param, var, *var.ref_pressure_e);
         // The side-wall support below the initial surface (init()). utils/convert_checkpoint.py
         // gives a checkpoint of an earlier version, which lacks that surface, an empty one: the
-        // support is then built below the checkpoint's own surface.
+        // support is then built below the checkpoint's own surface, as for a frame of an accepted
+        // earlier revision without the record (accepted_revisions), to the same bits.
         if (param.control.gravity != 0) {
-            if (!bin.has_array("side wall support reference"))
+            const bool direct = !bin.has_array("side wall support reference");
+            if (direct && bin.restart_revision() == RESTART_REVISION)
                 die_error(EXIT_IO_RESTART, filename_save, " holds no \"side wall support reference\", "
                           "as its run had no gravity. utils/convert_checkpoint.py adds an empty one: the "
                           "support is then built below this frame's surface.");
-            double_vec packed(bin.rows("side wall support reference"));
+            double_vec packed(direct ? 0 : bin.rows("side wall support reference"));
             var.side_reference = new SurfaceReference;
             if (packed.empty()) {
                 var.side_reference->build(param, var);
+                std::cout << "  " << filename_save << " holds no side-wall support of its run's initial "
+                          "surface (restart revision " << bin.restart_revision() << "): a side wall with a "
+                          "free normal takes the support below this frame's surface.\n";
             } else {
                 bin.read_array(packed, "side wall support reference");
                 var.side_reference->unpack(packed);

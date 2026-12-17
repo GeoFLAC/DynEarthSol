@@ -445,7 +445,8 @@ small examples and expected results for CPU MPI and multiple GPUs.
   exit 22 and names both revisions):
   `python utils/convert_checkpoint.py modelname FRAME -o DIR`
   (NumPy and h5py) writes a `.vtkhdf` checkpoint frame to `DIR` and prints the
-  `restarting_from_modelname` and `restarting_from_frame` to set.
+  `restarting_from_modelname` and `restarting_from_frame` to set. A frame of revision 5.1
+  restarts directly, without it, while no side wall has a free normal or the run has no gravity.
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use
   the generated wrapper; in the Docker image the environment is already active.
   ```bash
