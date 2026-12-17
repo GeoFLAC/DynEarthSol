@@ -4,19 +4,18 @@ name: Notify des3d when a PR merges
 # a PR merges to master/main, so its dynearthsol-pr-notify.yml workflow can
 # triage whether the change needs a doc update. Mirrors notify-inputgen.yml.
 #
-# Uses pull_request_target (not pull_request) so this still fires with
-# secrets available when the merged PR came from a fork — pull_request
-# strips secrets/token permissions for fork-origin PRs, which would silently
-# break notifications for external contributions. Safe here because this
-# workflow never checks out or executes any code from the PR itself; it only
-# reads the PR number and reports to another repo.
+# Runs on the push that a merge makes to master/main, as notify-inputgen.yml
+# does, and finds the merged PR from the pushed commit. A push run has the
+# secrets also when the PR came from a fork. GitHub restricts
+# pull_request_target on public repositories by default, so this workflow no
+# longer uses it.
 
 permissions:
   contents: read
+  pull-requests: read
 
 on:
-  pull_request_target:
-    types: [closed]
+  push:
     branches: [master, main]
   workflow_dispatch:
     inputs:
@@ -26,10 +25,26 @@ on:
 
 jobs:
   notify:
-    if: github.event.pull_request.merged == true || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
+      # The PR whose merge made this push; none for a direct push, which is not notified.
+      - name: Find the merged PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_PR: ${{ github.event.inputs.pr_number }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            number=$INPUT_PR
+          else
+            number=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+              --jq '[.[] | select(.merged_at != null)][0].number // empty')
+          fi
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          [ -n "$number" ] && echo "PR #$number" || echo "No merged PR for $GITHUB_SHA; nothing to notify."
+
       - name: Generate GitHub App Token
+        if: steps.pr.outputs.number != ''
         id: generate_token
         uses: actions/create-github-app-token@v1
         with:
@@ -38,9 +53,10 @@ jobs:
           repositories: des3d
 
       - name: Dispatch event to des3d
+        if: steps.pr.outputs.number != ''
         env:
           APP_TOKEN: ${{ steps.generate_token.outputs.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.inputs.pr_number }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
         run: |
           if [ -z "$APP_TOKEN" ]; then
             echo "ERROR: APP_TOKEN is empty — token generation failed"
