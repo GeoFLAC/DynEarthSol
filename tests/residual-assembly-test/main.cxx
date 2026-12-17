@@ -2037,12 +2037,116 @@ static void test_rsf_law_returns() {
     }
 }
 
+// The switch of rh_evp and rh_evp_rsf (update_stress). In every row the Maxwell candidate
+// has the smaller second invariant. The stored stress and plastic strain must be those of
+// the Maxwell model where that candidate is on or inside the yield surface, and those of
+// the plastic model where it is not.
+static void test_evp_candidates() {
+    std::printf("[Elasto-visco-plastic candidates and the yield surface]\n");
+    const double cut_off=1e4;   // under the apex, 1.7e5 Pa
+    struct Case { const char* name; double trial[3]; bool keeps_maxwell; double dilation;
+                  double de[2]; };   // de: the in-plane normal strain increments, xx and zz
+    // Rows 1 to 6: the Maxwell candidate keeps the mean stress of the trial and relaxes its
+    // deviator to 1/3 (dt * shear modulus / viscosity = 1). Each name ends with the part of
+    // stress_admissible() that decides the row in 3D; in 2D its last statement decides every
+    // row. A "full solve" row is 1e3 Pa from the cut-off in 3D and plane strain; in pure 2D
+    // row 4 is on it, the only test of "on" in "on or inside".
+    // Row 7, a negative control: only volume_old says that the element dilated, by 1e-6. The
+    // Maxwell candidate takes its volume change from trace(de), here zero, as the plastic one
+    // does, so its mean stays that of the trial, 2e4 Pa inside the shear line, and the guard
+    // keeps it. Were it to take V/V_old - 1, its mean would move by 2.2e4 Pa, outside.
+    // Row 8, pure 2D only: from a stress on the shear line (10 Pa inside), shear loading
+    // (3.5e-6) with compaction (trace(de) = -6e-6). Both candidates take the same deviatoric
+    // increment, but elastic() moves the in-plane mean by (K + G/3) trace(de), -1.5e5 Pa, and
+    // maxwell() by K trace(de), -1.3e5 Pa. The trial ends 2e4 Pa inside the shear line and does
+    // not yield; the Maxwell candidate, 22 Pa smaller in radius, ends 2e4 Pa outside it.
+    const Case cases[]={
+        {"far above the cut-off (eigenvalue pre-filter)",       {1e4,3e4,2e4},       false, 0, {}},
+        {"just above the cut-off (full solve)",                 {2e3,1.7e4,5e3},     false, 0, {}},
+        {"well inside the surface (invariant bounds)",          {-3e4,-1e4,-2e4},    true,  0, {}},
+        {"just under the cut-off (full solve)",                 {0,1.5e4,3e3},       true,  0, {}},
+        {"only the third normal stress above the cut-off (full solve)",
+            {2e3,5e3,1.7e4}, false, 0, {}},
+        {"inside, its invariant bounds not (eigenvalue pre-filter)",
+            {-1.4e5,4e4,4e4}, true, 0, {}},
+        {"volume change only in volume_old, still inside the shear line (eigenvalue pre-filter)",
+            {-3.264e5,0,-1.6e5}, true, 1e-6, {}},
+        {"shear loading with compaction from the shear line, the Maxwell candidate outside",
+            {-3.866e5,-1.34e4,0}, false, 0, {-6.5e-6,0.5e-6}}};
+    // Pure 2D has no third normal stress: it runs on the in-plane pair, without the fifth row.
+    // Row 8 exists only there: in 3D and plane strain both laws move the mean by K trace(de).
+    for(bool pure_2d : {false,true}) for(bool rsf : {false,true})
+    for(int n=0;n<8;++n) {
+        if(pure_2d && (NDIMS==3 || n==4)) continue;
+        if(!pure_2d && n==7) continue;
+        const Case& c=cases[n];
+        const int models[2]={rsf ? MatProps::rh_evp_rsf : MatProps::rh_evp,
+                             c.keeps_maxwell ? MatProps::rh_maxwell
+                                             : rsf ? MatProps::rh_ep_rsf : MatProps::rh_ep};
+        const int nstored=NSTR+(NDIMS==2 && !pure_2d);   // with the out-of-plane stress
+        double stress[2][NSTR+1], history[2];
+        for(int k=0;k<2;++k) {
+            MaterialFixture f(models[k], 0);
+            auto& p=f.m->param.mat;
+            set_mc_material(f, 0);
+            if(pure_2d) p.is_plane_strain=false;
+            const bool loaded=c.de[0]!=0 || c.de[1]!=0;
+            if(c.dilation==0 && !loaded) p.tension_max=cut_off;
+            else p.visc_min=p.visc_max=1e13;   // the Maxwell candidate keeps its deviator
+            p.direct_a={0}; p.evolution_b={0};
+            p.characteristic_velocity={1e-6}; p.characteristic_distance={0.01};
+            p.state_var_model=0;
+            f.set_material();
+            f.set_principal(c.trial);
+            if(loaded) {
+                // The strain rate that gives de over dt, its anti-locked trace the same.
+                const double dt=f.m->var.dt;
+                for(int e=0;e<f.m->var.nelem;++e) {
+                    for(int d=0;d<NDIMS;++d) f.m->strain_rate[e][d]=c.de[d]/dt;
+                    (*f.div)[e]=(c.de[0]+c.de[1])/dt;
+                }
+            }
+            if(c.dilation==0) f.update();
+            else {
+                // On the heap: a device kernel cannot read a vector on the host stack.
+                auto* volume_old=new double_vec(f.m->volume);
+                for(double& v : *volume_old) v/=1+c.dilation;
+                f.m->var.volume_old=volume_old;
+                f.update(false);   // a model step, not the trial geometry of the PT solver
+                delete volume_old;
+            }
+            for(int i=0;i<NSTR;++i) stress[k][i]=f.m->stress[0][i];
+            stress[k][NSTR]=(*f.yy)[0];
+            history[k]=(*f.pls)[0];
+        }
+        char prefix[160], name[200];
+        std::snprintf(prefix,sizeof prefix,"%s%s%s",pure_2d ? "pure 2D, " : "",
+                      rsf ? "rate-and-state, " : "",c.name);
+        for(int i=0;i<nstored;++i) {
+            std::snprintf(name,sizeof name,"%s: stored stress %d",prefix,i);
+            check(name,stress[0][i],stress[1][i]);
+        }
+        std::snprintf(name,sizeof name,"%s: plastic strain",prefix);
+        check(name,history[0],history[1]);
+        // A row above the cut-off tests nothing where the plastic model does not cut the stress.
+        // Row 8 needs the trial inside the surface: the plastic model does not yield.
+        if(c.de[0]!=0 || c.de[1]!=0) {
+            std::snprintf(name,sizeof name,"%s: the trial is inside",prefix);
+            check(name,history[1],0.);
+        }
+        if(!c.keeps_maxwell && c.dilation==0 && c.de[0]==0 && c.de[1]==0) {
+            std::snprintf(name,sizeof name,"%s: the plastic model yields",prefix);
+            check(name,history[1]>0,1);
+        }
+    }
+}
+
 // Laws that jump up where the return would land, so that no increment records
 // itself: the run stops with status 54 and that cause.
-static void test_rejected_jump(bool cap) {
+static void test_rejected_jump(bool cap, int model=MatProps::rh_ep) {
     // Option 1 for the cap: the fixture reads it when it is built.
     return_mapping_option=cap ? 1 : 0;
-    MaterialFixture f(MatProps::rh_ep, 0);
+    MaterialFixture f(model, 0);
     set_mc_material(f, 0);
     auto& p=f.m->param.mat;
     if(cap) {
@@ -2065,6 +2169,9 @@ static void test_rejected_jump(bool cap) {
         // (1.26e-5) and the stronger short of it (7.4e-6).
         p.pls0=p.pls1={1e-5};
         p.cohesion0={1e4}; p.cohesion1={1e5};
+        // A viscosity, read by rh_evp only, that leaves the Maxwell candidate outside the
+        // surface too, with the smaller second invariant. No candidate can be stored.
+        p.visc_min=p.visc_max=1e13;
         f.set_material();
         const double trial[3]={-1.2e6,-2e5,-1e5};
         f.set_principal(trial);
@@ -3778,6 +3885,10 @@ int main(int argc, char** argv) {
         test_rejected_jump(std::strcmp(argv[1],"--reject-mc-cap-jump")==0);
         return 1;  // check.sh requires status 54 from update_stress
     }
+    if(argc==2 && std::strcmp(argv[1],"--reject-evp-jump")==0) {
+        test_rejected_jump(false, MatProps::rh_evp);
+        return 1;  // check.sh requires status 54 from update_stress
+    }
     test_heat_remap();
     test_evolving_porosity_plastic_remap();
     test_fluid_state();
@@ -3809,6 +3920,7 @@ int main(int argc, char** argv) {
         test_mohr_coulomb_returns();
         test_mohr_coulomb_law_returns();
         test_rsf_law_returns();
+        test_evp_candidates();
 #ifndef THREED
         test_pure_2d_softening_return();
         test_pure_2d_law_returns();
