@@ -378,6 +378,10 @@ restart-cmp:
 #      array a restart does not read back shows in the frame written before a remesh on the restart
 #      step, though every later regular frame stays bit-exact. One thread: the frame's melt-ledger
 #      scalars are OpenMP sums in thread-arrival order (Mac libomp, 4 threads: 3 of 26 differ run to run).
+#  36. Water loading (test-cf-kitchen-tiny under 1 km of water against item 5's dry run): cf_water_check.py.
+#      A uniform water layer adds the same p_w to the solid stress and to pf, so pf shifts by p_w and the
+#      compaction pressure, solid velocity and Darcy flux stay (tol 1e-4; measured <= 8e-6). A fluid datum
+#      without the water head misses by O(1). ~2 s.
 # Prerequisites: 'make set' pins for 1-3 at the current baseline; the invariant check needs
 # a python with h5py+numpy (override PYTHON=... locally, e.g. the conda python).
 # A drifted case: 'make pins PIN=<case>' names the build that made its pin; classify the drift
@@ -407,6 +411,9 @@ cf-t0-run:
 	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny.cfg
 	${MAKE} fresh-restart-cmp CASE=../tests/functional/2d-cf-tiny-nmd.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-kitchen-tiny.cfg FRAME=2
+	cd .. && OMP_NUM_THREADS=6 DES_EXE=benchmarks-cores/${EXE} DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_water_check.py
+	rm -rf cf-water-check
 	rm -rf cf-kitchen-remesh-restart
 	OMP_NUM_THREADS=1 ${PYTHON} ../tests/functional/restart_every_frame.py ${EXE} compaction-flow-tests/test-cf-kitchen-tiny.cfg \
 		cf-kitchen-remesh-restart --timeout 900 --set sim.has_output_during_remeshing=yes \
