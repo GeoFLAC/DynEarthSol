@@ -2291,12 +2291,7 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
         const int e = (*var.top_elems)[i];
         const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
         const double alpha = var.mat->alpha_biot(e);
-        if (phi != var.mat->phi(e)) {
-            const double reference = var.mat->phi0(e);
-            if (!(phi > 0. && phi < alpha && reference < alpha))
-                die(EXIT_RUNTIME_NAN, "Deposited pore volume is outside the receiving Biot porosity range.");
-            (*var.pore_strain)[e] = biot_pore_strain(reference,alpha,phi);
-        }
+        restore_host_porosity(var,e,phi);
         if (var.pore_dilation) {
             const double gap = alpha-phi;
             double &dilation = (*var.pore_dilation)[e];

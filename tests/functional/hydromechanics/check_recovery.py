@@ -64,6 +64,8 @@ def check(model, cfg, method):
     npsi = factor(psi)
     lame = plastic.BULK-2*plastic.SHEAR/3
     failure_coeff = json.loads(cfg['mat'].get('failure_pressure_coeff', '[1]'))[0]
+    phi_ref = np.full(len(conn), PHI)
+    dilation_ref = np.zeros(len(conn))
     for frame, time in zip(model.frames, model.time):
         data = {k: model.read_field(frame, k) for k in
                 ('pore dilation', 'plastic volume increment', 'porosity', 'permeability',
@@ -76,7 +78,7 @@ def check(model, cfg, method):
             dt = time-old['time']
             t = data['temperature'][conn].mean(axis=1)
             rate = (T0/t)/tau0*np.exp(-energy/8.3144*(1/t-1/T0))
-            recovered = old['pore dilation']*(-np.expm1(-dt*rate))
+            recovered = dilation_ref*(-np.expm1(-dt*rate))
             de = (data['strain']-old['strain'])[:, :dim].sum(axis=1)
             dp = (data['pore pressure']-old['pore pressure'])[conn].mean(axis=1)
             used = old['pending'] if method == 'pt' else data['pending']
@@ -105,14 +107,15 @@ def check(model, cfg, method):
             if float(cfg['bc']['vbc_val_z1']) < 0:
                 errors['flow_rule'] = max(errors['flow_rule'], float(abs(computed-(npsi-1)*multiplier).max()))
             errors['plastic_volume'] = max(errors['plastic_volume'], float(abs(dep-computed).max()))
-            expected = np.maximum(0., old['pore dilation']-recovered+dep)
-            errors['recoverable'] = max(errors['recoverable'], float(abs(expected-data['pore dilation']).max()))
+            dilation_ref = np.maximum(0., dilation_ref-recovered+dep)
+            errors['recoverable'] = max(errors['recoverable'], float(abs(dilation_ref-data['pore dilation']).max()))
             # Store the accepted plastic pore volume in this step's porosity.
             # Explicit flow still consumes that pressure source at its next step.
             plastic_pores = (failure_coeff-ALPHA)*dep
-            phi = ALPHA-(ALPHA-old['porosity'])*np.exp(-de-dp/GRAIN+recovered)+plastic_pores
-            errors['porosity'] = max(errors['porosity'], float(abs(phi-data['porosity']).max()))
-            loss = (ALPHA-old['porosity'])*np.expm1(recovered)
+            previous_phi = phi_ref
+            phi_ref = ALPHA-(ALPHA-previous_phi)*np.exp(-de-dp/GRAIN+recovered)+plastic_pores
+            errors['porosity'] = max(errors['porosity'], float(abs(phi_ref-data['porosity']).max()))
+            loss = (ALPHA-previous_phi)*np.expm1(recovered)
             # PT consumes the accepted increment; explicit flow consumes it one step later.
             plastic_source = (failure_coeff-ALPHA)*(computed if method == 'pt'
                                                    else old['plastic volume increment'])
@@ -122,11 +125,12 @@ def check(model, cfg, method):
             p = data['pore pressure'][conn].mean(axis=1)
             p0 = old['pore pressure'][conn].mean(axis=1)
             if cfg['bc']['hbc_z1'] == '0':
-                storage = old['porosity']/FLUID+(ALPHA-old['porosity'])/GRAIN
+                storage = previous_phi/FLUID+(ALPHA-previous_phi)/GRAIN
                 reference = -driving/(storage+lag)
                 errors['pressure'] = max(errors['pressure'], float(abs((p-p0)-reference).max()))
             max_dilation = max(max_dilation, float(computed.max()))
             max_compaction = max(max_compaction, float(-computed.min()))
+        np.testing.assert_allclose(data['porosity'], phi_ref, rtol=0, atol=3e-13)
         np.testing.assert_allclose(data['permeability'],
             json.loads(cfg['mat']['hydraulic_perm'])[0]*(data['porosity']/PHI)**3, rtol=3e-14, atol=0)
         old = data
@@ -150,6 +154,7 @@ def check_finite_density(exe, folder, method):
     x = np.zeros(len(conn))
     cumulative = np.zeros(len(conn))
     shear_shift = np.zeros(len(conn))
+    dilation_ref = np.zeros(len(conn))
     porosity_error = mass_error = largest_increment = 0.
     old = None
     for frame, time in zip(model.frames, model.time):
@@ -158,11 +163,13 @@ def check_finite_density(exe, folder, method):
         pressure = model.read_field(frame, 'pore pressure')[conn].mean(axis=1)
         dilation = model.read_field(frame, 'pore dilation')
         if old is not None:
-            old_strain, old_pressure, old_dilation, old_time = old
-            recovery = old_dilation*(-np.expm1(-(time-old_time)/TAU))
+            old_strain, old_pressure, old_time = old
+            recovery = dilation_ref*(-np.expm1(-(time-old_time)/TAU))
             # b = 1, so the extra volume is weighted by the previous Kd/Ks.
             bulk = cell.frame(x)[1]
-            increment = (bulk/GRAIN)*model.read_field(frame, 'plastic volume increment')
+            plastic_volume = model.read_field(frame, 'plastic volume increment')
+            dilation_ref = np.maximum(0., dilation_ref-recovery+plastic_volume)
+            increment = (bulk/GRAIN)*plastic_volume
             x += strain-old_strain-recovery
             trial = cell.frame(x)[0]
             for e in np.flatnonzero(increment):
@@ -192,7 +199,8 @@ def check_finite_density(exe, folder, method):
         mass = model.read_field(frame, 'fluid mass').sum()
         buffer = model.read_field(frame, 'hydraulic split buffer').sum()
         mass_error = max(mass_error, abs((mass+buffer)/initial_mass-1))
-        old = strain, pressure, dilation, time
+        np.testing.assert_allclose(dilation, dilation_ref, rtol=0, atol=3e-13)
+        old = strain, pressure, time
     assert largest_increment > 1e-9, largest_increment
     assert porosity_error < 3e-13 and mass_error < 3e-12, (porosity_error, mass_error)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,

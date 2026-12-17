@@ -403,6 +403,14 @@ overlap. Material fractions describe solid shares, so the reconstruction
 first adds each group's pore space to obtain its bulk share. Incoming
 material outside the old domain starts with its prescribed initial porosity.
 
+Deposition and remapping encode host porosity against the receiving
+material. A fixed host can retain a discrepancy of at most 64 machine
+epsilons of bulk volume. An invertible host must reproduce the target to
+that precision. A larger unrepresentable discrepancy stops with exit 50.
+
+MMG retains intact cells and vertices across a wet/dry front in an
+impermeable constituent, including during quality retries. Cells already
+collapsed, flattened or below the size floor remain available for repair.
 A node has one pressure and filling state. A new node whose support
 overlaps wet and dry regions can become partly filled even without a
 Darcy step. Repeated remeshing can broaden that front. Resolve barriers

@@ -2786,7 +2786,7 @@ static void test_evolving_porosity_plastic_remap() {
     delete m;
 }
 
-static void test_fluid_state() {
+static void test_fluid_state(bool reject_transfer = false) {
     std::printf("[Finite-density Biot mass and thermodynamic tangents]\n");
     auto* m = new Fixture(); build_mesh(*m);
     bind_fields(*m,273.);
@@ -2798,8 +2798,20 @@ static void test_fluid_state() {
     p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus={1e8};
     p.grain_compressibility={1.0/1e8}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
     p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    double_vec strain(m->var.nelem,0.);
+    m->var.pore_strain = &strain;
+    p.biot_coeff[0] = .2; // A fixed host has no inverse for a new volume.
+    reset_material(*m);
+    const double target = reject_transfer ? .21 : std::nextafter(.2,1.);
+    const double residual = restore_host_porosity(m->var,0,target);
+    check("unrepresentable roundoff is recorded",residual == target-.2,1);
+    check("fixed receiver has no strain correction",strain[0],0);
+    p.biot_coeff[0] = .6;
     reset_material(*m);
     const MatProps& mat=*m->var.mat;
+    check("representable transfer has no residual",restore_host_porosity(m->var,0,.23),0);
+    check("receiving porosity from stored strain",mat.existing_porosity(0),.23);
+    strain[0] = 0.;
     for (double eps : {-.01,0.,.01})
         for (double theta : {0.,10.,30.}) {
             // Equal constituent moduli give a closed sealed-cell pressure.
@@ -3692,6 +3704,10 @@ static void test_material_anisotropy()
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1],"--reject-pore-transfer") == 0) {
+        test_fluid_state(true);
+        return 1;
+    }
     if(argc==2 && (std::strcmp(argv[1],"--reject-mc-return")==0 ||
                    std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0)) {
         test_rejected_mc_return(NDIMS==2 && std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0);

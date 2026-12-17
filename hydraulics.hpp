@@ -694,6 +694,8 @@ void well_screen_positions(const Variables &var, double_vec &ends);
 void assemble_well_source(const Param &param, const Variables &var);
 // Advance only accepted physical strain and pressure increments; etmp is scratch.
 void update_porosity(const Param &param, const Variables &var);
+// Encode a transferred host pore fraction. Return any unrepresentable roundoff.
+double restore_host_porosity(const Variables &var, int e, double phi);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
 void initialize_fluid_content(const Param &param, Variables &var);
 double_vec hydraulic_reference(const Param &param);

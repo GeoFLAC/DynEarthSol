@@ -187,6 +187,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   measurement use ordinary spherical DEM, including shear softening.
   Mixed elements evaluate saturated and unsaturated hydraulic resistance
   at the transport porosity and weight retention by current pore volumes.
+- Deposition and finite-density remapping stop with exit 50 when the
+  receiving material cannot represent the transferred host pore volume
+  within roundoff ([#207]).
 - Initially intact solids can open, fill and compact in explicit, isothermal
   finite-density runs. Remeshing transfers water and pore volumes locally
   on moving meshes. Set `control.porosity_evolution_option=2`

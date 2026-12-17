@@ -2057,6 +2057,10 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
     }
 }
 
+// MMG treats any nonzero marker as required. A hydraulic interface
+// remains required on quality retries that free nearby quiet elements.
+constexpr char sealed_front = 2;
+
 // Conservative remeshing: mark the QUIET part of the mesh MMG-required, so MMG mostly remeshes the
 // active region. Active = plastic strain still GROWING (R2, against plstrain_remesh), not
 // accumulated: every re-adapted element is re-interpolated, so keying on the accumulated strain
@@ -2147,6 +2151,41 @@ void mark_quiet_required(const Param &param, const Variables &var,
                                   "R6/R7 flatten-broken + collapse region",
                                   " (R1-R5 counted pre-collapse)",
                                   mnode, n_req_node, n_req_elem);
+    }
+
+    // At zero intrinsic permeability a wet/dry discontinuity moves with
+    // the solid. Preserve its corner supports: projecting a single P1
+    // filling fraction onto a straddling patch would mix isolated water.
+    // Leave collapsed, flattened and undersized cells available for repair.
+    if (!var.created_pores || std::find(param.mat.hydraulic_perm.begin(),
+            param.mat.hydraulic_perm.end(),0.) == param.mat.hydraulic_perm.end()) return;
+    const double floor = refine_floors(param.mesh).smallest_vol;
+    for (int e = 0; e < melem; ++e) {
+        const int old = remap ? (*remap->new_to_old_elem)[e] : e;
+        if (flatten_broken[old] || (*var.volume)[old] < floor) continue;
+        const auto conn = old_connectivity[old];
+        bool wet = false, dry = false, intact = true;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const int n = mconn[e*NODES_PER_ELEM+i];
+            if (remap && (*remap->new_to_old_node)[n] != conn[i]) intact = false;
+            if ((*var.created_pores)[old*NODES_PER_ELEM+i] == 0) continue;
+            if ((*var.pore_fill)[conn[i]] > 0) wet = true;
+            else dry = true;
+        }
+        if (!intact || !wet || !dry) continue;
+        for (int j = 0; j < param.mat.nmat; ++j) {
+            if (param.mat.hydraulic_perm[j] != 0) continue;
+            const bool present = var.material_fractions ? (*var.material_fractions)[old][j] > 0
+                                                        : (*var.elemmarkers)[old][j] > 0;
+            if (!present) continue;
+            required_elem[e] = sealed_front;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                const int n = mconn[e*NODES_PER_ELEM+i];
+                required_node[n] = sealed_front;
+                split_node[n] = 0;
+            }
+            break;
+        }
     }
 }
 
@@ -2319,9 +2358,9 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
     for (int e = 0; e < melem; ++e) {
         if (!region[e]) continue;
         const int *el = mconn + (std::size_t)e*NODES_PER_ELEM;
-        if (req_elem[e]) { req_elem[e] = 0; ++nfreed_core; }
+        if (req_elem[e] && req_elem[e] != sealed_front) { req_elem[e] = 0; ++nfreed_core; }
         for (int k = 0; k < NODES_PER_ELEM; ++k)
-            if (req_node[el[k]]) { req_node[el[k]] = 0; ++nfreed_core; }
+            if (req_node[el[k]] && req_node[el[k]] != sealed_front) { req_node[el[k]] = 0; ++nfreed_core; }
     }
 
     // The hinge ring: a required element that touches the core loses its required status

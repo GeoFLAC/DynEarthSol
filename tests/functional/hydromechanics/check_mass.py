@@ -350,6 +350,9 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
         mass = model.read_field(f, 'fluid mass')
         filling = model.read_field(f, 'created pore saturation')
         assert np.all(mass >= 0) and np.all((filling >= 0) & (filling <= 1))
+        if connected is False:
+            # Include shared boundary nodes and every repeated transfer.
+            np.testing.assert_array_equal(mass[x[:,0] > .5], 0.)
         storage = model.read_field(f, 'storage porosity')
         # These isothermal cells have incompressible host grains. Compare
         # occupied volume from the corner quadrature and the water inventory.

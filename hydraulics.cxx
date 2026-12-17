@@ -1699,6 +1699,31 @@ double nodal_fluid_mass(const Param &param, const Variables &var, int n)
     return nodal_fluid_mass(CurrentReference{param,var},n);
 }
 
+double restore_host_porosity(const Variables &var, int e, double phi)
+{
+    const auto &mat = *var.mat;
+    const double current = mat.existing_porosity(e);
+    if (phi == current) return 0.;
+    const double ref = mat.phi0(e), alpha = mat.existing_biot(e);
+    // A fixed pore fraction (including zero) has no inverse. Overlap
+    // weights and deposited volumes can differ by a few ulps of bulk volume.
+    if (phi > 0 && phi < 1 && ref > 0 && ref < alpha && (mat.evolving_frame() || phi < alpha)) {
+        const double x = mat.pore_coordinate(e,phi);
+        if (std::isfinite(x)) {
+            const double actual = mat.host_state(e,x).phi;
+            if (std::fabs(actual-phi) <= 64*std::numeric_limits<double>::epsilon()) {
+                (*var.pore_strain)[e] = x;
+                return 0.;
+            }
+        }
+    }
+    const double residual = std::fabs(phi-current);
+    if (!(residual <= 64*std::numeric_limits<double>::epsilon()))
+        die_error(EXIT_RUNTIME_NAN,"Transferred pore volume is outside the receiving Biot porosity range at element ",
+                  e,". Requested ",phi,", current ",current,", reference ",ref,", Biot ",alpha,".");
+    return residual;
+}
+
 void initialize_fluid_content(const Param &param, Variables &var)
 {
     if (!var.fluid_split) return;
@@ -3375,16 +3400,9 @@ void ContentRemap::restore_inventory(const Param &param, Variables &var) const
         const double exterior = var.mat->existing_porosity(e);
         const double uncovered = std::max((*var.volume)[e]-covered,0.);
         const double phi = (retained_pore_volume[e][0]+uncovered*exterior)/(covered+uncovered);
-        if (phi == exterior) continue;
-        const double phi0 = var.mat->phi0(e), alpha = var.mat->existing_biot(e);
-        const double reference_gap = alpha-phi0, pore_gap = alpha-phi;
-        if (phi > 0. && (pore_gap > 0. || var.mat->evolving_frame()) && reference_gap > 0.) {
-            const double x = var.mat->pore_coordinate(e,phi);
-            if (!std::isfinite(x)) die(EXIT_RUNTIME_NAN,"Pore remap outside the material's storage range.");
-            (*var.pore_strain)[e] = x;
-        } else {
-            // The receiving material cannot represent the projected porosity.
-            pore_volume_residual.add((covered+uncovered)*std::fabs(phi-exterior));
+        const double residual = restore_host_porosity(var,e,phi);
+        if (residual > 0.) {
+            pore_volume_residual.add((covered+uncovered)*residual);
             ++limited_cells;
         }
     }
