@@ -346,6 +346,11 @@ REJECTED += [
      chain(TWO_PHASE, replace("num_materials = 1", "num_materials = 2"),
            mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]", "fluid_visc = [1e-3, 2e-3]")),
      EXIT_CONFIG_VALUE, "mat.fluid_visc takes one value for all materials under compaction flow"),
+    ("high-pass damping under compaction flow",
+     chain(TWO_PHASE, mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]"),
+           replace("damping_factor = 1", "damping_factor = 1\nhas_highpass_damping = yes\n"
+                   "highpass_averaging_time = 1e9")),
+     EXIT_CONFIG_VALUE, "not supported with control.porosity_evolution_option = 3"),
 ]
 
 # (name, edit, check on the files the run leaves in its directory)

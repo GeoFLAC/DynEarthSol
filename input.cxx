@@ -892,7 +892,9 @@ static void declare_parameters(opt::Registry &cfg,
          "control.is_quasi_static and not control.has_PT, and is not available with\n"
          "control.use_global_velocity_scaling (which RSF rheologies turn on: the pseudo wave speed\n"
          "then changes over an earthquake cycle, and one alpha and T_f cannot follow it) or in MPI\n"
-         "or GPU builds. The mean velocity is interpolated through remeshing like vel and is\n"
+         "or GPU builds, or with control.porosity_evolution_option = 3 (it would damp the mixture\n"
+         "velocity, not the solid velocity). The mean velocity is interpolated through remeshing\n"
+         "like vel and is\n"
          "checkpointed.\n")
         ("control.highpass_damping_rate", opt::value<double>(&p.control.highpass_damping_rate)->default_value(0),
          "Damping rate alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
@@ -3903,6 +3905,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( p.control.has_PT ) {
                 die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not supported with control.has_PT:\n"
                     "the pseudo-transient iterations exclude artificial damping.");
+            }
+            // It damps var.vel, the mixture velocity under compaction flow, which integrates vel_s.
+            if ( p.control.is_compaction_flow() ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not supported with control.porosity_evolution_option = 3:\n"
+                    "it would damp the mixture velocity, not the integrated solid velocity.");
             }
         }
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
