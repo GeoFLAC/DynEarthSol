@@ -563,7 +563,8 @@ void initial_compaction_flow_state(const Param &param, const Variables &var,
         // (update_ref_pressure_e, the same single source as initial_stress_state);
         // hydrostatic IC = a FLUID column (elev: always columnar), still built from topo here.
         const bool fluid = !lith;
-        fluid_pressure[e] = (fluid ? cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]))
+        fluid_pressure[e] = (fluid ? cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]),
+                                           var.surf_ref->water.elev((*var.coord_e)[e]))
                             : (*var.ref_pressure_e)[e]) + dp;
     }
 }

@@ -371,9 +371,9 @@ void Output::write_cf_budget(const Variables& var, double dt)
     bool ps_from_ref = !param.control.compaction_yp_pair;
     bool has_plastic = (param.mat.rheol_type & MatProps::rh_plastic) != 0;
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
-    // The kernel's surface-relative depth rule (its rock surface; no water load).
-    SurfaceTopo topo;
-    topo.build(param, var);
+    // The kernel's references below the current surface, the water above it included.
+    SurfaceReference sref;
+    sref.build(param, var);
 
     // Local-compaction-length resolution monitor (res_dc_h_min): needs the same
     // zeta_eff(P_e) the pair kernel uses, so the sigmoid parameters are rebuilt identically.
@@ -443,14 +443,17 @@ void Output::write_cf_budget(const Variables& var, double dt)
         // evolve_pore_pressure), so "saturated" means "the limiter is binding right now":
         // P_s via zeff (solid, attenuated), pf_hyd via elev (fluid
         // column, always columnar).
-        double P_s = ps_from_ref ? ref_pressure(param, topo.zeff((*var.coord_e)[e]))
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord_e)[e][d];
+        double P_s = ps_from_ref ? sref.pressure(param, c)
                                  : -trace((*var.stress)[e]) / NDIMS;
 
         // has_bulk_yield: the kernel skips the hf cap on pair elements (the pair clamp
         // supersedes it) -- mirror that here or n_hf_cap over-counts.
         if (has_plastic && !param.mat.has_bulk_yield) {   // plastic => pair (input check)
             const double ten_max = var.mat->strength_here(e, (*var.plstrain)[e]).strength.ten_max;
-            const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]));
+            const double pf_hyd = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], sref.rock.elev((*var.coord_e)[e]),
+                                               sref.water.elev((*var.coord_e)[e]));
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
             // The tolerance must scale with the cap's own MARGIN (ten_max, the distance from the
             // background attractor to the cap): 1e-3*|pf_cap| can EXCEED that margin (pf_cap is

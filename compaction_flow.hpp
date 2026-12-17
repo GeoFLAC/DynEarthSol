@@ -207,13 +207,15 @@ inline double cf_dc_elem_size(double vol)
 // struct once per caller with cf_datum_setup.
 struct CfDatum {
     double rho_f_g = 0.0;    // rho_f * gravity
+    double rho_w_g = 0.0;    // sea_water_density * gravity under bc.has_water_loading, else 0
 };
 CfDatum cf_datum_setup(const Param& param, const Variables& var);
 
+// h_w: the depth of the water above the surface (var.surf_ref->water.elev, columnar); 0 when dry.
 #pragma acc routine seq
-inline double cf_pf_datum(const CfDatum& d, double z, double elev)
+inline double cf_pf_datum(const CfDatum& d, double z, double elev, double h_w)
 {
-    return -d.rho_f_g * (z - elev);
+    return d.rho_w_g * h_w - d.rho_f_g * (z - elev);
 }
 
 // FREE-SURFACE BAND under the pair (control.compaction_yp_pair): the pair owns every element it is armed on,
@@ -470,12 +472,12 @@ void adjust_mixture_velocity(const Variables& var, array_t& vel);
 double background_compaction_length(const Param& param);
 
 // Dirichlet pf on the TOP-surface elements only, pinned to cf_pf_datum. Call it at the end of
-// evolve_pore_pressure and after remeshing. topo_cached: the rock surface of the per-step
-// var.surf_ref inside the compaction-flow block; nullptr (after a remesh, surf_ref stale)
-// builds a local elev-only one.
-struct SurfaceTopo;
+// evolve_pore_pressure and after remeshing. ref_cached: the per-step var.surf_ref inside the
+// compaction-flow block; nullptr (after a remesh, surf_ref stale) builds local elev-only rock and water
+// surfaces.
+struct SurfaceReference;
 void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                     const SurfaceTopo* topo_cached = nullptr);
+                     const SurfaceReference* ref_cached = nullptr);
 
 // Per-STEP cache of the nodal reference head psi_ref_n = var.surf_ref->pressure(node)
 // (rock and loading water, as ref_pressure_e), consumed by compute_darcy_flux's projection (frozen within the subcycles).

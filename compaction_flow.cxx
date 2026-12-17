@@ -72,6 +72,7 @@ CfDatum cf_datum_setup(const Param& param, const Variables& var)
 {
     CfDatum d;
     d.rho_f_g = cf_rho_f(param) * param.control.gravity;
+    if (param.bc.has_water_loading) d.rho_w_g = param.bc.sea_water_density * param.control.gravity;
     return d;
 }
 
@@ -82,29 +83,32 @@ CfDatum cf_datum_setup(const Param& param, const Variables& var)
 // d(psi)/dn = 0, so the wall pf follows the interior (the prototype's q_bot = 0). Called at the
 // end of evolve_pore_pressure and after remeshing (SPR rebuild).
 void apply_pf_top_bc(const Param& param, const Variables& var, double_vec& fluid_pressure,
-                     const SurfaceTopo* topo_cached)
+                     const SurfaceReference* ref_cached)
 {
     CfDatum datum = cf_datum_setup(param, var);   // non-const: gcc 8 rejects const in shared()
-    // The head below the CURRENT surface (a raised element otherwise gets a NEGATIVE head).
-    // topo_cached = the rock surface of the per-step var.surf_ref inside the compaction-flow block; nullptr
-    // after a remesh (surf_ref is stale there) builds a local elev_only one -- a
-    // fluid column never needs the attenuation table.
-    SurfaceTopo topo_local;
-    const bool local = !topo_cached;
+    // The head below the CURRENT surface (a raised element otherwise gets a NEGATIVE head), under
+    // the water above it. ref_cached = the per-step var.surf_ref inside the compaction-flow block; nullptr
+    // after a remesh (surf_ref is stale there) builds local elev_only surfaces -- a fluid column
+    // never needs the attenuation table.
+    SurfaceTopo rock_local, water_local;
+    const bool local = !ref_cached;
     if (local) {
-        topo_local.build(param, var, /*elev_only=*/true);
-        topo_cached = &topo_local;
+        rock_local.build(param, var, /*elev_only=*/true);
+        if (param.bc.has_water_loading)
+            water_local.build(param, var, /*elev_only=*/true, /*water_depth=*/true);
     }
-    const SurfaceTopo& topo = *topo_cached;
+    const SurfaceTopo& topo = local ? rock_local : ref_cached->rock;
+    const SurfaceTopo& water = local ? water_local : ref_cached->water;
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, fluid_pressure, datum, topo)
+    #pragma omp parallel for default(none) shared(var, fluid_pressure, datum, topo, water)
     #endif
     // firstprivate: an aggregate defaults to copy, and its async copy-back would land after the
     // variable's lifetime ends, in whatever then holds its stack slot.
     #pragma acc parallel loop gang vector async firstprivate(datum)
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
-        fluid_pressure[e] = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]));
+        fluid_pressure[e] = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]),
+                                  water.elev((*var.coord_e)[e]));
     }
     if (local) {
         #pragma acc wait   // the async kernel reads the local tables: drain before they die
@@ -208,12 +212,11 @@ void compute_darcy_flux(const Param& param, const Variables& var,
     // lithostatic attractor (psi_bg ~ delta_rho*g*|z| ~ 1e7 Pa) puts a mesh-tied ripple into
     // div(q), which dphi/dt = -div(q) integrates into LINEARLY GROWING background phi noise that no
     // div(q)/coefficient smoothing removes. The same centering is used by the SPR pf path.
-    // The centering lithostat is evaluated below the CURRENT surface via the attenuated
-    // topo.zeff and must match
-    // compute_compaction's P_s exactly, or the attractor's div(q) is nonzero. The rho_f g z head
-    // stays at the ABSOLUTE z (only its gradient matters), so a laterally varying z_surf(x) drives
-    // Darcy flow from under highs toward lows (physical). topo = var.surf_ref->rock, built per step.
-    const SurfaceTopo& topo = var.surf_ref->rock;
+    // The centering lithostat is evaluated below the CURRENT surface (var.surf_ref, built per step,
+    // the loading water included) and must match compute_compaction's P_s exactly, or the
+    // attractor's div(q) is nonzero. The rho_f g z head stays at the ABSOLUTE z (only its gradient
+    // matters), so a laterally varying z_surf(x) drives Darcy flow from under highs toward lows
+    // (physical).
     double_vec& psi_e = *var.cf_psi_e;   // per-chain scratch (fully overwritten below)
     // Only var and psi_e: the residual reads the PREBUILT var.ref_pressure_e.
     #ifndef ACC
@@ -781,13 +784,16 @@ void build_cf_psi_ref(const Param& param, const Variables& var, double_vec& psi_
     //   compute_darcy_flux match; compute_darcy_flux adds rho_f*g*z_n live.
     // The mesh and var.surf_ref are frozen within the compaction-flow subcycles. Called once per mechanical
     // step, right after var.surf_ref->build.
-    const SurfaceTopo& topo = var.surf_ref->rock;
+    const SurfaceReference& sref = *var.surf_ref;
     #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, psi_ref_n, topo)
+    #pragma omp parallel for default(none) shared(param, var, psi_ref_n, sref)
     #endif
     #pragma acc parallel loop gang vector async
-    for (int n = 0; n < var.nnode; ++n)
-        psi_ref_n[n] = ref_pressure(param, topo.zeff((*var.coord)[n]));
+    for (int n = 0; n < var.nnode; ++n) {
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
+        psi_ref_n[n] = sref.pressure(param, c);
+    }
 }
 
 
@@ -1441,6 +1447,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     // too late. pf_hyd is a FLUID-COLUMN head (elev: always columnar -- a fluid column does not
     // attenuate); the cap's P_s is the live stress trace.
     const SurfaceTopo& topo = var.surf_ref->rock;
+    const SurfaceTopo& water = var.surf_ref->water;   // the water above the surface (fluid datum)
     // Bulk yield / viscoplastic compaction cap on the pair (mat.has_bulk_yield; Stage C1 of
     // doc/dev/compaction-flow-yp-pair.md). Its |deps_v^pl| guard is in update_porosity.
     bool bulk_yield = param.mat.has_bulk_yield;
@@ -1522,7 +1529,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     #ifndef ACC
     #pragma omp parallel for schedule(dynamic, 128) default(none) \
         shared(param, var, fluid_pressure, pf_base, omega, reuse_solid, dt, tau_min, datum, \
-               yp_pair, has_plastic, topo, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
+               yp_pair, has_plastic, topo, water, bulk_yield, Y_c, decomp, dw_invR, dw_lam, \
                msrc, rock, src_fac, cavit, vfs, pf_floor, phi_vap, vap_start, phi_st, \
                rock_rate, rate_pj)
     #endif
@@ -1628,7 +1635,8 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
             double pf_pin = 0.0, P_y0 = 0.0;
             if (pinned_e) {
                 // Same helper as apply_pf_top_bc, so that call stays a bit-exact no-op here.
-                pf_pin = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]));
+                pf_pin = cf_pf_datum(datum, (*var.coord_e)[e][NDIMS-1], topo.elev((*var.coord_e)[e]),
+                                      water.elev((*var.coord_e)[e]));
                 P_y0 = (1.0 - phi_pt) * ((*var.ref_pressure_e)[e] - pf_pin);
                 if (P_y0 < 0.0) P_y0 = 0.0;
             }
@@ -1905,7 +1913,8 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
         if (has_plastic && !bulk_yield) {   // a plastic rheology runs the pair (input check)
             const double zc = (*var.coord_e)[e][NDIMS-1];
             const double P_s = -trace((*var.stress)[e]) / NDIMS;
-            const double pf_hyd = cf_pf_datum(datum, zc, topo.elev((*var.coord_e)[e]));   // the top-pin value
+            const double pf_hyd = cf_pf_datum(datum, zc, topo.elev((*var.coord_e)[e]),
+                                               water.elev((*var.coord_e)[e]));   // the top-pin value
             const double ten_max = (*var.cf_ten_max)[e];   // per-step cache
             const double pf_cap = std::max(P_s, pf_hyd) + ten_max;
             if (fluid_pressure[e] > pf_cap) fluid_pressure[e] = pf_cap;
@@ -1948,7 +1957,7 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
     // when the pair runs undamped: its pinned fluid row already wrote exactly this expression.
     // Under omega < 1 it re-imposes the pin after the blend (a no-op to <= 1 ulp there).
     if (!(yp_pair && omega >= 1.0))
-        apply_pf_top_bc(param, var, fluid_pressure, &topo);   // per-step var.surf_ref (fresh here)
+        apply_pf_top_bc(param, var, fluid_pressure, var.surf_ref);   // per-step var.surf_ref (fresh here)
 }
 
 void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& fluid_pressure,
