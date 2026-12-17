@@ -409,6 +409,20 @@ the donor inventory to cover summation roundoff. The separate bound of
 (about 5% volume change). This is a heuristic. A failed inverse halves the
 substep before any state is committed.
 
+The 256-entry loop cutoff is a conservative scheduling choice. It counts
+local nodes or elements. Some kernels use the owned count on each rank.
+Small partitions can cost more in thread launches or device transfers than
+they save in parallel work. Test this independently of the stability limits
+by changing only these cutoffs to 1 and 10,000,000 in `hydraulics.cxx`.
+For a square mesh with van Genuchten exponent 1.6, compare the median
+compute time over three 60-step runs. With 16 OpenMP threads, forcing
+parallel loops at 25 nodes took 0.324 ms per step versus 0.296 ms with
+these loops serialized. At 289 nodes the times were 0.449 and 2.015 ms. On one GPU,
+offloading the hydraulic loops at 25 nodes took 3.34 ms versus 3.47 ms on
+the host, and at 289 nodes 4.06 versus 7.62 ms. These are whole-step
+times with just the hydraulic loop placement varied. The crossover depends
+on thread count, hardware and material law.
+
 ## Moving meshes
 
 Remeshing changes the support of a nodal mass. For each simplex, the

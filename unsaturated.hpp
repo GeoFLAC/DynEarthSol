@@ -93,9 +93,17 @@ struct VanGenuchtenIntegral {
     #pragma acc routine seq
     static double polynomial(const double *c, double z)
     {
-        double value = c[order-1];
-        for (int i = order-2; i >= 0; --i) value = c[i]+z*value;
-        return value;
+        // Three independent Horner chains shorten the dependency path
+        // without approximating the integral or changing its series order.
+        static_assert(order % 3 == 0);
+        const double cube = z*z*z;
+        double a = c[order-3], b = c[order-2], d = c[order-1];
+        for (int i = order-6; i >= 0; i -= 3) {
+            a = c[i]+cube*a;
+            b = c[i+1]+cube*b;
+            d = c[i+2]+cube*d;
+        }
+        return a+z*(b+z*d);
     }
 
     void initialize(double n)

@@ -240,6 +240,7 @@ public:
             shear = shearm(e);
         }
     }
+    #pragma acc routine seq
     bool frame_valid(int e) const;
     #pragma acc routine seq
     double compaction_factor(int e) const;
