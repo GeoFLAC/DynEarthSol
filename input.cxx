@@ -1403,7 +1403,10 @@ static void declare_parameters(opt::Registry &cfg,
          "'elasto-plastic-rate-state-friction', or 'elasto-visco-plastic-rate-state-friction' "
          "(short '-rsf' aliases are also accepted)")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
-         "Use plane-strain constitutive updates in 2D (elastic and elasto-plastic paths).\n")
+         "Use plane-strain constitutive updates in 2D: every rheology carries the out-of-plane "
+         "stress (zero out-of-plane strain). The EVP J2, the activation-volume pressure and the "
+         "phase-change pressure include it; the hydraulic mean-stress source and the derived stress "
+         "outputs ('stress I', 'stress II', 's1', 's3', 'effective viscosity') stay in-plane.\n")
         ("mat.ti_axis", opt::list(),
          "Transverse-isotropy symmetry axis [x,y,z], one triplet for all materials or one per "
          "material (default [0,0,1]). It stays fixed in model coordinates as the material deforms or rotates.")
@@ -1446,7 +1449,7 @@ static void declare_parameters(opt::Registry &cfg,
          "101: custom phase changes (custom_phase_change() in phasechanges.cxx).")
         ("mat.phase_change_pressure_option", opt::value<int>(&p.mat.phase_change_pressure_option)->default_value(0),
          "The pressure the mat.phase_change_option 3 rules read (options 1 and 101 always use ref_pressure()).\n"
-         "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
+         "0: the mean stress of the marker's element, compression positive; in plane strain it includes the out-of-plane stress. Tectonic "
          "over- and underpressure move the reaction boundaries.\n"
          "1: the reference pressure, ref_pressure() (control.ref_pressure_option), at the marker's depth below "
          "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one. With "
@@ -3031,7 +3034,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #ifdef THREED
         if ( p.mat.is_plane_strain ) {
             p.mat.is_plane_strain = false;
-            std::cerr << "Warning: mat.is_plane_strain is not avaiable in 3D.\n";
+            std::cerr << "Warning: mat.is_plane_strain is not available in 3D.\n";
         }
 #endif
 

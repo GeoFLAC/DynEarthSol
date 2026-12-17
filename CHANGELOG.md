@@ -456,8 +456,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   saturated elements and contribute zero hydraulic storage, flux and
   pressure coupling. Hydraulic sources must lie in porous elements.
   Prescribed pressure acts only on exterior facets of porous elements.
-  In explicit plane strain the stress correction uses the same trace as
-  the constitutive update in each porous or nonporous element.
 - **Breaking.** With hydraulic diffusion, an enabled phase transition
   requires the same initial reference porosity for both materials.
 - **Breaking.** Restarting saved point sources or well screens requires the
@@ -677,6 +675,24 @@ For a release, the full auto-generated list of merged pull requests is in its
   that is unsaturated at the donor pressure. Saturated extensions retain the
   hydrostatic pressure increase. Prescribed face pressure is applied
   separately ([#209]).
+- Maxwell elements, and the Maxwell candidate of the elasto-visco-plastic
+  rheologies, take their mean-stress change from the anti-locked volumetric
+  strain, as the elastic, plastic and viscous laws do, instead of from their
+  own volume change. Results of explicit Maxwell, elasto-visco-plastic and
+  TI-viscosity Maxwell runs change; on a fixed mesh such an element now has a
+  bulk response ([#217]).
+- In 2D plane strain, the viscous, Maxwell and elasto-visco-plastic updates and
+  the mixed-stress correction carry the out-of-plane stress in every element,
+  and the activation-volume viscosity and `phase_change_pressure_option = 0`
+  read the mean of the three normal stresses. Plane-strain results with these
+  rheologies change, and so do elastic and plastic ones with mixed stress under
+  a non-uniform pressure or with option-0 phase changes ([#213]).
+- **Breaking.** A plane-strain run restarted from a frame written before this
+  change starts from that frame's `stressyy`, which viscous and Maxwell elements
+  did not advance. A viscous element rewrites it at its first step. In a Maxwell
+  or elasto-visco-plastic element the stale out-of-plane deviator relaxes over
+  about viscosity / shear modulus, so an old frame still serves a run that goes
+  on for several such times ([#213]).
 - The initial stress starts from the reference pressure below the actual top
   surface, with the load of the relief attenuated with depth as in the stress
   remap at remeshing, instead of the lithostat below z = 0. Free-normal side
@@ -777,7 +793,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   creep law added V times the mean stress, negative in compression, to the
   activation energy. It now adds P·V with P the pressure, positive in compression.
   Results of runs with a nonzero activation volume change; negating
-  `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
+  `mat.visc_activation_volume` reproduces a run made before this fix outside
+  plane strain ([#174]).
 - A failed allocation stops a serial run with exit 52 and a message, as it
   does an MPI run, instead of ending in an uncaught exception ([#167]).
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
@@ -872,9 +889,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Explicit and GVS Maxwell and viscoelastic-plastic stress updates include
   the Biot-weighted pressure increment and use the current step's volumetric
   strain. Viscous stress uses the current pressure and initializes volumetric
-  strain from effective mean stress. In 2D poromechanical plane strain, the
-  viscous updates and nodal mixed stress correction include the
-  out-of-plane component. The explicit wave limit uses the applicable
+  strain from effective mean stress. The explicit wave limit uses the applicable
   mechanical mass. With physical inertia and pressure feedback disabled, it
   uses the drained stiffness for rheologies with an elastic component.
 - Global velocity scaling updates the mechanical mass from the accepted
@@ -1341,3 +1356,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
 [#209]: https://github.com/GeoFLAC/DynEarthSol/pull/209
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
+[#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
+[#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217

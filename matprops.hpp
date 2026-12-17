@@ -323,6 +323,7 @@ private:
     const conn_t &connectivity;
     const double_vec &temperature;
     const tensor_t &stress;
+    const double_vec *stressyy;   // the out-of-plane stress in plane strain, else nullptr
     const tensor_t &strain_rate;
     const int_vec2D &elemmarkers;
     const double_vec2D *material_fractions;

@@ -2165,9 +2165,9 @@ void save_surface_element_volumes(const Variables& var, double_vec& volume)
     }
 }
 
-// update_mesh swaps volume into volume_old next. The volume carried by correct_surface_element
-// makes the rheology's dv = volume/volume_old - 1 the mechanical change alone; the volume
-// after the move would make dv zero and freeze the mean stress of the top elements.
+// update_mesh swaps volume into volume_old next, so the top elements' volume_old, which the
+// checkpoint stores, is the volume that correct_surface_element carried. No rheology reads
+// volume/volume_old: the stress updates take the volume change from the strain increment.
 void restore_top_volumes(const Variables& var, double_vec& volume)
 {
 #ifndef ACC

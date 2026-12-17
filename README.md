@@ -333,8 +333,11 @@ Nothing else to configure: `make` locates the header and the library itself.
   unless the clone already has the `mmg` and `nanoflann` submodules. It reads
   the compiler and conda layers from the cache that CI publishes on ghcr.io
   (`ghcr.io/geoflac/dynearthsol/docker-cache`). It builds them itself when the
-  cache cannot be reached, or was built from another `Dockerfile` or another
-  `ubuntu:22.04`.
+  cache cannot be reached, or was built from another `Dockerfile`. The base
+  image comes from Amazon ECR Public; where that cannot be reached, `UBUNTU`
+  takes it from another registry, with the digest of `ARG UBUNTU` in the
+  `Dockerfile` so the cache still matches:
+  `UBUNTU=ubuntu:22.04@sha256:<digest> ./build.sh` (Docker Hub).
   ```bash
   ./build.sh
   ```

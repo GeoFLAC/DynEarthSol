@@ -2211,8 +2211,7 @@ void restore_remapped_stress(const Variables &var, int e, bool viscous, bool lag
         // The bulk stress follows the remapped dilatation and its mechanical pressure.
         const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure, lagged, true);
         const double bulk = var.mat->bulkm(e) * trace((*var.strain)[e]);
-        const double mean = plane_strain ? (trace(stress) + (*var.stressyy)[e]) / 3
-                                         : trace(stress) / NDIMS;
+        const double mean = mean_normal_stress(stress, plane_strain ? &(*var.stressyy)[e] : nullptr);
         shift = bulk - alpha * (p.equivalent + p.equivalent_increment) - mean;
     }
     if (shift == 0) return;
