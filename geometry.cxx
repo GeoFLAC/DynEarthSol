@@ -715,8 +715,9 @@ static void spr_fused_fields(const Variables &var,
     }
 }
 
-void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only)
+void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only, bool water_depth)
 {
+    const double sea_level = param.control.surf_base_level;
     on = false;
     atten = false;
     x.clear();
@@ -740,10 +741,18 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     });
     x.resize(ntop);
     z.resize(ntop);
+    bool wet = false;
+    double rock_hmax = 0.0;   // the rock relief, for the depth extent of a water table
     for (int i = 0; i < ntop; ++i) {
         x[i] = (*var.coord)[order[i]][0];
         z[i] = (*var.coord)[order[i]][NDIMS-1];
+        rock_hmax = std::max(rock_hmax, std::abs(z[i]));
+        if (water_depth) {
+            z[i] = std::max(sea_level - z[i], 0.0);
+            wet = wet || z[i] > 0.0;
+        }
     }
+    if (water_depth && !wet) return;
     on = true;
 
     if (elev_only) return;
@@ -783,104 +792,21 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     x0g = x.front();
     Lg  = x.back() - x.front();
     if (Lg <= 0.0) return;
-    const int NG_MIN = 65;                      // ~0.3 Mflop with ND below
-    const int NG_MAX = 257;                     // ~4.3 Mflop with ND below
+    // NG_MIN = 65 costs ~0.3 Mflop with ND below, NG_MAX = 257 ~4.3 Mflop.
     // Depth rows, sqrt-spaced so they crowd the surface where the high-k modes
     // die. Cost is only linear in ND, so this one is untuned -- cheap to raise.
-    const int ND = 65;
+    const int ND = NDG;
     int M = 2 * (ntop - 1) + 1;                 // >= Nyquist for the node spacing
-    const int M_nyquist = M;
     if (M < NG_MIN) M = NG_MIN;
     if (M > NG_MAX) M = NG_MAX;
-    double_vec s(M);
-    double hmax = 0.0;
-    // Cell-average only where the cap made the grid coarser than the nodes:
-    // at or above Nyquist there is nothing to alias, and point sampling keeps
-    // the reference field of every such mesh unchanged. Where it does average,
-    // hmax -- and so dmax, the table's depth extent -- follows the resampled
-    // profile rather than the node maximum.
-    const bool antialias = (M_nyquist > M);
-    const double dxg = Lg / (M - 1);
-    // The members and member calls this loop needs, reached through locals instead of the
-    // implicit this. nvc++ answers a class member inside default(none) by ignoring the
-    // clause outright ("ignoring default(none): class member has been declared SHARED"),
-    // which silently stops it checking the whole region; g++ accepts it and says nothing.
-    // Naming everything keeps the clause doing its job on both.
-    const double x0 = x0g, L = Lg;
-    const SurfaceTopo& topo = *this;
-    #pragma omp parallel for default(none) \
-        shared(s, M, topo) firstprivate(dxg, antialias, x0, L) reduction(max:hmax)
-    for (int i = 0; i < M; ++i) {
-        const double xi = x0 + L * i / (M - 1);
-        if (antialias) {
-            // The DCT-I samples include both endpoints, so the end cells are half
-            // as wide as the interior ones.
-            s[i] = topo.elev_avg(std::max(xi - 0.5 * dxg, x0),
-                                 std::min(xi + 0.5 * dxg, x0 + L));
-        }
-        else {
-            const double q[NDIMS] = {xi, 0.0};
-            s[i] = topo.elev(q);
-        }
-        hmax = std::max(hmax, std::abs(s[i]));
-    }
-    dmax = param.mesh.zlength + hmax;           // deepest element depth below any surface
     mg = M;
     ndg = ND;
-    heff.assign((size_t)M * ND, 0.0);
-    const double pn = M_PI / (M - 1);
-    double_vec a(M);
-    // cos(pi m i/(M-1)) for every (point, mode), stored point-major: the table below
-    // walks the modes of one point, and the cosines are not symmetric to the last
-    // bit ((pn*m)*i vs (pn*i)*m), so the layout has to match the traversal rather
-    // than transposing the indices at the read.
-    double_vec cmiT((size_t)M * M);
-    double_vec am((size_t)M * ND);              // mode amplitude at each depth
-    // Thread the host transform over independent outputs and preserve the
-    // order of each sum, so the table matches a serial build at opt=2; opt=3
-    // adds -ffast-math, which lets the compiler reassociate the sum.
-    // Members reach the OpenMP region through this.
-    #pragma omp parallel default(none) \
-        shared(s, a, am, cmiT, M) firstprivate(ND, pn)
-    {
-        // DCT-I forward: a_m = 2/(M-1) * sum''_i s_i cos(pi m i/(M-1))  (half ends)
-        #pragma omp for
-        for (int m = 0; m < M; ++m) {
-            double sum = 0.5 * (s[0] + ((m % 2) ? -s[M-1] : s[M-1]));
-            for (int i = 1; i < M - 1; ++i)
-                sum += s[i] * std::cos(pn * m * i);
-            a[m] = 2.0 * sum / (M - 1);
-        }
-        #pragma omp for
-        for (int i = 0; i < M; ++i) {
-            for (int m = 0; m < M; ++m)
-                cmiT[(size_t)i * M + m] = std::cos(pn * m * i);
-        }
-        // e^{-k_m d_j}, folded together with the DCT-I end weights
-        #pragma omp for
-        for (int m = 0; m < M; ++m) {
-            const double w = (m == 0 || m == M - 1) ? 0.5 : 1.0;
-            for (int j = 0; j < ND; ++j) {
-                const double u = double(j) / (ND - 1);
-                const double d = dmax * u * u;
-                am[(size_t)m * ND + j] = w * a[m] * std::exp(-(M_PI * m / Lg) * d);
-            }
-        }
-        #pragma omp for
-        for (int i = 0; i < M; ++i) {
-            double* row = &heff[(size_t)i * ND];
-            const double* crow = &cmiT[(size_t)i * M];
-            for (int m = 0; m < M; ++m) {
-                const double c = crow[m];
-                const double* amr = &am[(size_t)m * ND];
-                for (int j = 0; j < ND; ++j) {
-                    if (std::abs(amr[j]) < 1e-30) continue;  // mode decayed at this depth
-                    row[j] += amr[j] * c;
-                }
-            }
-        }
-    }
-    atten = true;
+    double_vec s;
+    const double hmax = sample_profile(s);
+    // The deepest element depth below any surface. A water table is read at the depth below the
+    // rock surface, so it reaches as deep as the rock relief does, not the water.
+    dmax = param.mesh.zlength + (water_depth ? rock_hmax : hmax);
+    tabulate();
 #else  // THREED
     // ----------------------------------------------------------------
     // 3-D: rasterize the triangulated top boundary onto a uniform (x,y)
@@ -916,8 +842,7 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // relief aliases onto low-k modes. The 2-D cell average has no cheap
     // triangle-rasterizing analogue, so 3-D keeps point sampling; if this ever
     // matters, accumulate area-weighted facet means per cell instead.
-    const int NG_MIN = 33;                      // ~2 Mflop with ND below
-    const int NG_MAX = 97;                      // ~6e7 flop with ND below
+    // NG_MIN = 33 costs ~2 Mflop with ND below, NG_MAX = 97 ~6e7 flop.
     int M = 2 * (int)std::ceil(std::sqrt((double)top.size())) + 1;
     if (M < NG_MIN) M = NG_MIN;
     if (M > NG_MAX) M = NG_MAX;
@@ -982,15 +907,127 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
         have = false;
         for (int gi = M - 1; gi >= 0; --gi) fill((size_t)gi * M + gj, have, last);
     }
-    double hmax = 0.0;
+    double hmax = 0.0, rock_hmax = 0.0;
     for (std::size_t i = 0; i < gh.size(); ++i) {
         if (!hit[i]) { gh.clear(); return; }   // no surface data at all: stay off
+        rock_hmax = std::max(rock_hmax, std::abs(gh[i]));
+        if (water_depth) gh[i] = std::max(sea_level - gh[i], 0.0);
         hmax = std::max(hmax, std::abs(gh[i]));
     }
+    if (water_depth && hmax == 0.0) { gh.clear(); return; }   // dry: stay off
     on = true;
 
     if (elev_only) return;
 
+    // deepest element depth below any surface; for a water table, below the rock surface, as in 2-D
+    dmax = param.mesh.zlength + (water_depth ? rock_hmax : hmax);
+    ndg = NDG;                                  // depth rows, as in the 2-D branch
+    tabulate();
+#endif
+}
+
+#ifndef THREED
+double SurfaceTopo::sample_profile(double_vec& s) const
+{
+    int M = mg;               // not const: gcc 8 refuses a const variable in shared()
+    const int M_nyquist = 2 * (static_cast<int>(x.size()) - 1) + 1;
+    s.assign(M, 0.0);
+    double hmax = 0.0;
+    // Cell-average only where the cap made the grid coarser than the nodes:
+    // at or above Nyquist there is nothing to alias, and point sampling keeps
+    // the reference field of every such mesh unchanged. Where it does average,
+    // hmax -- and so dmax, the table's depth extent -- follows the resampled
+    // profile rather than the node maximum.
+    const bool antialias = (M_nyquist > M);
+    const double dxg = Lg / (M - 1);
+    // The members and member calls this loop needs, reached through locals instead of the
+    // implicit this. nvc++ answers a class member inside default(none) by ignoring the
+    // clause outright ("ignoring default(none): class member has been declared SHARED"),
+    // which silently stops it checking the whole region; g++ accepts it and says nothing.
+    // Naming everything keeps the clause doing its job on both.
+    const double x0 = x0g, L = Lg;
+    const SurfaceTopo& topo = *this;
+    #pragma omp parallel for default(none) \
+        shared(s, M, topo) firstprivate(dxg, antialias, x0, L) reduction(max:hmax)
+    for (int i = 0; i < M; ++i) {
+        const double xi = x0 + L * i / (M - 1);
+        if (antialias) {
+            // The DCT-I samples include both endpoints, so the end cells are half
+            // as wide as the interior ones.
+            s[i] = topo.elev_avg(std::max(xi - 0.5 * dxg, x0),
+                                 std::min(xi + 0.5 * dxg, x0 + L));
+        }
+        else {
+            const double q[NDIMS] = {xi, 0.0};
+            s[i] = topo.elev(q);
+        }
+        hmax = std::max(hmax, std::abs(s[i]));
+    }
+    return hmax;
+}
+#endif
+
+void SurfaceTopo::tabulate()
+{
+    int M = mg;               // not const: gcc 8 refuses a const variable in shared()
+    const int ND = ndg;
+#ifndef THREED
+    double_vec s;
+    sample_profile(s);
+    heff.assign((size_t)M * ND, 0.0);
+    const double pn = M_PI / (M - 1);
+    double_vec a(M);
+    // cos(pi m i/(M-1)) for every (point, mode), stored point-major: the table below
+    // walks the modes of one point, and the cosines are not symmetric to the last
+    // bit ((pn*m)*i vs (pn*i)*m), so the layout has to match the traversal rather
+    // than transposing the indices at the read.
+    double_vec cmiT((size_t)M * M);
+    double_vec am((size_t)M * ND);              // mode amplitude at each depth
+    // Thread the host transform over independent outputs and preserve the
+    // order of each sum, so the table matches a serial build at opt=2; opt=3
+    // adds -ffast-math, which lets the compiler reassociate the sum.
+    // Members reach the OpenMP region through this.
+    #pragma omp parallel default(none) \
+        shared(s, a, am, cmiT, M) firstprivate(ND, pn)
+    {
+        // DCT-I forward: a_m = 2/(M-1) * sum''_i s_i cos(pi m i/(M-1))  (half ends)
+        #pragma omp for
+        for (int m = 0; m < M; ++m) {
+            double sum = 0.5 * (s[0] + ((m % 2) ? -s[M-1] : s[M-1]));
+            for (int i = 1; i < M - 1; ++i)
+                sum += s[i] * std::cos(pn * m * i);
+            a[m] = 2.0 * sum / (M - 1);
+        }
+        #pragma omp for
+        for (int i = 0; i < M; ++i) {
+            for (int m = 0; m < M; ++m)
+                cmiT[(size_t)i * M + m] = std::cos(pn * m * i);
+        }
+        // e^{-k_m d_j}, folded together with the DCT-I end weights
+        #pragma omp for
+        for (int m = 0; m < M; ++m) {
+            const double w = (m == 0 || m == M - 1) ? 0.5 : 1.0;
+            for (int j = 0; j < ND; ++j) {
+                const double u = double(j) / (ND - 1);
+                const double d = dmax * u * u;
+                am[(size_t)m * ND + j] = w * a[m] * std::exp(-(M_PI * m / Lg) * d);
+            }
+        }
+        #pragma omp for
+        for (int i = 0; i < M; ++i) {
+            double* row = &heff[(size_t)i * ND];
+            const double* crow = &cmiT[(size_t)i * M];
+            for (int m = 0; m < M; ++m) {
+                const double c = crow[m];
+                const double* amr = &am[(size_t)m * ND];
+                for (int j = 0; j < ND; ++j) {
+                    if (std::abs(amr[j]) < 1e-30) continue;  // mode decayed at this depth
+                    row[j] += amr[j] * c;
+                }
+            }
+        }
+    }
+#else
     // --- separable 2-D DCT-I attenuation table h_eff(x_i, y_j, d_l) ---
     // forward: A[m][n] = (2/(M-1))^2 sum''_i sum''_j gh[i][j] cos(pn m i) cos(pn n j)
     // (sum'' = half-weight end samples; square grid so one cos table serves both axes)
@@ -1002,9 +1039,6 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
     // order of each inner sum, so the table matches a serial build at opt=2,
     // as in the 2-D branch.
     const double pn = M_PI / (M - 1);
-    dmax = param.mesh.zlength + hmax;           // deepest element depth below any surface
-    const int ND = 65;                          // depth rows, as in the 2-D branch
-    ndg = ND;
     double_vec cmi((size_t)M * M);
     double_vec T((size_t)M * M, 0.0), A((size_t)M * M, 0.0);
     heff.assign((size_t)M * M * ND, 0.0);
@@ -1079,8 +1113,8 @@ void SurfaceTopo::build(const Param& param, const Variables& var, bool elev_only
             }
         }
     }   // end of the single parallel region
-    atten = true;
 #endif
+    atten = true;
 }
 
 double SurfaceTopo::elev(const double* p) const
@@ -1225,6 +1259,137 @@ double SurfaceTopo::heff_at(ConstArrayAccessor p, double d) const
     return heff_at(c, d);
 }
 
+void SurfaceReference::build(const Param& param, const Variables& var)
+{
+    // The relief's load is attenuated with depth: the full (columnar) load at every depth would
+    // carry its horizontal gradient rho0 g dh/dx to the base, with no shear stress to balance it.
+    rock.build(param, var);
+    // The water that bc.has_water_loading puts on the surface loads it as the relief does.
+    if (param.bc.has_water_loading)
+        water.build(param, var, /*elev_only=*/false, /*water_depth=*/true);
+}
+
+double SurfaceReference::pressure(const Param& param, const double* p) const
+{
+    double ref = ref_pressure(param, rock.zeff(p));
+    if (water.on) {
+        // The water depth above the surface, attenuated with the depth below it as zeff()
+        // attenuates the relief.
+        const double d = rock.elev(p) - p[NDIMS-1];
+        ref += param.bc.sea_water_density * param.control.gravity
+               * ((water.atten && d > 0.0) ? water.heff_at(p, d) : water.elev(p));
+    }
+    return ref;
+}
+
+void SurfaceTopo::pack(double_vec& out) const
+{
+    const auto put = [&](const double_vec& v) {
+        out.push_back(static_cast<double>(v.size()));
+        out.insert(out.end(), v.begin(), v.end());
+    };
+    out.insert(out.end(), {double(on), double(atten), double(mg), double(ndg), x0g, Lg, dmax});
+    put(x);
+    put(z);
+#ifdef THREED
+    out.insert(out.end(), {double(mgy), y0g, Lyg});
+    put(gh);
+#endif
+}
+
+const double* SurfaceTopo::unpack(const double* p, const double* end)
+{
+    const auto need = [&](std::size_t n) {
+        if (n > static_cast<std::size_t>(end - p))
+            die(EXIT_IO_RESTART, "Truncated surface reference in the checkpoint or MPI state.");
+    };
+    const auto take = [&](double_vec& v) {
+        need(1);
+        const std::size_t n = static_cast<std::size_t>(*p++);
+        need(n);
+        v.assign(p, p + n);
+        p += n;
+    };
+    need(7);
+    on = p[0] != 0;
+    atten = p[1] != 0;
+    mg = static_cast<int>(p[2]);
+    ndg = static_cast<int>(p[3]);
+    x0g = p[4];
+    Lg = p[5];
+    dmax = p[6];
+    p += 7;
+    take(x);
+    take(z);
+#ifdef THREED
+    need(3);
+    mgy = static_cast<int>(p[0]);
+    y0g = p[1];
+    Lyg = p[2];
+    p += 3;
+    take(gh);
+#endif
+    heff.clear();   // not stored: SurfaceReference::unpack() rebuilds it from the profile
+    return p;
+}
+
+double_vec SurfaceReference::pack() const
+{
+    double_vec out;
+    rock.pack(out);
+    water.pack(out);
+    return out;
+}
+
+void SurfaceReference::unpack(const double_vec& packed)
+{
+    const double* end = packed.data() + packed.size();
+    if (water.unpack(rock.unpack(packed.data(), end), end) != end)
+        die(EXIT_IO_RESTART, "Surface reference of the wrong size in the checkpoint or MPI state.");
+    // The tables, from the profile and the grid as build() made them, so bit for bit.
+    for (SurfaceTopo* t : {&rock, &water}) {
+        if (!t->atten) continue;
+#ifdef THREED
+        const bool profile = t->mgy == t->mg && t->gh.size() == std::size_t(t->mg) * t->mgy;
+#else
+        const bool profile = t->x.size() >= 3 && t->z.size() == t->x.size();
+#endif
+        if (!t->on || t->mg < SurfaceTopo::NG_MIN || t->mg > SurfaceTopo::NG_MAX ||
+            t->ndg != SurfaceTopo::NDG || !profile)
+            die(EXIT_IO_RESTART, "Inconsistent surface reference in the checkpoint or MPI state.");
+        t->tabulate();
+    }
+}
+
+void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e)
+{
+    SurfaceReference surface;
+    surface.build(param, var);
+    update_ref_pressure_e(param, var, surface, ref_pressure_e);
+}
+
+void update_ref_pressure_e(const Param &param, const Variables &var,
+                           const SurfaceReference &surface, double_vec &ref_pressure_e)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    // A host loop: it runs once per frame write, remesh or restart, so it needs no device copy of
+    // the local surface.
+    #pragma acc wait
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var, surface, ref_pressure_e)
+#endif
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double c[NDIMS] = {0.0};
+        for (int k = 0; k < NODES_PER_ELEM; ++k)
+            for (int d = 0; d < NDIMS; ++d)
+                c[d] += (*var.coord)[conn[k]][d];
+        for (int d = 0; d < NDIMS; ++d)
+            c[d] /= NODES_PER_ELEM;
+        ref_pressure_e[e] = surface.pressure(param, c);
+    }
+}
+
 void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -1304,16 +1469,17 @@ static double remesh_pore_load(const Variables &var, const double_vec &excess, i
 
 
 void center_stress_to_ref(const Param &param, const Variables &var,
-                          const SurfaceTopo &topo, RemeshScratch &rs)
+                          const SurfaceReference &surface, RemeshScratch &rs)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Transfer the stress relative to the lithostat and excess pore load.
+    // Transfer the stress relative to the reference pressure (rock and loading water) and excess
+    // pore load.
     // This removes the depth dependence for nearest-neighbor interpolation
     // and reduces extrapolation error in the SPR fit at the surface.
     const double_vec *pore_excess = remesh_pore_excess(param, var);
     double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, topo, spr_p_ref_old, pore_excess)
+    #pragma omp parallel for default(none) shared(param, var, surface, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
@@ -1324,8 +1490,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
                 c[d] += (*var.coord)[conn[k]][d];
         for (int d = 0; d < NDIMS; ++d)
             c[d] /= NODES_PER_ELEM;
-        const double lithostat = ref_pressure(param, topo.zeff(c));
-        double p_ref_old = lithostat;
+        const double reference = surface.pressure(param, c);
+        double p_ref_old = reference;
         if (pore_excess) p_ref_old += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*var.stress)[e];
         // Shift diagonal components: add p_ref so stress becomes small deviatoric
@@ -1334,8 +1500,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
         if (param.mat.is_plane_strain)
             (*var.stressyy)[e] += p_ref_old;
 
-        // The new topo table can change the lithostat even at untouched elements.
-        (*spr_p_ref_old)[e] = lithostat;
+        // The new topo table can change the reference even at untouched elements.
+        (*spr_p_ref_old)[e] = reference;
     }
 
     #pragma acc wait
@@ -1390,7 +1556,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
 }
 
 static void spr_node_to_elem(const Param &param, const Variables &var,
-                             const SurfaceTopo &topo, const RemeshScratch &rs,
+                             const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress_n, const double_vec *stressyy_n,
                              const double_vec *pore_excess, tensor_t *stress, double_vec *stressyy)
 {
@@ -1408,7 +1574,7 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
     const double_vec *spr_blend_weight = rs.spr_blend_weight.get();
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, topo, stress_n) \
+    #pragma omp parallel for default(none) shared(param, var, surface, stress_n) \
             firstprivate(sea_level, rho_w_g)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
@@ -1417,7 +1583,9 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
         double z = (*var.coord)[n][NDIMS-1];
         double p_water = (z < sea_level) ? rho_w_g * (sea_level - z) : 0.0;
 
-        double p_ref_node = ref_pressure(param, topo.zeff((*var.coord)[n]));
+        double c[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord)[n][d];
+        double p_ref_node = surface.pressure(param, c);
 
         (*stress_n)[n][NDIMS-1] = p_ref_node - p_water;
         (*stress_n)[n][(NDIMS-1)*2] = 0.0;
@@ -1524,7 +1692,7 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
 
 
 void restore_stress_from_ref(const Param &param, const Variables &var,
-                             const SurfaceTopo &topo, const RemeshScratch &rs,
+                             const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress, double_vec *stressyy, bool averaged)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -1533,20 +1701,20 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
     const double_vec *pore_excess = averaged ? nullptr : remesh_pore_excess(param, var);
     tensor_t *stress_n = averaged ? rs.avg_stress_n.get() : rs.stress_n.get();
     if (stress_n)
-        spr_node_to_elem(param, var, topo, rs, stress_n, rs.stressyy_n.get(),
+        spr_node_to_elem(param, var, surface, rs, stress_n, rs.stressyy_n.get(),
                          pore_excess, stress, stressyy);
 
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
     const double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, topo, \
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, surface, \
             remesh_is_changed, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e) {
         double p_ref;
         if ((*remesh_is_changed)[e] == 0) {
-            // Keep the old lithostat for untouched elements.
+            // Keep the old reference for untouched elements.
             p_ref = (*spr_p_ref_old)[e];
         } else {
             ConstConnAccessor conn = (*var.connectivity)[e];
@@ -1556,7 +1724,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                     c[d] += (*var.coord)[conn[k]][d];
             for (int d = 0; d < NDIMS; ++d)
                 c[d] /= NODES_PER_ELEM;
-            p_ref = ref_pressure(param, topo.zeff(c));
+            p_ref = surface.pressure(param, c);
         }
         if (pore_excess) p_ref += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*stress)[e];

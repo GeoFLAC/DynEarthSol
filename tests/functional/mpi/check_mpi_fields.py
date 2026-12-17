@@ -23,6 +23,8 @@ OUTSIDE = {
     # Rank zero's mesh management: generation, remeshing and output.
     "connectivity_surface": "rank zero", "segment": "rank zero", "segflag": "rank zero",
     "regattr": "rank zero",
+    # Rank zero's initial stress reads it.
+    "ref_pressure_e": "rank zero",
     # Markers stay on rank zero; compute ranks receive the material counts.
     "elemmarkers": "markers on rank zero", "markers_in_elem": "markers on rank zero",
     # Scratch arrays that each mesh allocates for itself.

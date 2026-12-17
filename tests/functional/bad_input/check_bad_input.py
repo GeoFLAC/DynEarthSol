@@ -155,7 +155,8 @@ REJECTED = [
     ("list element with a blank in it",
      replace("rho0 = [1]", "rho0 = [1 2]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("unknown derived-field name",
-     append("[sim]\nderived_fields = [invariants, heatflux]"), EXIT_CONFIG_VALUE, "The names are"),
+     append("[sim]\nderived_fields = [invariants, heatflux]"), EXIT_CONFIG_VALUE,
+     "sim.derived_fields lists 'heatflux'"),
     ("derived-field name with an underscore",
      append("[sim]\nderived_fields = [heat_flux]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("list of only a comma",
@@ -329,7 +330,7 @@ ACCEPTED = [
      replace("max_steps = 2", "max_steps = 02"), None),
     ("every derived-field name",
      append("[sim]\nderived_fields = [initial-position, invariants, tensor-components, "
-            "principal-stress, heat-flux, darcy-flux]"), None),
+            "principal-stress, heat-flux, darcy-flux, reference-pressure]"), None),
     ("no derived field",
      append("[sim]\nderived_fields = []"), None),
     ("derived fields on",
