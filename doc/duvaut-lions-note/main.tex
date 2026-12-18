@@ -94,8 +94,15 @@ A single helper, \code{plastic\_candidate()} in \code{rheology.cxx}, computes th
 (the same one \code{elasto\_plastic\{,2d\}()} start from, including plane strain and
 effective-stress variants), calls the unchanged return map, and blends the two by $w$. It serves
 \code{rh\_ep} and the plastic candidate of \code{rh\_evp}; the Maxwell (viscous) candidate of
-\code{rh\_evp} is untouched, and \code{rh\_evp} still keeps whichever candidate has the smaller
-second invariant. Options:
+\code{rh\_evp} is untouched. The two act in series, so \code{rh\_evp} keeps the weaker: the
+Maxwell candidate $M$ wins over the plastic candidate $P$ if its second invariant is the smaller
+and it is no farther outside the yield surface, $f(M) \le \max(0, f(P))$, with $f$ the distance
+outside the surface in principal-stress space, the larger of the distances past the shear line
+and past the tension cut-off. At $\tau=0$, $P$ lies on the surface and $M$ must lie on or
+inside it. At $\tau>0$, $P$ is the relaxed stress, outside the surface by design, and $M$ may
+lie outside too, but not farther: comparing the yield surface alone would refuse a Maxwell
+stress that is nearer the surface than the stress kept in its place. As $\tau\to\infty$, $P$
+becomes the elastic trial and the choice the smaller second invariant. Options:
 \begin{itemize}
 \item \code{mat.rheology\_type} = \code{elasto-duvautlions}, \code{elasto-visco-duvautlions},
 \code{elasto-duvautlions-rate-state-friction} or \code{elasto-visco-duvautlions-rate-state-friction}

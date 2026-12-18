@@ -22,7 +22,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   the plastic return over the per-material `mat.duvaut_lions_time` tau, a
   numerical regularization that gives a softening shear band a width set by
   tau and reduces its dependence on the element size; `examples/core-complex-dl.cfg`
-  shows how to choose tau and the mesh. tau = 0 reproduces the plastic types ([#196]).
+  shows how to choose tau and the mesh. tau = 0 reproduces the plastic types.
+  In `elasto-visco-duvautlions`, the Maxwell stress may lie outside the yield
+  surface, but not farther than the relaxed stress; where the plastic return is
+  rejected the run stops with exit 54, as without Duvaut-Lions ([#196]).
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
