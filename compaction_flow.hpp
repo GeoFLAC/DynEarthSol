@@ -123,6 +123,29 @@ inline double cf_storage_legacy(const MatProps& mat, int e, double phi)
     return hydraulic_inverse_biot_modulus(mat, e, phi) + alpha * alpha / mat.bulkm(e);
 }
 
+// The pf diffusivity D_h = (k/eta_f)/S_f of element e, with S_f the storage of the scheme's own
+// fluid row (the pair: constant-strain 1/M at max(phi, phi_st); legacy: S_sigma); 0 where k = 0.
+// The explicit bound dt <= 0.5 h^2/D_h (compute_dt) and the remesh cost floor
+// (mesh.mmg_compaction_nsub_target) both read it.
+#pragma acc routine seq
+inline double cf_pf_diffusivity(const Param& param, const Variables& var, int e, double phi_st)
+{
+    const double phi = (*var.porosity)[e];
+    const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param),
+                                        cf_phi_c_eff(cf_phi_c(param),
+                                                      param.mat.percolation_threshold_damaged,
+                                                      (*var.cf_damage)[e]))
+                     * cf_damage_perm(param.mat.damage_permeability_factor, (*var.cf_damage)[e]);
+    if (k <= 0.0) return 0.0;
+    // Each storage must equal the one evolve_pore_pressure divides by, or the subcycle count
+    // under-resolves the true D_h. No legacy-storage under-bound for the pair: input.cxx rejects
+    // compaction-flow with biot_coeff != 1, where S_legacy = S_pair + 1/K > S_pair.
+    const double S_f = param.control.compaction_yp_pair
+                     ? hydraulic_inverse_biot_modulus(*var.mat, e, std::max(phi, phi_st))
+                     : cf_storage_legacy(*var.mat, e, phi);
+    return (k / cf_eta_f(param)) / S_f;
+}
+
 // Background matrix shear viscosity eta_s for delta_c estimates and the RK4 magmon seeder, the one
 // priority rule: eta_override (ic.porosity_blob_eta_s) when > 0, else visc_fixed[mattype_ref] when > 0,
 // else visc_min. Arguments, as validate_parameters calls it before p.mat.visc_fixed fills.

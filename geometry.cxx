@@ -2358,33 +2358,15 @@ double compute_dt(const Param& param, Variables& var)
         // S_pair (dvol is frozen through the subcycle), legacy mode at S_sigma. Only k > 0
         // elements constrain dt.
         if (param.control.is_compaction_flow()) {
-            const double phi = (*var.porosity)[e];
-            const double k   = cf_permeability(phi, cf_perm0(param), cf_n_perm(param),
-                                                cf_phi_c_eff(cf_phi_c(param),
-                                                              param.mat.percolation_threshold_damaged,
-                                                              (*var.cf_damage)[e]))
-                             * cf_damage_perm(param.mat.damage_permeability_factor, (*var.cf_damage)[e]);
-            if (k > 0.0) {
-                // Each storage must equal the one evolve_pore_pressure divides by, or the
-                // subcycle count under-resolves the true D_h.
-                double S_f;
-                if (param.control.compaction_yp_pair) {
-                    S_f = hydraulic_inverse_biot_modulus(*var.mat, e, std::max(phi, phi_st));
-                    // No legacy-storage under-bound for the band: input.cxx rejects compaction-flow with
-                    // biot_coeff != 1, where S_legacy = S_pair + 1/K > S_pair.
-                } else {
-                    S_f = cf_storage_legacy(*var.mat, e, phi);
-                }
-                const double D_h = (k / cf_eta_f(param)) / S_f;
-                // control.compaction_cfl_factor scales only the Picard substep bound; the unscaled one feeds
-                // the global ceiling and the Anderson path's mixing.
-                if (D_h > 0.0) {
-                    dt_cf = std::min(dt_cf, cfl_f * 0.5 * minh * minh / D_h);
-                    dt_cf_diff = std::min(dt_cf_diff, 0.5 * minh * minh / D_h);
-                }
+            const double D_h = cf_pf_diffusivity(param, var, e, phi_st);
+            // control.compaction_cfl_factor scales only the Picard substep bound; the unscaled one feeds
+            // the global ceiling and the Anderson path's mixing.
+            if (D_h > 0.0) {
+                dt_cf = std::min(dt_cf, cfl_f * 0.5 * minh * minh / D_h);
+                dt_cf_diff = std::min(dt_cf_diff, 0.5 * minh * minh / D_h);
             }
 
-            // The two limiters below are OUTSIDE the k > 0 test on purpose: they bound the
+            // The two limiters below are OUTSIDE the D_h > 0 test on purpose: they bound the
             // porosity RATE and the melt-borne heat Courant number, both of which read the
             // lagged div(q) / darcy_flux, not k. A sub-threshold element (k = 0 below its
             // cf_phi_c_eff threshold) still RECEIVES melt, so it still needs both bounds --

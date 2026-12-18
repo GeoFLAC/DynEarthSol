@@ -749,6 +749,18 @@ static void declare_parameters(opt::Registry &cfg,
          "(mmg_size_trigger_ratio^NDIMS - 1)/coeff: 0.15 in 2D and 0.35 in 3D at the defaults. "
          "Unbudgeted: the melt region's element count grows by up to 1 + coeff*(porosity_max - "
          "phi_c). Default 20, a 2D heuristic.")
+        ("mesh.mmg_compaction_nsub_target", opt::value<double>(&p.mesh.mmg_compaction_nsub_target)->default_value(0.0),
+         "Subcycle cost floor of mmg_metric_refine_phi: the melt term does not refine an element "
+         "below the edge sqrt(2*D_h*dt/n_t), D_h = (k/eta_f)/S_f its pf diffusivity and dt the "
+         "mechanical step, so its pf-diffusion bound (compute_dt) needs about n_t substeps. That is "
+         "the count of an equilateral element at the floor, not a bound on the run: flatter "
+         "elements, elements refined before and base-size ones can need more. A cost guard, not "
+         "physics: high-permeability melt stays coarser than the melt factor asks, and a "
+         "[nsub-floor] line at each remesh (with mesh.meshing_verbosity >= 0) counts the elements held. "
+         "The substep unit is the "
+         "solver's: compaction_aa_max_cfl x the pointwise bound under anderson (which must be > 0), "
+         "compaction_cfl_factor x it under picard. Inert where compaction_substep_max already keeps dt "
+         "compaction flow-bound. 0 (default) = off.")
         ("mesh.mmg_metric_phi_sealed", opt::value<bool>(&p.mesh.mmg_metric_phi_sealed)->default_value(false),
          "With mmg_metric_refine_phi: connected melt in an element whose background melt "
          "(ic.porosity_blob_background_mat, else ic.porosity_blob_background) is below phi_c -- a "
@@ -3512,6 +3524,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (p.mesh.mmg_metric_phi_coeff < 0) {
         die_error(EXIT_CONFIG_VALUE, "mesh.mmg_metric_phi_coeff must be non-negative.");
     }
+    if (!(std::isfinite(p.mesh.mmg_compaction_nsub_target) && p.mesh.mmg_compaction_nsub_target >= 0)) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_compaction_nsub_target must be finite and non-negative (0 = off).");
+    }
+    if (p.mesh.mmg_compaction_nsub_target > 0 && !p.mesh.mmg_metric_refine_phi) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_compaction_nsub_target caps the melt refinement only: it needs "
+                  "mesh.mmg_metric_refine_phi = yes.");
+    }
+    if (p.mesh.mmg_compaction_nsub_target > 0 &&
+        !p.control.is_compaction_flow()) {
+        die_error(EXIT_CONFIG_VALUE, "mesh.mmg_compaction_nsub_target needs compaction flow (control.porosity_evolution_option = 3): "
+                  "the floor reads the compaction-flow pf diffusivity.");
+    }
     if (p.mesh.mmg_metric_refine_phi && p.mesh.mmg_metric_phi_coeff == 0)
         std::cerr << "Warning: mesh.mmg_metric_refine_phi with mmg_metric_phi_coeff = 0 has no effect.\n";
     if (p.mesh.mmg_remesh_phi_trigger && !p.mesh.mmg_metric_refine_phi)
@@ -4127,6 +4151,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die_error(EXIT_CONFIG_VALUE, "control.compaction_pressure_solver must be 'picard' or 'anderson', not '", str,
                           "'");
             }
+        }
+        // After the parse above: the floor's substep unit is the solver's (phi_factor_cap).
+        if (p.mesh.mmg_compaction_nsub_target > 0 && p.control.compaction_pressure_solver == cf_pf_anderson
+            && p.control.compaction_aa_max_cfl <= 0) {
+            die_error(EXIT_CONFIG_VALUE, "mesh.mmg_compaction_nsub_target under control.compaction_pressure_solver = anderson needs "
+                      "control.compaction_aa_max_cfl > 0: with 0 the substep bound has no diffusion part to floor.");
         }
 
         if ( p.control.is_compaction_flow() ) {

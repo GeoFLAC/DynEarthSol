@@ -248,6 +248,7 @@ struct Mesh {
     bool mmg_metric_refine_recover;
     bool mmg_metric_refine_phi;     // refine the metric by the melt fraction above phi_c (R9 splits, surface included)
     double mmg_metric_phi_coeff;    // its strength: target volume / (1 + coeff*max(phi - phi_c, 0))
+    double mmg_compaction_nsub_target; // cost floor of the melt term: no refinement below sqrt(2 D_h dt/n_t); 0 = off
     bool mmg_metric_phi_sealed;     // connected melt in a sealed host (background < phi_c) refines at the cap excess
     bool mmg_remesh_phi_trigger;    // remesh (code 5) when the melt excess moved > buffer since the last remesh;
                                     // a fresh start melt-refines the initial mesh (needs mmg_metric_refine_phi)

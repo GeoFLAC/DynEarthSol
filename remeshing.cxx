@@ -1251,7 +1251,7 @@ static double dc_target_size(const DcTargetCtx &c, const Variables &var, int e)
 // the cap excess porosity_max - phi_c at any phi: a channel through impermeable rock, such as an eruption path
 // through a lid, refines fully even where coeff * excess stays below R9's onset ratio^NDIMS - 1
 // (doc/dev/compaction-flow-mesh-refinement.md).
-static double phi_refine_factor(const Param &param, const Variables &var, int e)
+static double phi_refine_factor_uncapped(const Param &param, const Variables &var, int e)
 {
     double g = melt_excess(param, var, e);
     if (param.mesh.mmg_metric_phi_sealed && g > 0.0) {
@@ -1262,13 +1262,63 @@ static double phi_refine_factor(const Param &param, const Variables &var, int e)
     return 1.0 + param.mesh.mmg_metric_phi_coeff * g;
 }
 
+// Element e's coarsest nodal init size: the base edge the melt factor shrinks.
+static double elem_init_size(const Variables &var, const conn_t &connectivity, int e)
+{
+    ConstConnAccessor conn = connectivity[e];
+    double h0 = (*var.init_elem_size_n)[conn[0]];
+    for (int i = 1; i < NODES_PER_ELEM; ++i)
+        h0 = std::max(h0, (*var.init_elem_size_n)[conn[i]]);
+    return h0;
+}
+
+// mesh.mmg_compaction_nsub_target n_t (> 0): the largest melt factor that keeps element e's diffusion share
+// of the substep bound (cf_substep_limit) at or above var.dt/n_t. That share is s * 0.5 minh^2/D_h,
+// s the solver's unit: compaction_aa_max_cfl (anderson) or the guarded compaction_cfl_factor (picard). minh is the
+// element height, an equilateral element's height/edge ratio converts it to the edge the metric sets.
+// A cost guard, not physics: the melt term may not refine below the floor and never coarsens (cap >= 1).
+// +inf when off or k = 0. The rate half of the anderson bound (dt_cf_rate) does not depend on h and
+// is not floored.
+// DEV(tried, 2026-12-18): no saving on benchmarks-cores/compaction-flow/lpl-rifting-evp-ka10-2d.cfg with
+//   mmg_metric_phi_coeff 4 (n_t 20 and 10 at the cost of off, 3 slower): real elements are flatter than the
+//   ideal one, a remesh keeps most small ones, and base-size damaged ones need ~20 substeps by themselves.
+// The floor's D_h per element of the old mesh, taken by remesh() before it frees var.mat (the metric,
+// R5 and R9 run while it is null). Empty outside that window, where phi_factor_cap reads D_h live.
+static double_vec nsub_floor_dh;
+
+static double phi_factor_cap(const Param &param, const Variables &var, const conn_t &connectivity, int e)
+{
+    const double n_t = param.mesh.mmg_compaction_nsub_target;
+    if (n_t <= 0.0) return std::numeric_limits<double>::max();
+    if (nsub_floor_dh.empty() && var.mat == nullptr)
+        die(EXIT_INTERNAL_ASSERT, "phi_factor_cap: var.mat is freed and no D_h was taken before it");
+    const double D_h = nsub_floor_dh.empty()
+                     ? cf_pf_diffusivity(param, var, e, cf_storage_phi_floor(param, 0.0))
+                     : nsub_floor_dh.at(e);
+    if (D_h <= 0.0) return std::numeric_limits<double>::max();
+    const double s = (param.control.compaction_pressure_solver == cf_pf_anderson) ? param.control.compaction_aa_max_cfl
+                                                                   : var.cf_cfl_eff;
+#ifdef THREED
+    const double height_per_edge = std::sqrt(2.0 / 3.0);   // regular tetrahedron
+#else
+    const double height_per_edge = std::sqrt(3.0) / 2.0;   // equilateral triangle
+#endif
+    const double h_f = std::sqrt(2.0 * D_h * var.dt / (n_t * s)) / height_per_edge;
+    return std::max(1.0, std::pow(elem_init_size(var, connectivity, e) / h_f, NDIMS));
+}
+
+static double phi_refine_factor(const Param &param, const Variables &var, const conn_t &connectivity, int e)
+{
+    return std::min(phi_refine_factor_uncapped(param, var, e), phi_factor_cap(param, var, connectivity, e));
+}
+
 // Metric refinement factor F_e (target volume / F_e, edge / F_e^(1/NDIMS)): the stronger of the
 // accumulated plastic strain and the melt above phi_c. Single source for compute_metric_field and
 // build_metric_targets; with the melt switch off it is the plastic-strain expression, bit-identically.
-static double metric_refine_factor(const Param &param, const Variables &var, int e)
+static double metric_refine_factor(const Param &param, const Variables &var, const conn_t &connectivity, int e)
 {
     const double f = 1.0 + param.mesh.mmg_metric_refine_coeff * (*var.plstrain)[e];
-    return param.mesh.mmg_metric_refine_phi ? std::max(f, phi_refine_factor(param, var, e)) : f;
+    return param.mesh.mmg_metric_refine_phi ? std::max(f, phi_refine_factor(param, var, connectivity, e)) : f;
 }
 
 // Element e's own MELT target edge (the coarsest of its nodes' init sizes x F_phi^(-1/NDIMS); R5's nodal-min
@@ -1277,13 +1327,10 @@ static double metric_refine_factor(const Param &param, const Variables &var, int
 static double phi_target_size(const Param &param, const Variables &var, const conn_t &connectivity, int e)
 {
     if (!param.mesh.mmg_metric_refine_phi) return std::numeric_limits<double>::max();
-    const double f = phi_refine_factor(param, var, e);
+    const double f = phi_refine_factor(param, var, connectivity, e);
     if (f <= 1.0) return std::numeric_limits<double>::max();
-    ConstConnAccessor conn = connectivity[e];
-    double h0 = (*var.init_elem_size_n)[conn[0]];
-    for (int i = 1; i < NODES_PER_ELEM; ++i)
-        h0 = std::max(h0, (*var.init_elem_size_n)[conn[i]]);
-    return std::max(h0 * std::pow(f, -1.0 / NDIMS), mmg_metric_floor(param.mesh));
+    return std::max(elem_init_size(var, connectivity, e) * std::pow(f, -1.0 / NDIMS),
+                    mmg_metric_floor(param.mesh));
 }
 
 // R9's test: element e is larger than mmg_size_trigger_ratio x its melt target. Shared by R9, the size trigger's
@@ -1302,13 +1349,13 @@ static bool melt_oversized(const Param &param, const Variables &var, const conn_
 
 
 // plastic_size_target with the refinement factor F = metric_refine_factor (plastic strain, melt).
-static double refine_size_target(const Param &param, const Variables &var, int n)
+static double refine_size_target(const Param &param, const Variables &var, const conn_t &connectivity, int n)
 {
     double vol_ratio = 0.0;
     const int npatch = var.support.size(n);
     const int* patch = var.support.patch(n);
     for (int i=0; i<npatch; ++i)
-        vol_ratio += (*var.volume)[patch[i]] / metric_refine_factor(param, var, patch[i]);
+        vol_ratio += (*var.volume)[patch[i]] / metric_refine_factor(param, var, connectivity, patch[i]);
     vol_ratio /= (*var.volume_n)[n];
 #ifdef THREED
     return (*var.init_elem_size_n)[n] * std::cbrt(vol_ratio);
@@ -1341,9 +1388,27 @@ void compute_metric_field(const Param &param, Variables &var, double_vec &metric
 
     // Per-element volume-reduction factor F (plastic strain, melt):
     // etmp[e] = vol[e] / F_e  (refinement-reduced element volume, aggregated to nodes)
-    #pragma omp parallel for default(none) shared(param, var, etmp)
+    #pragma omp parallel for default(none) shared(param, var, etmp, old_connectivity)
     for (int e = 0; e < var.nelem; e++)
-        etmp[e] = (*var.volume)[e] / metric_refine_factor(param, var, e);
+        etmp[e] = (*var.volume)[e] / metric_refine_factor(param, var, old_connectivity, e);
+
+    // mesh.mmg_compaction_nsub_target: report the melt-refined elements held at the cost floor, so a run
+    // states the resolution it gave up (phi_factor_cap).
+    if (param.mesh.mmg_metric_refine_phi && param.mesh.mmg_compaction_nsub_target > 0.0
+        && param.mesh.meshing_verbosity >= 0) {
+        int n_held = 0, n_refined = 0;
+        #pragma omp parallel for default(none) shared(param, var, old_connectivity) \
+            reduction(+:n_held, n_refined)
+        for (int e = 0; e < var.nelem; e++) {
+            const double f = phi_refine_factor_uncapped(param, var, e);
+            if (f <= 1.0) continue;
+            ++n_refined;
+            if (f > phi_factor_cap(param, var, old_connectivity, e)) ++n_held;
+        }
+        if (n_refined) std::printf("      [nsub-floor] %d of %d melt-refined element(s) held at the subcycle cost floor "
+                    "(mmg_compaction_nsub_target = %g, dt = %g s).\n",
+                    n_held, n_refined, param.mesh.mmg_compaction_nsub_target, var.dt);
+    }
 
     // SURFACE-MOTION ANTICIPATION: inflate each shrinking top element's target volume by its volume
     // loss expected over one remesh interval, so it is rebuilt with room to be crushed.
@@ -1430,7 +1495,8 @@ void compute_metric_field(const Param &param, Variables &var, double_vec &metric
     int n_kept = 0;
     double min_ratio = 1.0;   // smallest refined_size/t, for the log
     bool phi = param.mesh.mmg_metric_refine_phi;          // not const: see coeff
-    #pragma omp parallel for default(none) shared(param, var, metric, etmp, refined_size, coeff, keep, phi) \
+    #pragma omp parallel for default(none) shared(param, var, metric, etmp, refined_size, coeff, keep, phi, \
+                                                  old_connectivity) \
         reduction(+:n_kept) reduction(min:min_ratio)
     for (int n = 0; n < var.nnode; n++) {
         double vol_ratio = 0.0;
@@ -1447,7 +1513,7 @@ void compute_metric_field(const Param &param, Variables &var, double_vec &metric
         const double t = plastic_size_target(var, coeff, n);   // metric[n] without the inflation
         if (!keep || t <= refined_size[n]) { refined_size[n] = t; continue; }
         // With the melt term the target is tF <= t; the kept plastic size only caps it.
-        const double tF = phi ? refine_size_target(param, var, n) : t;
+        const double tF = phi ? refine_size_target(param, var, old_connectivity, n) : t;
         if (tF <= refined_size[n]) continue;
         const double r = refined_size[n] / tF;   // < 1; the inflation factor stays on top
         metric[n] *= r;
@@ -2011,7 +2077,7 @@ static void build_metric_targets(const Param &param, const Variables &var,
     // F = metric_refine_factor; the kept factor acts on the plastic part only.
     if (param.mesh.mmg_metric_refine_phi) {
         for (int e = 0; e < nelem; ++e) {
-            const double f = phi_refine_factor(param, var, e);
+            const double f = phi_refine_factor(param, var, connectivity, e);
             if (f <= 1.0) continue;
 #ifdef THREED
             const double red = std::cbrt(1.0 / f);
@@ -8016,6 +8082,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             for (int e = 0; e < var.nelem; ++e)
                 old_heat_capacity[e] = checked_heat_capacity(*var.mat, e);
         }
+        if (param.mesh.mmg_compaction_nsub_target > 0.0) { // phi_factor_cap reads it while var.mat is null
+            const double phi_st = cf_storage_phi_floor(param, 0.0);
+            nsub_floor_dh.resize(var.nelem);
+            for (int e = 0; e < var.nelem; ++e)
+                nsub_floor_dh[e] = cf_pf_diffusivity(param, var, e, phi_st);
+        }
         delete var.mat;
         var.mat = nullptr;
 
@@ -8081,6 +8153,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                       param.mesh.meshing_elem_shape);
         }        
 #endif
+        nsub_floor_dh.clear();   // old-mesh indices: the new mesh reads D_h live once var.mat is rebuilt
 
         // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.
         int old_ntop_facets = 0;

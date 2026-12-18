@@ -379,6 +379,9 @@ restart-cmp:
 #      step, though every later regular frame stays bit-exact. One thread: the frame's melt-ledger
 #      scalars are OpenMP sums in thread-arrival order (Mac libomp, 4 threads: 3 of 26 differ run to run).
 #  36. Water loading (test-cf-kitchen-tiny under 1 km of water against item 5's dry run): cf_water_check.py.
+#  37. Subcycle cost floor (mesh.mmg_compaction_nsub_target = 1 on test-cf-phi-trigger-tiny against item 28's floor-off
+#      run): compaction-flow-tests/cf_nsub_floor_check.py -- completes through the step-0 and trigger remeshes (the floor's D_h is
+#      taken before remesh frees var.mat), an [nsub-floor] line per remesh with elements held, a coarser mesh.
 #      A uniform water layer adds the same p_w to the solid stress and to pf, so pf shifts by p_w and the
 #      compaction pressure, solid velocity and Darcy flux stay (tol 1e-4; measured <= 8e-6). A fluid datum
 #      without the water head misses by O(1). ~2 s.
@@ -523,6 +526,9 @@ cf-t0-run:
 	${PYTHON} ./compaction-flow-tests/cf_phi_init_check.py cf-phi-init-on-test cf-phi-init-off-test compaction-flow-tests/test-cf-phi-init-on-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-phi-trigger-tiny.cfg FRAME=7
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-phi-trigger-tiny.cfg FRAME=7
+	cd .. && OMP_NUM_THREADS=6 DES_EXE=benchmarks-cores/${EXE} DES_JSON=1 \
+		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_nsub_floor_check.py
+	rm -rf cf-nsub-floor-check
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-phi-sealed-tiny.cfg FRAME=2
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-phi-sealed-tiny.cfg FRAME=2
 	${MAKE} cf-skem
