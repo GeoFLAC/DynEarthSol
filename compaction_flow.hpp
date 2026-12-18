@@ -15,6 +15,9 @@ double compaction_flow_step_limit(const Param &param, const Variables &var);
 // the step starts from.
 void advance_compaction_flow(const Param &param, const Variables &var);
 
+// After the mesh has moved: each element keeps its liquid volume.
+void keep_liquid_volume(const Variables &var);
+
 // The Darcy flux of each element at the present state, in m/s.
 void compaction_darcy_flux(const Param &param, const Variables &var, array_t &flux);
 

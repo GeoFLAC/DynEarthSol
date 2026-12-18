@@ -29,7 +29,8 @@ performs, in this order:
 
 With pore fluid the place of the pressure update depends on the coupling mode
 (`update_pore_pressure()` and `HydraulicStep::advance()`, sections 2.5–2.7). Without
-finite-density water, `update_porosity()` follows the mechanics in every mode.
+finite-density water, `update_porosity()` follows the mechanics in every mode but compaction
+flow, which changes the porosity itself (section 2.6).
 
 
 | mode | pore pressure | heat |
@@ -502,7 +503,8 @@ $$
 $$
 
 with $\langle\cdot\rangle_n$ the mean by volume around node $n$ and $h$ the lowest height of an element; $k$, $\phi$ and
-$\dot\epsilon_v$ stay those of the start of the step. The fluid does not load the solid.
+$\dot\epsilon_v$ stay those of the start of the step. After the mesh update, `keep_liquid_volume()` scales $\phi$ by the
+ratio of old to new volume, so each element keeps its liquid. The fluid does not load the solid.
 
 The mean around a node is taken of the difference to the reference pressure of the solid, so a fluid on the
 lithostat is exact on any mesh. Another linear pressure is exact only where the limit of the weights does not act. It

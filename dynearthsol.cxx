@@ -1457,6 +1457,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
     }
 
     if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);
+    if (var.fluid_pressure) keep_liquid_volume(var);
 
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
     if (deposits_fractions || (var.steps != 0 && can_deposit(param, var, var.steps))) {

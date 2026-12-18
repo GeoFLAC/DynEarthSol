@@ -402,6 +402,18 @@ void advance_compaction_flow(const Param &param, const Variables &var)
         (*var.porosity)[e] = std::max((*var.porosity)[e] + (*var.edvoldt)[e] * var.dt, 0.);
 }
 
+void keep_liquid_volume(const Variables &var)
+{
+    MARK_CALL(var);
+    // volume_old: what each element had before the move, scaled by its growth in the surface processes.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e = 0; e < var.nelem; ++e)
+        (*var.porosity)[e] *= (*var.volume_old)[e] / (*var.volume)[e];
+}
+
 void compaction_darcy_flux(const Param &param, const Variables &var, array_t &flux)
 {
     start_flow(param, var, 0);

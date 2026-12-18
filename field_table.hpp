@@ -236,7 +236,7 @@ constexpr int slow_updates_interval = 10;
  F(radiogenic_source,                state(INIT|REMESH, FRAME, NEAREST),                                             ALWAYS,                                     "radiogenic source") \
  F(dyn_fric_coeff,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
  F(state_variable,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "friction state variable") \
- F(porosity,                         state(STEP, "advance_compaction_flow, surface_processes", FRAME, INTEGRAL), \
+ F(porosity,                         state(STEP, "advance_compaction_flow, surface_processes, keep_liquid_volume", FRAME, INTEGRAL), \
                                                                                                                      var.porosity && !var.pore_strain,           "porosity") \
  F(pending_shear_heat,               state(STEP, "update_temperature, accumulate_shear_heat, HydraulicStep::advance", FRAME|CHKPT, INTEGRAL), \
                                                                                                                      var.pending_shear_heat,                     "pending shear heat, shear heat version") \
@@ -694,6 +694,7 @@ constexpr bool names_members(const FieldList& list)
  F(surface_processes,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
  F(update_element_volumes,     STEP,           param.control.has_moving_mesh && !has_surface_exchange(param)) \
  F(update_element_volumes,     ISOSTASY,       param.control.has_moving_mesh) \
+ F(keep_liquid_volume,         STEP|ISOSTASY,  param.control.is_compaction_flow()) \
  F(restore_surface_porosity,   EVENT,          false) \
  F(compute_dt,                 STEP,           chooses_dt_every_step(param) && param.control.fluid_mass_option == 0) \
  F(HydraulicStep::surface_exchange, STEP,      has_surface_exchange(param)) \
