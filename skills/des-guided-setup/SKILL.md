@@ -69,14 +69,16 @@ the first frame for the first yielding and the time step.
   stops on an input error is a question for the user: what did the message say, and why?
 - In stage 6, the full run takes minutes and can outlast your command time limit. Have the
   user start it in their own terminal, or launch it so that it survives your shell (on
-  Linux, for example `setsid nohup ./dynearthsol2d case.cfg > run.log 2>&1 &`). Never restart
-  a run that is still going. Read the frames once it is done.
+  Linux, for example `setsid nohup ./dynearthsol2d case.cfg > run.log 2>&1 &`; macOS has no
+  `setsid`, so there have the user start it in their own terminal). Never restart a run that
+  is still going. Read the frames once it is done.
 - Read the frames yourself (`.vtkhdf`, with `h5py`, or ParaView) and compare them with the
   predictions, number by number. Where a prediction failed, ask why before saying anything
   about it, and before showing any measured number. For where the material yields at a
   frame, read `plastic strain-rate`: `plastic strain` is accumulated and includes the
-  initial strain of a weak zone. Check a reading that contradicts a sound prediction before
-  using it.
+  initial strain of a weak zone. With `is_outputting_averaged_fields = no` that rate is the
+  rate of a single step and can flicker: check more than one frame before calling a band
+  inactive. Check a reading that contradicts a sound prediction before using it.
 
 ## Sources
 

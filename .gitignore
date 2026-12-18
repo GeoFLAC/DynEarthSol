@@ -46,3 +46,4 @@ dynearthsol-gospl
 .link-flags.*
 .feature-deps.*
 /runs/
+.agents/
