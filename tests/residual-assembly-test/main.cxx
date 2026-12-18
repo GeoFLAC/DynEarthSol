@@ -2852,13 +2852,16 @@ static void test_thermal_subcycling() {
     m->param.control.has_darcy_heat_advection = true;
     reset_material(*m);
     for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    const double_vec start_temperature = m->temperature;
+    std::fill(old_temperature.begin(), old_temperature.end(), 273.);
     update_temperature(m->param, m->var, m->temperature, m->tmp_result);
     #pragma acc wait
     check("heat row bound", m->var.mat->thermal_step_limit, bound);
     double heat = 0;
     for (int n=0; n<nn; ++n) {
         check("subcycled heat eigenmode", m->temperature[n], 273 + decay*(n == 0 ? -NDIMS : 1));
-        check("thermal pressurization baseline untouched", old_temperature[n], 273);
+        check("thermal pressurization uses the start of the physical step",
+              old_temperature[n], start_temperature[n]);
         heat += capacity[n] * (m->temperature[n] - 273);
     }
     check("insulated heat conservation", heat, 0);
@@ -2916,7 +2919,7 @@ static void test_heat_remap() {
         int visits = 0;
         if (mode == 1)
             scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered,
-                                  const double_vec&) -> std::optional<double> {
+                                  const double_vec&, std::vector<ContentRemap::PoreOverlap>&) -> std::optional<double> {
                 ++visits;
                 check("pending heat shares covered volume with scalar remapping", covered, m->volume[e]);
                 check("retained target cell has no exterior contribution", uncovered, 0);
@@ -2956,7 +2959,7 @@ static void test_evolving_porosity_plastic_remap() {
     delete m;
 }
 
-static void test_fluid_state() {
+static void test_fluid_state(bool reject_transfer = false) {
     std::printf("[Finite-density Biot mass and thermodynamic tangents]\n");
     auto* m = new Fixture(); build_mesh(*m);
     bind_fields(*m,273.);
@@ -2968,8 +2971,20 @@ static void test_fluid_state() {
     p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus={1e8};
     p.grain_compressibility={1.0/1e8}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
     p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    double_vec strain(m->var.nelem,0.);
+    m->var.pore_strain = &strain;
+    p.biot_coeff[0] = .2; // A fixed host has no inverse for a new volume.
+    reset_material(*m);
+    const double target = reject_transfer ? .21 : std::nextafter(.2,1.);
+    const double residual = restore_host_porosity(m->var,0,target);
+    check("unrepresentable roundoff is recorded",residual == target-.2,1);
+    check("fixed receiver has no strain correction",strain[0],0);
+    p.biot_coeff[0] = .6;
     reset_material(*m);
     const MatProps& mat=*m->var.mat;
+    check("representable transfer has no residual",restore_host_porosity(m->var,0,.23),0);
+    check("receiving porosity from stored strain",mat.existing_porosity(0),.23);
+    strain[0] = 0.;
     for (double eps : {-.01,0.,.01})
         for (double theta : {0.,10.,30.}) {
             // Equal constituent moduli give a closed sealed-cell pressure.
@@ -3875,6 +3890,10 @@ static void test_material_anisotropy()
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1],"--reject-pore-transfer") == 0) {
+        test_fluid_state(true);
+        return 1;
+    }
     if(argc==2 && (std::strcmp(argv[1],"--reject-mc-return")==0 ||
                    std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0)) {
         test_rejected_mc_return(NDIMS==2 && std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0);

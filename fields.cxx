@@ -28,7 +28,7 @@ static void allocate_source_fields(const Param &param, Variables &var)
     var.injected_heat_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
 }
 
-void allocate_variables(const Param &param, Variables& var)
+void allocate_variables(const Param &param, Variables& var, bool saved_structure)
 {
     const int n = var.nnode;
     const int e = var.nelem;
@@ -69,10 +69,16 @@ void allocate_variables(const Param &param, Variables& var)
     }
     if (param.control.porosity_evolution_option)
         var.pore_strain = new double_vec(e, 0);
+    if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_porosity.empty())
+        var.plastic_porosity = new double_vec(e,0);
+    if (param.control.porosity_evolution_option &&
+        std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {
+        var.created_pores = new double_vec(e*NODES_PER_ELEM,0);
+        var.pore_fill = new double_vec(n,0);
+    }
     if (std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
                     [](double t) { return t > 0; })) {
         var.pore_dilation = new double_vec(e,0);
-        var.pore_plastic_increment = new double_vec(e,0);
         var.pore_recovery = new double_vec(e,0);
     }
 
@@ -107,12 +113,15 @@ void allocate_variables(const Param &param, Variables& var)
 
     var.strain_rate = new tensor_t(e, 0);
 
+    if (var.pore_dilation || var.plastic_porosity || var.created_pores)
+        var.pore_plastic_increment = new double_vec(e,0);
     var.mat = new MatProps(param, var);
     if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
         (param.mat.rheol_type & MatProps::rh_plastic) &&
         (!var.mat->has_partial_saturation || var.fluid_split)) {
         for (int m = 0; m < param.mat.nmat; ++m) {
-            if (param.ic.porosity[m] > 0 && param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m]) {
+            if (param.ic.porosity[m] > 0 && (param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m] ||
+                (!param.mat.frames.empty() && param.mat.frames[m].limit > 0))) {
                 var.plastic_pore_content = new double_vec(e, 0);
                 var.pending_plastic_pore_content = new double_vec(e, 0);
                 break;
@@ -601,6 +610,7 @@ void update_temperature(const Param &param, const Variables &var,
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
+    if (var.old_temperature) *var.old_temperature = temperature;
     int steps = 1;
     const bool advect_heat = param.control.has_darcy_heat_advection;
     const bool check_fixed_conduction = param.control.has_thermal_diffusion && param.control.fixed_dt > 0 &&
@@ -650,15 +660,25 @@ void ShearHeatReport::warn(int step)
 void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
 {
     if (!var.pending_shear_heat) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::ShearHeat, var)) {
+        const auto step = var.mpi->shear_heat_report();
+        report.count += step.count;
+        report.minimum = std::min(report.minimum, step.minimum);
+        report.omitted_energy += step.omitted_energy;
+        return;
+    }
+#endif
+    const int owned = mpi_element_end(var);
     #pragma acc wait
     int invalid = 0;
     int negative = 0;
     double minimum = 0, omitted_energy = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
-    for (int e = 0; e < var.nelem; ++e) {
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    for (int e = 0; e < owned; ++e) {
         const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;
         const double energy = density * (*var.volume)[e];
@@ -672,6 +692,15 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
         if (!(std::isfinite(energy) && std::isfinite((*var.pending_shear_heat)[e]))) invalid = 1;
     }
     if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        negative = var.mpi->sum(negative);
+        if (negative) {
+            var.mpi->minimum(&minimum, 1);
+            omitted_energy = var.mpi->sum(omitted_energy);
+        }
+    }
+#endif
     report.count += negative;
     report.minimum = std::min(report.minimum, minimum);
     report.omitted_energy += omitted_energy;

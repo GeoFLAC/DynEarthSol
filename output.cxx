@@ -389,7 +389,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(*var.porosity, "porosity");
     if (var.matrix_pressure)
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
-    if (param_.control.has_hydraulic_diffusion && var.mat->has_partial_saturation) {
+    if (param_.control.has_hydraulic_diffusion && (var.mat->has_partial_saturation || var.created_pores)) {
         double_vec pore_saturation(var.nelem), effective_pore_saturation(var.nelem), relperm(var.nelem), density(var.nelem);
         const Param &param = param_;
 #ifndef ACC
@@ -400,10 +400,10 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             ConstConnAccessor conn = (*var.connectivity)[e];
             double se, s;
             const double kr = element_mean_relative_permeability(*var.mat, e, conn, PressureLaws{*var.ppressure}, &se, &s);
+            density[e] = hydraulic_bulk_density(param, var, e, s, &s, &se);
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;
-            density[e] = hydraulic_bulk_density(param, var, e, s);
         }
         bin.write_cell_array(pore_saturation, "pore saturation");
         bin.write_cell_array(effective_pore_saturation, "effective pore saturation");
@@ -413,11 +413,27 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (var.pore_strain || var.mat->permeability_evolution_option) {
         double_vec phi(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
-            phi[e] = var.mat->phi(e);
+            phi[e] = var.mat->transport_porosity(e);
             perm[e] = var.mat->perm(e);
         }
         bin.write_cell_array(phi, "porosity");
         bin.write_cell_array(perm, "permeability");
+        if (param_.control.porosity_evolution_option == 2) {
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->phi(e);
+            bin.write_cell_array(phi,"storage porosity");
+        }
+        if (var.created_pores)
+            bin.write_point_array(*var.pore_fill,"created pore saturation");
+        if (var.created_pores || var.mat->evolving_frame()) {
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->alpha_biot(e);
+            bin.write_cell_array(phi,"Biot coefficient");
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->bulkm(e);
+            bin.write_cell_array(phi,"drained bulk modulus");
+            if (var.mat->evolving_frame()) {
+                for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->shearm(e);
+                bin.write_cell_array(phi,"drained shear modulus");
+            }
+        }
     }
     if (var.pore_dilation) {
         bin.write_cell_array(*var.pore_dilation,"pore dilation");
@@ -776,6 +792,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
+    if (var.created_pores) bin.write_aux_array(*var.created_pores,"created pore volume fractions");
+    if (param_.control.porosity_evolution_option == 2)
+        bin.write_scalar(2,"transport porosity model");
+    else if (var.plastic_porosity)
+        bin.write_cell_array(*var.plastic_porosity,"structural porosity");
     if (var.fluid_split) {
         bin.write_scalar(1,"hydraulic content model");
         bin.write_scalar(2,"hydraulic coupling version");
@@ -842,8 +863,10 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(*var.energy_balance,"sensible energy balance");
         bin.write_aux_array(var.split_energy_balance,"fixed-stress energy balance");
     }
-    if (var.pore_strain)
+    if (var.pore_strain) {
+        bin.write_scalar(1,"pore closure version");
         bin.write_cell_array(*var.pore_strain, "pore strain");
+    }
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
     if (param_.control.hydraulic_dt_multiplier > 1)

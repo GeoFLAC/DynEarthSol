@@ -2225,8 +2225,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             (var.porosity ? (*var.porosity)[e] : 0.);
         if (pore_volume_fractions) {
             pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
+            if (var.plastic_porosity && added > 0.) {
+                double &transport = (*var.plastic_porosity)[e];
+                transport += (sediment_phi-transport)*added;
+            }
             const double recoverable = var.pore_dilation
-                ? (var.mat->alpha_biot(e) - phi0) * std::expm1((*var.pore_dilation)[e])
+                ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),phi0,(*var.pore_dilation)[e])
                 : 0.;
             pore_volume_fractions[2*i+1] = recoverable * (1. - added);
         }
@@ -2299,6 +2303,29 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         if (plane_strain) (*var.stressyy)[e] -= shift;
     }
 
+}
+
+void restore_surface_porosity(const Variables& var, const double_vec& surface_pores)
+{
+    // Encode the mixed pore fractions against the receiving material, after refreshing it.
+    for (int i = 0; i < var.ntop_elems; ++i) {
+        const int e = (*var.top_elems)[i];
+        const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
+        const double alpha = var.mat->alpha_biot(e);
+        restore_host_porosity(var,e,phi);
+        if (var.pore_dilation) {
+            const double gap = alpha-phi;
+            double &dilation = (*var.pore_dilation)[e];
+            const double ref = var.mat->phi0(e);
+            if (recoverable != recovered_porosity(ref,alpha,phi,dilation)) {
+                if (!(gap > 0. && recoverable < phi))
+                    die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
+                dilation = phi-recoverable >= pore_transition(ref,alpha)
+                    ? std::log1p(recoverable/gap)
+                    : biot_pore_strain(ref,alpha,phi)-biot_pore_strain(ref,alpha,phi-recoverable);
+            }
+        }
+    }
 }
 
 void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)

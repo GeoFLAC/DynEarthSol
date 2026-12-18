@@ -8,6 +8,7 @@
 #include "bc.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
+#include "hydraulics.hpp"
 #include "matprops.hpp"
 #include "rheology.hpp"
 #include "utils.hpp"
@@ -127,6 +128,7 @@ void MechanicalState::restore(Variables& var) const
 namespace {
 
 struct PTWorkspace {
+    HydraulicStep *water = nullptr;
     MechanicalState start;
     VelocityConstraints constraints;
     tensor_t lagged_stress;
@@ -267,6 +269,7 @@ double evaluate_mechanical_trial(const Param& param, Variables& var,
                   *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
                   *var.strain_rate, *var.ppressure, *var.dppressure, *var.vel,
                   *var.dyn_fric_coeff, *var.state_variable, true, initial_equilibrium);
+    if (w.water) w.water->project_trial(param,var);
     if (param.control.is_using_mixed_stress)
         NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                    param.mat.is_plane_strain ? var.stressyy : nullptr);
@@ -287,7 +290,7 @@ const char* pt_status_name(PTStatus status)
     return "unknown";
 }
 
-PTResult solve_pt(const Param& param, Variables& var, bool initial)
+PTResult solve_pt(const Param& param, Variables& var, bool initial, HydraulicStep *water=nullptr)
 {
     const int nn = mpi_node_end(var), ee = mpi_element_end(var);
     #pragma acc wait
@@ -296,6 +299,7 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial)
     const bool adaptive = param.control.PT_option == 1;
     std::unique_ptr<PTWorkspace> owner(new PTWorkspace(var.nelem, var.nnode, adaptive));
     PTWorkspace& w = *owner;
+    w.water = water;
     var.PT_force_residual_valid = false;
     w.start.capture(var);
     for (int n=0; n<nn; ++n)
@@ -496,13 +500,13 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial)
 } // anonymous namespace
 
 
-PTResult run_physical_step_pt(const Param& param, Variables& var)
+PTResult run_physical_step_pt(const Param& param, Variables& var, HydraulicStep *water)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PhysicalPT, var, var.slip_step_increment))
         return var.mpi->pt_result();
 #endif
-    return solve_pt(param, var, false);
+    return solve_pt(param, var, false, water);
 }
 
 PTResult run_initial_equilibrium_pt(const Param& param, Variables& var)
