@@ -29,17 +29,13 @@ OUTSIDE = {
     "elemmarkers": "markers on rank zero", "markers_in_elem": "markers on rank zero",
     # Scratch arrays that each mesh allocates for itself.
     "ntmp": "scratch", "ctmp": "scratch", "etmp": "scratch", "etmp_int": "scratch",
-    "tmp_result": "scratch",
+    "tmp_result": "scratch", "old_temperature": "physical-step baseline from local temperature",
     # Lookup tables, identical everywhere.
     "log_table": "table", "sin_table": "table", "tan_table": "table",
-    # Five accepted-step sums; the metadata carries them and every rank holds the reduced values.
+    # Accepted-step sums travel in the metadata and are reduced on all ranks.
     "fluid_balance": "reduced over the ranks",
-    # Coupled models that check_mpi_support() in input.cxx refuses in MPI builds.
-    **{name: "refused under MPI" for name in (
-        "heat_source", "injected_heat_rate", "injected_volume_rate", "old_temperature",
-        "pending_shear_heat", "shear_heating_rate", "energy_balance", "fluid_split",
-        "pending_temperature", "pore_dilation", "pore_plastic_increment",
-        "pore_recovery", "pore_strain", "solid_capacity", "solid_mass", "vel_highpass_mean")},
+    "energy_balance": "reduced over the ranks",
+    "vel_highpass_mean": "high-pass damping refused under MPI",
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"

@@ -172,6 +172,29 @@ def main():
                 assert thin[1, 0] - thin[0, 0] == width and np.all(b[:, 0] - a[:, 0] == width)
                 pairs.extend(((thin, thin), (a, b)))
                 expected.extend((width/6, (1-width)**3/6))
+        # A nearly unchanged cell can put successive median-dual cuts
+        # on the same face. Every donor corner must still be used once.
+        # The smaller simplex is contained in the receiving one.
+        donor = []
+        for shrink in (0., 2.**-40, 2.**-24, 2.**-16, .03):
+            for i in range(1, dimension+1):
+                small = unit.copy()
+                small[i] *= 1-shrink
+                donor.append((small, unit))
+        if dimension == 3:
+            # A shifted, compressed boundary tetrahedron from the PT
+            # opening test. Its top face moves only in the x direction.
+            top = -0.024199999999999965
+            cell = np.array([[0., .5, top], [0., 1., top], [.5, .5, top], [0., .5, -.5121]])
+            small = cell.copy()
+            small[2, 0] = .49999996530564833
+            donor.append((small, cell))
+        n = dimension+1
+        pieces = overlap_output(exe, donor, '--corners').reshape(-1, n, n)
+        opposite = overlap_output(exe, [(y, x) for x, y in donor], '--corners').reshape(-1, n, n)
+        share = np.array([abs(np.linalg.det(x[1:]-x[0]))/math.factorial(n) for x, _ in donor])
+        np.testing.assert_allclose(pieces.sum(axis=1), np.repeat(share[:, None], n, axis=1), rtol=3e-11)
+        np.testing.assert_allclose(pieces, opposite.swapaxes(1, 2), atol=2e-12, rtol=3e-11)
         volume, product = calculate(exe, pairs)
         reverse, transpose = calculate(exe, [(b, a) for a, b in pairs])
         np.testing.assert_allclose(volume, expected, rtol=2e-10, atol=2e-12)

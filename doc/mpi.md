@@ -179,6 +179,19 @@ timestep bounds. Boundary conditions use global wall extents; node owners supply
 authoritative values. Residual norms use a global sum, whose rounding can vary
 with process count.
 
+Each rank advances porosity, permeability, pore recovery, shear heating and
+coupled heat and water transport on its compact mesh. With finite-density
+flow, each node owner computes storage and fluxes over its full element patch.
+Ranks agree on the shortest stable substep and retry together if any local
+inverse fails. Neighboring ranks share the accepted pressure, temperature
+when coupled, and donor mass or final filling fraction for opening pores.
+The owner of a draining node also shares its total outflow when the
+water supply limits the flux. Water and energy budgets count each owned
+node once. Only the sums can differ by reduction order. Element corners
+stay in simplex order across redistribution, remeshing and restart.
+The [pore storage model](../benchmarks/poromechanics/pore-storage.md#inputs-and-diagnostics)
+has the same physical input restrictions for serial and distributed runs.
+
 Rank zero drives initialization/isostasy, scheduling, phase changes, marker
 creation/correction, prescribed-slip band selection, MMG/interpolation,
 surface management and output. Workers wait during this work.
@@ -332,13 +345,15 @@ The 3D pair is optional. Results, logs, configurations and snapshots are retaine
 in a fresh directory. The driver uses the defaults, anisotropy, core-complex,
 core-complex/MMG and subduction examples, capping duration and adjusting output.
 Additional cases cover hybrid MPI/OpenMP, hydraulic diffusion, partly saturated
-flow, pseudo-transient iterations, thermal-off, repeated remeshing, restart, isostasy, averaged
+flow, pore opening, thermal pore recovery, a three-to-two-rank pore restart,
+pseudo-transient iterations, thermal-off, repeated remeshing, restart, isostasy, averaged
 outputs, empty partitions and error termination. At least eight local MPI slots
 are needed for the default rank matrix.
 
 Saved physical VTKHDF datasets, including complete vectors/tensors, connectivity
-and marker records, must be finite and byte-identical to the parent; walltime is
-excluded. The standard comparator also runs. The repository reference workflow
+and marker records, must be finite and byte-identical to the parent except
+for rounding in the nodal sums of fluid volume or mass. Wall time and frame
+identifiers are excluded. The standard comparator also runs. The repository reference workflow
 remains required:
 
 ```sh

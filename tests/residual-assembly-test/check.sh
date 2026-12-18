@@ -27,6 +27,17 @@ for des_option in --reject-mc-return --reject-mc-return-pure-2d; do
     expect_rejection "$des_option" 'non-finite trial stress'
 done
 # A law that jumps up where the return lands: no increment records itself.
-for des_option in --reject-mc-jump --reject-mc-cap-jump; do
+# --reject-evp-jump: the same law under rh_evp, where the Maxwell stress is outside too.
+for des_option in --reject-mc-jump --reject-mc-cap-jump --reject-evp-jump; do
     expect_rejection "$des_option" 'no plastic increment returns the stress'
 done
+
+des_transfer_log="${des_test_exe}.rejected.log"
+des_status=0
+"$des_test_exe" --reject-pore-transfer > "$des_transfer_log" 2>&1 || des_status=$?
+if [ "$des_status" -ne 50 ] || ! grep -q 'outside the receiving Biot porosity range at element 0' "$des_transfer_log"; then
+    cat "$des_transfer_log"
+    echo "FAIL: expected an inadmissible pore transfer to stop at element 0 with status 50"
+    exit 1
+fi
+echo "PASS: the receiving host rejects an inadmissible pore volume"

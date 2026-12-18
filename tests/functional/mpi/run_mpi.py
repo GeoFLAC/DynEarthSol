@@ -32,7 +32,7 @@ ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel", "side wa
 # the larger of the reference's largest entry and the volume the case's sources move
 # in a step (source_rate times dt) stands in for it: sources of opposite rate cancel
 # in every entry. Every other dataset, the fields included, must still match exactly.
-NODE_SUMS = {"fluid balance"}
+NODE_SUMS = {"fluid balance", "fluid mass balance"}
 SLIP_CASES = {
     "step": (40, 10),
     "ramp": (40, 10),
@@ -460,6 +460,94 @@ def main():
         exact=all([compare(reference,current,frame,env) for frame in range(1,5)])
         results["checks"].append(dict(case=label,ranks=2,bit_exact=exact,timing=timing))
         print(f"{label}: {'bit-exact' if exact else 'within rounding of the node sums'}",flush=True)
+
+    # Use the same cells as the water-budget tests. Exercise both histories,
+    # including newly wetted corners carried through a change of partition.
+    sys.path.insert(0, str(ROOT / "tests/functional/hydromechanics"))
+    import h5py
+    import check_mass
+    import check_plastic_content
+    import check_recovery
+
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        suffix = "" if ndims == 2 else "3d"
+        for case in ("recovery", "opening", "pt-opening-heat", "pt-frame"):
+            if case == "recovery":
+                cfg = check_recovery.configuration("explicit", 10, sealed=True)
+                cfg["control"].update(has_thermal_diffusion="true", has_shear_heating="true",
+                                      has_darcy_heat_advection="true", has_thermal_pressurization="true")
+                cfg["bc"].update(surface_temperature="293", mantle_temperature="293", vbc_val_z1="-.01")
+                cfg["mat"]["fluid_alpha"] = "[0.0002]"
+                required = {"PoreStart", "Porosity", "ShearHeat", "Temperature"}
+            elif case == "pt-frame":
+                # A three-way partition of this unit cell can leave the
+                # checkpoint writer empty. Pressure must still be consumed.
+                cfg = check_mass.configuration()
+                cfg["sim"]["has_marker_output"] = "true"
+                cfg["bc"]["vbc_val_z1"] = "-.001"
+                required = {"PoreStart", "PhysicalPT", "FluidStep"}
+            else:
+                cfg = check_plastic_content.configuration("pt" if case == "pt-opening-heat" else "explicit", 10)
+                cfg["control"].update(fluid_mass_option="1", porosity_evolution_option="2",
+                                      is_using_mixed_stress="true")
+                cfg["bc"].update(vbc_val_z1="-.02", hbc_x0="2", hbc_val_x0="8000")
+                cfg["ic"]["porosity_by_mattype"] = "[0]"
+                cfg["mat"].update(permeability_evolution_option="1", hydraulic_perm="[1e-9]",
+                                  biot_coeff="[0]", permeability_reference_porosity="[0.2]")
+                required = {"PoreStart", "FluidStep"}
+                if case == "pt-opening-heat":
+                    cfg["control"].update(has_thermal_diffusion="true", has_darcy_heat_advection="true",
+                                          has_thermal_pressurization="true")
+                    cfg["ic"].update(temperature_option="4", temperature_background="273",
+                                     temperature_anomaly_amplitude="0")
+                    cfg["bc"].update(surface_temperature="273", mantle_temperature="273")
+                    cfg["mat"].update(alpha="[3e-5]", fluid_alpha="[.0002]", heat_capacity="[1000]",
+                                      fluid_heat_capacity="[4180]")
+                    required.add("PhysicalPT")
+            cfg["sim"].update(modelname="result", max_steps="40", output_step_interval="10")
+            label = f"pore-{case}-{ndims}d"
+            reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+            with h5py.File(reference / "result.save.000002.vtkhdf") as checkpoint:
+                history = "pore dilation" if case == "recovery" else "fluid mass"
+                if not (checkpoint[history][:] > 0).any():
+                    raise RuntimeError(f"{label}: no {history} at restart")
+            for ranks in (3, 2):
+                if ranks == 2:
+                    cfg["sim"].update(is_restarting="yes", restarting_from_modelname=str(current / "result"),
+                                      restarting_from_frame="2")
+                current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+                if case == "pt-frame":
+                    with h5py.File(current / "result.save.000004.vtkhdf") as checkpoint:
+                        assert checkpoint["Checkpoint/hydraulic pressure consumed"][0] == 1
+                if not required.issubset(timing["kernels"]):
+                    raise RuntimeError(f"{label}: missing distributed pore updates")
+                frames = range(1, 5) if ranks == 3 else (3, 4)
+                if case == "pt-opening-heat":
+                    # Use the PT force scale for residuals in this loaded plastic cell.
+                    from run_pt_mpi import compare_outputs
+                    report = compare_outputs(reference, current, rtol=1e-8, atol=1e-12, frames=frames)
+                    exact = report["bit_exact"]
+                else:
+                    exact = all([compare(reference, current, frame, env) for frame in frames])
+                results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
+            print(f"{label}: MPI and repartitioned restart passed", flush=True)
+
+        # Refine after the first heat update. Both the size and numbering
+        # of the temperature baseline change with the mesh.
+        cfg = read_config(ROOT / "tests/functional/pt_remesh_restart.cfg", inline_comment_prefixes=("#", ";"))
+        cfg["sim"].update(modelname="result", max_steps="2")
+        cfg["control"].update(porosity_evolution_option="1", PT_absolute_tolerance="1e-8",
+                              has_thermal_diffusion="true")
+        cfg["mat"]["permeability_evolution_option"] = "1"
+        label = f"pore-remesh-{ndims}d"
+        reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+        current, timing = run(label + "-mpi2", cfg, executables["mpi" + suffix], 2)
+        if not timing["remeshes"]:
+            raise RuntimeError(f"{label}: expected mesh refinement")
+        frames = sorted(int(p.name.split(".")[-2]) for p in reference.glob("result.save.*.vtkhdf"))
+        exact = all([compare(reference, current, frame, env) for frame in frames])
+        results["checks"].append(dict(case=label, ranks=2, bit_exact=exact, timing=timing))
+        print(f"{label}: {timing['remeshes']} remeshes passed", flush=True)
 
     # A well on a mesh pushed from one side, which moves some ranks' nodes and not others:
     # the screen moves with the material on every rank as in serial.
@@ -917,7 +1005,8 @@ def main():
     # a fixed mesh in 2D and 3D, MMG remeshing, which remaps the water content
     # on root, the saturation-weighted storage, and physical inertia, which
     # rebuilds the mass from the pressure at every step.
-    unsaturated = [("fixed", 2), ("remesh", 2), ("weighted", 2), ("inertia", 2)]
+    unsaturated = [("fixed", 2), ("remesh", 2), ("weighted", 2), ("inertia", 2),
+                   ("layer", 2), ("unused", 2)]
     if args.serial3d:
         unsaturated.append(("fixed", 3))
     for variant, ndims in unsaturated:
@@ -929,6 +1018,14 @@ def main():
                           pore_saturation_alpha="[1e-6]", pore_saturation_n="[1.6]",
                           pore_saturation_residual="[0.1]")
         cfg["bc"].update(hbc_z1="3", hbc_val_z1="-1e-10")
+        if variant in ("layer", "unused"):
+            # One partition can be entirely saturated. Both ranks must
+            # exchange the same hydraulic fields, even when the layer is absent.
+            cfg["mesh"].update(xlength="4000", zlength="20000")
+            cfg["ic"].update(mattype_option="1", num_mattype_layers="2",
+                             layer_mattypes="[1,0]" if variant == "layer" else "[0,0]",
+                             mattype_layer_depths="[0.1]", porosity_by_mattype="[0.1,0.1]")
+            cfg["mat"].update(num_materials="2", pore_saturation_option="[0,1]")
         if variant == "weighted":
             cfg["mat"]["pore_saturation_storage_option"] = "1"
         if variant == "inertia":

@@ -39,6 +39,13 @@ It does not qualify full-solve convergence, remeshing or physical RSF aging.
 stress and strain, and a uniaxial stress is turned through 45 degrees.
 The viscosity's activation-volume factor is checked against exp(P·V/(nRT)).
 
+The elasto-visco-plastic fixture gives `rh_evp` and `rh_evp_rsf` a Maxwell
+candidate with the smaller second invariant, on each side of the yield surface;
+the stored stress and plastic strain must be those of the Maxwell model inside
+it and those of the plastic model outside. `--reject-evp-jump` has both
+candidates outside with the plastic return rejected; the run must stop with
+status 54.
+
 `../functional/pt_initial_checkpoint.py EXECUTABLE CONFIG OUTPUT_DIRECTORY`
 uses a supplied short PT case to check that frame-zero initialization
 is complete, then compares all physical frame fields after a frame-zero

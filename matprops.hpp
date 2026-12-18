@@ -12,8 +12,62 @@ inline double biot_porosity(double phi0, double alpha, double eps)
     return alpha == phi0 ? phi0 : phi0 - (alpha - phi0) * std::expm1(-eps);
 }
 
+// Bound d(log phi)/d eps by the initial fractional pore-volume response
+// alpha/phi0. At the crossover the Biot and exponential tangents agree.
+#pragma acc routine seq
+inline double pore_transition(double phi0, double alpha)
+{
+    return phi0 > 0 ? phi0*(alpha/(phi0+alpha)) : 0;
+}
+
+#pragma acc routine seq
+inline double pore_coupling(double phi0, double alpha, double phi)
+{
+    if (phi >= phi0 || phi0 == 0 || alpha <= phi0) return alpha;
+    return std::min(alpha, phi + alpha*(phi/phi0));
+}
+
+// Advance from any point of the same curve, including a reversal in its
+// exponential tail. An initially empty pore can still open by dilation.
+#pragma acc routine seq
+inline double advance_porosity(double phi0, double alpha, double phi, double eps)
+{
+    if (phi0 == 0 || alpha <= phi0 || (eps >= 0 && phi >= phi0))
+        return biot_porosity(phi,alpha,eps);
+    const double join = pore_transition(phi0,alpha);
+    if (phi < join) {
+        if (eps <= 0) return phi*std::exp(eps*(alpha/phi0));
+        const double to_join = std::log(join/phi)*(phi0/alpha);
+        if (eps <= to_join) return phi*std::exp(eps*(alpha/phi0));
+        return biot_porosity(join,alpha,eps-to_join);
+    }
+    const double next = biot_porosity(phi,alpha,eps);
+    if (next >= join || !std::isfinite(eps)) return next;
+    const double tail = eps+std::log1p((phi-join)/(alpha-phi));
+    return join*std::exp(tail*(alpha/phi0));
+}
+
+// Recoverable pore fraction. Keep small changes accurate on each side.
+#pragma acc routine seq
+inline double recovered_porosity(double ref, double alpha, double phi, double strain)
+{
+    if (strain == 0 || phi == 0) return 0;
+    const double loss = (alpha-phi)*std::expm1(strain);
+    if (ref == 0 || alpha <= ref) return loss;
+    const double join = pore_transition(ref,alpha);
+    if (phi <= join) return -phi*std::expm1(-strain*(alpha/ref));
+    if (phi-loss >= join) return loss;
+    return phi-advance_porosity(ref,alpha,phi,-strain);
+}
+
+#pragma acc routine seq
 inline double biot_pore_strain(double phi0, double alpha, double phi)
 {
+    if (phi < phi0 && alpha > phi0) {
+        const double join = pore_transition(phi0,alpha);
+        if (phi < join)
+            return -std::log1p((phi0-join)/(alpha-phi0)) + std::log(phi/join)*(phi0/alpha);
+    }
     const double reference_gap = alpha-phi0;
     const double change = (phi0-phi)/reference_gap;
     return change > -.5 ? -std::log1p(change) : std::log(reference_gap/(alpha-phi));
@@ -148,6 +202,71 @@ public:
     #pragma acc routine seq
     double phi(int e) const;
     #pragma acc routine seq
+    double transport_porosity(int e) const;
+    #pragma acc routine seq
+    double existing_porosity(int e) const;
+    #pragma acc routine seq
+    double existing_biot(int e) const;
+    #pragma acc routine seq
+    double host_coupling(int e) const;
+    struct StoragePoint { double phi, coupling; };
+    #pragma acc routine seq
+    StoragePoint host_state(int e, double strain) const;
+    #pragma acc routine seq
+    StoragePoint material_state(int m, double strain) const;
+    #pragma acc routine seq
+    bool mixed_frame(int e) const { return !frames.empty() && nmat > 1 && sole_material[e] < 0; }
+    #pragma acc routine seq
+    double pore_coordinate(int e, double phi) const;
+    #pragma acc routine seq
+    double strain_at(int e) const { return pore_strain ? (*pore_strain)[e] : 0; }
+    #pragma acc routine seq
+    bool evolving_frame() const { return !frames.empty(); }
+    #pragma acc routine seq
+    double opened_biot(int e, double pore) const;
+    #pragma acc routine seq
+    StoragePoint opened_state(int e, double pore, double dx) const;
+    // Frame evaluation is element-local. The caller supplies pressure effects
+    // through pore strain and opening, independent of the pressure discretization.
+    #pragma acc routine seq
+    DrainedFrame drained_frame(int e) const;
+    // Shear slope is dG/dphi at fixed plastic history.
+    struct ElasticFrame { double bulk, shear, shear_slope, coupling, phi; };
+    #pragma acc routine seq
+    ElasticFrame elastic_frame(int e, double strain, double opened, bool derivative=true) const;
+    #pragma acc routine seq
+    void elastic_moduli(int e, double &bulk, double &shear) const
+    {
+        if (evolving_frame()) {
+            const auto f = drained_frame(e);
+            bulk = f.bulk;
+            shear = f.shear;
+        } else {
+            bulk = bulkm(e);
+            shear = shearm(e);
+        }
+    }
+    #pragma acc routine seq
+    bool frame_valid(int e) const;
+    #pragma acc routine seq
+    double compaction_factor(int e) const;
+    #pragma acc routine seq
+    double dilation_capacity(int e, double trial) const;
+    #pragma acc routine seq
+    bool has_dilation_limit() const { return !critical_porosity.empty(); }
+
+    // Volume-weighted properties of the initially intact constituents.
+    struct PoreFrame {
+        double weight = 0, plastic = 0, beta = 0;
+    };
+    #pragma acc routine seq
+    PoreFrame pore_frame(int e) const { return has_opening_material ? pore_frames[e] : PoreFrame{}; }
+    #pragma acc routine seq
+    bool can_open(int e) const { return has_opening_material && pore_frames[e].weight > 0; }
+    bool has_opening_material = false;
+    #pragma acc routine seq
+    double created_porosity(int e) const;
+    #pragma acc routine seq
     double phi0(int e) const;
     #pragma acc routine seq
     double perm(int e) const;
@@ -180,16 +299,33 @@ public:
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
-    // Unnormalized pore share: the material weight times its reference porosity.
     #pragma acc routine seq
-    double pore_weight(int e, int m) const { return material_weight(e, m) * porosity0[m]; }
+    int fluid_material(int e) const { return nmat == 1 ? 0 : sole_material[e]; }
+    #pragma acc routine seq
+    double reference_biot(int m) const { return biot_coeff[m]; }
+    // Unnormalized share of host pores. A common factor cancels for a single material.
+    #pragma acc routine seq
+    double pore_weight(int e, int m) const
+    {
+        const double w = material_weight(e,m);
+        if (!w || !porosity0[m]) return 0;
+        return w*(mixed_frame(e) ? material_state(m,strain_at(e)).phi : porosity0[m]);
+    }
     // Intrinsic permeability of material m (m^2).
     #pragma acc routine seq
-    double material_permeability(int m) const { return hydraulic_perm[m]; }
+    double material_permeability(int m, double pore) const;
     // Saturation law of material m; has_partial_saturation when any law is unsaturated.
     #pragma acc routine seq
     const SaturationLaw &saturation_law(int m) const { return saturation_laws[m]; }
+    #pragma acc routine seq
+    double retention_pressure(int m, double p) const
+    {
+        return equivalent_pressure(saturation_laws[m],p,retention_integrals.empty() ?
+                                   nullptr : &retention_integrals[m]);
+    }
     const bool has_partial_saturation;
+    // Communication and pressure assembly use the same active laws on every rank.
+    bool active_retention = false;
     const bool use_saturated_heat_capacity;
     // Partly saturated pores store fluid compressibility only in their water.
     const bool saturation_weighted_storage;
@@ -231,6 +367,7 @@ public:
         double pls, end;
         double cohesion, friction, dilation;
         double dcohesion, dfriction, ddilation;
+        int element;
         int rsf;              // 0: none; 1: rate and state; 2: frozen friction
         double rsf_terms[2];  // added to tan(friction), in this order
         AngleFactors factors;               // at pls
@@ -289,6 +426,8 @@ public:
     // element list must contain every element whose weights could have changed.
     bool refresh_elem_cache(const int_vec *elements = nullptr);
 
+    const bool finite_density;
+    const bool plastic_transport;
     const bool is_plane_strain;
     const double visc_min;
     const double visc_max;
@@ -330,6 +469,8 @@ private:
 
     // A porosity table excludes nonporous materials from fluid property means.
     #pragma acc routine seq
+    int single_value(const double_vec &values, int e, const double_vec *porosity) const;
+    #pragma acc routine seq
     double arithmetic_property(const double_vec &values, int e,
                                const double_vec *porosity = nullptr) const;
     #pragma acc routine seq
@@ -362,18 +503,34 @@ private:
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
                            MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
+    std::vector<PoreFrame> pore_frames;
+    std::vector<FrameCurve> frames;
+    struct PoreSample { double x, phi, slope, curvature, bulk, shear; };
+    std::vector<PoreSample> samples;
+    int_vec offsets;
+    void prepare_storage();
+    #pragma acc routine seq
+    StoragePoint curve_state(int m, double strain, int *interval=nullptr) const;
+    #pragma acc routine seq
+    DrainedFrame sample_frame(int m, int interval, const StoragePoint &state) const;
+    #pragma acc routine seq
+    double curve_coordinate(int m, double phi) const;
+    #pragma acc routine seq
+    PoreFrame intact_frame(int e) const;
 
     // Flat copy of elemmarkers, or of the material volume fractions, kept ONLY to
     // detect that it moved. A version counter bumped by each mutation site would go
     // stale the first time one is added.
     int_vec cache_markers;
+    // A single constituent needs no averaging in the transport substeps.
+    int_vec sole_material;
     double_vec cache_fractions;
     double_vec heat_capacity, therm_cond;
     double_vec fluid_heat_capacity;
     double_vec pls0, pls1;
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
-    double_vec dilation_angle0, dilation_angle1;
+    double_vec dilation_angle0, dilation_angle1, critical_porosity;
     // Change of cohesion and friction and dilation angles per unit plastic
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;
@@ -385,12 +542,13 @@ private:
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm, fluid_rho0;
     double_vec dual_porosity_storage, dual_porosity_exchange;
-    double_vec permeability_exponent;
+    double_vec permeability_exponent, permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
-    const double_vec *pore_strain;
+    const double_vec *pore_strain, *plastic_porosity, *created_pores;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;
+    std::vector<VanGenuchtenIntegral> retention_integrals;
 
     // rate-and-state friction
     double_vec direct_a, evolution_b, characteristic_velocity, characteristic_distance;
@@ -421,7 +579,7 @@ private:
     // rsf selects the library trigonometry of rate-and-state instead of the
     // tables of Mohr-Coulomb.
     #pragma acc routine seq
-    AngleFactors angle_factors(double phi, double psi, bool rsf) const;
+    AngleFactors angle_factors(int e, double phi, double psi, bool rsf) const;
     // The angle factors of the piece at friction angle phi and dilation angle
     // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
     #pragma acc routine seq
@@ -437,9 +595,8 @@ private:
     Strength strength_from(double cohesion, const AngleFactors& factors) const;
     #pragma acc routine seq
     void finish_piece(StrengthPiece& piece) const;
-    // The strength of cohesion and angles phi and psi in degrees; rsf as for angle_factors.
     #pragma acc routine seq
-    Strength derived_strength(double cohesion, double phi, double psi, bool rsf) const;
+    double dilation_factor(int e) const;
 };
 
 

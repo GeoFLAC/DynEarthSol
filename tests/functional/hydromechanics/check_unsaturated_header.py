@@ -16,7 +16,7 @@ from scipy.optimize import brentq
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / 'benchmarks' / 'poromechanics'))
-from unsaturated_reference import SaturationLaw, advance_content, equivalent_pore_pressure
+from unsaturated_reference import SaturationLaw, advance_content, equivalent_pore_pressure, retention_pressure
 
 MODEL = {'van_genuchten': 1, 'brooks_corey': 2, 'gardner': 3}
 LAWS = (SaturationLaw('van_genuchten', 1 / 5e3, 1.6, 0.1),
@@ -55,6 +55,20 @@ class Header(unittest.TestCase):
                 got = self.run_driver([f'eval {spec(r)} {x:.17g}' for x in p])
                 want = np.column_stack([r.se(p), r.dse(p), r.sat(p), r.kr(p), equivalent_pore_pressure(r, p)])
                 np.testing.assert_allclose(got, want, rtol=2e-13, atol=1e-300)
+
+    def test_retention_pressure(self):
+        # Sample both sides of air entry, the beta-series join and the
+        # logarithmic and asinh limits, including their neighborhoods.
+        extra = [SaturationLaw('van_genuchten',2e-4,n) for n in (1.1,1.999999,2.,2.000001,4.)]
+        extra += [SaturationLaw('brooks_corey',2e-4,n,.1) for n in (.999999,1.,1.000001,2.)]
+        for r in (*LAWS,*extra):
+            with self.subTest(r.model,n=r.n):
+                p = np.r_[-np.geomspace(.001,100,21),-1.,0.,1.]/r.alpha
+                got = self.run_driver([f'load {spec(r)} {x:.17g}' for x in p])[:,0]
+                want = [retention_pressure(r,x) for x in p]
+                np.testing.assert_allclose(got,want,rtol=2e-13,atol=0)
+                wet = p >= r.p_sat
+                np.testing.assert_array_equal(got[wet],p[wet])
 
     def test_saturated_model_is_inert(self):
         got = self.run_driver([f'eval 0 1e-4 2 0.1 {x:.17g}' for x in (-1e6, -1.0, 0.0, 5e4)])

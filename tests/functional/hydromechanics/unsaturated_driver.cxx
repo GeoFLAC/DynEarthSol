@@ -1,6 +1,7 @@
 // Command driver for check_unsaturated_header.py; reads stdin, one command
 // per line, and prints results with 17 significant digits.
 //   eval model alpha n sr p        -> se dse sat kr bishop
+//   load model alpha n sr p        -> integral of S dp
 //   pinv model alpha n sr se       -> p
 //   advance hmass p dm count {model alpha n sr weight}*count -> x change(x) invalid
 //   weighted hmass p dm count {model alpha n sr weight fluid}*count -> x change(x) invalid
@@ -55,6 +56,11 @@ int main()
             const double se = effective_saturation(r, p, &dse);
             std::printf("%.17g %.17g %.17g %.17g %.17g\n", se, dse,
                         saturation(r, p), relative_permeability(r, p), se * p);
+        } else if (cmd == "load") {
+            const SaturationLaw r = read_law(std::cin);
+            VanGenuchtenIntegral vg;
+            if (r.model == saturation_van_genuchten && r.n != 2) vg.initialize(r.n);
+            std::printf("%.17g\n", equivalent_pressure(r,num(std::cin),&vg));
         } else if (cmd == "pinv") {
             const SaturationLaw r = read_law(std::cin);
             std::printf("%.17g\n", pressure_of_effective_saturation(r, num(std::cin)));

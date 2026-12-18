@@ -80,6 +80,80 @@ inline double saturation(const SaturationLaw &r, double p)
     return saturation_of_effective(r, effective_saturation(r, p));
 }
 
+// Integral of (1+x^n)^(1/n-1) from 0 to x. With a=1/n, b=1-2a,
+// z=x^n/(1+x^n), this is a B_z(a,b) (DLMF 8.17). Expand the
+// integrand only on [0,1/2]. Above 1/2 integrate the complementary
+// series from 1-z to 1/2, which also works for b <= 0.
+// Cache both binomial series per law. At arguments <= 1/2 the
+// geometric tail beyond DBL_MANT_DIG+1 terms is below roundoff.
+struct VanGenuchtenIntegral {
+    static constexpr int order = DBL_MANT_DIG + 1;
+    double low[order], high[order], base, half_power;
+
+    #pragma acc routine seq
+    static double polynomial(const double *c, double z)
+    {
+        // Three independent Horner chains shorten the dependency path
+        // without approximating the integral or changing its series order.
+        static_assert(order % 3 == 0);
+        const double cube = z*z*z;
+        double a = c[order-3], b = c[order-2], d = c[order-1];
+        for (int i = order-6; i >= 0; i -= 3) {
+            a = c[i]+cube*a;
+            b = c[i+1]+cube*b;
+            d = c[i+2]+cube*d;
+        }
+        return a+z*(b+z*d);
+    }
+
+    void initialize(double n)
+    {
+        const double a = 1/n, b = 1-2*a;
+        double c = 1, d = 1;
+        for (int i = 0; i < order; ++i) {
+            low[i] = a*c/(a+i);
+            c *= (i+1-b)/(i+1);
+            d *= (i+1-a)/(i+1);
+            high[i] = a*d/(b+i+1);
+        }
+        half_power = std::exp2(-b);
+        base = std::exp2(-a)*polynomial(low,.5)+.5*half_power*polynomial(high,.5);
+    }
+
+    #pragma acc routine seq
+    double integral(double x, double n) const
+    {
+        const double a = 1/n, b = 1-2*a;
+        const double y = std::pow(x,n);
+        if (x <= 1) return x*std::pow(1+y,-a)*polynomial(low,y/(1+y));
+        const double t = 1/(1+y);
+        // Separate the leading complementary term. Its exponent
+        // tends to zero as n approaches the asinh case.
+        const double log_t = t > 0 ? std::log(t) : -n*std::log(x);
+        const double exponent = b*(log_t+std::log(2.));
+        const double leading = -a*half_power*std::expm1(exponent)/b;
+        return base+leading-std::exp((b+1)*log_t)*polynomial(high,t);
+    }
+};
+
+// Equivalent pressure for a vented gas at zero gauge pressure.
+// dPi/dp = S includes residual water. The liquid EOS and Darcy
+// gradient still use p. Integrate across the air-entry point exactly.
+#pragma acc routine seq
+inline double equivalent_pressure(const SaturationLaw &r, double p, const VanGenuchtenIntegral *vg)
+{
+    if (is_saturated(r,p)) return p;
+    const double x = -r.alpha*p;
+    double integral;
+    if (r.model == saturation_van_genuchten)
+        integral = r.n == 2 ? std::asinh(x) : vg->integral(x,r.n);
+    else if (r.model == saturation_brooks_corey)
+        integral = 1+(r.n == 1 ? std::log(x) : std::expm1((1-r.n)*std::log(x))/(1-r.n));
+    else
+        integral = -std::expm1(-x);
+    return r.sr*p-(1-r.sr)*integral/r.alpha;
+}
+
 // Mualem (van Genuchten), Burdine (Brooks-Corey) or exponential (Gardner).
 #pragma acc routine seq
 inline double relative_permeability(const SaturationLaw &r, double p, double *effective = nullptr)
