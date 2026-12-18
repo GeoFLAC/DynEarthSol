@@ -2726,7 +2726,7 @@ static double reference_dilation(double start, double end, double psi0, double p
 static void resolve_dilation_limits(Param &p)
 {
     Mat &mat = p.mat;
-    const bool active = p.control.porosity_evolution_option && (mat.rheol_type & MatProps::rh_plastic);
+    const bool active = p.control.hydraulic_porosity_evolves() && (mat.rheol_type & MatProps::rh_plastic);
     bool signed_flow = false;
     for (int m = 0; m < mat.nmat; ++m) {
         double &limit = mat.critical_state_porosity[m];
@@ -3129,7 +3129,6 @@ static void check_mpi_support(const Param& p)
         {"control.porosity_evolution_option", p.control.porosity_evolution_option, 0, 2},
         {"mat.permeability_evolution_option", p.mat.permeability_evolution_option, 0, 2},
         {"control.rsf_slip_rate_projection_option", p.control.rsf_slip_rate_projection_option, 0, 1},
-        {"control.porosity_evolution_option", p.control.porosity_evolution_option, 0, 0},
         {"bc.datum_relax_steps", p.bc.datum_relax_steps, 0, 0},
         {"slip_source.slip_option", p.source.slip_option, 0, 3},
     };
@@ -3248,8 +3247,6 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
 
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
-    parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
-    parse_point_source(vm,p,"heat_source",p.heat_point_sources,false);
     // Compaction-flow melt transport is porosity option 3 (porosity_evolution_compaction_flow).
     // Migration (DEV, 2026-12-18): it was option 2, which master now uses for plastic transport porosity.
     // Option 2 with the compaction-flow permeability law 3 is a cfg on the old number.
@@ -3270,6 +3267,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                                "of a moving Winkler base.");
     if (p.bc.datum_relax_depth < 0)
         die(EXIT_CONFIG_VALUE, "bc.datum_relax_depth must be >= 0 (0 = three element sizes).");
+    parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
+    parse_point_source(vm,p,"heat_source",p.heat_point_sources,false);
     std::cout << "Checking consistency of input parameters...\n";
 
     {
@@ -5177,7 +5176,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.is_compaction_flow()) {
             if (p.mat.rheol_type & MatProps::rh_plastic) {
                 // The hydrofracture pf cap margin is ten_max = min(max_tension,
-                // cohesion/tan(friction)) (MatProps::plastic_props, used in evolve_pore_pressure).
+                // cohesion/tan(friction)) (MatProps::strength_here, used in evolve_pore_pressure).
                 // Zero cohesion puts the one-sided cap on P_s itself (compaction_flow.cxx, the cap's
                 // note (3)). has_bulk_yield replaces the cap, so it needs no margin.
                 std::vector<double> coh0;
@@ -5552,6 +5551,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             for (double k : p.mat.therm_cond)
                 if (!(k >= 0 && std::isfinite(k)))
                     die(EXIT_CONFIG_VALUE, "Tensor heat conduction requires finite nonnegative thermal conductivity.");
+        // The tensor branch of temperature_step returns before the melt-borne advection.
+        if (!p.mat.conductivity_shapes.empty() &&
+            (p.control.is_compaction_flow()))
+            die(EXIT_CONFIG_VALUE, "mat.ti_conductivity_ratios and mat.conductivity_factor_tensor do not support "
+                                   "compaction flow.");
         get_numbers(vm, "mat.radiogenic_heat_prod", p.mat.radiogenic_heat_prod, p.mat.nmat, nmat_key, true);
 
         get_numbers(vm, "mat.pls0", p.mat.pls0, p.mat.nmat, nmat_key, true);
@@ -5632,6 +5636,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 "mat.porosity and mat.reference_porosity must stay 0 and control.has_hydraulic_diffusion off.");
         if (p.control.has_hydraulic_diffusion)
             check_phase_transition_porosity(p);
+        get_numbers(vm, "mat.visc_fixed", p.mat.visc_fixed, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.pore_recovery_energy", p.mat.pore_recovery_energy, p.mat.nmat, nmat_key, true);
@@ -5654,7 +5659,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 (h > 0 && !(c > 0 && p.control.has_hydraulic_diffusion)))
                 die(EXIT_CONFIG_VALUE, "Matrix exchange requires positive storage and active hydraulic transport.");
         }
-        get_numbers(vm, "mat.visc_fixed", p.mat.visc_fixed, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.frame_yield", p.mat.frame_yield, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
@@ -5709,7 +5713,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "
                     "Set mesh.conservative_temperature_remap=false to use the finite-density heat budget.");
             if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
-                  p.control.is_quasi_static && p.control.porosity_evolution_option != 0 &&
+                  p.control.is_quasi_static && p.control.hydraulic_porosity_evolves() &&
                   (p.mat.rheol_type & MatProps::rh_elastic)))
                 die(EXIT_CONFIG_VALUE,"Finite-density content requires coupled quasistatic hydraulics, evolving porosity and elastic bulk response.");
             if (has_temperature_transport(p) &&
@@ -5734,7 +5738,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     die(EXIT_CONFIG_VALUE,"Finite-density content requires one common fluid across solid materials.");
             }
         }
-        if (p.control.porosity_evolution_option == 1 && !p.control.has_hydraulic_diffusion)
+        if (p.control.hydraulic_porosity_evolves() && !p.control.has_hydraulic_diffusion)
             die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require has_hydraulic_diffusion=true.");
         if (p.control.has_hydraulic_diffusion ||
             p.control.is_compaction_flow()) {
@@ -5769,7 +5773,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 // keeps the single zero grain_compressibility (alpha = 1): no zeroing here.
                 if (!p.control.has_hydraulic_diffusion) continue;
                 double &alpha = p.mat.biot_coeff[m];
-                if (phi == 0 && p.control.porosity_evolution_option) {
+                if (phi == 0 && p.control.hydraulic_porosity_evolves()) {
                     if (!p.control.fluid_mass_option || !p.mat.ti_stiffness.empty() || !(p.mat.shear_modulus[m] > 0))
                         die_error(EXIT_CONFIG_VALUE,"Material ", m, " has porosity 0. Pore creation requires finite-density flow "
                             "and isotropic stiffness with positive shear modulus.");
@@ -5867,7 +5871,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             }
             const bool exchange = std::any_of(p.mat.dual_porosity_exchange.begin(), p.mat.dual_porosity_exchange.end(),
                                               [](double h) { return h > 0; });
-            if (active && p.control.porosity_evolution_option == 1 && p.control.fluid_mass_option == 0)
+            if (active && p.control.hydraulic_porosity_evolves() && p.control.fluid_mass_option == 0)
                 die(EXIT_CONFIG_VALUE, "Evolving porosity with retention requires control.fluid_mass_option=1.");
             if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling or matrix exchange.");
