@@ -10,16 +10,18 @@
 #  1---------------------------2
 #
 #### node coordinates ####
+# Mean top elevation 0 km = (2*(-4) + 3*6 + (-10))/6: the Winkler base support balances the
+# reference pressure under a surface at z = 0, so the mean column starts in balance.
 # npoints ndims 0 0
   7      2     0 0
 # i    xi       yi
-  0     0.e3     0.e3
+  0     0.e3    -4.e3
   1     0.e3  -100.e3
   2   150.e3  -100.e3
-  3   150.e3     0.e3
-  4   100.e3    10.e3
-  5    75.e3    -5.e3
-  6    50.e3    10.e3
+  3   150.e3    -4.e3
+  4   100.e3     6.e3
+  5    75.e3   -10.e3
+  6    50.e3     6.e3
 
 #### segments ####
 # nsegments 1

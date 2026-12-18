@@ -24,7 +24,8 @@ strain-rate trace times physical dt on the fixed reference mesh.
 The ordinary `update_stress` return maps remain the constitutive authority. For PT,
 Maxwell normal stresses receive the pending isotropic pressure increment once.
 Plane strain includes yy in mean/deviatoric stress, the EVP branch comparison and
-NMD; the selected EVP candidate supplies yy as well as the in-plane components.
+NMD, as the explicit update does; the selected EVP candidate supplies yy as well
+as the in-plane components.
 Pure viscous replacement stress uses the current pore-pressure level rather than
 repeated increments. Non-PT callers retain the existing defaults. Material trial
 tests cover these pressure and plane-strain paths. This does not qualify a new

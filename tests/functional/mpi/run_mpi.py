@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/functional"))
 from des_test_utils import read_config
 # Output fields the current executables write that a reference from an earlier commit may lack.
-ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel"}
+ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel", "side wall support reference"}
 # Sums over the nodes of a frame, which MPI adds in another order. Each order of n
 # terms is within (n - 1) eps/2 of their summed sizes from the exact sum (Higham,
 # Accuracy and Stability of Numerical Algorithms, 2nd ed., sec. 4.2), so two orders
@@ -423,11 +423,12 @@ def main():
             cfg["mat"]["hydraulic_perm"]="[1e-20]"
         if name=="hydraulic-sources":
             # A well screen and a point source inside the mesh, so that they
-            # cross rank boundaries, with timed flux on two faces: everything the
-            # distributed pressure step assembles.
+            # cross rank boundaries. Include timed face flux, rotated permeability
+            # and matrix exchange.
             x, z = float(cfg["mesh"]["xlength"]), float(cfg["mesh"]["zlength"])
             y = float(cfg["mesh"].get("ylength", "0"))
-            cfg["mat"].update(hydraulic_perm="[1e-16]")
+            cfg["mat"].update(hydraulic_perm="[1e-16]",
+                              dual_porosity_storage="[1e-10]", dual_porosity_exchange="[1e-17]")
             cfg["bc"].update(hbc_x0="3", hbc_val_x0="1e-12", num_hbc_period_x0="2",
                              hbc_period_x0_time_in_yr="[0,1e-5]", hbc_period_x0_ratio="[1,2]",
                              hbc_z1="3", hbc_val_z1="-1e-12", num_hbc_period_z1="2",

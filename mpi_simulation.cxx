@@ -228,6 +228,16 @@ void metadata(MpiState& state, Variables& var) {
     ARCHIVE(max_global_vel_mag);
     ARCHIVE(global_dt_min);
     ARCHIVE(compensation_pressure);
+    {   // the side-wall support (init()), fixed for the run: a rank builds its tables from root's
+        // surface profiles once, at its first distribute(), and keeps them
+        double_vec side;
+        if (!state.reading() && var.side_reference) side = var.side_reference->pack();
+        state.value(side);
+        if (state.reading() && !side.empty() && !var.side_reference) {
+            var.side_reference = new SurfaceReference;
+            var.side_reference->unpack(side);
+        }
+    }
     ARCHIVE(bottom_temperature);
     ARCHIVE(nnode);
     ARCHIVE(nelem);
@@ -369,6 +379,7 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
     COPY(max_global_vel_mag);
     COPY(global_dt_min);
     COPY(compensation_pressure);
+    COPY(side_reference);   // shared with root's mesh: no kernel writes it
     COPY(bottom_temperature);
     COPY(PT_initial_residual_max);
     COPY(PT_skip_scale_update);
@@ -904,8 +915,8 @@ struct MpiSimulation::Impl {
         geometry_version = version;
     }
 
-    // What phase_changes() reads on root's mesh: coordinates, temperature, stress;
-    // with partial saturation also the pore pressure, which
+    // What phase_changes() reads on root's mesh: coordinates, temperature, stress, the
+    // plane-strain syy; with partial saturation also the pore pressure, which
     // check_saturation_phase_change() reads there afterwards.
     void phase_inputs() {
         if (root_version == version) return;
@@ -915,11 +926,13 @@ struct MpiSimulation::Impl {
         local_node_fields.add(local.temperature);
         if (pressure) local_node_fields.add(local.ppressure);
         local_element_fields.add(local.stress);
+        if (param.mat.is_plane_strain) local_element_fields.add(local.stressyy);
         if (rank == 0) {
             root_node_fields.add(master->coord);
             root_node_fields.add(master->temperature);
             if (pressure) root_node_fields.add(master->ppressure);
             root_element_fields.add(master->stress);
+            if (param.mat.is_plane_strain) root_element_fields.add(master->stressyy);
         }
         gather_rows(true, local_node_fields, root_node_fields);
         gather_rows(false, local_element_fields, root_element_fields);
@@ -1252,7 +1265,7 @@ struct MpiSimulation::Impl {
                           *var.vel, *var.dyn_fric_coeff, *var.state_variable);
             break;
         case MpiOp::Nmd:
-            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr, arg == 2);
+            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);
             break;
         case MpiOp::Force:
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);

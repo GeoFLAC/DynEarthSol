@@ -1,9 +1,31 @@
 #ifndef DYNEARTHSOL3D_MATPROPS_HPP
 #define DYNEARTHSOL3D_MATPROPS_HPP
 
+#include <cmath>
 #include "parameters.hpp"
 #include "unsaturated.hpp"
 
+// Eulerian Biot porosity: eps is the accumulated volume/grain-pressure strain.
+#pragma acc routine seq
+inline double biot_porosity(double phi0, double alpha, double eps)
+{
+    return alpha == phi0 ? phi0 : phi0 - (alpha - phi0) * std::expm1(-eps);
+}
+
+inline double biot_pore_strain(double phi0, double alpha, double phi)
+{
+    const double reference_gap = alpha-phi0;
+    const double change = (phi0-phi)/reference_gap;
+    return change > -.5 ? -std::log1p(change) : std::log(reference_gap/(alpha-phi));
+}
+
+#pragma acc routine seq
+inline double kozeny_carman(double k0, double phi0, double phi)
+{
+    const double pore = phi / phi0;
+    const double solid = (1 - phi0) / (1 - phi);
+    return k0 * pore * pore * pore * solid * solid;
+}
 
 // Depth of the last row of the PREM tables behind control.ref_pressure_option 1 and 2;
 // ref_pressure() extrapolates their last segment below it.
@@ -11,6 +33,10 @@ constexpr double prem_max_depth = 2891e3;
 
 #pragma acc routine seq
 double ref_pressure(const Param& param, double z);
+// The weight of the water above a surface at height z_surf, rho_w g max(sea level - z_surf, 0),
+// with bc.has_water_loading; else 0.
+#pragma acc routine seq
+double loading_water_pressure(const Param& param, double z_surf);
 double initial_porosity(const IC &ic, const int_vec &marker_counts);
 double initial_porosity(const IC &ic, const double_vec &fractions);
 void initialize_porosity(const Param &param, Variables &var);
@@ -79,6 +105,7 @@ public:
     // permeability_shape_at() give each element's own.
     const DiffusionShape permeability_shape, conductivity_shape;
     const bool has_conductivity_shape;
+    const int permeability_evolution_option;
     double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
     double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
 
@@ -128,6 +155,12 @@ public:
     double alpha_fluid(int e) const;
     #pragma acc routine seq
     double alpha_solid(int e) const;
+    #pragma acc routine seq
+    double matrix_capacity(int e) const;
+    #pragma acc routine seq
+    double exchange(int e) const;
+    #pragma acc routine seq
+    double pore_recovery_rate(int e) const;
     #pragma acc routine seq
     double beta_fluid(int e) const;
     // Constant material reference density for Darcy gravity and mixture weight.
@@ -290,6 +323,7 @@ private:
     const conn_t &connectivity;
     const double_vec &temperature;
     const tensor_t &stress;
+    const double_vec *stressyy;   // the out-of-plane stress in plane strain, else nullptr
     const tensor_t &strain_rate;
     const int_vec2D &elemmarkers;
     const double_vec2D *material_fractions;
@@ -350,6 +384,10 @@ private:
 
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm, fluid_rho0;
+    double_vec dual_porosity_storage, dual_porosity_exchange;
+    double_vec permeability_exponent;
+    double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
+    const double_vec *pore_strain;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;

@@ -10,6 +10,7 @@
 
 #include "options.hpp"
 #include "parameters.hpp"
+#include "fields.hpp"
 #include "matprops.hpp"
 #include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
@@ -140,7 +141,7 @@ static void declare_parameters(opt::Registry &cfg,
          "file of any other write; the marker properties may be edited before a restart.")
         ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
          "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
-         "2vtk.py -u can add them later.")
+         "2vtk.py -u can add them later, except heat-flux, darcy-flux and reference-pressure.")
         ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
          "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
          "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
@@ -152,8 +153,14 @@ static void declare_parameters(opt::Registry &cfg,
          "principal-stress: s1 and s3, the principal vectors of the deviatoric stress.\n"
          "heat-flux: \"heat flux\", the conductive heat flux vector of each element, -k grad(T), in W/m^2.\n"
          "darcy-flux: \"darcy flux\", the Darcy volume flux vector of each element at the frame's state, "
-         "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor, and rho_f of the "
-         "temperature with control.has_darcy_thermal_buoyancy; needs control.has_hydraulic_diffusion.\n"
+         "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor. "
+         "With control.fluid_mass_option=1, rho_f is the element mean of the nodal densities from the "
+         "equation of state. Otherwise it is the reference density, adjusted for temperature with "
+         "control.has_darcy_thermal_buoyancy. Requires control.has_hydraulic_diffusion.\n"
+         "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame, "
+         "below the frame's surface as control.ref_pressure_option says, with the water of "
+         "bc.has_water_loading: the background the initial stress starts from, at the frame's state. "
+         "The overpressure is -(stress I) minus it, as the stress is tension positive.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -662,6 +669,41 @@ static void declare_parameters(opt::Registry &cfg,
          "4: Rayleigh damping.\n")
         ("control.damping_factor", opt::value<double>(&p.control.damping_factor)->default_value(0.8),
          "A factor for force damping (0-1)")
+        ("control.has_highpass_damping", opt::value<bool>(&p.control.has_highpass_damping)->default_value(false),
+         "Damp the fluctuating part of the velocity? Adds the nodal force\n"
+         "-alpha * mass * (vel - vbar), where vbar is a running mean of the velocity over an\n"
+         "averaging time T_f. Motion steadier than T_f (creep, steady fault slip, rigid rotation) is not\n"
+         "damped; faster fluctuations, the elastic P and S waves of the mass-scaled solver, are,\n"
+         "with damping ratio alpha/(2*omega). It removes the strain-rate noise radiated by\n"
+         "slipping faults, at no cost in dt. Acts on top of control.damping_option. It adds no\n"
+         "length scale, so it does not make shear bands mesh-independent. Needs\n"
+         "control.is_quasi_static and not control.has_PT, and is not available with\n"
+         "control.use_global_velocity_scaling (which RSF rheologies turn on: the pseudo wave speed\n"
+         "then changes over an earthquake cycle, and one alpha and T_f cannot follow it) or in MPI\n"
+         "or GPU builds. The mean velocity is interpolated through remeshing like vel and is\n"
+         "checkpointed.\n")
+        ("control.highpass_damping_rate", opt::value<double>(&p.control.highpass_damping_rate)->default_value(0),
+         "Damping rate alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
+         "c = max boundary velocity (or control.characteristic_speed) * control.inertial_scaling\n"
+         "is the pseudo wave speed and L the largest extent of the initial domain; this damps\n"
+         "the domain-scale modes about 6.5 times critically. For motion slower than T_f the\n"
+         "force acts as an added mass alpha * T_f * mass, which slows that motion (the drift\n"
+         "toward equilibrium, not the pseudo waves) by sqrt(1 + alpha * T_f), which the startup\n"
+         "line prints (with the default alpha and T_f = 10 H / c, sqrt(1 + 500 H / L): ~22 on a\n"
+         "square domain, ~7 on a 10:1 one). Keep it much smaller than c / V\n"
+         "(= control.inertial_scaling for V the max boundary velocity). Gravity-driven adjustment\n"
+         "slows by the same factor: a model that starts out of isostatic balance relaxes that\n"
+         "many times slower. Relax it first with ic.isostasy_adjustment_time_in_yr, which runs\n"
+         "before the damping starts, or use a shorter T_f.\n")
+        ("control.highpass_averaging_time", opt::value<double>(&p.control.highpass_averaging_time)->default_value(0),
+         "Averaging time T_f of the running mean of control.has_highpass_damping (in seconds); not\n"
+         "the time the damping takes to act, which is 1/alpha. Required, > 0, when the damping is\n"
+         "on: the running mean treats motion that changes faster than T_f as noise, so a T_f\n"
+         "near the time over which a fault localizes damps the localization itself. Set it longer\n"
+         "than the wave periods and shorter than the time over which the slip rates should\n"
+         "change. A start is 10 * H / c, ten wave crossings of the smallest extent H of the\n"
+         "initial domain, which the startup line prints; check the localization against a run\n"
+         "without damping.\n")
 
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
@@ -669,7 +711,23 @@ static void declare_parameters(opt::Registry &cfg,
          "1: computing reference pressure from the PREM model.\n"
          "2: computing reference pressure from the PREM model, modified for continent.\n"
          "Options 1 and 2 need mesh.zlength, and the depth of the mesh, <= 2891 km, the depth of the last row of the PREM table.\n"
-         "Any other value is rejected at startup.\n")
+         "Any other value is rejected at startup.\n"
+         "The initial stress, the derived \"reference pressure\" and the stress remap at remeshing\n"
+         "read it at the depth below the current surface z_surf(x), with the load of the relief\n"
+         "attenuated with the depth d below the local surface by the elastic half-space mean-stress\n"
+         "kernel, h_eff = sum_k h_k exp(-k d). With bc.has_water_loading, they also add the weight\n"
+         "of the water above a surface below control.surf_base_level, attenuated by the same kernel,\n"
+         "so the initial stress at the seafloor matches the water load, and a remesh moves the stress\n"
+         "relative to the same rule on the current surface. A flat, dry initial surface at z = 0\n"
+         "starts from the lithostat below z = 0. Under relief the start is still out of balance:\n"
+         "an isotropic stress cannot balance the horizontal gradient of the reference, so the\n"
+         "first steps carry that transient.\n"
+         "The support of a side wall with a free normal is this reference below the initial\n"
+         "surface, fixed for the run, so the wall starts on the stress next to it. The Winkler\n"
+         "compensation_pressure carries a reference column whose rock surface lies at z = 0; with\n"
+         "water loading, also the water above z = 0 when the sea level lies above it. So the base\n"
+         "sinks from the first step under a mean rock elevation above z = 0, or under more water\n"
+         "than that column carries.\n")
         ("control.is_using_mixed_stress", opt::value<bool>(&p.control.is_using_mixed_stress)->default_value(true),
          "If use Nodal Mixed Discretization For Stress")
         ("control.iterative_return_mapping_option",
@@ -767,6 +825,17 @@ static void declare_parameters(opt::Registry &cfg,
          "Does the model have hydraulic diffusion? If not, pore pressure is advected, but not diffused. "
          "The third entry (index 2) of 'fluid balance' is net extraction by wells and point sources. "
          "Positive values count fluid removed.\n")
+        ("control.fluid_mass_option", opt::value<int>(&p.control.fluid_mass_option)->default_value(0),
+         "Fluid content: 0 linear Biot or fixed-porosity Richards, 1 finite-density water mass with evolving Biot porosity. "
+         "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
+
+        ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
+         "Porosity: 0 fixed, 1 Eulerian Biot volume/grain-pressure evolution. "
+         "Option 1 requires 0 < ic.porosity_by_mattype < 1 for every material. "
+         "Linear Biot storage (control.fluid_mass_option=0) evaluates 1/M at the initial porosity. "
+         "With a retention law this requires control.fluid_mass_option=1. "
+         "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
+         "pressure without conserving fluid content.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier)->default_value(1),
          "Integer multiplier of the hydraulic diffusion limit for the automatic mechanics timestep, at least 1. "
          "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
@@ -874,7 +943,10 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("bc.sea_water_density", opt::value<double>(&p.bc.sea_water_density)->default_value(1030),
          "Density of the loading water (in kg/m^3). Used for the top-boundary "
-         "water load and for the free-surface stress pin that must match it.")
+         "water load, for the free-surface stress pin that must match it, and for the water "
+         "in the initial stress, the side-wall supports and the Winkler base's reference column "
+         "(control.ref_pressure_option), and for the water above the surface in "
+         "mat.phase_change_pressure_option 1.")
         ;
 
     // pore pressure boundary condition
@@ -953,9 +1025,9 @@ static void declare_parameters(opt::Registry &cfg,
          "(m/s along the frame axis, outward positive); 't' applies a traction of that value (Pa along "
          "the frame axis, outward and tension positive, per unit of the facet's actual area: on a "
          "facet tilted by a, 1/cos(a) times the vertical load of stress_bc_z1 = 3); 'f' leaves it "
-         "free. A free normal carries the side's support: on a side wall the lithostatic pressure of "
-         "the rock beyond it, on z0 the Winkler foundation and on z1 water loading. A normal traction "
-         "is the whole normal traction, without the support. On a side wall, only a held normal value "
+         "free. A free normal carries the side's support: on a side wall the reference pressure below "
+         "the initial surface (control.ref_pressure_option), on z0 the Winkler foundation and on z1 "
+         "water loading. A normal traction is the whole normal traction, without the support. On a side wall, only a held normal value "
          "follows the period table and, in 2D, the depth profile; in 2D, a held x0 normal also tapers "
          "over the bottom shear zone. With letters, "
          "bc.stress_bc_* is refused; give a traction as t.")
@@ -1327,7 +1399,10 @@ static void declare_parameters(opt::Registry &cfg,
          "'elasto-plastic-rate-state-friction', or 'elasto-visco-plastic-rate-state-friction' "
          "(short '-rsf' aliases are also accepted)")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
-         "Use plane-strain constitutive updates in 2D (elastic and elasto-plastic paths).\n")
+         "Use plane-strain constitutive updates in 2D: every rheology carries the out-of-plane "
+         "stress (zero out-of-plane strain). The EVP J2, the activation-volume pressure and the "
+         "phase-change pressure include it; the hydraulic mean-stress source and the derived stress "
+         "outputs ('stress I', 'stress II', 's1', 's3', 'effective viscosity') stay in-plane.\n")
         ("mat.ti_axis", opt::list(),
          "Transverse-isotropy symmetry axis [x,y,z], one triplet for all materials or one per "
          "material (default [0,0,1]). It stays fixed in model coordinates as the material deforms or rotates.")
@@ -1370,10 +1445,12 @@ static void declare_parameters(opt::Registry &cfg,
          "101: custom phase changes (custom_phase_change() in phasechanges.cxx).")
         ("mat.phase_change_pressure_option", opt::value<int>(&p.mat.phase_change_pressure_option)->default_value(0),
          "The pressure the mat.phase_change_option 3 rules read (options 1 and 101 always use ref_pressure()).\n"
-         "0: the mean stress of the marker's element, compression positive, in 2D the in-plane mean. Tectonic "
+         "0: the mean stress of the marker's element, compression positive; in plane strain it includes the out-of-plane stress. Tectonic "
          "over- and underpressure move the reaction boundaries.\n"
          "1: the reference pressure, ref_pressure() (control.ref_pressure_option), at the marker's depth below "
-         "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one.")
+         "the local surface. The phase diagrams are drawn for a lithostat, and geoflac reads one. With "
+         "bc.has_water_loading it adds the weight of the water above that surface, unattenuated, as that "
+         "depth is columnar.")
         ("mat.num_materials", opt::value<int>(&p.mat.nmat)->default_value(1),
          "Number of material types")
         ("mat.mattype_ref", opt::value<int>(&p.mat.mattype_ref)->default_value(0),
@@ -1535,10 +1612,29 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilation_angle1", opt::list()->default_value("[0]"),
          "Dilation angle of the materials when weakening saturates '[d0, d1, d2, ...]' (in degree)")
 
+        ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
+         "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
+         "Models 1 and 2 require control.porosity_evolution_option=1.")
+        ("mat.permeability_exponent", opt::list()->default_value("[3]"),
+         "Positive dimensionless exponent n in k=k0*(phi/phi0)^n for permeability_evolution_option=2. "
+         "Material exponents use material volume fractions when available and marker counts otherwise.")
+        ("mat.pore_recovery_time", opt::list()->default_value("[0]"),
+         "Recovery time in seconds at pore_recovery_temperature; 0 disables recovery. "
+         "Recovery acts on the Biot porosity change from plastic volumetric strain. "
+         "The extra pore content proportional to failure_pressure_coeff minus biot_coeff persists. "
+         "Requires porosity_evolution_option=1.")
+        ("mat.pore_recovery_temperature", opt::list()->default_value("[293]"),
+         "Reference absolute temperature for pore recovery (K).")
+        ("mat.pore_recovery_energy", opt::list()->default_value("[0]"),
+         "Nonnegative activation energy for pore recovery (J/mol); tau=tau0*(T/T0)*exp(E/R*(1/T-1/T0)).")
         ("mat.porosity", opt::list()->default_value("[0.0]"),
          "Legacy alias for ic.porosity_by_mattype.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
          "Isotropic intrinsic permeability '[d0, d1, d2, ...]' (m^2). Mixed elements use the harmonic mean over their markers.")
+        ("mat.dual_porosity_storage", opt::list()->default_value("[0]"),
+         "Immobile matrix reservoir storage per bulk volume in 1/Pa.")
+        ("mat.dual_porosity_exchange", opt::list()->default_value("[0]"),
+         "Explicit exchange coefficient between transport and matrix pressure in 1/(Pa s).")
         ("mat.fluid_rho0", opt::list()->default_value("[1000]"),
          "Reference fluid density for Darcy gravity and saturated mixture weight '[d0, d1, d2, ...]' (kg/m^3)")
         ("mat.fluid_heat_capacity", opt::list()->default_value("[4180]"),
@@ -1573,7 +1669,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.pore_saturation_residual", opt::list()->default_value("[0]"),
          "Residual saturation of the materials '[d0, d1, ...]', 0 <= Sr < 1.")
         ("mat.pore_saturation_storage_option", opt::value<int>(&p.mat.pore_saturation_storage_option)->default_value(0),
-         "Fluid storage of partly saturated pores: 0 keeps the saturated phi0/K_f at every saturation; "
+         "Fluid storage of partly saturated pores with fluid_mass_option=0: 0 keeps the saturated phi0/K_f at every saturation; "
          "1 (experimental) weights it by the saturation S, so the content is "
          "(alpha - phi0)/K_s*p + phi*S + phi0/K_f*S*p plus the fixed-stress terms. Option 1 needs "
          "(alpha - phi)/K_s + phi*Sr/K_f > 0 for each unsaturated material, and its hydraulic step "
@@ -2134,20 +2230,29 @@ static void check_mpi_support(const Param& p)
                       option.last, ".");
         }
     }
-    // Pore pressure, saturated or partly saturated, wells, fluid point sources
-    // and hydraulic boundaries run distributed. The coupled models below
-    // advance fields that only the serial kernels update.
+    // Pore pressure, saturated or partly saturated, wells, fluid point sources,
+    // hydraulic boundaries, anisotropic permeability and matrix exchange run
+    // distributed. The coupled models below advance fields that only the
+    // serial kernels update.
+    const auto any_positive = [](const double_vec& v) {
+        return std::any_of(v.begin(), v.end(), [](double x) { return x > 0; });
+    };
     const int stress_bc[] = {p.bc.stress_bc_x0, p.bc.stress_bc_x1, p.bc.stress_bc_y0,
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
     const Feature features[] = {
+        {"control.fluid_mass_option = 1", p.control.fluid_mass_option != 0},
         {"control.has_thermal_pressurization", p.control.has_thermal_pressurization},
         {"control.has_shear_heating", p.control.has_shear_heating},
         {"control.has_darcy_heat_advection", p.control.has_darcy_heat_advection},
         {"control.has_darcy_thermal_buoyancy", p.control.has_darcy_thermal_buoyancy},
         {"heat point sources", p.heat_point_sources.enabled},
         {"fluid injected at a temperature", !p.fluid_point_sources.temperature.empty()},
+        {"control.porosity_evolution_option", p.control.porosity_evolution_option != 0},
+        {"mat.permeability_evolution_option", p.mat.permeability_evolution_option != 0},
+        {"mat.pore_recovery_time", any_positive(p.mat.pore_recovery_time)},
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
+        {"control.has_highpass_damping", p.control.has_highpass_damping},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
         {"sim.derived_fields = darcy-flux", (p.sim.derived_fields & derived_darcy_flux) != 0},
     };
@@ -2262,7 +2367,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {"tensor-components", derived_tensor_components},
             {"principal-stress", derived_principal_stress},
             {"heat-flux", derived_heat_flux},
-            {"darcy-flux", derived_darcy_flux}};
+            {"darcy-flux", derived_darcy_flux},
+            {"reference-pressure", derived_reference_pressure}};
         p.sim.derived_fields = 0;
         for (const std::string& name : vm.tokens("sim.derived_fields")) {
             unsigned bit = 0;
@@ -2715,6 +2821,29 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.damping_factor must be between 0 and 1.");
         }
+        if ( !(p.control.highpass_damping_rate >= 0 && std::isfinite(p.control.highpass_damping_rate)) ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_damping_rate must be finite and nonnegative.");
+        }
+        if ( !(p.control.highpass_averaging_time >= 0 && std::isfinite(p.control.highpass_averaging_time)) ) {
+            die(EXIT_CONFIG_VALUE, "control.highpass_averaging_time must be finite and nonnegative.");
+        }
+        if ( p.control.has_highpass_damping ) {
+#ifdef ACC
+            die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not implemented for GPU builds.");
+#endif
+            if ( p.control.highpass_averaging_time == 0 ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.highpass_averaging_time > 0:\n"
+                    "the averaging time decides which motion is damped (see its help).");
+            }
+            if ( !p.control.is_quasi_static ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.is_quasi_static = yes:\n"
+                    "with true inertia the waves it removes are physical.");
+            }
+            if ( p.control.has_PT ) {
+                die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not supported with control.has_PT:\n"
+                    "the pseudo-transient iterations exclude artificial damping.");
+            }
+        }
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {
@@ -2883,6 +3012,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.control.use_global_velocity_scaling = true;
             std::cerr << "Warning: RSF rheology requires control.use_global_velocity_scaling=true. Forcing it on.\n";
         }
+        // After the RSF rheologies force the global velocity scaling on.
+        if (p.control.has_highpass_damping && p.control.use_global_velocity_scaling)
+            die(EXIT_CONFIG_VALUE,
+                "control.has_highpass_damping is not supported with "
+                "control.use_global_velocity_scaling (on with every RSF rheology): the pseudo wave "
+                "speed then changes over an earthquake cycle, and one damping rate and averaging "
+                "time cannot follow it.");
         if (p.control.mass_scaling_reference_speed ==
                 mass_scaling_speed_bulk &&
             !p.control.use_global_velocity_scaling) {
@@ -2894,7 +3030,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 #ifdef THREED
         if ( p.mat.is_plane_strain ) {
             p.mat.is_plane_strain = false;
-            std::cerr << "Warning: mat.is_plane_strain is not avaiable in 3D.\n";
+            std::cerr << "Warning: mat.is_plane_strain is not available in 3D.\n";
         }
 #endif
 
@@ -3249,6 +3385,32 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.has_hydraulic_diffusion)
             check_phase_transition_porosity(p);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.pore_recovery_energy", p.mat.pore_recovery_energy, p.mat.nmat, nmat_key, true);
+        for (int m = 0; m < p.mat.nmat; ++m) {
+            const double tau = p.mat.pore_recovery_time[m], t0 = p.mat.pore_recovery_temperature[m];
+            const double energy = p.mat.pore_recovery_energy[m];
+            if (!(tau >= 0 && std::isfinite(tau) && t0 > 0 && std::isfinite(t0) &&
+                  energy >= 0 && std::isfinite(energy)))
+                die(EXIT_CONFIG_VALUE, "Pore recovery requires finite nonnegative time/activation energy and positive reference temperature.");
+            if (tau > 0 && (p.control.porosity_evolution_option != 1 ||
+                            !(p.mat.rheol_type & MatProps::rh_plastic) ||
+                            !p.control.has_poroelastic_pressure_feedback))
+                die(EXIT_CONFIG_VALUE, "Pore recovery requires porosity_evolution_option=1, plastic rheology and coupled pressure feedback.");
+        }
+        for (double exponent : p.mat.permeability_exponent)
+            if (!(exponent > 0 && std::isfinite(exponent)))
+                die(EXIT_CONFIG_VALUE, "mat.permeability_exponent must be positive and finite.");
+        get_numbers(vm, "mat.dual_porosity_storage", p.mat.dual_porosity_storage, p.mat.nmat, nmat_key, true);
+        get_numbers(vm, "mat.dual_porosity_exchange", p.mat.dual_porosity_exchange, p.mat.nmat, nmat_key, true);
+        for (int m = 0; m < p.mat.nmat; ++m) {
+            const double c = p.mat.dual_porosity_storage[m], h = p.mat.dual_porosity_exchange[m];
+            if (!(std::isfinite(c) && c >= 0 && std::isfinite(h) && h >= 0) ||
+                (h > 0 && !(c > 0 && p.control.has_hydraulic_diffusion)))
+                die(EXIT_CONFIG_VALUE, "Matrix exchange requires positive storage and active hydraulic transport.");
+        }
         get_numbers(vm, "mat.fluid_rho0", p.mat.fluid_rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_heat_capacity", p.mat.fluid_heat_capacity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);
@@ -3279,6 +3441,49 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.control.has_thermal_pressurization &&
             !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
             die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
+        if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 1 ||
+            p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 2)
+            die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0 or 1; mat.permeability_evolution_option must be 0, 1 or 2.");
+        if (p.mat.permeability_evolution_option && !p.control.porosity_evolution_option)
+            die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1.");
+        if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
+            die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
+        if (p.control.porosity_evolution_option && p.control.fluid_mass_option == 0 &&
+            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh)
+            std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
+                         "interpolates pressure and porosity without conserving fluid content.\n";
+        if (p.control.fluid_mass_option == 1) {
+            if (p.mesh.conservative_temperature_remap)
+                die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "
+                    "Set mesh.conservative_temperature_remap=false to use the finite-density heat budget.");
+            if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
+                  p.control.is_quasi_static && p.control.porosity_evolution_option == 1 &&
+                  (p.mat.rheol_type & MatProps::rh_elastic)))
+                die(EXIT_CONFIG_VALUE,"Finite-density content requires coupled quasistatic hydraulics, porosity_evolution_option=1 and elastic bulk response.");
+            if (has_temperature_transport(p) &&
+                !(p.control.has_thermal_pressurization && p.control.has_darcy_heat_advection))
+                die(EXIT_CONFIG_VALUE,"Finite-density heat transport requires thermal pressurization and fluid thermal advection.");
+            if (p.control.surface_process_option != 0 ||
+                (p.mat.nmat > 1 && p.mat.phase_change_option != 0) ||
+                std::any_of(p.mat.dual_porosity_exchange.begin(),p.mat.dual_porosity_exchange.end(),[](double h) { return h > 0; }))
+                die(EXIT_CONFIG_VALUE,"Finite-density content does not yet support surface processes, phase conversion or matrix exchange.");
+            for (int m = 0; m < p.mat.nmat; ++m) {
+                if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
+                      p.mat.alpha[m] >= 0 && std::isfinite(p.mat.alpha[m]) &&
+                      p.mat.fluid_alpha[m] >= 0 && std::isfinite(p.mat.fluid_alpha[m]) &&
+                      p.mat.heat_capacity[m] >= 0 && std::isfinite(p.mat.heat_capacity[m]) &&
+                      p.mat.fluid_heat_capacity[m] > 0 && std::isfinite(p.mat.fluid_heat_capacity[m])))
+                    die(EXIT_CONFIG_VALUE,"Finite-density content requires positive solid density/fluid heat capacity and nonnegative solid heat capacity.");
+                if (p.mat.fluid_rho0[m] != p.mat.fluid_rho0[0] ||
+                    p.mat.fluid_bulk_modulus[m] != p.mat.fluid_bulk_modulus[0] ||
+                    p.mat.fluid_alpha[m] != p.mat.fluid_alpha[0] ||
+                    p.mat.fluid_heat_capacity[m] != p.mat.fluid_heat_capacity[0] ||
+                    p.mat.fluid_visc[m] != p.mat.fluid_visc[0])
+                    die(EXIT_CONFIG_VALUE,"Finite-density content requires one common fluid across solid materials.");
+            }
+        }
+        if (p.control.porosity_evolution_option && !p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require has_hydraulic_diffusion=true.");
         if (p.control.has_hydraulic_diffusion) {
             const auto positive = [](double x) { return x > 0 && std::isfinite(x); };
             p.mat.grain_compressibility.resize(p.mat.nmat);
@@ -3286,6 +3491,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 const double phi = p.ic.porosity[m];
                 const double kd = p.mat.bulk_modulus[m];
                 const double failure_coeff = p.mat.failure_pressure_coeff[m];
+                if (p.control.porosity_evolution_option && !(phi > 0 && phi < 1))
+                    die_error(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require 0 < ic.porosity_by_mattype < 1 "
+                              "for every material. Material ", m, " has porosity ", phi, ".");
                 if (!positive(kd) ||
                     !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
                     !positive(p.mat.fluid_bulk_modulus[m]) ||
@@ -3304,6 +3512,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     alpha = 0;
                     p.mat.failure_pressure_coeff[m] = 0;
                     p.mat.hydraulic_perm[m] = 0;
+                    p.mat.dual_porosity_storage[m] = p.mat.dual_porosity_exchange[m] = 0;
                     continue;
                 }
                 // A TI skeleton has the Biot tensor alpha_ij = delta_ij - C_ijkk / (3 K_s)
@@ -3368,7 +3577,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
             // With option 1 the content slope of a node at residual saturation
             // keeps this storage, which must stay positive.
-            for (int m = 0; active && storage == 1 && m < p.mat.nmat; ++m) {
+            for (int m = 0; active && storage == 1 && p.control.fluid_mass_option == 0 && m < p.mat.nmat; ++m) {
                 if (p.mat.pore_saturation_option[m] == 0) continue;
                 const double phi = p.ic.porosity[m];
                 const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
@@ -3380,9 +3589,12 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                         "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
                 }
             }
-            // The unsaturated content balance does not account for thermal coupling.
-            if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection))
-                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling.");
+            const bool exchange = std::any_of(p.mat.dual_porosity_exchange.begin(), p.mat.dual_porosity_exchange.end(),
+                                              [](double h) { return h > 0; });
+            if (active && p.control.porosity_evolution_option && p.control.fluid_mass_option == 0)
+                die(EXIT_CONFIG_VALUE, "Evolving porosity with retention requires control.fluid_mass_option=1.");
+            if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
+                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling or matrix exchange.");
             if (!active && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
                 for (int m = 0; m < p.mat.nmat; ++m) {
                     const double phi = p.ic.porosity[m];

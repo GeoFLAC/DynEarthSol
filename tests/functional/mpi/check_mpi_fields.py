@@ -23,6 +23,8 @@ OUTSIDE = {
     # Rank zero's mesh management: generation, remeshing and output.
     "connectivity_surface": "rank zero", "segment": "rank zero", "segflag": "rank zero",
     "regattr": "rank zero",
+    # Rank zero's initial stress reads it.
+    "ref_pressure_e": "rank zero",
     # Markers stay on rank zero; compute ranks receive the material counts.
     "elemmarkers": "markers on rank zero", "markers_in_elem": "markers on rank zero",
     # Scratch arrays that each mesh allocates for itself.
@@ -35,7 +37,9 @@ OUTSIDE = {
     # Coupled models that check_mpi_support() in input.cxx refuses in MPI builds.
     **{name: "refused under MPI" for name in (
         "heat_source", "injected_heat_rate", "injected_volume_rate", "old_temperature",
-        "pending_shear_heat", "shear_heating_rate")},
+        "pending_shear_heat", "shear_heating_rate", "energy_balance", "fluid_split",
+        "pending_temperature", "pore_dilation", "pore_plastic_increment",
+        "pore_recovery", "pore_strain", "solid_capacity", "solid_mass", "vel_highpass_mean")},
 }
 
 ALLOCATION = re.compile(r"\b(?:var|master)\s*(?:\.|->)\s*(\w+)\s*=\s*(?:[^;]*[?:]\s*)?new\s+"

@@ -294,6 +294,12 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
 
     if (selected & derived_heat_flux) write_heat_flux(bin, var);
     if (selected & derived_darcy_flux) write_darcy_flux(bin, param, var);
+    if (selected & derived_reference_pressure) {
+        // Below the frame's own surface, at its own centroids.
+        double_vec ref(var.nelem);
+        update_ref_pressure_e(param, var, ref);
+        bin.write_cell_array(ref, "reference pressure");
+    }
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
@@ -379,12 +385,15 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     
     bin.write_point_array(*var.temperature, "temperature");
     bin.write_point_array(*var.ppressure, "pore pressure");
-    if (var.porosity)
+    if (var.porosity && !var.pore_strain)
         bin.write_cell_array(*var.porosity, "porosity");
+    if (var.matrix_pressure)
+        bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
     if (param_.control.has_hydraulic_diffusion && var.mat->has_partial_saturation) {
         double_vec pore_saturation(var.nelem), effective_pore_saturation(var.nelem), relperm(var.nelem), density(var.nelem);
+        const Param &param = param_;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, pore_saturation, effective_pore_saturation, relperm, density)
+        #pragma omp parallel for default(none) shared(param, var, pore_saturation, effective_pore_saturation, relperm, density)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
         for (int e = 0; e < var.nelem; ++e) {
@@ -394,12 +403,34 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             pore_saturation[e] = s;
             effective_pore_saturation[e] = se;
             relperm[e] = kr;
-            density[e] = hydraulic_bulk_density(*var.mat, e, s);
+            density[e] = hydraulic_bulk_density(param, var, e, s);
         }
         bin.write_cell_array(pore_saturation, "pore saturation");
         bin.write_cell_array(effective_pore_saturation, "effective pore saturation");
         bin.write_cell_array(relperm, "relative permeability");
         bin.write_cell_array(density, "bulk density");
+    }
+    if (var.pore_strain || var.mat->permeability_evolution_option) {
+        double_vec phi(var.nelem), perm(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) {
+            phi[e] = var.mat->phi(e);
+            perm[e] = var.mat->perm(e);
+        }
+        bin.write_cell_array(phi, "porosity");
+        bin.write_cell_array(perm, "permeability");
+    }
+    if (var.pore_dilation) {
+        bin.write_cell_array(*var.pore_dilation,"pore dilation");
+        bin.write_cell_array(*var.pore_plastic_increment,"plastic volume increment");
+    }
+    if (var.fluid_split) {
+        double_vec water(var.nnode);
+        for (int n = 0; n < var.nnode; ++n) water[n] = nodal_fluid_mass(param_,var,n);
+        bin.write_point_array(water,"fluid mass");
+        bin.write_point_array(*var.fluid_split,"hydraulic split buffer");
+        bin.write_point_array(*var.solid_mass,"solid mass");
+        bin.write_point_array(*var.solid_capacity,"solid heat capacity");
+        bin.write_point_array(*var.pending_temperature,"pending temperature increment");
     }
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
     if (var.shear_heating_rate) {
@@ -554,6 +585,8 @@ void Output::write(Variables& var)
 {
     ScopedTimer timer(var.func_time.output_time);
     _write(var, true);
+    // On the frame's mesh, as restart() recomputes it; after _write, which collects it under MPI.
+    update_ref_pressure_e(param_, var, *var.ref_pressure_e);
     var.noutput += 1;
 }
 
@@ -562,6 +595,7 @@ void Output::write_exact(Variables& var, CheckpointStage stage)
 {
     ScopedTimer timer(var.func_time.output_time);
     _write(var, true, true, stage);
+    update_ref_pressure_e(param_, var, *var.ref_pressure_e);   // as in write()
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);
@@ -735,11 +769,21 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 
     bin.write_scalar(var.info_display_next_step, "info_display_next_step");
     bin.write_scalar(var.compensation_pressure, "compensation_pressure");
+    if (var.side_reference)
+        bin.write_aux_array(var.side_reference->pack(), "side wall support reference");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
     bin.write_scalar(var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
+    if (var.fluid_split) {
+        bin.write_scalar(1,"hydraulic content model");
+        bin.write_scalar(2,"hydraulic coupling version");
+        bin.write_scalar(int(var.fluid_pressure_consumed),"hydraulic pressure consumed");
+        bin.write_scalar(var.fluid_reference_temperature,"fluid reference temperature");
+        const auto reference = hydraulic_reference(param_);
+        bin.write_aux_array(reference,"hydraulic reference law");
+    }
     if (hydraulic_strain_form(param_))
         bin.write_scalar(1, "physical hydraulic step");
     if (hydraulic_uses_drained_wave_limit(param_))
@@ -793,7 +837,13 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(pieces.length, "well piece lengths");
     }
     if (param_.control.has_hydraulic_diffusion && var.fluid_balance)
-        bin.write_aux_array(*var.fluid_balance, "fluid balance");
+        bin.write_aux_array(*var.fluid_balance, var.fluid_split ? "fluid mass balance" : "fluid balance");
+    if (var.energy_balance) {
+        bin.write_aux_array(*var.energy_balance,"sensible energy balance");
+        bin.write_aux_array(var.split_energy_balance,"fixed-stress energy balance");
+    }
+    if (var.pore_strain)
+        bin.write_cell_array(*var.pore_strain, "pore strain");
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.dppressure, "pending pore pressure increment");
     if (param_.control.hydraulic_dt_multiplier > 1)
@@ -827,6 +877,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 
     bin.write_cell_array(*var.volume_old, "volume_old");
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");
+    if (var.vel_highpass_mean) {
+        bin.write_point_array(*var.vel_highpass_mean, "high-pass mean velocity");
+        bin.write_scalar(var.highpass_rate, "high-pass damping rate");
+        bin.write_scalar(var.highpass_averaging_time, "high-pass averaging time");
+    }
     bin.write_point_array(*var.init_elem_size_n, "init_elem_size_n");
     bin.write_point_array(*var.refined_elem_size_n, "refined_elem_size_n");
     // The last surface-process dh: a PT-loop remesh in the first step after a restart reads it (R3,

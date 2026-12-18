@@ -71,6 +71,7 @@ using ConstRegularAccessor = regular_t::ConstAccessor;
 using ConstArrayIndirectAccessor = array_t::ConstIndirectAccessor;
 
 class Output;
+struct SurfaceReference;
 #ifdef USEMPI
 class MpiSimulation;
 #endif
@@ -147,7 +148,8 @@ enum DerivedField : unsigned {
     derived_tensor_components = 4,
     derived_principal_stress = 8,
     derived_heat_flux = 16,
-    derived_darcy_flux = 32
+    derived_darcy_flux = 32,
+    derived_reference_pressure = 64
 };
 
 struct Sim {
@@ -239,6 +241,9 @@ struct Control {
     double fixed_dt;
     double damping_factor;
     int damping_option;
+    bool has_highpass_damping;
+    double highpass_damping_rate;
+    double highpass_averaging_time;
     int ref_pressure_option;
     bool is_using_mixed_stress;
     int iterative_return_mapping_option;
@@ -272,6 +277,8 @@ struct Control {
     bool has_darcy_heat_advection;
     bool has_darcy_thermal_buoyancy = false;
     bool has_hydraulic_diffusion;
+    int fluid_mass_option = 0;
+    int porosity_evolution_option = 0;
     int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
@@ -653,8 +660,12 @@ struct Mat {
     double_vec dilation_angle0, dilation_angle1;
 
     // hydraulic parameters
+    int permeability_evolution_option;
+    double_vec permeability_exponent;
+    double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
+    double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
     double_vec fluid_rho0;  // pore fluid density
     double_vec fluid_heat_capacity;
     double_vec fluid_alpha; // pore fluid thermal expansivity
@@ -1173,6 +1184,16 @@ struct Variables {
     // init_elem_size_n must rescale it, as restore_side_fields does.
     double_vec *refined_elem_size_n = nullptr;
     double_vec *radiogenic_source = nullptr;
+    // Reference pressure at each element centroid (update_ref_pressure_e) on the mesh of the last
+    // init, remesh or frame write; restart() recomputes it on the frame's mesh, so a restart holds
+    // what the run held. Between those refreshes the mesh moves on. initial_stress_state reads it;
+    // nothing reads it during a step yet. MPI: rank zero's full mesh only.
+    double_vec *ref_pressure_e = nullptr;
+    // The support of a side wall with a free normal (apply_stress_bcs): the reference pressure
+    // below the initial surface, built at init when gravity is on and fixed for the run. In the
+    // checkpoint, as a restart's mesh no longer holds the initial surface. MPI: rank zero's
+    // compute copy shares rank zero's; the metadata rebuilds it on the other ranks.
+    SurfaceReference *side_reference = nullptr;
 
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element
@@ -1180,9 +1201,22 @@ struct Variables {
     double_vec *dppressure = nullptr; // delta pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
     double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step
+    double_vec *matrix_pressure = nullptr; // immobile reservoir pressure per element
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
+    double_vec *pore_strain = nullptr; // porosity history; physical steps only
+    double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
+    double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain
+    double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
+    double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
+    bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress
+    double_vec *solid_mass = nullptr; // material mass carried by nodes (kg; kg/m in 2D)
+    double_vec *solid_capacity = nullptr; // material heat capacity carried by nodes (J/K; J/m/K)
+    double_vec *pending_temperature = nullptr; // accepted increment awaiting mechanical consumption
+    double_vec *energy_balance = nullptr; // sensible energy change, sources, carried heat, boundary reactions, error
+    double_vec split_energy_balance; // change and boundary reset of the fixed-stress energy buffer
+    double fluid_reference_temperature = 0; // EOS reference, preserved when temperature boundaries change
     double_vec *fluid_source = nullptr; // signed nodal well supply rate at period ratio 1 (m^3/s; m^2/s in 2D)
     PointSourceOwners fluid_points, heat_points;
     WellPieces well_pieces;
@@ -1202,6 +1236,9 @@ struct Variables {
 #endif
 
     array_t *vel = nullptr, *force = nullptr, *coord0 = nullptr;
+    array_t *vel_highpass_mean = nullptr;  // running mean of vel for control.has_highpass_damping; null when off
+    bool vel_highpass_mean_from_chkpt = false;  // restored at a restart: do not reset it to vel
+    double highpass_rate = 0, highpass_averaging_time = 0;  // values in use (given or derived)
     array_t *force_residual = nullptr;
     // Valid only after an accepted PT solve and until remeshing.
     bool PT_force_residual_valid = false;

@@ -82,9 +82,9 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
                      double_vec &edvoldt);
 
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
-                double_vec &etmp, double_vec *stressyy = nullptr, bool porous_only = false);
+                double_vec &etmp, double_vec *stressyy = nullptr);
 
-// Surface-relative reference pressure for SPR remeshing: ref_pressure is evaluated
+// Surface-relative reference pressure for SurfaceReference (below): ref_pressure is evaluated
 // at the effective depth below the CURRENT surface instead of the fixed datum z = 0,
 //     zeff(x,z) = z - h_eff(x,d),   h_eff = sum_m w_m a_m e^{-k_m d},
 // where {a_m} is the DCT-I cosine series of the surface elevation z_surf(x)
@@ -94,8 +94,9 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
 // free-surface pin at ref_pressure(0) = 0 stays exact. The 3-D build rasterizes the
 // top boundary onto a uniform (x,y) grid and uses a separable 2-D DCT-I with
 // kernel e^{-|k| d}, |k| = pi*sqrt((m/Lx)^2 + (n/Ly)^2).
-// No persistent state: consumers build local instances from the current mesh, so
-// remeshing and restart need no extra plumbing. When inactive (no top nodes),
+// Consumers build local instances from the current mesh, so remeshing needs no extra
+// plumbing; only the side-wall support (Variables::side_reference) keeps the initial one,
+// in the checkpoint. When inactive (no top nodes),
 // elev() returns 0.0 and zeff() returns z -- fixed-datum behavior, bit-exact.
 struct SurfaceTopo {
     bool on = false;
@@ -105,6 +106,14 @@ struct SurfaceTopo {
     // [(i*mgy + j)*ndg + l]. x, y uniform; depth sqrt-spaced d = dmax*(l/(ndg-1))^2
     // (fine near the surface, where the high-k modes die).
     int mg = 0, ndg = 0;
+    // The grid counts build() takes (its comments give the reasons), which a stored record must
+    // hold: NDG depth rows, mg between NG_MIN and NG_MAX.
+    static constexpr int NDG = 65;
+#ifdef THREED
+    static constexpr int NG_MIN = 33, NG_MAX = 97;
+#else
+    static constexpr int NG_MIN = 65, NG_MAX = 257;
+#endif
     double x0g = 0.0, Lg = 0.0, dmax = 0.0;
     double_vec heff;
 #ifdef THREED
@@ -116,7 +125,11 @@ struct SurfaceTopo {
     // zeff() is columnar, z - z_surf(x): the depth below the local surface that the
     // phase-change rules and the serpentinization grid use. The SPR remap needs the
     // attenuated zeff for its mean-stress reference and builds the full table.
-    void build(const Param& param, const Variables& var, bool elev_only = false);
+    // water_depth: profile the depth of the water above the surface instead,
+    // w = max(control.surf_base_level - z_surf, 0), for elev() and heff_at(); zeff() has no
+    // meaning then. A surface with no point below the sea level leaves the instance off.
+    void build(const Param& param, const Variables& var, bool elev_only = false,
+               bool water_depth = false);
     // p is the full coordinate: double[NDIMS] or an array_t row (accessor overloads).
     // The 2-D/3-D branch is compile-time, so call sites are dimension-agnostic.
     #pragma acc routine seq
@@ -133,8 +146,39 @@ struct SurfaceTopo {
     // resamples with this instead of elev() when the DCT grid is coarser than the
     // surface nodes, so unresolved relief is averaged rather than aliased.
     double elev_avg(double xa, double xb) const;
+    // The profile on the mg-point grid of the table into s; returns max |s|.
+    double sample_profile(double_vec& s) const;
 #endif
+    // heff from the profile (2-D x, z; 3-D gh), mg, ndg, the grid extent and dmax; sets atten.
+    // build() and unpack() share it, so a restart rebuilds the table the run held.
+    void tabulate();
+    // Every member above but heff, appended flat to out; unpack() reads them back from p and
+    // returns the position after them (SurfaceReference::unpack() rebuilds heff). A new member
+    // goes into both.
+    void pack(double_vec& out) const;
+    const double* unpack(const double* p, const double* end);
 };
+
+// The reference pressure below the current surface: ref_pressure() at the attenuated zeff() of
+// the rock surface and, with bc.has_water_loading, the weight of the water above the surface,
+// attenuated alike. The initial stress (update_ref_pressure_e) and the remesh stress remap read
+// this one rule, so a remap centers the stress on the rule the initial stress used, evaluated
+// on the current surface. A free-normal side wall reads the initial instance for the run.
+struct SurfaceReference {
+    SurfaceTopo rock, water;      // water: off without water loading or without a wet surface
+    void build(const Param& param, const Variables& var);
+    #pragma acc routine seq
+    double pressure(const Param& param, const double* p) const;   // p: double[NDIMS]
+    // Its surface profiles, flat, for the checkpoint and the MPI ranks; unpack() rebuilds the tables.
+    double_vec pack() const;
+    void unpack(const double_vec& packed);
+};
+
+// SurfaceReference::pressure() at each element centroid into ref_pressure_e; the first form
+// builds the surface of the current mesh.
+void update_ref_pressure_e(const Param &param, const Variables &var, double_vec &ref_pressure_e);
+void update_ref_pressure_e(const Param &param, const Variables &var,
+                           const SurfaceReference &surface, double_vec &ref_pressure_e);
 
 // The remesh stress remap, in call order. center_/restore_ are the reference
 // round trip and always run; the spr_* pair is the recovery and is skipped when
@@ -146,7 +190,7 @@ struct SurfaceTopo {
 //     stress trace, so centering changes the weight it would produce.
 //  2. restore_stress_from_ref LAST -- it undoes the centering for whatever
 //     produced the final centered stress (the blend, or the NN remap alone).
-// Each takes the SurfaceTopo of its own mesh, built once by the caller: old mesh
+// Each takes the SurfaceReference of its own mesh, built once by the caller: old mesh
 // for the weight/centering pair, new mesh for the recovery/restore pair. The
 // stress-remap transients they share are remesh()'s RemeshScratch (remesh-scratch.hpp).
 struct RemeshScratch;
@@ -154,7 +198,7 @@ struct RemeshScratch;
 void compute_spr_blend_weight(const Param& param, const Variables& var, RemeshScratch& rs);
 
 void center_stress_to_ref(const Param& param, const Variables& var,
-                          const SurfaceTopo& topo, RemeshScratch& rs);
+                          const SurfaceReference& surface, RemeshScratch& rs);
 
 // stressyy, stressyy_n: the out-of-plane stress in plane strain, else null.
 void spr_elem_to_node(const Param& param, const Variables& var,
@@ -162,7 +206,7 @@ void spr_elem_to_node(const Param& param, const Variables& var,
                       tensor_t* stress_n, double_vec* stressyy_n);
 
 void restore_stress_from_ref(const Param& param, const Variables& var,
-                             const SurfaceTopo& topo, const RemeshScratch& rs,
+                             const SurfaceReference& surface, const RemeshScratch& rs,
                              tensor_t* stress, double_vec* stressyy, bool averaged = false);
 
 constexpr int dt_controls_version = 2;

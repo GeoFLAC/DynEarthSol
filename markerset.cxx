@@ -904,13 +904,14 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const S
         }
         Z = topo.zeff(p);
         if (param.mat.phase_change_pressure_option == 1)
-            // At the depth the rules read, max(0, -Z): a marker above the surface reads 0.
-            P = ref_pressure(param, std::min(0.0, Z));
+            // At the depth the rules read, max(0, -Z): a marker above the surface reads no rock. The
+            // water above the local surface weighs in full, as that depth is columnar.
+            P = ref_pressure(param, std::min(0.0, Z)) + loading_water_pressure(param, topo.elev(p));
         else
-            // The element's mean stress, compression positive. In 2D this is the
-            // in-plane mean DES itself uses: plane strain's sigma_yy is not kept
-            // current by the viscous and Maxwell updates.
-            P = -trace((*var.stress)[(*_elem)[m]]) / NDIMS;
+            // The element's mean stress, compression positive.
+            P = -mean_normal_stress((*var.stress)[(*_elem)[m]],
+                                    param.mat.is_plane_strain ? &(*var.stressyy)[(*_elem)[m]]
+                                                              : nullptr);
         for (int d=0; d<NDIMS-1; ++d) xzeff[d] = p[d];
         xzeff[NDIMS-1] = Z;
 }

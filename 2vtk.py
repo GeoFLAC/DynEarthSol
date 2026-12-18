@@ -108,9 +108,13 @@ from numpy.linalg  import eigh
 from fractions import Fraction
 from Dynearthsol import Dynearthsol, marker_filename, YEAR2SEC
 
-# Fields that a frame holds only under some fluid-flow or shear-heating options.
-OPTIONAL_ELEM_FIELDS = ('pore saturation', 'effective pore saturation', 'relative permeability',
-                        'bulk density', 'shear heating', 'pending shear heat')
+# Fields that a frame holds only under some fluid-flow, heat-coupling or shear-heating options.
+OPTIONAL_NODE_FIELDS = ('fluid mass', 'hydraulic split buffer', 'solid mass',
+                        'solid heat capacity', 'pending temperature increment')
+OPTIONAL_ELEM_FIELDS = ('porosity', 'permeability', 'matrix pressure', 'pore saturation',
+                        'pore dilation', 'plastic volume increment',
+                        'effective pore saturation', 'relative permeability', 'bulk density',
+                        'shear heating', 'pending shear heat')
 
 # The vectors of a frame, by name: VTK draws only a 3-component array as vectors, and a 2D
 # tensor also has 3 components.
@@ -303,7 +307,7 @@ def frame_derived_fields(des, frame):
     (point_data, cell_data) of {name: (values, components)}.'''
     point_names = ('horizon', 'location_x', 'location_y')
     cell_names = ['strain I', 'strain II', 'strain-rate II log10', 'stress I', 'stress II',
-                  'effective viscosity', 's1', 's3', 'heat flux', 'darcy flux']
+                  'effective viscosity', 's1', 's3', 'heat flux', 'darcy flux', 'reference pressure']
     if frame != getattr(des, '_header_frame', None):
         des.read_header(frame)
     cell_names += [q + ' ' + c for q in ('strain', 'strain-rate', 'stress')
@@ -422,6 +426,7 @@ def process_single_frame(args):
         #convert_field(des, frame, 'tmass', fvtu)
         #convert_field(des, frame, 'volume_n', fvtu)
         convert_field(des, frame, 'pore pressure', fvtu)
+        convert_optional_fields(des, frame, OPTIONAL_NODE_FIELDS, fvtu)
 
         # node number for debugging
         vtk_dataarray(fvtu, np.arange(nnode, dtype=np.int32), 'node number')

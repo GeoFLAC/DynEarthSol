@@ -1107,6 +1107,8 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     for (int i=0; i<nbdrytypes; i++) {
         // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading
         if (!param.bc.side[i].support) continue;
+        if (i != iboundz0 && i != iboundz1 && !var.side_reference)
+            die(EXIT_INTERNAL_ASSERT, "A supported side wall under gravity has no side_reference.");
 
         // Plain host reads of two vector sizes: an `acc kernels` block here becomes a serial device
         // kernel plus a synchronization per boundary per step (nvc++).
@@ -1143,19 +1145,31 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 const bool water = i==iboundz1 && param.bc.has_water_loading;
                 const double density = !winkler ? 0. : param.control.has_hydraulic_diffusion
                     ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
-                const auto pressure = [&](double z) {
+                // c: a point of the facet, at its candidate height.
+                const auto pressure = [&](const double* c) {
+                    const double z = c[NDIMS-1];
                     if (winkler) return var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
                         param.control.gravity * (z + param.mesh.zlength);
-                    if (water) return param.bc.sea_water_density * param.control.gravity * (param.control.surf_base_level - z);
-                    return ref_pressure(param, z);
+                    const double water_above = param.bc.sea_water_density * param.control.gravity *
+                        (param.control.surf_base_level - z);
+                    if (water) return water_above;
+                    // A side wall: the reference below the initial surface, as the interior began.
+                    // Above that surface, where it lay below the sea, only the water above c.
+                    if (param.bc.has_water_loading) {
+                        const double zs = var.side_reference->rock.elev(c);
+                        if (z > zs && zs < param.control.surf_base_level) return water_above;
+                    }
+                    return var.side_reference->pressure(param, c);
                 };
                 if (n == 0 || (*var.bfacets[i])[n-1].first != e) (*var.etmp_int)[e] = n;
                 ElemCacheAccessor tmp = (*var.tmp_result)[e];
                 if (consistent) {
                     double p[NODES_PER_FACET], weights[NODES_PER_FACET];
                     for (int j=0; j<NODES_PER_FACET; ++j) {
-                        const double z = facet_coord[j][NDIMS-1];
-                        p[j] = pressure(displacement_dt == 0. ? z : z + displacement_dt * (*var.vel)[idx[j]][NDIMS-1]);
+                        double c[NDIMS];
+                        for (int d=0; d<NDIMS; ++d) c[d] = facet_coord[j][d];
+                        if (displacement_dt != 0.) c[NDIMS-1] += displacement_dt * (*var.vel)[idx[j]][NDIMS-1];
+                        p[j] = pressure(c);
                     }
                     facet_pressure_weights(p, !winkler, weights);
                     for (int j=0; j<NODES_PER_FACET; ++j) tmp[f*NODES_PER_FACET + j] = weights[j];
@@ -1167,7 +1181,14 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                         for (int j=0; j<NODES_PER_FACET; ++j) vz += (*var.vel)[idx[j]][NDIMS-1];
                         zcenter += displacement_dt * vz / NODES_PER_FACET;
                     }
-                    double p = pressure(zcenter);
+                    double c[NDIMS];
+                    for (int d=0; d<NDIMS-1; ++d) {
+                        c[d] = 0;
+                        for (int j=0; j<NODES_PER_FACET; ++j) c[d] += facet_coord[j][d];
+                        c[d] /= NODES_PER_FACET;
+                    }
+                    c[NDIMS-1] = zcenter;
+                    double p = pressure(c);
                     if (!winkler && p < 0.) p = 0.;
                     for (int d=0; d<NDIMS; ++d) tmp[f*NDIMS + d] = p * normal[d] / NODES_PER_FACET;
                 }
@@ -2144,9 +2165,9 @@ void save_surface_element_volumes(const Variables& var, double_vec& volume)
     }
 }
 
-// update_mesh swaps volume into volume_old next. The volume carried by correct_surface_element
-// makes the rheology's dv = volume/volume_old - 1 the mechanical change alone; the volume
-// after the move would make dv zero and freeze the mean stress of the top elements.
+// update_mesh swaps volume into volume_old next, so the top elements' volume_old, which the
+// checkpoint stores, is the volume that correct_surface_element carried. No rheology reads
+// volume/volume_old: the stress updates take the volume change from the strain increment.
 void restore_top_volumes(const Variables& var, double_vec& volume)
 {
 #ifndef ACC
@@ -2161,7 +2182,8 @@ void restore_top_volumes(const Variables& var, double_vec& volume)
 }
 
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
-    tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain)
+    tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
+    double *pore_volume_fractions)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const bool hydraulic = param.control.has_hydraulic_diffusion;
@@ -2179,11 +2201,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
 #ifndef ACC
     #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain) \
+        shared(var, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        deviceptr(pore_volume_fractions) \
         firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<var.ntop_elems; i++) {
@@ -2197,10 +2220,18 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         (*var.volume_old)[e] = volume[e] * rdv;
         volume[e] = new_volumes;
         // Only volume added by the surface process contributes new pores and sediment.
+        const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
+        const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
+            (var.porosity ? (*var.porosity)[e] : 0.);
+        if (pore_volume_fractions) {
+            pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
+            const double recoverable = var.pore_dilation
+                ? (var.mat->alpha_biot(e) - phi0) * std::expm1((*var.pore_dilation)[e])
+                : 0.;
+            pore_volume_fractions[2*i+1] = recoverable * (1. - added);
+        }
         if (rdv > 1 && (mix_porosity || mix_fractions)) {
-            const double added = (rdv - 1) / rdv;
-            const double phi0 = var.porosity ? (*var.porosity)[e] : 0.;
-            if (mix_porosity) {
+            if (mix_porosity && !pore_volume_fractions) {
                 double& phi = (*var.porosity)[e];
                 if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
             }
@@ -2386,7 +2417,8 @@ void update_surface_topography(const Param& param, const Variables& var, array_t
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \
-                       int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+                       int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
+                       double *pore_volume_fractions)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Surface, var, 0.0)) return;
@@ -2404,7 +2436,9 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     if (correct) save_surface_element_volumes(var, *var.volume_old);
     update_surface_topography(param, var, coord, surfinfo);
 
-    if (correct) correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain);
+    if (correct)
+        correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain,
+                                pore_volume_fractions);
 
     // The main loop rebuilds the serpentinization grid on marker maintenance steps.
     if (marker_step) {

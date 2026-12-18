@@ -387,19 +387,12 @@ void initial_stress_state(const Param &param, const Variables &var,
         check_prem_depth(param, var);
 
     // lithostatic condition for stress and strain
-    double rho = var.mat->rho(0);
     double ks = var.mat->bulkm(0);
 
+    // The reference pressure (rock and loading water) at each centroid, from update_ref_pressure_e.
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
     for (int e=0; e<var.nelem; ++e) {
-        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
-        double zcenter = 0;
-        for (int i=0; i<NODES_PER_ELEM; ++i) {
-            zcenter += coord[i][NDIMS-1];
-        }
-        zcenter /= NODES_PER_ELEM;
-
-        double p = ref_pressure(param, zcenter);
+        double p = (*var.ref_pressure_e)[e];
         if (param.control.ref_pressure_option == 1 ||
             param.control.ref_pressure_option == 2) {
             ks = var.mat->bulkm(e);
@@ -409,14 +402,15 @@ void initial_stress_state(const Param &param, const Variables &var,
             stress[e][i] = -p;
             strain[e][i] = -p / ks / NDIMS;
         }
-        
+
 
         old_mean_stress[e] = trace(stress[e])/NDIMS; 
         if (param.mat.is_plane_strain)
             stressyy[e] = -p;
     }
 
-    compensation_pressure = ref_pressure(param, -param.mesh.zlength);
+    // The Winkler base: the column below a rock surface at z = 0, with the water above z = 0.
+    compensation_pressure = ref_pressure(param, -param.mesh.zlength) + loading_water_pressure(param, 0.0);
 }
 
 void initial_stress_state_1d_load(const Param &param, const Variables &var,

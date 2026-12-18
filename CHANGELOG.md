@@ -22,6 +22,16 @@ For a release, the full auto-generated list of merged pull requests is in its
   does, and the agent questions and checks the predictions against the run.
   It builds on Jane Street's `socratic-tutor` skill and comes with a reading
   list by stage and a walkthrough of `examples/core-complex.cfg` ([#208]).
+- The derived output field `reference-pressure` writes the reference
+  pressure of each element below the frame's surface; at the start, the one
+  the initial stress starts from ([#210]).
+- Optional high-pass mass damping (`control.has_highpass_damping`, default off)
+  removes the strain-rate noise that slipping faults radiate in quasi-static
+  runs. The damping rate is derived from the model unless set; the averaging
+  time `control.highpass_averaging_time` must be set. The startup line prints
+  the factor by which slow motion, gravity-driven adjustment included, is
+  slowed. It is refused with `control.use_global_velocity_scaling`, and so
+  with every RSF rheology ([#137]).
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
@@ -161,6 +171,34 @@ For a release, the full auto-generated list of merged pull requests is in its
 - `ic.pore_pressure_option` selects hydrostatic pressure with optional excess
   pressure, linear pressure, or uniform pressure. `ic.pore_pressure_value`
   sets the uniform pressure in Pa.
+- `mat.dual_porosity_storage` and `mat.dual_porosity_exchange` add an immobile pore reservoir
+  whose pressure is saved through checkpoint continuation and remeshing.
+  The exchange substep bounds the full coupled pressure operator.
+- `control.porosity_evolution_option=1` evolves Biot porosity. `mat.permeability_evolution_option` selects
+  Kozeny–Carman or power-law permeability, with the power set by
+  `mat.permeability_exponent`. The current porosity and permeability are output.
+  With linear Biot storage, 1/M uses the initial porosity throughout the run.
+  In linear-storage runs, grain thermal expansion enters the porosity update
+  whenever temperature evolves. Remeshing with evolving porosity and linear
+  storage interpolates pressure and porosity without conserving fluid content.
+- `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
+  porosity contribution. The additional pore content controlled by
+  `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.
+- `control.fluid_mass_option=1` evolves finite-density water mass and
+  retained sensible heat. It supports evolving porosity with isothermal
+  retention and saturation-dependent Darcy flow. Output reports physical water
+  and the numerical fixed-stress buffer separately. The buffer carries sensible
+  heat at the local fluid temperature during transport and remeshing.
+  The `fixed-stress energy balance` output reports the buffer's stored heat
+  change and any numerical reset at prescribed-pressure boundaries.
+  Remeshing distributes each
+  rebuilt cell's overlapped water, solid mass, heat capacity and sensible heat
+  over its nodes using the receiving fluid and solid state. It recovers pressure
+  and temperature at those nodes and records exchange with prescribed
+  boundaries. Hydrostatic initialization uses the
+  compressible fluid equation of state.
+  Finite-density remapping owns its heat budget and requires
+  `mesh.conservative_temperature_remap=false`.
 - Richards transport uses the pore saturation law selected by
   `mat.pore_saturation_option` (van Genuchten–Mualem, Brooks–Corey–Burdine or
   Gardner) for each material, with `mat.pore_saturation_alpha`, `_n` and
@@ -297,6 +335,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   ([#165]).
 - `sim.derived_fields` takes `darcy-flux`: the frames hold the element Darcy
   flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
+  With `control.fluid_mass_option=1`, ρ_f is the element mean of the nodal
+  densities from the equation of state.
   It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
@@ -320,6 +360,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** Frames hold the support of the free-normal side walls of a
+  run with gravity, and their revision is 5.2. A frame of revision 5.1
+  restarts directly while no side wall has a free normal, or without
+  gravity; other earlier
+  frames, and 5.1 frames with one, restart only after
+  `utils/convert_checkpoint.py` (a direct restart stops with exit 22), and
+  free-normal walls then take the support below that frame's surface, not the
+  one its stress started from ([#210]).
 - **Breaking.** In 2D the root arrays `s1`, `s3` and `heat flux` hold two
   columns, as `velocity` does, and so do the 2D vectors that `2vtk.py -u`
   writes; ParaView's arrays keep three, the third a virtual 0 ([#204]).
@@ -406,8 +454,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   saturated elements and contribute zero hydraulic storage, flux and
   pressure coupling. Hydraulic sources must lie in porous elements.
   Prescribed pressure acts only on exterior facets of porous elements.
-  In explicit plane strain the stress correction uses the same trace as
-  the constitutive update in each porous or nonporous element.
 - **Breaking.** With hydraulic diffusion, an enabled phase transition
   requires the same initial reference porosity for both materials.
 - **Breaking.** Restarting saved point sources or well screens requires the
@@ -467,6 +513,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Failed PT solves report the requested stopping threshold alongside the
   residual, without changing convergence criteria. Mechanical nonconvergence
   uses exit code 54; code 53 remains reserved for GoSPL failures.
+- **Breaking.** An `elasto-visco-plastic` or `elasto-visco-plastic-rsf` element
+  whose Maxwell stress has the smaller second invariant but is outside the yield
+  surface, and whose plastic return is rejected, stops the run with exit 54; it
+  used to go on with the Maxwell stress ([#161]).
 - Boost is no longer a dependency. The config file is read with CLI11 2.7.2,
   vendored as a single header in `third_party/CLI11/`, and the build needs a
   C++17 compiler. `make BOOST_ROOT_DIR=...` is now ignored with a warning.
@@ -621,6 +671,33 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Maxwell elements, and the Maxwell candidate of the elasto-visco-plastic
+  rheologies, take their mean-stress change from the anti-locked volumetric
+  strain, as the elastic, plastic and viscous laws do, instead of from their
+  own volume change. Results of explicit Maxwell, elasto-visco-plastic and
+  TI-viscosity Maxwell runs change; on a fixed mesh such an element now has a
+  bulk response ([#217]).
+- In 2D plane strain, the viscous, Maxwell and elasto-visco-plastic updates and
+  the mixed-stress correction carry the out-of-plane stress in every element,
+  and the activation-volume viscosity and `phase_change_pressure_option = 0`
+  read the mean of the three normal stresses. Plane-strain results with these
+  rheologies change, and so do elastic and plastic ones with mixed stress under
+  a non-uniform pressure or with option-0 phase changes ([#213]).
+- **Breaking.** A plane-strain run restarted from a frame written before this
+  change starts from that frame's `stressyy`, which viscous and Maxwell elements
+  did not advance. A viscous element rewrites it at its first step. In a Maxwell
+  or elasto-visco-plastic element the stale out-of-plane deviator relaxes over
+  about viscosity / shear modulus, so an old frame still serves a run that goes
+  on for several such times ([#213]).
+- The initial stress starts from the reference pressure below the actual top
+  surface, with the load of the relief attenuated with depth as in the stress
+  remap at remeshing, instead of the lithostat below z = 0. Free-normal side
+  walls carry that initial reference for the whole run. Runs whose initial top
+  has relief start from another stress and wall support ([#210]).
+- With `bc.has_water_loading`, the initial stress and the stress remap at
+  remeshing carry the water above the surface, and the Winkler base,
+  free-normal side walls and `mat.phase_change_pressure_option = 1` count it
+  too. Runs with a surface below the sea level change ([#210]).
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
   meet at a shared vertex. The shared overlap clipping also applies to
   hydraulic remapping ([#188]).
@@ -712,7 +789,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   creep law added V times the mean stress, negative in compression, to the
   activation energy. It now adds P·V with P the pressure, positive in compression.
   Results of runs with a nonzero activation volume change; negating
-  `mat.visc_activation_volume` reproduces a run made before this fix ([#174]).
+  `mat.visc_activation_volume` reproduces a run made before this fix outside
+  plane strain ([#174]).
 - A failed allocation stops a serial run with exit 52 and a message, as it
   does an MPI run, instead of ending in an uncaught exception ([#167]).
 - In an `opt=3` build, a 3D model whose top does not fill its bounding rectangle
@@ -758,6 +836,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   wrong stress that can lie outside the yield surface. The principal axes now
   come from the deviator, also for the maximum-shear slip rate of 3D
   rate-and-state friction (`rsf_slip_rate_projection_option = 0`) ([#160], [#168]).
+- `elasto-visco-plastic` and `elasto-visco-plastic-rsf` keep the Maxwell stress
+  of a step only on or inside the yield surface; it was also kept outside, with
+  no plastic strain, where its second invariant was the smaller one. In plane
+  strain the test includes the out-of-plane stress ([#161]).
 - Elements at the top surface follow their own volume change again, as before
   2.0.0 ([#25]): the mean stress of `maxwell`, `elasto-visco-plastic` and
   `elasto-visco-plastic-rsf` did not, and without hydraulic diffusion a top
@@ -807,9 +889,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Explicit and GVS Maxwell and viscoelastic-plastic stress updates include
   the Biot-weighted pressure increment and use the current step's volumetric
   strain. Viscous stress uses the current pressure and initializes volumetric
-  strain from effective mean stress. In 2D poromechanical plane strain, the
-  viscous updates and nodal mixed stress correction include the
-  out-of-plane component. The explicit wave limit uses the applicable
+  strain from effective mean stress. The explicit wave limit uses the applicable
   mechanical mass. With physical inertia and pressure feedback disabled, it
   uses the drained stiffness for rheologies with an elastic component.
 - Global velocity scaling updates the mechanical mass from the accepted
@@ -1246,6 +1326,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#129]: https://github.com/GeoFLAC/DynEarthSol/pull/129
 [#135]: https://github.com/GeoFLAC/DynEarthSol/pull/135
 [#136]: https://github.com/GeoFLAC/DynEarthSol/pull/136
+[#137]: https://github.com/GeoFLAC/DynEarthSol/pull/137
 [#138]: https://github.com/GeoFLAC/DynEarthSol/issues/138
 [#144]: https://github.com/GeoFLAC/DynEarthSol/issues/144
 [#145]: https://github.com/GeoFLAC/DynEarthSol/pull/145
@@ -1254,6 +1335,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
+[#161]: https://github.com/GeoFLAC/DynEarthSol/pull/161
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
 [#164]: https://github.com/GeoFLAC/DynEarthSol/pull/164
 [#165]: https://github.com/GeoFLAC/DynEarthSol/pull/165
@@ -1274,3 +1356,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
 [#208]: https://github.com/GeoFLAC/DynEarthSol/pull/208
+[#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
+[#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
+[#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
