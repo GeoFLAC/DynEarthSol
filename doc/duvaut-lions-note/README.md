@@ -10,8 +10,11 @@ sets the shear-band width, how to choose tau and the mesh
 the limitations.
 
 The mesh-convergence runs in the note were made before the option was ported
-onto current master, with the retired `remeshing_option = 11`. They have not
-been re-measured since.
+onto current master, with the retired `remeshing_option = 11`. The example and
+the fixed 250 m and 167 m meshes were re-measured on master (last rows of the
+note's adaptive-mesh table): the fixed meshes agree with the earlier runs, and
+the example is about 10 % wider than the fixed 167 m mesh. The other runs
+(the tau sweep, the 500 m and finer meshes) have not been re-measured.
 
 ## PDF and figures
 
