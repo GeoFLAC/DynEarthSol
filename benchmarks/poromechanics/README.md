@@ -169,8 +169,16 @@ with `control.has_darcy_thermal_buoyancy`. The default conduction path uses
 one update per physical step. Coupled thermal runs split a prescribed step
 if it exceeds the explicit conduction bound.
 
-With evolving porosity and linear Biot content, remeshing
-interpolates pressure and porosity without a global fluid inventory
+Linear Biot storage uses the initial porosity in $1/M$ even when permeability
+evolves. At remeshing, each connected patch balances fluid content and the
+fixed-stress buffer separately. Prescribed pressures can exchange fluid with
+the patch. In saturated isothermal elasticity the mobile content per unit
+bulk volume is $p/M + \alpha\epsilon_v$, with dilation positive.
+The current pore volume is a separate geometric quantity. Cell overlaps
+transfer it to the receiving material, whose porosity law gives the new
+pore strain. Pressure correction at remeshing is not a physical strain step.
+If the receiving law cannot represent the projected fraction, DES reports
+the residual in the pore-volume
 constraint. The finite-density model remaps water and sensible heat.
 The [sealed-cell limit and pore-volume law](pore-storage.md)
 derive the Biot response for compression and extension.

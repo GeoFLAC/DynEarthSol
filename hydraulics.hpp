@@ -746,7 +746,7 @@ private:
 
 struct CellOverlap;
 
-// Exact-overlap transfer of fluid inventories and pending shear energy.
+// Exact overlap transfers fluid to pressure correction patches and pending shear energy to cells.
 class ContentRemap {
 public:
     ContentRemap(const Param &param, const Variables &var);
@@ -771,15 +771,30 @@ public:
     void transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                   const conn_t &old_connectivity, bool integrate_first_moments = false,
                   const CellTransfer &transfer_cells = {});
-    void restore(const Param &param, Variables &var, double_vec &pressure_change) const;
+    void restore_pore_volume(const Variables &var) const;
+    void prepare_inlet(Variables &var, double_vec &inlet_pressure) const;
+    void restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure);
 private:
     bool fluid, nonlinear;
+    struct CellBudget {
+        double target[2] = {}, magnitude[2] = {}, difference[2] = {};
+        double dilatation = 0;
+        bool changed = true;
+    };
     elem_cache old_content;
+    uchar_vec old_porous;
     double_vec old_volumetric_strain;
     shapefn outside;
-    double total[3] = {};
-    double magnitude[3] = {};
-    double mapped[3] = {};
+    std::vector<CellBudget> budget;
+    double total = 0.0;
+    double mapped = 0.0;
+    struct MatrixOverlap {
+        double retained = 0;
+        double uncovered_volume = 0;
+    };
+    double_vec old_matrix_content;
+    std::vector<MatrixOverlap> matrix_overlap;
+    double matrix_total = 0;
     static constexpr int inventory_channels = 7;
     Array2D<double,inventory_channels*NODES_PER_ELEM> inventory;
     Array2D<double,inventory_channels> projected;
@@ -796,7 +811,7 @@ private:
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
-    void restore_inventory(const Param &param, Variables &var) const;
+    void restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const;
 };
 
 // Hydraulic state changes belong to initialization or accepted physical steps;

@@ -7024,6 +7024,24 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 add_marker_fractions((*var.elemmarkers)[e], 1., seed_fractions[e]);
         }
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
+        if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+            param.control.has_hydraulic_diffusion && param.control.gravity > 0 && var.mat->has_partial_saturation) {
+            using Donor = RemeshScratch::BasalDonor;
+            rs.basal_donor.assign(var.nnode, Donor::none);
+            for (const auto &face : *var.bfacets[iboundz0]) {
+                const int e = face.first;
+                if (!hydraulic_element(*var.mat, e)) continue;
+                const auto conn = (*var.connectivity)[e];
+                for (int j = 0; j < NODES_PER_FACET; ++j) {
+                    const int n = conn[NODE_OF_FACET[face.second][j]];
+                    auto &donor = rs.basal_donor[n];
+                    if (element_effective_saturation(*var.mat,e,(*var.ppressure)[n]) < 1)
+                        donor = Donor::unsaturated;
+                    else if (donor == Donor::none)
+                        donor = Donor::saturated;
+                }
+            }
+        }
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
             old_radiogenic_power.resize(var.nelem);
@@ -7338,6 +7356,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     update_surface_info(var, var.surfinfo);
 
+    fluid_remap.prepare_inlet(var, rs.inlet_pressure);
     {
         SurfaceReference surface_new;
         surface_new.build(param, var);   // new mesh: create_boundary_nodes already ran
@@ -7435,6 +7454,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
     #pragma acc wait
 
+    // Thermal capacity and the next diffusion limit use the remapped pore geometry.
+    if (var.pore_strain) fluid_remap.restore_pore_volume(var);
     validate_temperature_bcs(param, var, var.temperature);
     if (remap_temperature) {
         #pragma acc wait
@@ -7445,11 +7466,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
-    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
+    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
-    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
+    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
 
     if (remap_stress)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,

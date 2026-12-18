@@ -31,6 +31,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
   diffusion and `control.fixed_dt = 0` ([#197]).
+- Prescribed-pressure faces can use `bc.hbc_reference_depth_*` to specify
+  reservoir pressure at a reference depth in metres below `z=0`. The pressure
+  at each boundary node follows its current depth ([#209]).
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -76,6 +79,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
   properties to the initial mantle adiabat and can move the initial
   asthenosphere material boundary ([#188]).
+- With fixed porosity, linear Biot and Richards flows now recover water
+  content and the fixed-stress buffer on local patches after remeshing.
+  Prescribed face values are reapplied and the immobile reservoir's
+  content is recovered by cell ([#209]).
 - Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
@@ -174,7 +181,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mat.permeability_exponent`. The current porosity and permeability are output.
   With linear Biot storage, 1/M uses the initial porosity throughout the run.
   In linear-storage runs, grain thermal expansion enters the porosity update
-  whenever temperature evolves. Remeshing with evolving porosity and linear
+  whenever temperature evolves.
+- Remeshing transfers pore volume by cell overlap and balances linear Biot
+  content and the fixed-stress buffer on each connected patch. This fixes
+  a bug where remeshing with evolving porosity and linear Biot
   storage interpolates pressure and porosity without conserving fluid content.
 - MPI supports evolving porosity and permeability, pore recovery, finite-density
   flow, thermal pressurization, shear heating, Darcy heat transport and
@@ -708,6 +718,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- GPU remeshing now checks node coincidence in mesh precision. Nearby
+  distinct nodes use the same interpolation as on the CPU ([#209]).
+- Basal restoration continues capillary pressure into newly added material
+  that is unsaturated at the donor pressure. Saturated extensions retain the
+  hydrostatic pressure increase. Prescribed face pressure is applied
+  separately ([#209]).
 - Maxwell elements, and the Maxwell candidate of the elasto-visco-plastic
   rheologies, take their mean-stress change from the anti-locked volumetric
   strain, as the elastic, plastic and viscous laws do, instead of from their
@@ -1399,6 +1415,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
+[#209]: https://github.com/GeoFLAC/DynEarthSol/pull/209
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217

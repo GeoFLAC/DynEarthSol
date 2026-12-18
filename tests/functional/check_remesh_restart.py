@@ -17,7 +17,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
-from des_test_utils import checkpoint_file, fields, physical_differences, read_config, run_des, runtime_key
+from des_test_utils import checkpoint_file, fields, physical_differences, read_config, run_des, runtime_key, simplex_volumes
 
 
 def configuration():
@@ -163,10 +163,35 @@ def check_curved_surface(exe, out, ndims):
     check_sloped_reference(exe, out/'sloped-reference', cfg, model, row)
 
 
+def check_close_nodes(exe, out):
+    # The right wall moves 7e-8 m. The new middle plane lies 3.5e-8 m
+    # left of x=0.5. Its distance squared exceeds the coincidence limit
+    # in double precision but falls below it after rounding to float.
+    cfg = configuration()
+    cfg['mesh'].update(meshing_elem_shape='1', smallest_size='.01', largest_size='1',
+                       max_boundary_distortion='1e-9')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='-7e-5', vbc_val_z0='0', vbc_val_z1='0')
+    run_des(exe, out, 'input', cfg)
+    rows = scan_frames(str(out/'reset'))
+    before, after = rows[-2:]
+    assert before['steps'] == after['steps'] == 1
+    model = Dynearthsol(str(out/'reset'))
+    x = model.read_field(after['frame'], 'coordinate')[:, 0]
+    middle = (x > .25) & (x < .75)
+    assert middle.any()
+    np.testing.assert_allclose(x[middle], .5-3.5e-8, rtol=0, atol=1e-14)
+    # The old left half has zero displacement throughout.
+    u = model.read_field(after['frame'], 'displacement')
+    np.testing.assert_allclose(u[middle, 0], 0., rtol=0, atol=1e-14)
+
+
 def check_flattened_bottom(exe, out):
     cfg = configuration()
     cfg['sim']['modelname'] = 'floor'
     cfg['mesh'].update(resolution='.2', remeshing_option='1')
+    cfg['control']['has_hydraulic_diffusion'] = 'false'
+    mantle_density = 3300.
+    cfg['mat'].update(rho0=f'[{mantle_density}]', alpha='[0]')
     cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_x0='0', vbc_val_x1='0',
                      vbc_val_z0='.1', vbc_val_z1='0')
     run_des(exe, out, 'input', cfg)
@@ -175,6 +200,15 @@ def check_flattened_bottom(exe, out):
     before_z = model.read_field(rows[-2]['frame'], 'coordinate')[:, -1].min()
     after_z = model.read_field(rows[-1]['frame'], 'coordinate')[:, -1].min()
     assert after_z < before_z, (before_z, after_z)
+    area = cfg.getfloat('mesh', 'xlength')
+    if model.ndims == 3:
+        area *= cfg.getfloat('mesh', 'ylength')
+    mass = []
+    for row in rows[-2:]:
+        x, cells, density = (model.read_field(row['frame'], field) for field in ('coordinate', 'connectivity', 'density'))
+        np.testing.assert_array_equal(density, mantle_density)
+        mass.append(float(simplex_volumes(x, cells) @ density))
+    np.testing.assert_allclose(mass[1] - mass[0], area*(before_z - after_z)*mantle_density, rtol=0, atol=1e-11)
 
 
 def check_continuation(exe, out, cfg):
@@ -301,6 +335,7 @@ def main():
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
+    check_close_nodes(exe, out/'close-nodes')
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'

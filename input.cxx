@@ -837,8 +837,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Repeated remeshing can broaden a wet/dry front even without Darcy flow. "
          "Linear Biot storage (control.fluid_mass_option=0) evaluates 1/M at the initial porosity. "
          "With a retention law this requires control.fluid_mass_option=1. "
-         "For evolving porosity with linear Biot storage, remeshing interpolates porosity and "
-         "pressure without conserving fluid content.")
+         "Remeshing transfers pore volume by overlap. Linear storage conserves fluid content "
+         "on each connected remeshing patch.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier)->default_value(1),
          "Integer multiplier of the hydraulic diffusion limit for the automatic mechanics timestep, at least 1. "
          "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
@@ -963,6 +963,10 @@ static void declare_parameters(opt::Registry &cfg,
              hydraulic_boundary_help)
             (("bc.hbc_val_" + side).c_str(), opt::value<double>(&p.bc.hbc_val[i])->default_value(0),
              "Face value at ratio 1: pressure in Pa for type 2 or outward Darcy flux in m/s for type 3.")
+            (("bc.hbc_reference_depth_" + side).c_str(), opt::value<double>(&p.bc.hbc_reference_depth[i])->default_value(0),
+             "Optional reference depth in m below z=0 for type 2. The face value gives pressure at this depth; "
+             "the boundary pressure is evaluated at each node using the reference water density and gravity. "
+             "The finite-density model uses the isothermal reservoir EOS at the fluid reference temperature.")
             (("bc.num_hbc_period_" + side).c_str(), opt::value<int>(&p.bc.num_hbc_period[i])->default_value(1),
              "Number of entries in the face's period table.")
             (("bc.hbc_period_" + side + "_time_in_yr").c_str(), opt::list()->default_value("[0]"),
@@ -3402,6 +3406,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                          p.bc.hbc_period_ratio[i], YEAR2SEC);
             if (!std::isfinite(p.bc.hbc_val[i]))
                 die(EXIT_CONFIG_VALUE, "Hydraulic face values must be finite.");
+            if (!vm.defaulted("bc.hbc_reference_depth_" + side)) {
+                if (p.bc.hbc_type[i] != hbc_prescribed_pressure || !std::isfinite(p.bc.hbc_reference_depth[i]))
+                    die(EXIT_CONFIG_VALUE, "A hydraulic reference depth requires boundary type 2 and a finite depth.");
+                p.bc.hbc_hydrostatic |= 1U << i;
+            }
             require_finite({&p.bc.hbc_period_time[i], &p.bc.hbc_period_ratio[i]},
                            "Hydraulic period data must be finite.");
         }
@@ -3604,10 +3613,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";
         if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
             die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
-        if (p.control.porosity_evolution_option && p.control.fluid_mass_option == 0 &&
-            p.control.has_hydraulic_diffusion && p.control.has_moving_mesh)
-            std::cerr << "Warning: remeshing with evolving porosity and linear Biot storage "
-                         "interpolates pressure and porosity without conserving fluid content.\n";
         if (p.control.fluid_mass_option == 1) {
             if (p.mesh.conservative_temperature_remap)
                 die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "

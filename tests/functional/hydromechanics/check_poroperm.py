@@ -17,6 +17,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
+from check_fluid_remap import local_pressure_remap, remap_case
 from des_case import expect_exit, material_properties, read_config, restart_check, write_json
 from des_test_utils import edit_checkpoint, run_des, simplex_volumes
 
@@ -223,6 +224,9 @@ def main():
     f = fresh.read_field(fresh.frames[-1], 'material volume fractions').reshape(-1, 2)
     assert (f > 0.).any(axis=0).all()
     summary['mixed-material-remesh'] = dict(exact_restart=True, changed_mesh=True)
+    summary['explicit-remesh'], dim = remap_case(exe, output/'explicit-remesh', 'evolving', None, fresh.ndims)
+    summary['thermal-remesh'] = local_pressure_remap(exe, output/'thermal-remesh', dim, None, 0,
+                                                     thermal=True, evolving=True)
     summary['sediment'] = {
         mode: check_sediment(exe, output / ('sediment-' + mode), mode == 'fractions')
         for mode in ('markers', 'fractions')
