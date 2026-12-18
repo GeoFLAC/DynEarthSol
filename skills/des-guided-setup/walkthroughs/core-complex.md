@@ -9,14 +9,19 @@ controls its slip and the topography it builds?** The background is Buck (1991) 
 For each stage: the questions to ask, one at a time, and the predictions a well-prepared user
 should make. **In tutor mode, never show the predictions.** Use them to judge the answers. The
 **Run** values come from the cfg as shipped, run with `./dynearthsol2d core-complex.cfg` in a
-2D build: 3,396,491 steps and 13 remeshes to 50 kyr, about 4 minutes on 2 threads of a laptop.
-Compare the user's run with them in stage 6. A different build or machine gives the extension,
-stress drop, fault dips and topography within a few percent, not bit for bit. The counts of
-steps, remeshes and elements and the peak plastic strain depend on the remeshing history and
-can differ by 10–20%: another machine gave 3,125,158 steps, 12 remeshes, 1,059 elements and a
-peak plastic strain of 2.34 at 50 kyr.
+2D macOS build with Apple clang: 3,396,491 steps and 13 remeshes to 50 kyr, about 4 minutes on
+2 threads of a laptop. Compare the user's run with them in stage 6. A different build gives the
+extension, stress drop, fault dips and topography within a few percent, not bit for bit. The
+counts of steps, remeshes and elements and the peak plastic strain depend on the remeshing
+history and can differ by 10–20%. Two Linux builds with gcc, on different machines, gave the
+same numbers digit for digit: 3,125,158 steps, 12 remeshes, 1,059 elements, a peak plastic
+strain of 2.34 and relief from −1.41 to +1.38 km at 50 kyr. So the spread comes from the
+compiler build, not the machine: tell the user which set to expect for their build.
 
-DES counts stress as positive in tension, so a compressive stress is negative.
+DES counts stress as positive in tension, so a compressive stress is negative. The
+Mohr–Coulomb estimates in stages 2 and 4 use the geological convention instead, compression
+positive, with σ1 the most compressive principal stress. When a prediction is compared with a
+frame, convert: a decrease of 76 MPa in horizontal compression is Δσxx = +76 MPa in DES output.
 
 ## Stage 1. Geometry and mesh
 
@@ -35,8 +40,9 @@ Predictions:
 - The refined zone spans x = 30–70 km at about 1 km. Outside it, the element area can grow to
   10 times that of a 1 km element (`largest_size = 10`), so edges up to about 3 km. The initial
   mesh has 412 nodes and 721 elements.
-- The weak zone is 2 × 1.2 km wide (`weakzone_halfwidth` is in units of `resolution`), so 2–3
-  elements. A softening fault localizes into the narrowest band the mesh allows, so its width is
+- The weak zone is 2 × 1.2 km wide, measured horizontally (`weakzone_halfwidth` is in units of
+  `mesh.resolution`), so 2–3 elements. Changing `resolution` alone therefore also changes the
+  physical width of the seed. A softening fault localizes into the narrowest band the mesh allows, so its width is
   set by the mesh, not by the physics (Duretz et al. 2019).
 
 ## Stage 2. Materials and rheology
@@ -54,8 +60,9 @@ Questions:
 
 Predictions:
 - ν = (3K − 2G) / (2(3K + G)) = 0.25 and E = 2G(1 + ν) = 75 GPa.
-- Mohr–Coulomb with φ = 30° gives N = (1 + sin φ)/(1 − sin φ) = 3. Under extension the vertical
-  stress ρgz is σ1, and the rock fails when σ3 = (σ1 − 2c√N)/N. Cohesion falls linearly from 44 to
+- Mohr–Coulomb with φ = 30° gives N = (1 + sin φ)/(1 − sin φ) = 3. In compression-positive
+  principal stresses, under extension the vertical stress ρgz is σ1, and the rock fails when
+  σ3 = (σ1 − 2c√N)/N. Cohesion falls linearly from 44 to
   4 MPa as plastic strain grows from 0 to 0.5: strain softening, so a band that yields gets
   weaker and takes the next increment of strain too.
 - The tension cut-off is min(`mat.max_tension`, c / tan φ): 76 MPa intact, 6.9 MPa softened.
@@ -76,8 +83,13 @@ Questions:
 Predictions:
 - The initial stress is lithostatic and isotropic: −ρgz in every direction, −135 MPa at 5 km
   (g = 10 m/s²).
-- The planar weak zone is centred at x = 50 km and dips 60°. It spans 5–10 km depth
-  (`weakzone_depth_min`, `_max` are fractions of `zlength`), so it does not reach the surface.
+- The plane of the weak zone meets the surface at x = 50 km (`weakzone_xcenter = 0.5`,
+  `weakzone_zcenter = 0`) and dips 60° toward decreasing x (`weakzone_inclination = -60`): its
+  centreline is x = 50 − d/√3 km at depth d. Only the segment at 5–10 km depth is seeded
+  (`weakzone_depth_min`, `_max` are fractions of `zlength`), from x ≈ 47.1 km at 5 km to
+  44.2 km at 10 km. So the seed lies west of the centre, and the intercept at x = 50 km is the
+  extension of the plane, not part of the seed. The initially weakened elements have a mean x
+  near 45.6 km.
 - The weak zone starts fully softened, at c = 4 MPa, against 44 MPa around it.
 
 ## Stage 4. Boundary conditions
@@ -88,7 +100,8 @@ Questions:
 - The bottom has `vbc_z0 = 0`, free. Why does the layer not sink? (`bc.has_winkler_foundation`)
 - The top is free, without water loading. What does `surface_process_option = 1` with
   `surface_diffusivity = 1e-7` do to a fault scarp?
-- As the walls move apart, how fast does the horizontal stress fall? (Use E and ν from stage 2.)
+- As the walls move apart, how fast does the horizontal compression decrease? (Use E and ν
+  from stage 2.) What sign will that change have in DES output?
 
 Predictions:
 - The walls move outward at 1e-9 m/s each, so the total extension rate is 2e-9 m/s (6.3 cm/yr).
@@ -96,9 +109,10 @@ Predictions:
 - A Winkler foundation supports the bottom with an isostatic restoring force, on by default.
 - Diffusion smooths topography. With κ = 1e-7 m²/s it acts over √(κt) ≈ 400 m in 50 kyr, so it
   rounds the scarp but does not remove it.
-- With the vertical stress fixed by gravity and no strain out of plane, the horizontal stress
-  falls at E/(1 − ν²) times the strain rate: 80 GPa × 2e-14 1/s ≈ 50 kPa/yr.
-- Combining this with stage 2: yielding needs the horizontal stress to fall by
+- With the vertical stress fixed by gravity and no strain out of plane, the horizontal
+  compression decreases at E/(1 − ν²) times the strain rate: 80 GPa × 2e-14 1/s ≈ 50 kPa/yr.
+  In DES output σxx rises toward zero at that rate.
+- Combining this with stage 2: yielding needs the horizontal compression to decrease by
   (2/3)ρgz + 2c/√3. That is 51 MPa in intact rock at the surface (after about 1.0 kyr), 95 MPa at
   the top of the weak zone at 5 km (1.9 kyr), and 141 MPa in intact rock at 5 km (2.8 kyr). So a
   thin surface layer yields first, everywhere, and the weak zone then takes over.
@@ -143,6 +157,7 @@ discussing it.
 Questions:
 - Where is the layer yielding at 1.5 kyr, and at 3 kyr? Does this match the stage 4 estimate?
 - What dip does the fault take? Is it the 60° of the weak zone? Why or why not?
+- Would a finer mesh change the dip? Predict first, then test it with the seed width held fixed.
 - What are the fault's slip and throw at 50 kyr, if it takes all the extension? Compare with
   the topography.
 - Why does the footwall rise, and not only the hanging wall drop?
@@ -155,10 +170,10 @@ Run:
 | Quantity | Run |
 | --- | --- |
 | Length of the layer at 50 kyr | 103.16 km (3.16 km of extension) |
-| Horizontal stress drop at 4–6 km depth by 1.5 kyr | 76 MPa (about 51 kPa/yr) |
+| Decrease in horizontal compression at 4–6 km depth by 1.5 kyr | 76 MPa (about 51 kPa/yr): mean σxx from −135.8 to −59.8 MPa, Δσxx = +76 MPa |
 | Yielding at 1.5 kyr | the whole top kilometre, across the full width; nothing below 3 km |
 | Yielding at 3 kyr | localized at x = 40–54 km, from the surface to the base of the layer |
-| Fault dip, a line fit through the element of largest plastic strain at each depth, 0–8 km | 50–53° at 3–15 kyr, 46° at 25 kyr, 42° at 50 kyr |
+| Fault dip (method below) | 50–53° at 3–15 kyr, 46° at 25 kyr, 42° at 50 kyr |
 | Topography at 50 kyr | footwall +1.36 km at x ≈ 54 km; hanging wall −1.51 km at x ≈ 50.5 km |
 | Peak plastic strain at 15 / 50 kyr | 1.67 / 2.82 |
 | Off-fault yielding | east of x = 55 km after about 10 kyr; plastic strain stays below 0.55 there |
@@ -173,11 +188,19 @@ Expected answers:
   φ = 30° and no dilation (ψ = 0), the Coulomb orientation is 45° + φ/2 = 60° and the
   orientation for a non-dilatant band 45° + ψ/2 = 45°. Numerical bands in a frictional material
   form between the two, near the intermediate angle 45° + (φ + ψ)/4 = 52.5° (Cundall 1989
-  found 52–54° for φ = 40°). The angle a model gives also depends on the mesh: coarse meshes
-  give lower angles, and the Coulomb angle is reached only when the weak seed spans at least
-  5–10 elements (Kaus 2010). With offset, the footwall flexes and the
-  fault rotates to a lower dip (Buck 1988). So "about 50° at first, lower with offset, steeper on
-  a finer mesh" is the full answer; 45° alone is not.
+  found 52–54° for φ = 40°). With offset, the footwall flexes and the fault rotates to a lower
+  dip (Buck 1988). So "about 50° at first, lower with offset" is the answer; 45° alone is not.
+- Measure the dip the same way at every frame: in each 1 km depth bin from 0 to 8 km, take the
+  centroid of the element with the largest accumulated plastic strain, fit x as a linear
+  function of depth by least squares, and give the dip from horizontal.
+- The mesh question has no required answer. The angle can depend on the mesh and on the size of
+  the weak seed in elements: Kaus (2010) reaches the Coulomb angle only when the seed spans at
+  least 5–10 elements. But `weakzone_halfwidth` is in units of `resolution`, so a finer mesh
+  alone also narrows the seed. To test the mesh, scale `weakzone_halfwidth` up by the same
+  factor that `resolution` goes down. At 3 kyr, measured this way: 50.7° at 1 km with a 2.4 km
+  seed, 49.6° at 500 m with a 1.2 km seed, and 48.6° at 500 m with a 2.4 km seed. Neither
+  finer run was steeper at that time. Accept whatever trend the user's measurements support,
+  and ask them to explain it.
 - With all 3.16 km of extension on a fault of mean dip near 47°, the slip is about 4.6 km and
   the throw 3.4 km. The relief at 50 kyr is 2.87 km, smoothed by surface diffusion and shared
   with off-fault deformation.

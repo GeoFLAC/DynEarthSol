@@ -47,3 +47,4 @@ dynearthsol-gospl
 .feature-deps.*
 /runs/
 .agents/
+guided-setup.md

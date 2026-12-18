@@ -67,6 +67,11 @@ the first frame for the first yielding and the time step.
   Never guess one, and send the user there too.
 - Check the user's cfg by running it, not by reading their description of it. A run that
   stops on an input error is a question for the user: what did the message say, and why?
+- Give every run its own output: a fresh directory, or a `sim.modelname` no earlier run in
+  that directory used. A fresh run under an existing model name overwrites that name's frames
+  and `.info` file without a backup (only a restart keeps `.old` copies), and leaves the later
+  frames of the earlier run in place, so the two experiments mix. Read only the frames of the
+  run you are checking.
 - In stage 6, the full run takes minutes and can outlast your command time limit. Have the
   user start it in their own terminal, or launch it so that it survives your shell (on
   Linux, for example `setsid nohup ./dynearthsol2d case.cfg > run.log 2>&1 &`; macOS has no
@@ -97,6 +102,7 @@ current stage, each cfg value with the user's reason and prediction, the predict
 after the run and the result, open misconceptions, and the skill map. Read it at the start
 of a session in that directory, and resume from it. It replaces the pasted state block of
 `socratic-tutor`'s "save state" command; "save state" writes the file.
+It holds the user's own answers: never commit it or add it to a pull request.
 
 ## Departures from socratic-tutor
 

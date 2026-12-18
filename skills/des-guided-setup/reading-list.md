@@ -11,6 +11,12 @@ Only citations and summaries in our own words belong here: no text from a book o
 
 - DynEarthSol user documentation: <https://geoflac.github.io/DynEarthSol/>. Parameter names and
   meanings are also in `examples/defaults.cfg` and `./dynearthsol2d --help`.
+- The fundamentals tutorials of that documentation, by stage, written for the same reader:
+  [Your first model](https://geoflac.github.io/DynEarthSol/docs/tutorial/first-model) (stage 1),
+  [Gravity and initial stress](https://geoflac.github.io/DynEarthSol/docs/tutorial/gravity)
+  (stage 3), [Quasi-static with the explicit solver](https://geoflac.github.io/DynEarthSol/docs/tutorial/explicit-solver)
+  (stage 5) and [Looking at results in ParaView](https://geoflac.github.io/DynEarthSol/docs/tutorial/paraview)
+  (stage 6, with the same core-complex frames).
 - Turcotte, D. L. and Schubert, G. (2014). *Geodynamics*, 3rd ed. Cambridge: Cambridge University
   Press. doi:10.1017/cbo9780511843877. The common ground for the physics. It is cited below by chapter
   title; the references taken from its reference list are under **From Turcotte and Schubert**.
