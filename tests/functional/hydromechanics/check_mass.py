@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(ROOT),str(ROOT/'benchmarks/poromechanics'),str(ROOT/'tests/functional')]
 import check_plastic_content as cell_tests
 import check_fluid_remap as remap_tests
-from mass_reference import Cell, Transport, spherical_factors
+from mass_reference import Cell, Transport, saturated_volumes, spherical_factors
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from unsaturated_reference import SaturationLaw, retention_pressure
 
@@ -268,9 +268,36 @@ def check_material_reference(exe, folder, timeout):
     expect_exit(exe, folder, 'beyond', cfg, 11, message='rigidity limit')
 
 
+def check_phase_volumes(exe, folder, timeout):
+    """Check the liquid inventory and its changing bulk-volume denominator."""
+    folder.mkdir()
+    rho_s, rho_l = 3000., 2500.
+    volumes = partial(saturated_volumes, 1., .1, rho_s, rho_l)
+    # Phase transfer targets only. The two DES runs below have no melting.
+    np.testing.assert_allclose(volumes(30., 0.), [1.002, .112], rtol=1e-15)
+    np.testing.assert_allclose(volumes(30., .002), [1., .110], rtol=1e-15)
+
+    cfg = configuration()
+    cfg['sim'].update(max_steps='10', output_step_interval='10')
+    cfg['control'].update(has_PT='false', fixed_dt='.01')
+    cfg['ic']['porosity_by_mattype'] = '[.1]'
+    cfg['mat'].pop('bulk_modulus_s')
+    cfg['mat'].update(biot_coeff='[1]', rho0=repr([rho_s]), fluid_rho0=repr([rho_l]))
+    reset_boundaries(cfg['bc'], hbc='2', hbc_val='0')
+    for name, discharge in [('drain', .01), ('fill', -.01)]:
+        bulk, liquid = volumes(0., discharge)
+        # Fixed mesh, unit height, total logarithmic volume strain over 0.1 s.
+        cfg['bc']['vbc_val_z1'] = repr(math.log(bulk)/.1)
+        model = run_model(exe, folder, cfg, name, timeout=timeout)
+        end = model.frames[-1]
+        np.testing.assert_allclose(model.read_field(end, 'porosity'), liquid/bulk, rtol=1e-12)
+        np.testing.assert_allclose(model.read_field(end, 'fluid mass').sum(), rho_l*liquid, rtol=1e-12)
+
+
 def biot_limit_checks(exe, out, timeout=600):
     """Recover the signed Biot tangent of a sealed, saturated elastic cell."""
     out.mkdir()
+    check_phase_volumes(exe, out/'phases', timeout)
     check_material_reference(exe, out/'reference', timeout)
     reports = []
     # Same alpha/phi0 ratio, hence the same sealed pressure tangent,
@@ -306,8 +333,8 @@ def biot_limit_checks(exe, out, timeout=600):
                     # Freezing transport porosity must not remove elastic storage.
                     cfg['control']['porosity_evolution_option'] = '2'
                     plastic = run_model(exe, folder, cfg, 'plastic', timeout=timeout)
-                    np.testing.assert_array_equal(plastic.read_field(frame, 'porosity'), phi0)
-                    np.testing.assert_array_equal(plastic.read_field(frame, 'storage porosity'),
+                    np.testing.assert_array_equal(plastic.read_field(frame, 'structural porosity'), phi0)
+                    np.testing.assert_array_equal(plastic.read_field(frame, 'porosity'),
                                                   model.read_field(frame, 'porosity'))
                     np.testing.assert_array_equal(plastic.read_field(frame, 'pore pressure'), pressure)
                 # The same alpha must couple pressure to total stress.
@@ -354,7 +381,7 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
         if connected is False:
             # Include shared boundary nodes and every repeated transfer.
             np.testing.assert_array_equal(mass[x[:,0] > .5], 0.)
-        storage = model.read_field(f, 'storage porosity')
+        storage = model.read_field(f, 'porosity')
         # These isothermal cells have incompressible host grains. Compare
         # occupied volume from the corner quadrature and the water inventory.
         rho = 1000*np.exp(model.read_field(f, 'pore pressure')/kf)
@@ -362,7 +389,7 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
         np.testing.assert_allclose(volume @ (storage*saturation), (mass/rho).sum(), rtol=3e-11)
         # Between physical steps PT can exchange mass with the split
         # buffer. A remesh at fixed time must preserve both separately.
-        totals = [mass.sum(), volume @ model.read_field(f, 'porosity'), volume @ storage]
+        totals = [mass.sum(), volume @ model.read_field(f, 'structural porosity'), volume @ storage]
         if thermal:
             water = mass + model.read_field(f, 'hydraulic split buffer')
             totals.insert(0, water.sum())
@@ -415,6 +442,27 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
     return worst
 
 
+def check_tensile_opening(exe, out, initial, timeout):
+    """A zero tensile strength puts the entire axial extension into plastic flow."""
+    cfg = copy.deepcopy(initial)
+    # One element layer lets the face velocities prescribe an affine extension.
+    cfg['mesh'].update(resolution='1', smallest_size='1', largest_size='1')
+    cfg['sim'].update(max_steps='10', output_step_interval='5')
+    cfg['bc'].update(vbc_val_z1='.02')
+    cfg['mat'].update(cohesion0='[1e9]', cohesion1='[1e9]', max_tension='0',
+                      critical_state_porosity='[.0001]')
+    for option in (1, 2):
+        cfg['control']['porosity_evolution_option'] = str(option)
+        model = run_model(exe, out, cfg, f'tensile-{option}', timeout=timeout)
+        for frame, time in zip(model.frames[1:], model.time[1:]):
+            # At b = 1, integrate dphi_p = (1-phi_p) de_p from intact rock.
+            expected = -math.expm1(-.02*time)
+            assert expected > .0001
+            for field in ('porosity', 'structural porosity'):
+                np.testing.assert_allclose(model.read_field(frame, field), expected, rtol=0, atol=2e-13)
+            np.testing.assert_array_equal(model.read_field(frame, 'fluid mass'), 0.)
+
+
 def check_dilation_limit(exe, out, template, timeout):
     """Drained affine pure shear. Keep shearing past the weakening strain."""
     out.mkdir()
@@ -434,31 +482,36 @@ def check_dilation_limit(exe, out, template, timeout):
         end = model.frames[-1]
         limit = ref+(1-ref)*estimate
         assert model.read_field(end, 'plastic strain').min() > .5
-        np.testing.assert_allclose(model.read_field(end, 'porosity'), limit, atol=2e-12, rtol=0)
+        np.testing.assert_allclose(model.read_field(end, 'structural porosity'), limit, atol=2e-12, rtol=0)
         for frame in model.frames:
-            assert model.read_field(frame, 'porosity').max() <= limit+2e-12
+            assert model.read_field(frame, 'structural porosity').max() <= limit+2e-12
 
     # The first shear step alone would exceed this measured capacity.
-    cfg['mat']['critical_porosity'] = '[.1201]'
+    cfg['mat']['critical_state_porosity'] = '[.1201]'
     cfg['sim'].update(max_steps='2', output_step_interval='1')
     coarse = run_model(exe, out, cfg, 'large-step', timeout=timeout)
+    alias = copy.deepcopy(cfg)
+    alias['mat']['critical_porosity'] = alias['mat'].pop('critical_state_porosity')
+    equivalent = run_model(exe, out, alias, 'alias', timeout=timeout)
     for f in coarse.frames[1:]:
-        np.testing.assert_allclose(coarse.read_field(f, 'porosity'), .1201, atol=2e-13, rtol=0)
+        structure = coarse.read_field(f, 'structural porosity')
+        np.testing.assert_allclose(structure, .1201, atol=2e-13, rtol=0)
+        np.testing.assert_array_equal(equivalent.read_field(f, 'structural porosity'), structure)
 
     # At the reference porosity the current friction angle limits dilation.
     friction = copy.deepcopy(cfg)
-    friction['mat']['critical_porosity'] = '[.15]'
+    friction['mat']['critical_state_porosity'] = '[.15]'
     first = []
     for psi in (20, 30):
         friction['mat']['dilation_angle0'] = repr([psi])
         m = run_model(exe, out, friction, f'friction-{psi}', timeout=timeout)
-        first.append(m.read_field(m.frames[1], 'porosity'))
+        first.append(m.read_field(m.frames[1], 'structural porosity'))
     assert np.all(first[0] > .12)
     np.testing.assert_allclose(first[0], first[1], atol=1e-13, rtol=0)
 
     # Both choices of transport geometry use the same structural history.
     # Plastic compaction should restore dilation even after pls1.
-    cfg['mat']['critical_porosity'] = '[.124]'
+    cfg['mat']['critical_state_porosity'] = '[.124]'
     for option in (1, 2):
         case = copy.deepcopy(cfg)
         case['control']['porosity_evolution_option'] = str(option)
@@ -469,8 +522,7 @@ def check_dilation_limit(exe, out, template, timeout):
             case['sim'].update(max_steps=str(steps), output_step_interval='50')
             m = run_model(exe, out, case, f'{name}-{option}', timeout=timeout)
             last = m.frames[-1]
-            field = 'structural porosity' if option == 1 else 'porosity'
-            history.append(m.read_field(last, field))
+            history.append(m.read_field(last, 'structural porosity'))
             assert m.read_field(last, 'plastic strain').min() > .05
             case['sim'].update(is_restarting='true', restarting_from_modelname=m.modelname,
                                restarting_from_frame=str(last))
@@ -506,7 +558,7 @@ def check_opened_frame(exe, out, initial, filled, timeout):
                                       filled.read_field(first, 'plastic strain'))
         np.testing.assert_allclose(model.read_field(end, 'pore pressure'), pressure, rtol=0, atol=1e-9)
         if i in (3,7):
-            for field, tol in [('strain',1e-14),('stress',1e-5),('storage porosity',1e-12),('fluid mass',1e-10)]:
+            for field, tol in [('strain',1e-14),('stress',1e-5),('porosity',1e-12),('fluid mass',1e-10)]:
                 np.testing.assert_allclose(model.read_field(end, field), filled.read_field(first, field),
                                            rtol=0, atol=tol)
             if model.ndims == 2:
@@ -567,7 +619,7 @@ def check_closure(exe, out, cfg, timeout):
     solid = run_model(exe, out, intact, 'intact', timeout=timeout)
     last = solid.frames[-1]
     assert solid.read_field(last, 'plastic strain').max() > 0
-    for key in ('porosity', 'storage porosity', 'Biot coefficient', 'fluid mass'):
+    for key in ('structural porosity', 'porosity', 'Biot coefficient', 'fluid mass'):
         np.testing.assert_array_equal(solid.read_field(last, key), 0.)
 
     # Start every contraction from the same fully filled checkpoint.
@@ -594,7 +646,7 @@ def check_closure(exe, out, cfg, timeout):
         p = closed.read_field(end, 'pore pressure')
         assert p.min() > 8000.
         pressures.append(float(p.mean()))
-        for key in ('porosity', 'storage porosity'):
+        for key in ('structural porosity', 'porosity'):
             value = closed.read_field(end, key)
             assert np.all((value > 0) & (value < wet.read_field(last, key)))
     assert abs(pressures[2]-pressures[1]) < 1e-4*pressures[2], pressures
@@ -623,13 +675,13 @@ def check_remeasured_opening(exe, out, initial, timeout):
     assert (counts.reshape(-1,2)>0).all(axis=1).any()
     for model in (a,b):
         for f in model.frames:
-            phi = model.read_field(f,'storage porosity')
+            phi = model.read_field(f,'porosity')
             factor = (1-2*phi)**2
             for field, target in [('drained bulk modulus',2e7*factor),
                                   ('drained shear modulus',1.5e7*factor),
                                   ('Biot coefficient',1-factor)]:
                 np.testing.assert_allclose(model.read_field(f,field),target,rtol=1e-12,atol=1e-14)
-            p = model.read_field(f,'porosity')
+            p = model.read_field(f,'structural porosity')
             np.testing.assert_allclose(model.read_field(f,'permeability'),
                                        1e-9*(p/.1)**3*(.9/(1-p))**2,rtol=1e-12,atol=0)
         assert phi.min()>0 and model.read_field(f,'fluid mass').sum()>0
@@ -658,7 +710,7 @@ def opening_heat_checks(exe, out, timeout=600):
         folder = out/method
         folder.mkdir()
         dry = run_model(exe,folder,cfg,'dry',timeout=timeout)
-        assert dry.read_field(40,'storage porosity').min() > 0
+        assert dry.read_field(40,'porosity').min() > 0
         np.testing.assert_array_equal(dry.read_field(40,'fluid mass'),0.)
         cfg['bc'].update(hbc_x0='2',hbc_x1='2',hbc_val_x0='8000',hbc_val_x1='8000')
         wet = run_model(exe,folder,cfg,'filled',timeout=timeout)
@@ -689,7 +741,7 @@ def opening_heat_checks(exe, out, timeout=600):
         # Independent sealed tangent at fixed strain. For spherical voids,
         # dphi=(alpha-phi)*(dp/Ks-alpha_s*dT). Differentiate rho*phi
         # at fixed mass, neglecting the second-order change in shear energy.
-        phi = wet.read_field(40,'storage porosity')
+        phi = wet.read_field(40,'porosity')
         alpha = 1-wet.read_field(40,'drained bulk modulus')/cell_tests.BULK
         chi = (alpha-phi)/phi
         tangent = (2e-4+chi*3e-5)/(1/cell_tests.FLUID+chi/cell_tests.BULK)
@@ -724,7 +776,7 @@ def pore_cycle_checks(exe, out, timeout=600):
     assert path.success
 
     def check_frame(model, frame, intact):
-        phi = model.read_field(frame, 'storage porosity')[intact]
+        phi = model.read_field(frame, 'porosity')[intact]
         kd = model.read_field(frame, 'drained bulk modulus')[intact]
         g = model.read_field(frame, 'drained shear modulus')[intact]
         alpha = model.read_field(frame, 'Biot coefficient')[intact]
@@ -735,6 +787,7 @@ def pore_cycle_checks(exe, out, timeout=600):
         return phi
 
     check_remeasured_opening(exe, out/'remeasured', cfg, timeout)
+    check_tensile_opening(exe, out, cfg, timeout)
     dry = run_model(exe, out, cfg, 'dry', timeout=timeout)
     for frame in dry.frames:
         phi = check_frame(dry, frame, slice(None))
@@ -753,7 +806,7 @@ def pore_cycle_checks(exe, out, timeout=600):
     last = total.frames[-1]
     phi = total.read_field(last, 'porosity')
     np.testing.assert_allclose(total.read_field(last, 'permeability'), 1e-9*(phi/.2)**2.5, rtol=1e-12)
-    np.testing.assert_allclose(phi, dry.read_field(dry.frames[-1], 'storage porosity'), atol=1e-14)
+    np.testing.assert_allclose(phi, dry.read_field(dry.frames[-1], 'porosity'), atol=1e-14)
 
     # Supply water to a newly opened face. There are no pre-existing pores.
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='8000')
@@ -774,7 +827,8 @@ def pore_cycle_checks(exe, out, timeout=600):
     elastic['bc'].update(hbc_x0='0', hbc_val_x0='0')
     cycle = run_model(exe, out, elastic, 'elastic', timeout=timeout)
     first, last = cycle.frames[0], cycle.frames[-1]
-    np.testing.assert_array_equal(cycle.read_field(last, 'porosity'), cycle.read_field(first, 'porosity'))
+    np.testing.assert_array_equal(cycle.read_field(last, 'structural porosity'),
+                                  cycle.read_field(first, 'structural porosity'))
     np.testing.assert_allclose(cycle.read_field(last, 'fluid mass'), cycle.read_field(first, 'fluid mass'),
                                rtol=3e-12, atol=1e-13)
     full = cycle.read_field(first, 'created pore saturation') == 1
@@ -829,9 +883,9 @@ def pore_cycle_checks(exe, out, timeout=600):
     mixed['mat'].update(hydraulic_perm='[0]', biot_coeff='[.6,0,0]')
     mixed['bc'].update(hbc_x0='0', hbc_val_x0='0')
     m = run_model(exe, out, mixed, 'contact', timeout=timeout)
-    phi0 = m.read_field(0, 'porosity')
+    phi0 = m.read_field(0, 'structural porosity')
     fraction = phi0/.2
-    geometry = m.read_field(m.frames[-1], 'porosity')
+    geometry = m.read_field(m.frames[-1], 'structural porosity')
     eps_p = np.log((1-phi0)/(1-geometry))
     contact = (fraction > 0) & (fraction < 1) & (eps_p > 1e-6)
     assert np.any(contact)
@@ -842,7 +896,8 @@ def pore_cycle_checks(exe, out, timeout=600):
     expected = np.zeros_like(extra)
     for before, after in zip(m.frames,m.frames[1:]):
         _, k, _ = host.frame(m.read_field(before,'pore strain'))
-        dplastic = np.log((1-m.read_field(before,'porosity'))/(1-m.read_field(after,'porosity')))
+        dplastic = np.log((1-m.read_field(before,'structural porosity')) /
+                          (1-m.read_field(after,'structural porosity')))
         expected += fraction*k/host.grain_bulk*dplastic
     np.testing.assert_allclose(extra[contact], expected[contact], atol=1e-14)
     result['mixed_elements'] = int(contact.sum())
@@ -920,7 +975,7 @@ def pore_cycle_checks(exe, out, timeout=600):
         intact = x[conn,0].mean(axis=1) > .5
         start = m.frames[-1]
         check_frame(m, start, intact)
-        geometry = m.read_field(start, 'porosity')[intact]
+        geometry = m.read_field(start, 'structural porosity')[intact]
         k = m.read_field(start, 'permeability')[intact]
         np.testing.assert_allclose(k, kref*(geometry/.2)**3*(.8/(1-geometry))**2, rtol=2e-13)
         initial = m.read_field(start, 'fluid mass')
@@ -980,7 +1035,7 @@ def pore_cycle_checks(exe, out, timeout=600):
             mass = close.read_field(f, 'fluid mass')
             assert np.min(mass) >= 0
             np.testing.assert_allclose(mass.sum(), initial.sum(), rtol=3e-12)
-        final = close.read_field(f, 'porosity')[intact]
+        final = close.read_field(f, 'structural porosity')[intact]
         assert final.mean() < geometry.mean()
         if connected:
             pressure = close.read_field(f, 'pore pressure')[interior]

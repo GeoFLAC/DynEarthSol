@@ -77,6 +77,37 @@ already counted in $\alpha\,d\epsilon_v$.
 The plastic increment also drives structural porosity and dilation recovery.
 A change in liquid inventory alone cannot supply that strain history.
 
+### One-cell volume balances
+
+Consider a saturated cell moving with the solid. Let $m$ be the mass
+transferred from solid to liquid (kg) and $Q$ the net outward liquid
+volume (m³) over a step. For constant phase densities, conservation of
+each mass gives
+
+$$
+V_s'=(1-\phi)V-m/\rho_s,\qquad V_l'=\phi V+m/\rho_l,
+\qquad \phi'=\frac{V_l'}{V_s'+V_l'}.
+$$
+
+The total volume change is $m(1/\rho_l-1/\rho_s)-Q$, consistent with
+the [phase transfer term in ASPECT, Eq. 30](https://aspect-documentation.readthedocs.io/en/stable/user/methods/melt-transport.html).
+For a 1 m³ cell at $\phi=0.1$ with phase densities of 3000 and 2500 kg/m³
+for solid and liquid, respectively, the targets are
+
+| Process | $m$ (kg) | $Q$ (m³) | Final volume (m³) | Liquid volume (m³) | Final porosity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Drained compression | 0 | 0.010 | 0.990 | 0.090 | 0.090909 |
+| Expansion with inflow | 0 | −0.010 | 1.010 | 0.110 | 0.108911 |
+| Sealed melting | 30 | 0 | 1.002 | 0.112 | 0.111776 |
+| Melting at fixed volume | 30 | 0.002 | 1.000 | 0.110 | 0.110000 |
+
+`biot-limit` runs the first two rows at zero gauge pressure with
+incompressible grains. It checks the last two as analytical references
+only. The dry tensile test in `pore-cycle` instead opens empty space.
+With zero tensile strength and $b=1$, an imposed axial extension
+$\epsilon$ gives $\phi=1-\exp(-\epsilon)$ and zero water mass, even
+when the opening exceeds the limit for shear dilation.
+
 ## Reproduce the limit
 
 Run `tests/functional/hydromechanics/check_mass.py` with `--cases biot-limit`
@@ -292,8 +323,9 @@ The spherical shape is a test assumption. Thin cracks can have a different
 compliance at the same porosity. See [Selvadurai and Suvorov
 (2020)](https://doi.org/10.1038/s41598-020-75979-6).
 
-The solver stores the created pore volume per bulk volume at each simplex
-corner for the lumped mass calculation. For an initially intact share $w$,
+The following opening and venting rules apply to water in porosity
+models 1 and 2. The solver stores the created pore volume per bulk
+volume at each simplex corner for the lumped mass calculation. For an initially intact share $w$,
 that volume fraction is $wu$. The first plastic dilation opens a pore
 according to $du=(b-u)d\epsilon_v^p$. For an open pore, integrate this
 law with the compaction limit above using the starting $u$ and $b$
@@ -324,9 +356,8 @@ when $w=1$. This assumes that the contractive part of shear flow
 decreases with the compliant pore fraction. At zero porosity shear
 can still create space, while further pore collapse is impossible.
 
-Positive shear dilation tapers to zero at a critical porosity $\phi_c$.
-This is the critical state of shear flow. Grains can still carry a load at
-that state. The dilation limit imposes no endpoint on $K_d$, $G$ or
+Positive shear dilation tapers to zero at the critical state porosity
+$\phi_c$. Grains can still carry a load at that state. The dilation limit imposes no endpoint on $K_d$, $G$ or
 $\alpha$. In particular, an initially intact solid at the dilation limit
 still follows the spherical-void bulk law above at its storage porosity.
 The CNS model relates $\tan\psi$ to the remaining pore space
@@ -336,7 +367,10 @@ Mohr–Coulomb shear face gives $d\epsilon_v^p=2\sin\psi\,ds$, where $ds$
 is half the difference of the extreme principal plastic strain increments.
 This is a reference loading path for both dimensions.
 
-Set `mat.critical_porosity` to a measured fraction between $\phi_0$ and
+The shear limit leaves tensile opening free. Both contributions enter
+the same plastic volume increment.
+
+Set `mat.critical_state_porosity` to a measured fraction between $\phi_0$ and
 one. The default zero estimates it per material from the input angle
 curve $\psi_{\rm in}(s)$, constant up to `pls0` and linear to `pls1`.
 Integrating the positive dilation along the reference path gives
@@ -496,7 +530,7 @@ voids, a single solid for each material and comparable pressure
 and temperature at both states. The [modified differential effective medium
 model](https://doi.org/10.1029/95GL00164) uses $c=\phi/\phi_r$, where
 $\phi_r$ is the extrapolated loss of rigidity. This is independent of
-`mat.critical_porosity`, which limits shear dilation. The conversion
+`mat.critical_state_porosity`, which limits shear dilation. The conversion
 requires positive drained moduli, a positive measurement porosity and
 a finite $K_s$ supplied directly or inferred from $K_d/(1-\alpha)$.
 An intact measurement alone cannot determine $\phi_r$.
@@ -544,18 +578,21 @@ Each node owner advances its own water inventory. A restart can use a
 different partition because the checkpoint stores the original simplex
 corner order. See [MPI execution](../../doc/mpi.md#distributed-and-central-work).
 
-`control.porosity_evolution_option` selects the geometry $\phi_k$ used
-for permeability and the `porosity` output.
+The `porosity` field gives the physical pore volume divided by bulk
+volume. When DES tracks plastic volume strain, `structural porosity`
+gives the pore fraction at fixed elastic strain. Both names keep their
+meaning across models. The field `permeability` uses the fraction $\phi_k$
+selected by `control.porosity_evolution_option`.
 
 - `0` keeps porosity fixed.
 - `1` uses the physical porosity, including elastic and plastic changes.
-- `2` integrates $d\phi_k=(b-\phi_k)d\epsilon_v^p$ with the same
-  compaction limit. Elastic loading still changes `storage porosity`
-  and pressure. The transport geometry stays fixed during elastic loading.
+- `2` uses structural porosity. It integrates $d\phi_k=(b-\phi_k)d\epsilon_v^p$
+  with the same compaction limit. Elastic loading changes the pore volume
+  and pressure while leaving structural porosity unchanged.
 
-Option 2 stores $\phi_p$ as `porosity`. In option 1, shear dilation or
-compaction adds a `structural porosity` checkpoint field. Restart preserves
-it even when both angles are temporarily zero. If it is needed but absent,
+Model 2 always tracks structural porosity. In model 1, shear dilation or
+compaction activates that history. Restart preserves it even when both
+angles are temporarily zero. If it is needed but absent,
 DES warns and seeds it from storage porosity. This preserves water mass
 but cannot reconstruct the elastic part of the earlier history.
 

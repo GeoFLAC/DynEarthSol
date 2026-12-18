@@ -143,9 +143,11 @@ def main():
         expect_exit(exe, tmp, 'duplicate-load', cfg, 11, timeout=10,
                     message='Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.')
         extra = [
-            ('mat', {'critical_porosity': '[-.1]'}, 'mat.critical_porosity'),
-            ('mat', {'critical_porosity': '[1]'}, 'mat.critical_porosity'),
-            ('mat', {'critical_porosity': '[.4]'}, 'mat.critical_porosity'),
+            ('mat', {'critical_porosity': '[0]', 'critical_state_porosity': '[0]'},
+             'Specify only mat.critical_state_porosity or mat.critical_porosity.'),
+            ('mat', {'critical_state_porosity': '[-.1]'}, 'mat.critical_state_porosity'),
+            ('mat', {'critical_state_porosity': '[1]'}, 'mat.critical_state_porosity'),
+            ('mat', {'critical_state_porosity': '[.4]'}, 'mat.critical_state_porosity'),
             ('mat', {'permeability_evolution_option': '3'}, None),
             ('mat', {'permeability_evolution_option': '1'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
             ('mat', {'permeability_evolution_option': '2'}, 'Evolving permeability requires control.porosity_evolution_option=1'),

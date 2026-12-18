@@ -212,11 +212,16 @@ For a release, the full auto-generated list of merged pull requests is in its
   to let only plastic deformation change transport porosity while preserving
   elastic water storage. As pores close, compaction and negative dilation
   angles now tend to zero. With evolving porosity, positive shear dilation
-  is bounded by friction and fades at `mat.critical_porosity`, estimated
+  is bounded by friction and fades at `mat.critical_state_porosity`, estimated
   from the dilation curve by default. After compaction, nonnegative
   weakening laws can dilate again past `pls1` without restoring strength.
   Restart converts stored strains at fixed pore
   volume and checks the saved water mass ([#207]).
+- `porosity` gives the physical pore fraction in both evolving models.
+  For option 2, scripts should read `structural porosity` for permeability
+  and `porosity` in place of `storage porosity`. Restart accepts both
+  field layouts. The drained moduli are output together. The shear limit
+  accepts `mat.critical_porosity` as an alias for `mat.critical_state_porosity`.
 - With finite-density water and an evolving elastic frame, recoverable
   shear now changes pore storage and stress in both explicit and
   pseudo-transient (PT) steps, including after first opening. PT

@@ -15,6 +15,17 @@ from scipy.optimize import brentq
 import numpy as np
 
 
+def saturated_volumes(volume, phi, rho_s, rho_l, melted_mass, liquid_out):
+    """Final bulk and liquid volumes (m³) at constant phase densities (kg/m³).
+
+    The boundary follows the solid. Melting transfers kg from solid to liquid.
+    Net liquid discharge is positive outward in m³.
+    """
+    solid = (1-phi)*volume - melted_mass/rho_s
+    liquid = phi*volume + melted_mass/rho_l - liquid_out
+    return solid+liquid, liquid
+
+
 def spherical_factors(k, g):
     r = k/g
     return 1+.75*r, 5*(3*r+4)/(9*r+8)

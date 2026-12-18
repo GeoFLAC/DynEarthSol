@@ -59,7 +59,7 @@ def check_sediment(exe, folder, use_fractions, plastic=False):
         fields['material volume fractions'] = np.tile([.7, .3], elements)
     edit_checkpoint(folder/'seed.save.000000',
                     replace={'coordinate': relief, 'pore strain': -.08,
-                             **({'porosity': .25} if plastic else {'pore dilation': .05})},
+                             **({'structural porosity': .25} if plastic else {'pore dilation': .05})},
                     add=fields)
     cfg['control']['surface_process_option'] = '1'
     cfg['sim'].update(modelname='deposited', max_steps='1', is_restarting='true',
@@ -76,17 +76,18 @@ def check_sediment(exe, folder, use_fractions, plastic=False):
     assert grew.any()
     old_volume, new_volume = old_volume[grew], new_volume[grew]
     added = new_volume - old_volume
-    old_phi = model.read_field(i, 'porosity').ravel()[grew]
-    new_phi = model.read_field(j, 'porosity').ravel()[grew]
+    field = 'structural porosity' if plastic else 'porosity'
+    old_phi = model.read_field(i, field).ravel()[grew]
+    new_phi = model.read_field(j, field).ravel()[grew]
     expected = (old_volume*old_phi + added*sediment_phi)/new_volume
     np.testing.assert_allclose(new_phi, expected, rtol=0., atol=5e-14)
 
     if plastic:
         # The stored transport history and the elastic pore volume mix separately.
         np.testing.assert_allclose(old_phi, .25, rtol=0, atol=1e-14)
-        storage = model.read_field(i, 'storage porosity').ravel()[grew]
+        storage = model.read_field(i, 'porosity').ravel()[grew]
         expected_storage = (old_volume*storage + added*sediment_phi)/new_volume
-        np.testing.assert_allclose(model.read_field(j, 'storage porosity').ravel()[grew],
+        np.testing.assert_allclose(model.read_field(j, 'porosity').ravel()[grew],
                                    expected_storage, rtol=0., atol=5e-14)
         return dict(deposited_cells=int(grew.sum()), max_porosity_error=float(np.abs(new_phi-expected).max()))
 
@@ -172,12 +173,13 @@ def main():
         max_temperature_change = 0.0
         for frame in model.frames:
             phi = model.read_field(frame, 'porosity')
+            phi_k = model.read_field(frame, 'structural porosity') if mode == 'plastic-remesh' else phi
             perm = model.read_field(frame, 'permeability')
             assert np.isfinite(phi).all() and ((phi > 0) & (phi < 1) & (phi <= alpha)).all()
             if args.permeability_model == 2:
-                expected_k = k0 * (phi / phi0)**args.exponent
+                expected_k = k0 * (phi_k / phi0)**args.exponent
             else:
-                expected_k = k0 * (phi / phi0)**3 * ((1 - phi0) / (1 - phi))**2
+                expected_k = k0 * (phi_k / phi0)**3 * ((1 - phi0) / (1 - phi_k))**2
             np.testing.assert_allclose(perm, expected_k, atol=0, rtol=2e-14)
             if mode in ('fixed', 'thermal-only'):
                 strain = model.read_field(frame, 'strain')[:, :model.ndims].sum(axis=1) - strain0
@@ -202,8 +204,8 @@ def main():
         if mode == 'thermal-only':
             assert max_temperature_change > 1e-8
         if mode == 'plastic-remesh':
-            np.testing.assert_allclose(phi, phi0, rtol=0, atol=1e-14)
-            assert np.max(np.abs(model.read_field(model.frames[-1], 'storage porosity') - phi0)) > 1e-8
+            np.testing.assert_allclose(phi_k, phi0, rtol=0, atol=1e-14)
+            assert np.max(np.abs(phi - phi0)) > 1e-8
         else:
             assert np.max(np.abs(phi - phi0)) > 1e-8, 'Loaded porosity did not evolve'
         summary[mode] = dict(ndims=int(model.ndims), frames=len(model.frames),

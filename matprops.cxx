@@ -704,10 +704,10 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     friction_angle1 = p.mat.friction_angle1;
     dilation_angle0 = p.mat.dilation_angle0;
     dilation_angle1 = p.mat.dilation_angle1;
-    critical_porosity = p.mat.critical_porosity;
+    critical_state_porosity = p.mat.critical_state_porosity;
     // The integral of a weakening positive angle already sets the pore
     // capacity. Using accumulated shear again would preclude reopening.
-    if (!critical_porosity.empty())
+    if (!critical_state_porosity.empty())
         for (int m = 0; m < nmat; ++m)
             if (dilation_angle0[m] > dilation_angle1[m] && dilation_angle1[m] >= 0)
                 dilation_angle1[m] = dilation_angle0[m];
@@ -968,7 +968,7 @@ MatProps::~MatProps()
 
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
-    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,critical_porosity)
+    #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,critical_state_porosity)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
@@ -1905,7 +1905,7 @@ double MatProps::dilation_factor(int e) const
     const double ref = phi0(e);
     const double pore = std::max(phi(e), (*plastic_porosity)[e]);
     if (pore <= ref) return 1;
-    const double limit = arithmetic_property(critical_porosity,e);
+    const double limit = arithmetic_property(critical_state_porosity,e);
     return pore >= limit ? 0 : (limit-pore)/(limit-ref);
 }
 
@@ -1913,9 +1913,9 @@ double MatProps::dilation_factor(int e) const
 // The linear estimate avoids a logarithm on steps far from crossing it.
 double MatProps::dilation_capacity(int e, double trial) const
 {
-    if (critical_porosity.empty() || trial <= 0) return trial;
+    if (critical_state_porosity.empty() || trial <= 0) return trial;
     const double pore = (*plastic_porosity)[e];
-    const double gap = arithmetic_property(critical_porosity,e)-pore;
+    const double gap = arithmetic_property(critical_state_porosity,e)-pore;
     const double slope = failure_pressure_coeff(e)-pore;
     if (gap <= 0) return 0;
     if (trial*slope <= gap || slope <= gap) return trial;
@@ -1927,7 +1927,7 @@ MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi, bo
     if (psi < 0 && pore_strain) psi *= compaction_factor(e);
     const double sphi = rsf ? std::sin(phi * DEG2RAD) : sin_safe(sin_table,phi * DEG2RAD);
     double spsi = rsf ? std::sin(psi * DEG2RAD) : sin_safe(sin_table,psi * DEG2RAD);
-    if (psi > 0 && !critical_porosity.empty())
+    if (psi > 0 && !critical_state_porosity.empty())
         spsi = std::min(sphi,spsi*dilation_factor(e));
 
     AngleFactors factors;
