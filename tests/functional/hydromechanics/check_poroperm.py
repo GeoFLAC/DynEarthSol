@@ -53,12 +53,15 @@ def check_sediment(exe, folder, use_fractions, plastic=False):
         return coords
 
     fields = {}
+    seed = Dynearthsol(str(folder/'seed'))
+    cells = seed.read_field(0, 'connectivity')
     if use_fractions:
-        seed = Dynearthsol(str(folder/'seed'))
-        elements = len(seed.read_field(0, 'connectivity'))
-        fields['material volume fractions'] = np.tile([.7, .3], elements)
+        fields['material volume fractions'] = np.tile([.7, .3], len(cells))
+    # The relief is part of the reference state, so the anti-locking reference volume moves with
+    # it; else the edit reads as volumetric drift and its penalty moves the nodes.
+    reference = simplex_volumes(relief(seed.read_field(0, 'coordinate')), cells)
     edit_checkpoint(folder/'seed.save.000000',
-                    replace={'coordinate': relief, 'pore strain': -.08,
+                    replace={'coordinate': relief, 'vol ref': reference, 'pore strain': -.08,
                              **({'structural porosity': .25} if plastic else {'pore dilation': .05})},
                     add=fields)
     cfg['control']['surface_process_option'] = '1'
