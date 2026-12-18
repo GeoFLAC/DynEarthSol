@@ -168,8 +168,10 @@ Eq.~\eqref{eq:dl}, with Laghost's ``viscosity'' read as $\tau$ in seconds.
 3000 steps) for the six relaxation times of the Laghost benchmark. The shear stress matches the
 recursion with relative $L_2$ errors from $8\times10^{-6}$ ($\Delta t/\tau=10$) to
 $10^{-4}$ ($\Delta t/\tau=10^{-6}$), the residual coming from the finite rotation of the cell
-(Fig.~\ref{fig:laghost}). After yield, the overstress equals $2G\tau\dot\kappa$ to within
-$4\times10^{-4}$, which fixes the convention of Eq.~\eqref{eq:over}: the engineering plastic shear
+(Fig.~\ref{fig:laghost}). After yield, the overstress, measured as the in-plane Mohr-circle
+radius less the Mohr--Coulomb strength $c\cos\phi-\sigma_m\sin\phi$ so that it does not depend on
+the rotation of the cell, equals $2G\tau\dot\kappa$ to within $3.2\times10^{-4}$ for all six
+relaxation times. This fixes the convention of Eq.~\eqref{eq:over}: the engineering plastic shear
 strain is twice the stored $\kappa$.
 
 \begin{figure}[t]

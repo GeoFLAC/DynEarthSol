@@ -15,8 +15,11 @@ which is the stress update of the *-duvautlions rheologies, sigma = (1-w) sigma_
 Reference: GeoFLAC/Laghost, tests/benchmarks/viscoplastic_simple_shear_test (E. Choi and
 S. Lee), commit d92ec93415ebd4cbae60f0202673008ec187d262.
 
-Also checks the strain convention after yield: the overstress equals 2 mu tau times the
-rate of the stored plastic strain kappa, whose engineering plastic shear strain is 2 kappa.
+Also checks the strain convention after yield, for all six relaxation times: the overstress
+equals 2 mu tau times the rate of the stored plastic strain kappa, whose engineering plastic
+shear strain is 2 kappa. The overstress is the in-plane Mohr-circle radius less the
+Mohr-Coulomb strength at the cell's mean stress, c cos(phi) - sigma_m sin(phi): unlike the
+shear component alone, it does not depend on how far the cell has rotated.
 
 Usage: run_benchmark.py --exe ../../dynearthsol2d [--workdir DIR] [--plot FILE]
 """
@@ -78,13 +81,18 @@ def run_case(exe, workdir, tau, name):
     with open(workdir / f"{name}.log", "w") as log:
         subprocess.run([str(exe), f"{name}.cfg"], cwd=workdir, stdout=log, stderr=subprocess.STDOUT,
                        env=env, check=True, timeout=600)
-    times, stress, kappa = [], [], []
+    times, stress, over, kappa = [], [], [], []
+    sin_phi, cos_phi = np.sin(np.radians(PHI)), np.cos(np.radians(PHI))
     for frame in sorted(glob.glob(str(workdir / f"{name}.save.*.vtkhdf"))):
         with h5py.File(frame, "r") as f:
+            s = f["stress"][()]   # 2D: [xx, zz, xz]
             times.append(float(np.ravel(f["time_sec"][()])[0]))
-            stress.append(np.mean(np.abs(f["stress"][()][:, 2])))   # 2D: [xx, zz, xz]
+            stress.append(np.mean(np.abs(s[:, 2])))
+            radius = np.hypot(0.5 * (s[:, 0] - s[:, 1]), s[:, 2])
+            mean = 0.5 * (s[:, 0] + s[:, 1])
+            over.append(np.mean(radius - (COHESION * cos_phi - mean * sin_phi)))
             kappa.append(np.mean(f["plastic strain"][()]))
-    return np.array(times), np.array(stress), np.array(kappa)
+    return np.array(times), np.array(stress), np.array(over), np.array(kappa)
 
 
 def main():
@@ -102,7 +110,7 @@ def main():
     for ratio in RATIOS:
         tau = DT / ratio
         name = f"dl_ratio_{ratio:.0e}".replace("+", "")
-        times, stress, kappa = run_case(exe, workdir, tau, name)
+        times, stress, overstress, kappa = run_case(exe, workdir, tau, name)
         # The run must reach the end and flow plastically after yield, or comparing the
         # frames it wrote says nothing about the Duvaut-Lions update.
         expected = np.arange(0, STEPS + 1, OUTPUT_INTERVAL) * DT
@@ -120,11 +128,13 @@ def main():
         # Overstress against 2 mu tau d(kappa)/dt, in the last third where the band flows.
         late = slice(2 * len(times) // 3, len(times) - 1)
         rate = np.gradient(kappa, times)[late]
-        over = stress[late] - yield_stress
+        over = overstress[late]
         flowing = rate > 0
         convention = (float(np.max(np.abs(over[flowing] - 2 * MU * tau * rate[flowing]) / np.abs(over[flowing])))
-                      if np.any(flowing) and ratio < 1 and np.min(np.abs(over[flowing])) > 1e-3 * yield_stress
+                      if np.any(flowing) and np.min(np.abs(over[flowing])) > 1e-9 * yield_stress
                       else None)
+        if convention is None:
+            failures.append(f"dt/tau = {ratio}: no overstress to check the convention with")
         results.append(dict(dt_over_tau=ratio, tau_s=tau, relative_l2_error=float(error),
                             final_stress_MPa=float(stress[-1] / 1e6),
                             convention_relative_error=convention))
