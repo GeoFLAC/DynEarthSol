@@ -1922,7 +1922,9 @@ double compute_dt(const Param& param, Variables& var)
         }
 
         if (hydraulic && hydraulic_explicit_coupling(param)) {
-            double modulus = var.mat->bulkm(e) + 4.0/3.0*var.mat->shearm(e);
+            double bulk, shear;
+            var.mat->elastic_moduli(e,bulk,shear);
+            double modulus = bulk + 4.0/3.0*shear;
 #ifndef ACC
             if (uses_ti) modulus = ti_modulus;
 #endif
@@ -1943,9 +1945,9 @@ double compute_dt(const Param& param, Variables& var)
                 // rho_fict = K/(S*v)^2. Divide this length by S*v after
                 // reducing the global velocity, using the same GVS mass floor.
                 hydro_wave_length = std::min(hydro_wave_length,
-                    minh*std::sqrt(var.mat->bulkm(e)/modulus)/5);
+                    minh*std::sqrt(bulk/modulus)/5);
                 if (param.control.use_global_velocity_scaling) {
-                    const double density_floor = dry_density*var.mat->bulkm(e) / inertial_modulus;
+                    const double density_floor = dry_density*bulk / inertial_modulus;
                     hydro_wave_floor = std::min(hydro_wave_floor,
                         minh*std::sqrt(density_floor/modulus)/5);
                 }
@@ -2114,6 +2116,8 @@ void compute_mass(const Param &param, const Variables &var,
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             ElemCacheAccessor tr = tmp_result[e];
+            double bulk, shear;
+            var.mat->elastic_moduli(e,bulk,shear);
             double rho;
 
             if (param.control.is_quasi_static) {
@@ -2121,7 +2125,7 @@ void compute_mass(const Param &param, const Variables &var,
                     ? std::min(pseudo_speed_ATP,
                                std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
                     : pseudo_speed;
-                rho = var.mat->bulkm(e) / (speed * speed);
+                rho = bulk / (speed * speed);
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.
                 rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
@@ -2140,13 +2144,15 @@ void compute_mass(const Param &param, const Variables &var,
                     tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
                     tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
                                               !std::isfinite(diffusivity) || diffusivity < 0 ||
-                                              (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e)));
+                                              (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e))) ||
+                                              (var.plastic_porosity && !((*var.plastic_porosity)[e] >= 0 &&
+                                                                        (*var.plastic_porosity)[e] < 1));
                 } else {
                     tr[hydraulic_mass_slot] = 0;
                     tr[hydraulic_check_slot] = 0;
                 }
             }
-            double ym = 9 * (*var.mat).bulkm(e) * (*var.mat).shearm(e) / (3 * (*var.mat).bulkm(e) + (*var.mat).shearm(e)) / NODES_PER_ELEM; // Young's modulus
+            const double ym = 9 * bulk * shear / (3 * bulk + shear) / NODES_PER_ELEM; // Young's modulus
 
             tr[0] = (*var.volume)[e];
             tr[1] = m;
@@ -2330,8 +2336,8 @@ void compute_pt_factors(const Param& param, const Variables& var,
             maxgrad2 = std::max(maxgrad2, g2);
         }
         const double h = 1/std::sqrt(maxgrad2);
-        const double shear = var.mat->shearm(e);
-        const double bulk = var.mat->bulkm(e);
+        double bulk, shear;
+        var.mat->elastic_moduli(e,bulk,shear);
         double effective = shear*var.dt;
         if (param.mat.rheol_type & MatProps::rh_viscous) {
             const double visc = (*var.viscosity)[e];
@@ -2601,9 +2607,9 @@ static void integrate(const Simplex &piece, const Shape &old, const Shape &curre
 
 #ifdef THREED
 // The old simplex clipped by the planes, face by face: the faces of the current
-// simplex and any half-spaces. Use one tolerance-offset plane for both classifying
-// vertices and intersecting edges, so the clipped faces and their cap share the
-// same boundary.
+// simplex and any half-spaces. Use the same signed value for classifying
+// vertices and intersecting edges, so the clipped faces and their cap
+// share the same boundary.
 static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
                            const Shape &current_shape, const Plane *planes, const Real *tolerance,
                            int plane_count, Real scale, bool integrate_shape_products,
@@ -2638,7 +2644,12 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
             Real value[MAX_VERTEX];
             for (int j = 0; j < face.count; ++j) {
                 const Real distance = evaluate(planes[plane],face.vertex[j]);
-                value[j] = distance+tolerance[plane];
+                // Keep the outer simplex tolerance. Internal partition
+                // planes have a complementary side. Moving both sides
+                // outward can duplicate a nearly coincident cap after
+                // successive cuts. Classify shared vertices on the plane.
+                value[j] = plane < N ? distance+tolerance[plane] :
+                    (std::fabs(distance) <= tolerance[plane] ? 0 : distance);
                 inside |= distance > tolerance[plane];
                 outside |= value[j] < 0;
             }
@@ -2872,6 +2883,50 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
     if (donor_moment)
         std::copy_n(result.donor_moment, NODES_PER_ELEM, donor_moment);
     return result.volume;
+}
+
+void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccessor target,
+                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM])
+{
+    // The part of a simplex lumped to vertex i has N_i >= N_j for
+    // every other barycentric coordinate. These planes divide it into
+    // equal volumes even on a skew mesh.
+    using namespace overlap;
+    static_assert(2*NDIMS <= MAX_OVERLAP_HALF_SPACES);
+    auto partition = [](ConstArrayIndirectAccessor x, HalfSpace (&cuts)[N][NDIMS]) {
+        Simplex points;
+        Real scale = 0;
+        for (int i = 0; i < N; ++i)
+            for (int d = 0; d < NDIMS; ++d) {
+                points[i][d] = Real(x[i][d])-x[0][d];
+                scale = std::max(scale,std::fabs(points[i][d]));
+            }
+        for (auto &point : points)
+            for (auto &v : point) v /= scale;
+        Shape shape;
+        if (!shape.build(points)) die(EXIT_MESH_QUALITY,"Degenerate simplex in corner transfer.");
+        for (int i = 0; i < N; ++i)
+            for (int j = 0; j < N; ++j) {
+                if (i == j) continue;
+                auto &plane = cuts[i][j-(j>i)];
+                const auto a = shape.coefficient[i], b = shape.coefficient[j];
+                plane.offset = a[0]-b[0];
+                for (int d = 0; d < NDIMS; ++d) {
+                    plane.origin[d] = x[0][d];
+                    plane.normal[d] = (a[d+1]-b[d+1])/scale;
+                }
+            }
+    };
+    HalfSpace source[N][NDIMS], destination[N][NDIMS], cuts[2*NDIMS];
+    partition(donor,source);
+    partition(target,destination);
+    for (int i = 0; i < N; ++i) {
+        std::copy_n(destination[i],NDIMS,cuts);
+        for (int j = 0; j < N; ++j) {
+            std::copy_n(source[j],NDIMS,cuts+NDIMS);
+            volume[i][j] = clipped_simplex_volume(donor,target,cuts,2*NDIMS);
+        }
+    }
 }
 
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,

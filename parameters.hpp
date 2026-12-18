@@ -435,6 +435,8 @@ struct BC {
     // Hydraulic boundary conditions in side_name order.
     int hbc_type[nbdrytypes_hydro] = {};
     double hbc_val[nbdrytypes_hydro] = {};
+    double hbc_reference_depth[nbdrytypes_hydro] = {};
+    uint hbc_hydrostatic = 0;
     int num_hbc_period[nbdrytypes_hydro];
     double_vec hbc_period_time[nbdrytypes_hydro], hbc_period_ratio[nbdrytypes_hydro]; // seconds
 
@@ -589,6 +591,19 @@ struct TIStiffness {
     }
 };
 
+// Spherical modified DEM, calibrated once from a drained measurement.
+struct DrainedFrame {
+    double bulk, shear, biot;
+};
+
+struct FrameCurve {
+    double ks = 0, gs = 0, limit = 0;
+    #pragma acc routine seq
+    DrainedFrame at(double phi) const;
+    #pragma acc routine seq
+    bool quadratic() const { return gs == .75*ks; }
+};
+
 struct Mat {
     int rheol_type;
     int phase_change_option;
@@ -634,6 +649,7 @@ struct Mat {
     // averages of each material's TI stiffness.
     double_vec bulk_modulus;
     double_vec shear_modulus;
+    std::vector<FrameCurve> frames;
     // Transverse isotropy, empty for isotropic laws: one unit symmetry axis in
     // model x, y, z, one Love stiffness and three Maxwell viscosity ratios per
     // material.
@@ -658,10 +674,11 @@ struct Mat {
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1;
+    double_vec critical_porosity; // end of shear dilation, resolved per material
 
     // hydraulic parameters
     int permeability_evolution_option;
-    double_vec permeability_exponent;
+    double_vec permeability_exponent, permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
@@ -1205,9 +1222,14 @@ struct Variables {
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
+    double_vec *plastic_porosity = nullptr; // structural porosity at fixed elastic strain
+    double_vec *created_pores = nullptr; // pore volume / bulk volume at each simplex corner
+    double_vec *pore_fill = nullptr; // nodal liquid fraction of newly formed pore space
     double_vec *pore_strain = nullptr; // porosity history; physical steps only
     double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
-    double_vec *pore_plastic_increment = nullptr; // constitutive trial, signed volume strain
+    // Signed plastic volume strain for opening and recovery. Phase transfer
+    // changes the solid and fluid masses without adding plastic strain.
+    double_vec *pore_plastic_increment = nullptr;
     double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
     double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
     bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress

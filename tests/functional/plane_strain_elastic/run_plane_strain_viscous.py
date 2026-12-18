@@ -16,7 +16,9 @@ friction, are too strong to yield; each stores whichever of the Maxwell and elas
 stresses has the smaller J2, and in this loading that is the Maxwell stress (the
 check fails otherwise). A last Maxwell run holds finite-density pore water
 (control.fluid_mass_option = 1): its pore-pressure correction and the mixed-stress
-smoothing after it also move the three normal stresses together.
+smoothing after it also move the three normal stresses together. The drained
+shear modulus evolves with porosity. Maxwell relaxation uses G_old; updating the
+frame at fixed elastic strain then multiplies the deviator by G_new / G_old.
 """
 
 import configparser
@@ -84,13 +86,15 @@ def run(rheology: str, mixed_stress: bool, run_dir: Path, pore_water: bool = Fal
 
 
 def check(rheology: str, mixed_stress: bool, run_dir: Path, pore_water: bool = False):
-    half_step = 0.5 * SHEAR * DT / VISCOSITY
-    f1, f2 = 1 - half_step, 1 / (1 + half_step)
     def deviator(path):
         stress, syy = read(path, "stress"), read(path, "stressyy")
         return syy - (stress[:, 0] + stress[:, 1] + syy) / 3
 
     worst, largest, largest_trace = 0.0, 0.0, 0.0
+    shear = SHEAR
+    if pore_water:
+        shear = read(run_dir / f"{MODEL}.save.000000.vtkhdf", "drained shear modulus")
+        np.testing.assert_allclose(shear, SHEAR, rtol=RTOL, atol=0)
     for frame in range(1, STEPS + 1):
         old = run_dir / f"{MODEL}.save.{frame-1:06d}.vtkhdf"
         new = run_dir / f"{MODEL}.save.{frame:06d}.vtkhdf"
@@ -99,7 +103,13 @@ def check(rheology: str, mixed_stress: bool, run_dir: Path, pore_water: bool = F
         if rheology == "viscous":
             expected = -2 * VISCOSITY * trace / (3 * DT)
         else:
-            expected = (deviator(old) * f1 - 2 * SHEAR * trace / 3) * f2
+            half_step = 0.5 * shear * DT / VISCOSITY
+            f1, f2 = 1 - half_step, 1 / (1 + half_step)
+            expected = (deviator(old) * f1 - 2 * shear * trace / 3) * f2
+            if pore_water:
+                new_shear = read(new, "drained shear modulus")
+                expected *= new_shear / shear
+                shear = new_shear
         largest = max(largest, float(np.abs(read(new, "stress")).max()))
         largest_trace = max(largest_trace, float(np.abs(trace).max()))
         worst = max(worst, float(np.abs(deviator(new) - expected).max()))
@@ -108,6 +118,8 @@ def check(rheology: str, mixed_stress: bool, run_dir: Path, pore_water: bool = F
         raise AssertionError(f"{label}: no in-plane volume change")
     if pore_water and not np.abs(read(new, "pore pressure")).max() > 0:
         raise AssertionError(f"{label}: no pore pressure")
+    if pore_water and np.allclose(shear, SHEAR, rtol=RTOL, atol=0):
+        raise AssertionError(f"{label}: no change in shear modulus")
     if worst > RTOL * largest:
         raise AssertionError(f"{label}: the out-of-plane deviator is {worst:.3e} Pa from "
                              f"the update, largest stress {largest:.3e} Pa")

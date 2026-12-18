@@ -2374,6 +2374,18 @@ static void test_mixed_stress_trace()
 }
 #endif
 
+static void bind_darcy_material(Fixture *m) {
+    auto& p=m->param.mat;
+    p.nmat=1; p.rheol_type=MatProps::rh_elastic;
+    p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
+    p.bulk_modulus={1e9}; p.shear_modulus={1e9};
+    p.visc_exponent={1}; p.visc_coefficient={1};
+    p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
+    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
+    p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
+    reset_material(*m);
+}
+
 static void test_darcy_gravity_limit() {
     std::printf("[Darcy zero-gravity and hydrostatic invariants]\n");
     auto* m = new Fixture();
@@ -2386,15 +2398,8 @@ static void test_darcy_gravity_limit() {
     auto* old_mean=new double_vec(ne,0.0);
     auto* flags=new uint_vec(nn,0);
     m->var.hmass=mass; m->var.bcflag=flags; m->var.dt=1;
+    bind_darcy_material(m);
     auto& p=m->param.mat;
-    p.nmat=1; p.rheol_type=MatProps::rh_elastic;
-    p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={0.2};
-    p.bulk_modulus={1e9}; p.shear_modulus={1e9};
-    p.visc_exponent={1}; p.visc_coefficient={1};
-    p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
-    p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
-    reset_material(*m);
     double_vec reference(nn,0.0);
     for(int driven=0;driven<2;++driven) for(double gravity : {0.0,10.0}) {
         m->param.control.gravity=gravity;
@@ -2579,7 +2584,7 @@ static void test_darcy_gravity_limit() {
             strain[e][0]=.002;
             for(int d=0;d<NSTR;++d) m->stress[e][d]=0;
         }
-        remap.restore(m->param,m->var,*rate);
+        remap.restore(m->param,m->var,*rate,{});
         for(int n=0;n<nn;++n) {
             check("remap physical content independent of strain interpolation",
                   (storage*(m->pressure[n]-1e5)+.6*.001)/(.6*.001),0);
@@ -2597,7 +2602,7 @@ static void test_darcy_gravity_limit() {
         const double fixed_pressure=m->pressure[0];
         for(int e=0;e<ne;++e) strain[e][0]+=.0001;
         std::fill(flags->begin(),flags->end(),BOUNDZ1); m->param.bc.hbc_type[iboundz1] = hbc_hold_initial_pressure;
-        fixed.restore(m->param,m->var,*rate);
+        fixed.restore(m->param,m->var,*rate,{});
         for(int n=0;n<nn;++n)
             check("all-Dirichlet remap preserves held pressure",m->pressure[n],fixed_pressure);
 
@@ -2611,7 +2616,7 @@ static void test_darcy_gravity_limit() {
             m->stress[e][0] = -1e6;
         ContentRemap prescribed(m->param,m->var);
         prescribed.transfer(m->param,m->var,m->coord,m->connectivity);
-        prescribed.restore(m->param,m->var,*rate);
+        prescribed.restore(m->param,m->var,*rate,{});
         check("remap sets the prescribed pressure exactly",m->pressure[0] == 2e5,1);
         double content_change = 0;
         for (int e = 0; e < ne; ++e) {
@@ -2731,7 +2736,7 @@ static void test_darcy_gravity_limit() {
                 for (int e = 0; e < ne; ++e)
                     for (int d = 0; d < NSTR; ++d) m->stress[e][d] = 0;
                 stressyy.assign(ne,0.0);
-                remap.restore(m->param,m->var,*rate);
+                remap.restore(m->param,m->var,*rate,{});
                 check("unsaturated remap preserves Dirichlet pressure",m->pressure[0],target);
                 for (int n = 1; n < nn; ++n) {
                     check("unsaturated remap restores free-node content",m->pressure[n],target);
@@ -2852,13 +2857,16 @@ static void test_thermal_subcycling() {
     m->param.control.has_darcy_heat_advection = true;
     reset_material(*m);
     for (int n=0; n<nn; ++n) m->temperature[n] = 273 + (n == 0 ? -NDIMS : 1);
+    const double_vec start_temperature = m->temperature;
+    std::fill(old_temperature.begin(), old_temperature.end(), 273.);
     update_temperature(m->param, m->var, m->temperature, m->tmp_result);
     #pragma acc wait
     check("heat row bound", m->var.mat->thermal_step_limit, bound);
     double heat = 0;
     for (int n=0; n<nn; ++n) {
         check("subcycled heat eigenmode", m->temperature[n], 273 + decay*(n == 0 ? -NDIMS : 1));
-        check("thermal pressurization baseline untouched", old_temperature[n], 273);
+        check("thermal pressurization uses the start of the physical step",
+              old_temperature[n], start_temperature[n]);
         heat += capacity[n] * (m->temperature[n] - 273);
     }
     check("insulated heat conservation", heat, 0);
@@ -2916,7 +2924,7 @@ static void test_heat_remap() {
         int visits = 0;
         if (mode == 1)
             scalar_transfer = [&](int e, const std::vector<CellOverlap>&, double covered, double uncovered,
-                                  const double_vec&) -> std::optional<double> {
+                                  const double_vec&, std::vector<ContentRemap::PoreOverlap>&) -> std::optional<double> {
                 ++visits;
                 check("pending heat shares covered volume with scalar remapping", covered, m->volume[e]);
                 check("retained target cell has no exterior contribution", uncovered, 0);
@@ -2924,7 +2932,7 @@ static void test_heat_remap() {
             };
         remap.transfer(m->param, m->var, old_coordinate, old_connectivity, false, scalar_transfer);
         double_vec pressure_change(m->var.nnode, 0);
-        remap.restore(m->param,m->var,pressure_change);
+        remap.restore(m->param,m->var,pressure_change,{});
         check("scalar remapping visits the heated target once", visits, mode == 1 ? 1 : 0);
         check("pending heat uses current cell count",energy.size(),1);
         const double retained = mode == 0 ? 2 : (mode == 1 ? 2*std::pow(.5,NDIMS) : 0);
@@ -2938,6 +2946,12 @@ static void test_evolving_porosity_plastic_remap() {
     auto* m = new Fixture(); build_mesh(*m);
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.porosity_evolution_option = 1;
+    bind_fields(*m,273.);
+    m->strain.resize(m->var.nelem, 0.);
+    m->var.strain = &m->strain;
+    double_vec pores(m->var.nelem, 0.);
+    m->var.pore_strain = &pores;
+    bind_darcy_material(m);
     const array_t old_coordinate(m->coord);
     const conn_t old_connectivity(m->connectivity);
     double_vec plastic(m->var.nelem, 2), pending(m->var.nelem, 3);
@@ -2953,10 +2967,10 @@ static void test_evolving_porosity_plastic_remap() {
     check("evolving porosity retains plastic content on the old cell", plastic[0], 2);
     check("evolving porosity remaps pending plastic content to the current mesh", pending.size(), 1);
     check("evolving porosity retains pending plastic content on the old cell", pending[0], 3);
-    delete m;
+    delete m->var.mat; delete m;
 }
 
-static void test_fluid_state() {
+static void test_fluid_state(bool reject_transfer = false) {
     std::printf("[Finite-density Biot mass and thermodynamic tangents]\n");
     auto* m = new Fixture(); build_mesh(*m);
     bind_fields(*m,273.);
@@ -2968,8 +2982,20 @@ static void test_fluid_state() {
     p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus={1e8};
     p.grain_compressibility={1.0/1e8}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
     p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    double_vec strain(m->var.nelem,0.);
+    m->var.pore_strain = &strain;
+    p.biot_coeff[0] = .2; // A fixed host has no inverse for a new volume.
+    reset_material(*m);
+    const double target = reject_transfer ? .21 : std::nextafter(.2,1.);
+    const double residual = restore_host_porosity(m->var,0,target);
+    check("unrepresentable roundoff is recorded",residual == target-.2,1);
+    check("fixed receiver has no strain correction",strain[0],0);
+    p.biot_coeff[0] = .6;
     reset_material(*m);
     const MatProps& mat=*m->var.mat;
+    check("representable transfer has no residual",restore_host_porosity(m->var,0,.23),0);
+    check("receiving porosity from stored strain",mat.existing_porosity(0),.23);
+    strain[0] = 0.;
     for (double eps : {-.01,0.,.01})
         for (double theta : {0.,10.,30.}) {
             // Equal constituent moduli give a closed sealed-cell pressure.
@@ -3875,6 +3901,10 @@ static void test_material_anisotropy()
 #endif
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1],"--reject-pore-transfer") == 0) {
+        test_fluid_state(true);
+        return 1;
+    }
     if(argc==2 && (std::strcmp(argv[1],"--reject-mc-return")==0 ||
                    std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0)) {
         test_rejected_mc_return(NDIMS==2 && std::strcmp(argv[1],"--reject-mc-return-pure-2d")==0);

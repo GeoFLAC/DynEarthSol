@@ -2057,6 +2057,10 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
     }
 }
 
+// MMG treats any nonzero marker as required. A hydraulic interface
+// remains required on quality retries that free nearby quiet elements.
+constexpr char sealed_front = 2;
+
 // Conservative remeshing: mark the QUIET part of the mesh MMG-required, so MMG mostly remeshes the
 // active region. Active = plastic strain still GROWING (R2, against plstrain_remesh), not
 // accumulated: every re-adapted element is re-interpolated, so keying on the accumulated strain
@@ -2147,6 +2151,41 @@ void mark_quiet_required(const Param &param, const Variables &var,
                                   "R6/R7 flatten-broken + collapse region",
                                   " (R1-R5 counted pre-collapse)",
                                   mnode, n_req_node, n_req_elem);
+    }
+
+    // At zero intrinsic permeability a wet/dry discontinuity moves with
+    // the solid. Preserve its corner supports: projecting a single P1
+    // filling fraction onto a straddling patch would mix isolated water.
+    // Leave collapsed, flattened and undersized cells available for repair.
+    if (!var.created_pores || std::find(param.mat.hydraulic_perm.begin(),
+            param.mat.hydraulic_perm.end(),0.) == param.mat.hydraulic_perm.end()) return;
+    const double floor = refine_floors(param.mesh).smallest_vol;
+    for (int e = 0; e < melem; ++e) {
+        const int old = remap ? (*remap->new_to_old_elem)[e] : e;
+        if (flatten_broken[old] || (*var.volume)[old] < floor) continue;
+        const auto conn = old_connectivity[old];
+        bool wet = false, dry = false, intact = true;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const int n = mconn[e*NODES_PER_ELEM+i];
+            if (remap && (*remap->new_to_old_node)[n] != conn[i]) intact = false;
+            if ((*var.created_pores)[old*NODES_PER_ELEM+i] == 0) continue;
+            if ((*var.pore_fill)[conn[i]] > 0) wet = true;
+            else dry = true;
+        }
+        if (!intact || !wet || !dry) continue;
+        for (int j = 0; j < param.mat.nmat; ++j) {
+            if (param.mat.hydraulic_perm[j] != 0) continue;
+            const bool present = var.material_fractions ? (*var.material_fractions)[old][j] > 0
+                                                        : (*var.elemmarkers)[old][j] > 0;
+            if (!present) continue;
+            required_elem[e] = sealed_front;
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                const int n = mconn[e*NODES_PER_ELEM+i];
+                required_node[n] = sealed_front;
+                split_node[n] = 0;
+            }
+            break;
+        }
     }
 }
 
@@ -2319,9 +2358,9 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
     for (int e = 0; e < melem; ++e) {
         if (!region[e]) continue;
         const int *el = mconn + (std::size_t)e*NODES_PER_ELEM;
-        if (req_elem[e]) { req_elem[e] = 0; ++nfreed_core; }
+        if (req_elem[e] && req_elem[e] != sealed_front) { req_elem[e] = 0; ++nfreed_core; }
         for (int k = 0; k < NODES_PER_ELEM; ++k)
-            if (req_node[el[k]]) { req_node[el[k]] = 0; ++nfreed_core; }
+            if (req_node[el[k]] && req_node[el[k]] != sealed_front) { req_node[el[k]] = 0; ++nfreed_core; }
     }
 
     // The hinge ring: a required element that touches the core loses its required status
@@ -5859,7 +5898,9 @@ std::optional<double> transfer_material_fractions(
     const Param &param, const Variables &var, int e, const double_vec2D &donors,
     const FractionInterfaces &interfaces, const std::vector<CellOverlap> &overlaps,
     const double_vec &old_porosity, double uncovered,
-    const PrescribedInlet &side, const PrescribedInlet &bottom, const SimplexValues *swept_bottom)
+    const PrescribedInlet &side, const PrescribedInlet &bottom, const SimplexValues *swept_bottom,
+    const double_vec2D &bulk_fractions, const ContentRemap &remap,
+    std::vector<ContentRemap::PoreOverlap> &pores)
 {
     auto &fractions = (*var.material_fractions)[e];
     const int nmat = fractions.size();
@@ -5873,35 +5914,63 @@ std::optional<double> transfer_material_fractions(
         return old_porosity.empty() ? param.ic.porosity.front() : old_porosity[whole];
     }
     double pore_volume = 0.;
+    const bool coupled = !bulk_fractions.empty();
+    double_vec material_volume(coupled ? nmat : 0);
+    if (coupled) pores.resize(overlaps.size());
     HalfSpace half_spaces[MAX_OVERLAP_HALF_SPACES];
     for (std::size_t o = 0; o < overlaps.size(); ++o) {
         const auto &[old, intersection] = overlaps[o];
         // The overlap pass omits the porosity buffer for a uniform seed.
-        const double phi = !hydraulic ? 0. : old_porosity.empty() ?
+        const double phi = coupled || !hydraulic ? 0. : old_porosity.empty() ?
             param.ic.porosity.front() : old_porosity[old];
         const double volume = intersection.volume;
+        const auto &shares = coupled ? bulk_fractions[old] : donors[old];
+        auto &destination = coupled ? material_volume : fractions;
+        if (coupled) std::fill(material_volume.begin(), material_volume.end(), 0.);
         pore_volume += volume * phi;
         for (int m = 0; m < nmat; ++m)
-            fractions[m] += volume * (1. - phi) * donors[old][m];
+            destination[m] += volume * (1. - phi) * shares[m];
         const int begin = interfaces.first[old];
         const int end = interfaces.first[old + 1];
-        if (end - begin < 2) continue;
         // Each region but the last gives its material in proportion to the region's part of the
         // overlap, and the last material gives up what that adds to the constant transfer above.
-        const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
-        const int last = interfaces.region[end - 1].material;
-        double moved = 0;
-        for (int k = 0; k + 1 < end - begin; ++k) {
-            const auto &region = interfaces.region[begin + k];
-            half_spaces[k] = region.plane;
-            const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
-            const double donor_share = donors[old][region.material];
-            const double change = (1. - phi) * (region.scale * inside - volume * donor_share);
-            fractions[region.material] += change;
-            moved += change;
-            half_spaces[k] = complement(region.plane);
+        if (end - begin >= 2) {
+            const auto donor = interfaces.coord->view_const((*interfaces.connectivity)[old]);
+            const int last = interfaces.region[end - 1].material;
+            double moved = 0;
+            for (int k = 0; k + 1 < end - begin; ++k) {
+                const auto &region = interfaces.region[begin + k];
+                half_spaces[k] = region.plane;
+                const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
+                const double change = (1. - phi) * (region.scale * inside - volume * shares[region.material]);
+                // Coupled transfer has a separate buffer per overlap. Use
+                // the measured region directly so an empty cut stays empty.
+                if (coupled) destination[region.material] = region.scale * inside;
+                else destination[region.material] += change;
+                moved += change;
+                half_spaces[k] = complement(region.plane);
+                if (coupled && remap.pore_group(param,region.material) != remap.pore_group(param,last))
+                    pores[o].reconstructed = true;
+            }
+            destination[last] -= moved;
+            // Subtraction can leave a positive residue on the empty side
+            // of a cut. A trace of intact solid would carry a filling
+            // history. Check its support before moving any water.
+            if (coupled && destination[last] > 0. &&
+                destination[last] <= 64 * std::numeric_limits<double>::epsilon() * volume &&
+                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) == 0.)
+                destination[last] = 0.;
         }
-        fractions[last] -= moved;
+        if (coupled) {
+            for (int m = 0; m < nmat; ++m) {
+                const double material = std::max(0.,material_volume[m]);
+                const auto group = remap.pore_group(param,m);
+                const double pore = material*remap.pore_fraction(old,group);
+                pores[o].volume[group] += material;
+                pore_volume += pore;
+                fractions[m] += material-pore;
+            }
+        }
     }
     // The last region of a cell meets its overlap only to roundoff.
     for (double &f : fractions) f = std::max(f, 0.);
@@ -5941,7 +6010,7 @@ std::optional<double> transfer_material_fractions(
         double &largest = *std::max_element(fractions.begin(),fractions.end());
         // Apply the same resolution limit as interface reconstruction. Keep
         // the total solid volume by returning unresolved shares to the largest region.
-        const double unresolved = interface_fraction_floor*solid_volume;
+        const double unresolved = coupled ? 0. : interface_fraction_floor*solid_volume;
         for (double &f : fractions)
             if (&f != &largest && f <= unresolved) {
                 largest += f;
@@ -6955,6 +7024,24 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 add_marker_fractions((*var.elemmarkers)[e], 1., seed_fractions[e]);
         }
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
+        if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+            param.control.has_hydraulic_diffusion && param.control.gravity > 0 && var.mat->has_partial_saturation) {
+            using Donor = RemeshScratch::BasalDonor;
+            rs.basal_donor.assign(var.nnode, Donor::none);
+            for (const auto &face : *var.bfacets[iboundz0]) {
+                const int e = face.first;
+                if (!hydraulic_element(*var.mat, e)) continue;
+                const auto conn = (*var.connectivity)[e];
+                for (int j = 0; j < NODES_PER_FACET; ++j) {
+                    const int n = conn[NODE_OF_FACET[face.second][j]];
+                    auto &donor = rs.basal_donor[n];
+                    if (element_effective_saturation(*var.mat,e,(*var.ppressure)[n]) < 1)
+                        donor = Donor::unsaturated;
+                    else if (donor == Donor::none)
+                        donor = Donor::saturated;
+                }
+            }
+        }
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
             old_radiogenic_power.resize(var.nelem);
@@ -7136,10 +7223,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
         }
         const auto &donors = old_fractions ? *old_fractions : seed_fractions;
-        const FractionInterfaces interfaces = remap_material ?
-            fraction_interfaces(old.coord, old.connectivity, donors,
-                                repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity)) :
-            FractionInterfaces{};
+        const double_vec2D bulk = remap_material && var.created_pores
+            ? fluid_remap.bulk_fractions(param,donors) : double_vec2D{};
+        const FractionInterfaces interfaces = remap_material
+            ? fraction_interfaces(old.coord, old.connectivity, bulk.empty() ? donors : bulk,
+                                  repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity))
+            : FractionInterfaces{};
         ContentRemap::CellTransfer transfer_cells;
         if (remap_stress) stress_rebuilt.assign(var.nelem, 1);
         if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() ||
@@ -7148,7 +7237,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
                 &side_inlet.plane : nullptr;
             transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
-                                 double covered, double uncovered, const double_vec &old_porosity) {
+                                 double covered, double uncovered, const double_vec &old_porosity,
+                                 std::vector<ContentRemap::PoreOverlap> &pores) {
                 if (remap_stress) {
                     stress_rebuilt[e] = matching_cell_donor(overlaps, var.coord->view_const((*var.connectivity)[e]),
                                                         old.coord, old.connectivity) < 0;
@@ -7174,7 +7264,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 if (remap_material)
                     porosity = transfer_material_fractions(
                         param, var, e, donors, interfaces, overlaps, old_porosity,
-                        uncovered, side_inlet, bottom_inlet, swept_bottom.empty() ? nullptr : &swept_bottom[e]);
+                        uncovered, side_inlet, bottom_inlet, swept_bottom.empty() ? nullptr : &swept_bottom[e],
+                        bulk, fluid_remap, pores);
                 if (rs.old_plstrain)
                     (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
                 if (!old_radiogenic_power.empty()) {
@@ -7265,6 +7356,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     update_surface_info(var, var.surfinfo);
 
+    fluid_remap.prepare_inlet(var, rs.inlet_pressure);
     {
         SurfaceReference surface_new;
         surface_new.build(param, var);   // new mesh: create_boundary_nodes already ran
@@ -7362,6 +7454,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     }
     #pragma acc wait
 
+    // Thermal capacity and the next diffusion limit use the remapped pore geometry.
+    if (var.pore_strain) fluid_remap.restore_pore_volume(var);
     validate_temperature_bcs(param, var, var.temperature);
     if (remap_temperature) {
         #pragma acc wait
@@ -7372,11 +7466,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
-    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
+    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
 
-    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp);
+    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
 
     if (remap_stress)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,

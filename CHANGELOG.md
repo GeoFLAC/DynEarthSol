@@ -36,6 +36,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
   diffusion and `control.fixed_dt = 0` ([#197]).
+- Prescribed-pressure faces can use `bc.hbc_reference_depth_*` to specify
+  reservoir pressure at a reference depth in metres below `z=0`. The pressure
+  at each boundary node follows its current depth ([#209]).
 - Elastic stiffness, Maxwell viscosity, intrinsic permeability and thermal
   conductivity can be anisotropic with independent coefficients for each
   material. TI inputs share a fixed symmetry axis within each material and
@@ -81,6 +84,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   `bc.tbc_adiabatic_z0` also applies the face reference and asthenosphere
   properties to the initial mantle adiabat and can move the initial
   asthenosphere material boundary ([#188]).
+- With fixed porosity, linear Biot and Richards flows now recover water
+  content and the fixed-stress buffer on local patches after remeshing.
+  Prescribed face values are reapplied and the immobile reservoir's
+  content is recovered by cell ([#209]).
 - Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
@@ -179,8 +186,53 @@ For a release, the full auto-generated list of merged pull requests is in its
   `mat.permeability_exponent`. The current porosity and permeability are output.
   With linear Biot storage, 1/M uses the initial porosity throughout the run.
   In linear-storage runs, grain thermal expansion enters the porosity update
-  whenever temperature evolves. Remeshing with evolving porosity and linear
+  whenever temperature evolves.
+- Remeshing transfers pore volume by cell overlap and balances linear Biot
+  content and the fixed-stress buffer on each connected patch. This fixes
+  a bug where remeshing with evolving porosity and linear Biot
   storage interpolates pressure and porosity without conserving fluid content.
+- MPI supports evolving porosity and permeability, pore recovery, finite-density
+  flow, thermal pressurization, shear heating, Darcy heat transport and
+  buoyancy, heat sources, injection temperature and Darcy flux output.
+- `mat.reference_porosity` gives one measurement state for the drained
+  moduli, Biot coefficient and intrinsic permeability. The initial porosity
+  defaults to that state. In finite-density runs, calibrated isotropic
+  materials now follow spherical modified DEM at the current storage
+  porosity. This changes pressure and stress even for existing inputs
+  that use the initial porosity as their measurement. Restart requires
+  the same frame law. The legacy `mat.permeability_reference_porosity`
+  still calibrates permeability alone. Intact solids without a porous
+  measurement use ordinary spherical DEM, including shear softening.
+  Mixed elements evaluate saturated and unsaturated hydraulic resistance
+  at the transport porosity and weight retention by current pore volumes.
+- Deposition and finite-density remapping stop with exit 50 when the
+  receiving material cannot represent the transferred host pore volume
+  within roundoff ([#207]).
+- OpenACC restarts wait for reconstructed volumes before placing a new
+  heat source ([#207]).
+- Initially intact solids can open, fill and compact with finite-density
+  water and heat in explicit and pseudo-transient runs. Remeshing transfers
+  water and pore volumes locally on moving meshes.
+  Set `control.porosity_evolution_option=2`
+  to let only plastic deformation change transport porosity while preserving
+  elastic water storage. As pores close, compaction and negative dilation
+  angles now tend to zero. With evolving porosity, positive shear dilation
+  is bounded by friction and fades at `mat.critical_porosity`, estimated
+  from the dilation curve by default. After compaction, nonnegative
+  weakening laws can dilate again past `pls1` without restoring strength.
+  Restart converts stored strains at fixed pore
+  volume and checks the saved water mass ([#207]).
+- With finite-density water and an evolving elastic frame, recoverable
+  shear now changes pore storage and stress in both explicit and
+  pseudo-transient (PT) steps, including after first opening. PT
+  evaluates each trial at fixed pressure and applies the pressure
+  correction once after transport.
+  A restart preserves whether the correction has been applied ([#207]).
+- With finite-density water, partial saturation now enters skeleton
+  loading and pore strain through the integral of total saturation.
+  Density and flow still use liquid pressure. Regenerate finite-density
+  checkpoints made with a retention curve before this change. Saturated
+  and linear-storage checkpoints retain their previous law ([#207]).
 - `mat.pore_recovery_time` lets plastic volumetric strain recover its Biot
   porosity contribution. The additional pore content controlled by
   `mat.failure_pressure_coeff - mat.biot_coeff` remains in the state.
@@ -337,7 +389,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   flux `darcy flux` (m/s) at the frame's state, q = −(k·kr/μ_f)(∇p + ρ_f g e_z).
   With `control.fluid_mass_option=1`, ρ_f is the element mean of the nodal
   densities from the equation of state.
-  It needs `has_hydraulic_diffusion` and is refused with MPI ([#202]).
+  It needs `has_hydraulic_diffusion` ([#202]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
 - `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
@@ -671,6 +723,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- GPU remeshing now checks node coincidence in mesh precision. Nearby
+  distinct nodes use the same interpolation as on the CPU ([#209]).
+- Basal restoration continues capillary pressure into newly added material
+  that is unsaturated at the donor pressure. Saturated extensions retain the
+  hydrostatic pressure increase. Prescribed face pressure is applied
+  separately ([#209]).
 - Maxwell elements, and the Maxwell candidate of the elasto-visco-plastic
   rheologies, take their mean-stress change from the anti-locked volumetric
   strain, as the elastic, plastic and viscous laws do, instead of from their
@@ -701,6 +759,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Keep 2D conservative remapping stable when nearly coincident triangle edges
   meet at a shared vertex. The shared overlap clipping also applies to
   hydraulic remapping ([#188]).
+- Empty regions of a reconstructed material interface no longer acquire
+  a wetting history from subtraction roundoff ([#207]).
+- In 3D, retry the principal stress solve with QL when the principal
+  directions lose orthogonality and stall plastic PT iterations. Shared
+  cuts in nearly coincident tetrahedra no longer double-count water or
+  sensible heat during remeshing ([#207]).
 - Material remapping folds fractions at or below `1e-9` of the solid volume
   into the dominant material to preserve total solid volume ([#188]).
 - Restarting a checkpoint that stores material volume fractions warns when
@@ -1354,8 +1418,10 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
+[#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
 [#208]: https://github.com/GeoFLAC/DynEarthSol/pull/208
+[#209]: https://github.com/GeoFLAC/DynEarthSol/pull/209
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217

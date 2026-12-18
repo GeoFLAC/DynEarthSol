@@ -176,6 +176,8 @@ void init(const Param& param, Variables& var)
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (var.plastic_porosity)
+        for (int e = 0; e < var.nelem; ++e) (*var.plastic_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);
     {
         SurfaceReference surface;
@@ -523,7 +525,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                          [](double phi) { return phi >= 0 && phi <= 1; }))
             die(EXIT_IO_RESTART, "Invalid porosity in the restart frame.");
     }
-    allocate_variables(param, var);
+    // Preserve the pore structure even through a stage with zero dilation angles.
+    const bool saved_structure = param.control.porosity_evolution_option == 1 &&
+                                 bin.has_array("structural porosity");
+    allocate_variables(param, var, saved_structure);
     var.init_elem_size_n->resize(var.nnode);
     var.refined_elem_size_n->resize(var.nnode);
 
@@ -784,7 +789,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 bin.read_scalar(version,"hydraulic coupling version");
                 bin.read_scalar(consumed,"hydraulic pressure consumed");
                 if (version != 2 || (consumed != 0 && consumed != 1) ||
-                    (param.control.has_PT && consumed))
+                    (param.control.has_PT && consumed && param.mat.frames.empty()))
                     die(EXIT_IO_RESTART,"Incompatible finite-density pressure ownership.");
                 var.fluid_pressure_consumed = consumed;
                 if (!(bin.has_array("fluid reference temperature") &&
@@ -816,14 +821,53 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
-            if (var.pore_strain)
+            const bool plastic_transport = param.control.porosity_evolution_option == 2;
+            if (plastic_transport != bin.has_array("transport porosity model"))
+                die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
+            if (plastic_transport || saved_structure)
+                read_required(bin,*var.plastic_porosity,plastic_transport ? "porosity" : "structural porosity",
+                              "Missing plastic porosity.", "Invalid plastic porosity.",
+                              [](double x,int) { return x >= 0 && x < 1; });
+            if (var.created_pores) {
+                read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
+                              "Invalid created pore volumes.",[&var](double x,int i) {
+                                  const double w = var.mat->pore_frame(i/NODES_PER_ELEM).weight;
+                                  return x == 0 || (x > 0 && x < w);
+                              });
+                read_required(bin,*var.pore_fill,"created pore saturation","Missing created pore filling.",
+                              "Invalid created pore filling.",[](double x,int) { return x >= 0 && x <= 1; });
+            }
+            if (var.pore_strain) {
+                int version = 0;
+                if (bin.has_array("pore closure version")) {
+                    bin.read_scalar(version,"pore closure version");
+                    if (version != 1) die(EXIT_IO_RESTART,"Unsupported pore closure version.");
+                }
                 read_required(bin, *var.pore_strain, "pore strain",
                               "Evolving porosity requires pore strain in the checkpoint.",
-                              "Invalid porosity checkpoint state.", [&var](double strain, int e) {
+                              "Invalid porosity checkpoint state.", [&var,version](double strain, int e) {
+                                  // Preserve the actual pore volume of a checkpoint
+                                  // written with the unbounded Biot strain coordinate.
+                                  if (version == 0 && strain < 0) {
+                                      const double ref = var.mat->phi0(e), a = var.mat->existing_biot(e);
+                                      if (ref > 0 && a > ref) {
+                                          const double old = biot_porosity(ref,a,strain);
+                                          if (!(old > 0)) return false;
+                                          if (old < pore_transition(ref,a))
+                                              (*var.pore_strain)[e] = biot_pore_strain(ref,a,old);
+                                      }
+                                  }
                                   const double phi = var.mat->phi(e);
                                   return std::isfinite(strain) &&
-                                      phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e);
+                                      ((phi == 0 && var.mat->phi0(e) == 0) ||
+                                       (phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e)));
                               });
+            }
+            if (var.plastic_porosity && !plastic_transport && !saved_structure) {
+                std::cerr << "Warning: no saved structural porosity. Initializing it from storage porosity.\n";
+                for (int e = 0; e < var.nelem; ++e)
+                    (*var.plastic_porosity)[e] = var.mat->phi(e);
+            }
             if (var.pore_dilation) {
                 const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
                 read_required(bin, *var.pore_dilation, "pore dilation", missing,
@@ -971,6 +1015,26 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    // Source placement and the legacy inventory check read volumes on the host.
+    const bool check_inventory = var.fluid_split && !bin.has_array("pore closure version") &&
+                                 bin.has_array("fluid mass");
+#ifdef ACC
+    if (check_inventory || param.fluid_point_sources.enabled || param.heat_point_sources.enabled ||
+        param.bc.num_wells > 0) {
+        #pragma acc wait
+    }
+#endif
+    // A legacy nodal pressure or temperature gradient may sample both
+    // sides of the transition even if the mean pore volume is unchanged.
+    if (check_inventory) {
+        double_vec saved(var.nnode);
+        bin.read_array(saved,"fluid mass");
+        for (int n = 0; n < var.nnode; ++n) {
+            const double mass = nodal_fluid_mass(param,var,n);
+            if (!(std::fabs(saved[n]-mass) <= 1e-10*std::max(saved[n],mass)))
+                die(EXIT_IO_RESTART,"Legacy pore closure would change the saved nodal water mass.");
+        }
+    }
     bool hydraulic_order_changed = false;
     if (param.control.has_hydraulic_diffusion) {
         const bool saved_strain_form = bin.has_array("physical hydraulic step");
@@ -985,12 +1049,6 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         if (hydraulic_order_changed && !initial)
             die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
     }
-#ifdef ACC
-    // Placing new sources on the host needs the reconstructed element volumes.
-    if (param.fluid_point_sources.enabled || param.bc.num_wells > 0) {
-        #pragma acc wait
-    }
-#endif
     validate_hydraulic_boundaries(param, var);
     validate_temperature_bcs(param, var);
     restore_sources(param, var, bin);
@@ -1172,6 +1230,9 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     const bool track_tops = param.mesh.remeshing_option == 13 &&
                             param.control.surface_process_option != 0;
     double_vec surface_pores;
+#ifdef USEMPI
+    if (!var.mpi || !var.mpi->distributed())
+#endif
     if (var.pore_strain && param.control.surface_process_option != 0)
         surface_pores.resize(2 * var.ntop_elems);
     {
@@ -1213,48 +1274,12 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
             material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
     }
 
-    if (!surface_pores.empty()) {
-        // Encode the mixed pore fractions against the receiving material, after refreshing it.
-        for (int i = 0; i < var.ntop_elems; ++i) {
-            const int e = (*var.top_elems)[i];
-            const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
-            const double alpha = var.mat->alpha_biot(e);
-            if (phi != var.mat->phi(e)) {
-                const double reference = var.mat->phi0(e);
-                if (!(phi > 0. && phi < alpha && reference < alpha))
-                    die(EXIT_RUNTIME_NAN, "Deposited pore volume is outside the receiving Biot porosity range.");
-                (*var.pore_strain)[e] = biot_pore_strain(reference,alpha,phi);
-            }
-            if (var.pore_dilation) {
-                const double gap = alpha-phi;
-                double &dilation = (*var.pore_dilation)[e];
-                if (recoverable != gap*std::expm1(dilation)) {
-                    if (!(gap > 0.))
-                        die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
-                    dilation = std::log1p(recoverable/gap);
-                }
-            }
-        }
-    }
+    if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
 
     if (assemble_mass) {
         if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                      *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
-    } else if (!param.control.has_PT && (param.control.gravity != 0 || param.control.is_using_mixed_stress)) {
-        // The pressure corrector uses the new nodal volumes for gravity and
-        // mixed stress. The momentum update still uses the start-of-step mass.
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int n = 0; n < var.nnode; ++n) {
-            const int *patch = var.support.patch(n);
-            double volume = 0;
-            for (int i = 0; i < var.support.size(n); ++i)
-                volume += (*var.volume)[patch[i]];
-            (*var.volume_n)[n] = volume;
-        }
     }
 
     #pragma acc wait
@@ -1639,10 +1664,8 @@ int main(int argc, const char* argv[])
         const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
-        if (var.old_temperature) *var.old_temperature = *var.temperature;
         if (has_temperature_transport(param) && !finite_density)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
-        prepare_pore_recovery(var);
         hydraulic_step.begin(param,var);
         const bool current_pressure = finite_density && !param.control.has_PT;
 
@@ -1655,7 +1678,7 @@ int main(int argc, const char* argv[])
             prepare_prescribed_slip(param, var, step_start_time);
 
         if (param.control.has_PT) {
-            require_pt_convergence(param, var, run_physical_step_pt(param, var));
+            require_pt_convergence(param, var, run_physical_step_pt(param, var, &hydraulic_step));
         } else {
             update_strain_rate(var, *var.strain_rate);
             compute_dvoldt(var, *var.ntmp, *var.etmp);
@@ -1763,7 +1786,6 @@ int main(int argc, const char* argv[])
         if (finite_density) {
             hydraulic_step.advance(param,var);
             if (current_pressure) {
-                hydraulic_step.correct_mechanics(param,var);
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr);

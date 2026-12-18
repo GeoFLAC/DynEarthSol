@@ -5,6 +5,7 @@
 
 #include "3x3-C/dsyevc3.h"
 #include "3x3-C/dsyevh3.h"
+#include "3x3-C/dsyevq3.h"
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -98,6 +99,14 @@ static void principal_stresses3(T s, double p[3], double v[3][3])
     double a[3][3];
     unflatten_stress3(deviator, a);
     dsyevh3(a, v, p);
+    // The hybrid solve normalizes the first two axes separately and
+    // forms the third by a cross product. Near repeated principal
+    // stresses both axes can pass its length check but lose orthogonality.
+    // That rotation error can exceed the PT force residual. Use the
+    // same QL fallback as the hybrid solver beyond dot-product roundoff.
+    const double dot = v[0][0]*v[0][1] + v[1][0]*v[1][1] + v[2][0]*v[2][1];
+    if (std::fabs(dot) > 32*std::numeric_limits<double>::epsilon())
+        dsyevq3(a, v, p);
     for (int i = 0; i < 3; ++i) p[i] += mean;
     sort_principal3(p, v);
 }
@@ -1083,6 +1092,7 @@ struct StrengthCurve {
     MatProps::AngleFactors start_factors;
     // What the search of consistent_return has evaluated on this curve (spend).
     mutable int evaluations;
+    double dilation_scale = 1;
 };
 
 // For law.start_angles: the angles of every piece are those at delta = 0.
@@ -1150,6 +1160,8 @@ static void pore_strength(double q, double anphi, double &amc, double &ten_max)
 static Strength strength_at(const StrengthCurve& curve, double delta)
 {
     Strength r = curve.law.mat->piece_strength(curve.piece, delta - curve.from);
+    if (curve.dilation_scale != 1 && r.anpsi > 1)
+        r.anpsi = 1 + curve.dilation_scale*(r.anpsi-1);
     pore_strength(curve.law.pore, r.anphi, r.amc, r.ten_max);
     return r;
 }
@@ -1966,6 +1978,50 @@ static int consistent_return(const double trial[3], double a1, double a2,
                                                                            : status;
 }
 
+#pragma acc routine seq
+static double returned_volume(const double trial[3], const double p[3], double stiffness, int nd)
+{
+    double trace = 0;
+    for (int i = 0; i < nd; ++i) trace += trial[i]-p[i];
+    return trace/stiffness;
+}
+
+// A coarse increment may cross the limit even as the angle tends to zero.
+// Return again from the same trial with less shear dilation, so the stress,
+// plastic history and fluid all see the same accepted volume. Tensile flow
+// remains possible even at zero shear dilation.
+#pragma acc routine seq
+static int limit_shear_dilation(const double trial[3], double a1, double a2,
+                                const StrengthLaw& law, bool plane_strain, int nd,
+                                double p[3], double& depls)
+{
+    const double stiffness = a1+(nd-1)*a2;
+    const double volume = returned_volume(trial,p,stiffness,nd);
+    const double available = law.mat->dilation_capacity(law.e,volume);
+    if (volume <= available) return 0;
+
+    double lo = 0, hi = 1;
+    const double guess = depls;
+    for (int i = 0; i <= std::numeric_limits<double>::digits; ++i) {
+        StrengthCurve reduced = start_curve(law);
+        const double scale = i == 0 ? 0 : .5*(lo+hi);
+        reduced.dilation_scale = scale;
+        double candidate[3], increment;
+        const int error = consistent_return(trial,a1,a2,reduced,plane_strain,nd,guess,candidate,increment);
+        if (error) return error;
+        const double v = returned_volume(trial,candidate,stiffness,nd);
+        if (i == 0 || v <= available) {
+            lo = scale;
+            for (int k = 0; k < nd; ++k) p[k] = candidate[k];
+            depls = increment;
+            if (v >= available || available-v <= 64*std::numeric_limits<double>::epsilon()*volume)
+                break;
+        }
+        else hi = scale;
+    }
+    return 0;
+}
+
 // Keep the closed-form return p, depls (if closed_form) where it holds for the
 // whole strength law; otherwise search consistent_return from it, or from 0
 // without one, and set failure_mode to 30. False if the search is rejected,
@@ -1985,6 +2041,14 @@ static bool law_return(const double trial[3], double a1, double a2, StrengthCurv
             return false;
         }
         failure_mode = 30;
+    }
+    if (curve.law.mat->has_dilation_limit() &&
+        (curve.law.strength.anpsi > 1 || (!curve.law.start_angles && strength_at(curve,depls).anpsi > 1))) {
+        const int error = limit_shear_dilation(trial,a1,a2,curve.law,plane_strain,nd,p,depls);
+        if (error) {
+            failure_mode = -error;
+            return false;
+        }
     }
     return true;
 }
@@ -2517,8 +2581,18 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             dpp = pressure.equivalent_increment * alpha;
             const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
             pore_pressure_shift = pressure.equivalent * failure;
-            if (coupled && var.pending_plastic_pore_content)
-                plastic_pore_coefficient = failure - alpha;
+            if (strength && var.mat->can_open(e)) {
+                const double b = var.mat->pore_frame(e).plastic;
+                double filled_pressure = 0;
+                for (int i = 0; i < NODES_PER_ELEM; ++i)
+                    filled_pressure += ppressure[conn[i]]*(*var.pore_fill)[conn[i]]/NODES_PER_ELEM;
+                pore_pressure_shift += b*(filled_pressure-pressure.equivalent);
+            }
+            if (coupled && var.pending_plastic_pore_content) {
+                // The newly opened share already receives its own b*d(eps_p).
+                plastic_pore_coefficient = failure - var.mat->host_coupling(e);
+                if (var.mat->can_open(e)) plastic_pore_coefficient -= var.mat->pore_frame(e).plastic;
+            }
             if (shear_heating && strength && coupled) {
                 const double coefficient = param.control.has_poroelastic_pressure_feedback &&
                     !var.mat->has_partial_saturation ? failure : alpha;
@@ -2551,9 +2625,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         TensorAccessor es = strain[e];
         TensorAccessor edot = strain_rate[e];
         const double old_s = plane_strain ? trace(s) + syy : trace(s);
+        double bulkm, shearm;
+        var.mat->elastic_moduli(e,bulkm,shearm);
         if (has_hydraulic_diffusion && param.control.has_thermal_pressurization && var.old_temperature) {
             // alpha_solid is volumetric, consistent with the density law.
-            const double thermal = var.mat->bulkm(e) * var.mat->alpha_solid(e) *
+            const double thermal = bulkm * var.mat->alpha_solid(e) *
                                    hydraulic_temperature_change(var, e);
             for (int d = 0; d < NDIMS; ++d) s[d] -= thermal;
             if (plane_strain) syy -= thermal;
@@ -2633,8 +2709,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
             {
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 if (coupled)
                 {
                     if (plane_strain)
@@ -2653,7 +2727,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         case MatProps::rh_viscous:
             {
-                double bulkm = var.mat->bulkm(e);
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
@@ -2662,8 +2735,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         case MatProps::rh_maxwell:
             {
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 maxwell(bulkm, shearm, viscosity[e], strain_dt, de, s,
                         plane_strain ? &syy : nullptr, dpp);
@@ -2672,8 +2743,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_ep:
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
                                                       pore_pressure_shift, start_angles,
@@ -2695,8 +2764,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_evp:
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 // stress due to maxwell rheology
                 double sv[NSTR];
@@ -2750,8 +2817,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_ep_rsf: // rate-and-state frition model
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
 
                 // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
@@ -2789,8 +2854,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         case MatProps::rh_evp_rsf: // rate-and-state frition model
             {
                 double depls = 0;
-                double bulkm = var.mat->bulkm(e);
-                double shearm = var.mat->shearm(e);
                 viscosity[e] = var.mat->visc(e);
                 // stress due to maxwell rheology
                 double sv[NSTR];
@@ -2863,11 +2926,18 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         const bool yielded = delta_plstrain[e] > 0;
         if (yielded && (plastic_pore_coefficient != 0 || var.pore_plastic_increment)) {
             const int dim = plane_strain ? 3 : NDIMS;
-            const double shear = var.mat->shearm(e);
-            const double bulk = dim * (var.mat->bulkm(e) - 2.0/3.0*shear) + 2*shear;
+            const double bulk = dim * (bulkm - 2.0/3.0*shearm) + 2*shearm;
             const double final_trace = trace(s) + (plane_strain ? syy : 0);
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
-            const double plastic_volume = trace(de) - elastic_volume;
+            double plastic_volume = trace(de) - elastic_volume;
+            if (var.mat->can_open(e)) {
+                // An isochoric shear return must not connect an intact cell
+                // through cancellation in the difference of stress traces.
+                const double scale = std::fabs(trace(de)) + delta_plstrain[e] +
+                    (std::fabs(final_trace)+std::fabs(pore_start_trace)+dim*std::fabs(dpp))/bulk;
+                if (std::fabs(plastic_volume) <= 64*std::numeric_limits<double>::epsilon()*scale)
+                    plastic_volume = 0;
+            }
             if (plastic_pore_coefficient != 0)
                 (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * plastic_volume;
             if (var.pore_plastic_increment && !initial_equilibrium)
@@ -2879,7 +2949,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,
                                     heat_maxwell, plane_strain, heat_syy_start, syy);
             else if (yielded)
-                heat = plastic_heat(var.mat->bulkm(e), var.mat->shearm(e), heat_start, s,
+                heat = plastic_heat(bulkm, shearm, heat_start, s,
                                     de, dpp, plane_strain, heat_syy_start, syy,
                                     plastic_work_pressure);
             (*var.shear_heating_rate)[e] = heat / var.dt;

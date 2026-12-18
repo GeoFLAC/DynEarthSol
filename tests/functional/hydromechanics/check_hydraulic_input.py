@@ -66,9 +66,8 @@ def check_biot_inputs(exe, folder, base):
     for porosity in (0, 1):
         cfg['ic']['porosity_by_mattype'] = f'[0.3,{porosity}]'
         expect_exit(exe, folder, f'evolving-endpoint-{porosity}', cfg, 11, timeout=10,
-                    message='0 < ic.porosity_by_mattype < 1 for every material. '
-                            f'Material 1 has porosity {porosity}.')
-    print('PASS: evolving porosity rejects both endpoints and identifies the material')
+                    message=f'Material 1 has porosity {porosity}.')
+    print('PASS: linear evolving porosity rejects both endpoints and identifies the material')
 
 
 def check_saturation_inputs(exe, folder, base):
@@ -144,6 +143,9 @@ def main():
         expect_exit(exe, tmp, 'duplicate-load', cfg, 11, timeout=10,
                     message='Specify only ic.undrained_uniaxial_load or ic.excess_pore_pressure.')
         extra = [
+            ('mat', {'critical_porosity': '[-.1]'}, 'mat.critical_porosity'),
+            ('mat', {'critical_porosity': '[1]'}, 'mat.critical_porosity'),
+            ('mat', {'critical_porosity': '[.4]'}, 'mat.critical_porosity'),
             ('mat', {'permeability_evolution_option': '3'}, None),
             ('mat', {'permeability_evolution_option': '1'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
             ('mat', {'permeability_evolution_option': '2'}, 'Evolving permeability requires control.porosity_evolution_option=1'),
@@ -163,6 +165,8 @@ def main():
             ('mat', {'dual_porosity_exchange': '[1]', 'dual_porosity_storage': '[0]'}, None),
             ('mat', {'dual_porosity_exchange': '[-1]'}, None),
             ('bc', {'hbc_z1': '4'}, 'Hydraulic boundary types must be 0, 1, 2 or 3'),
+            ('bc', {'hbc_z1': '0', 'hbc_reference_depth_z1': '0'}, 'requires boundary type 2'),
+            ('bc', {'hbc_z1': '2', 'hbc_reference_depth_z1': 'inf'}, 'finite depth'),
             ('bc', {'num_hbc_period_z1': '2', 'hbc_period_z1_time_in_yr': '[1,0]',
                     'hbc_period_z1_ratio': '[1,1]'}, 'bc.hbc_period_z1_time_in_yr must be non-decreasing'),
             ('control', {'has_thermal_pressurization': 'true', 'has_thermal_diffusion': 'false'}, None),

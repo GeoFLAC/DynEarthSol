@@ -50,6 +50,11 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
                               ConstArrayIndirectAccessor new_coordinate,
                               const HalfSpace *half_spaces, int count, double *donor_moment = nullptr);
 
+// Pairwise intersections of the two median duals within a simplex pair.
+// Rows are new corners, columns are old corners.
+void corner_overlaps(ConstArrayIndirectAccessor old_coordinate, ConstArrayIndirectAccessor new_coordinate,
+                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM]);
+
 // Visit each target cell with its intersections and their total volume.
 // The intersection list is reused between calls.
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
