@@ -53,7 +53,7 @@ HEAT_TOL = 1.0e-8      # relative latent-heat identity: the heat is booked at th
                        # volume, the melt at the substeps', and the mesh moves in between (measured
                        # 1.3e-9 to 3.2e-9 on these cases, before and after the clamp change)
 FREEZE_FRAC = 0.1      # freeze: max phi <= 0.1*porosity_min, 60x above the analytic 8.4e-6
-DRIFT_TOL = 1.0e-6     # nofreeze: max |phi/phi0 - 1|, transport of an immobile melt (measured 8e-8)
+DRIFT_TOL = 1.0e-6     # nofreeze: max |phi*J/phi0 - 1|, J = volume/vol_ref (the move keeps phi*volume; measured 2e-11)
 EQ_FRAC = 1.0e-3       # melt: within 1e-3 of min(phi_eq, ceiling); analytic 0.85*exp(-t/(tau*M/rho_f)) = 1.75e-4 at 2 kyr
 
 
@@ -99,6 +99,10 @@ def main():
         cd = h['VTKHDF/Assembly/grid/grid/CellData']
         phi = cd['melt fraction'][:]
         phi_eq = cd['rock melt phi_eq'][:]
+        vol_ref = cd['vol ref'][:]
+        pe = h['VTKHDF/Assembly/grid/grid/Points'][:][:, :2][h['VTKHDF/Assembly/grid/grid/Connectivity'][:].reshape(-1, 3)]
+    J = 0.5 * np.abs((pe[:, 1, 0] - pe[:, 0, 0]) * (pe[:, 2, 1] - pe[:, 0, 1])
+                     - (pe[:, 2, 0] - pe[:, 0, 0]) * (pe[:, 1, 1] - pe[:, 0, 1])) / vol_ref   # 2-D cases
     cb_rms = deep_checkerboard_max(files) if CB_TOL > 0 else 0.0
     b = read_compaction(MODEL + '.compaction')
     m0 = b['led_total'][0]
@@ -114,7 +118,7 @@ def main():
         checks.append(('phi_under_porosity_max_rel', float(max(PHI_MAX - phi.min(), 0.0) / PHI_MAX), 0.0))
         checks.append(('phi_target_gap_rel', float(np.max(np.abs(target - phi) / target)), EQ_FRAC))
     elif MODE == 'nofreeze':
-        checks.append(('phi_drift_rel', float(np.max(np.abs(phi / PHI0 - 1.0))), DRIFT_TOL))
+        checks.append(('phi_drift_rel', float(np.max(np.abs(phi * J / PHI0 - 1.0))), DRIFT_TOL))
         checks.append(('melt_rock_rel', float(abs(b['led_rock'][-1]) / m0), 0.0))
     else:
         sys.exit(f'unknown DES_MODE {MODE!r} (freeze, nofreeze or melt)')

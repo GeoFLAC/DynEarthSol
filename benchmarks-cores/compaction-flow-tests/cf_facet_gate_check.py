@@ -4,7 +4,9 @@ control.compaction_facet_gate gates the facet fluxes of the nodal Darcy scheme a
 among ungated, unlimited elements only (doc/dev/compaction-flow-transport.md), so:
 
     no gated element loses melt: between consecutive frames on an unchanged mesh, no element with
-        phi <= DES_PHI_C - DES_PHI_MARGIN loses phi (boundary rows excluded: the base pin rewrites
+        phi <= DES_PHI_C - DES_PHI_MARGIN loses melt volume phi*A: it ends at or above
+        min(phi_a*A_a/A_b, phi_c - margin) (the mesh move scales phi at constant phi*A; a compaction that
+        lifts it over phi_c lets it drain back to the threshold) (boundary rows excluded: the base pin rewrites
         them and a deposit dilutes them), and one within the margin of phi_c does not end below
         phi_c - DES_PHI_MARGIN (it can cross the threshold within the interval and come back
         through the smoothed percolating row, by <= 7.5e-8 measured), and >= DES_MIN_BORDER of
@@ -66,6 +68,13 @@ SLOTS = ['led_clamped', 'led_pinned_base', 'led_outflux_raw', 'led_clip',
          'led_voladv', 'led_source', 'led_pinned_top']
 
 
+def measure(X, c):
+    """Element area (2-D, triangles) or volume (3-D, tetrahedra)."""
+    nd = c.shape[1] - 1
+    p = X[:, :nd][c]
+    return np.abs(np.linalg.det(p[:, 1:] - p[:, :1])) / (2.0 if nd == 2 else 6.0)
+
+
 def read_compaction(path):
     with open(path) as f:
         lines = [l for l in f if l.strip()]
@@ -85,12 +94,14 @@ assert len(frames) >= 2, frames
 worst, border, pairs, nsub, nband = 0.0, 0, 0, 0, 0
 for fa, fb in zip(frames[:-1], frames[1:]):
     with h5py.File(fa, 'r') as f:
-        ca, pa, bc = f['connectivity'][:], f['melt fraction'][:], f['bcflag'][:]
+        ca, pa, bc, Xa = f['connectivity'][:], f['melt fraction'][:], f['bcflag'][:], f['coordinate'][:]
     with h5py.File(fb, 'r') as f:
-        cb, pb = f['connectivity'][:], f['melt fraction'][:]
+        cb, pb, Xb = f['connectivity'][:], f['melt fraction'][:], f['coordinate'][:]
     if ca.shape != cb.shape or not np.array_equal(ca, cb):
         continue                                       # remeshed in between: elements differ
     conn = ca.reshape(len(pa), -1)
+    pa_b = pa * measure(Xa, conn) / measure(Xb, conn)  # phi at frame b's size with frame a's melt volume
+    floor = np.minimum(pa_b, PHI_C - PHI_MARGIN)
     pairs += 1
     edge = ((bc[conn] & (BOUNDZ0 | BOUNDZ1)) > 0).any(1)
     sub = (pa <= PHI_C - PHI_MARGIN) & ~edge
@@ -99,11 +110,11 @@ for fa, fb in zip(frames[:-1], frames[1:]):
     melt_node[conn[pa > PHI_C].ravel()] = True
     border += int((sub & melt_node[conn].any(1)).sum())
     if sub.any():
-        worst = max(worst, float((pa - pb)[sub].max()))
+        worst = max(worst, float((floor - pb)[sub].max()))
     band = (pa > PHI_C - PHI_MARGIN) & (pa <= PHI_C) & ~edge
     nband += int(band.sum())
     if band.any():
-        worst = max(worst, float((PHI_C - PHI_MARGIN - pb)[band].max()))
+        worst = max(worst, float((floor - pb)[band].max()))
 
 checks = {
     'no_loss': worst <= LOSS_TOL,

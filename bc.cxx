@@ -537,6 +537,7 @@ void relax_base_datum(const Param& param, const Variables& var)
             (*var.vol_ref)[e] *= ratio;
             (*var.volume)[e] *= ratio;
             (*var.volume_old)[e] *= ratio;
+            if (cflow) (*var.porosity)[e] /= ratio;   // keeps phi*V, like every mesh move
             double dzc = 0.0, zc = 0.0;
             for (int k = 0; k < NODES_PER_ELEM; ++k) { dzc += dz[conn[k]]; zc += coord[conn[k]][NDIMS-1]; }
             dzc /= NODES_PER_ELEM; zc /= NODES_PER_ELEM;
@@ -2302,7 +2303,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     bool extrude = param.bc.surface_extrusion;            // non-const: g++ 8 rejects a const in shared()
     // Non-const as extrude above. Its fields stay on rank zero under MPI.
     bool cflow = param.control.is_compaction_flow();
-    double voladv = 0.;   // .compaction ledger slot LED_VOLADV (led_voladv) of the top elements, removed-sign
+    double voladv = 0.;   // .compaction ledger slot LED_VOLADV (led_voladv): the surface moves' melt, removed-sign
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
@@ -2377,9 +2378,9 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         // An extruded deposit carries no melt: dilute by the growth. Erosion (rdv < 1) keeps the
         // element's state, so it takes melt with the solid.
         if (extrude && rdv > 1.0) (*var.porosity)[e] /= rdv;
-        // update_porosity's attribution (its STAGE 2b) skips the top elements: book their melt
-        // change here
-        if (cflow) voladv -= (*var.porosity)[e] * new_volumes - melt_prev;
+        // The surface move alone: cf_scale_porosity_by_volume keeps phi*V through the solid's own
+        // deformation, which volume_old already excludes.
+        if (cflow) voladv -= (*var.porosity)[e] * (*var.volume_old)[e] - melt_prev;
         if (rdv <= 1.0) continue;
 
         // The element now holds its old material and the deposited share (rdv - 1)/rdv, which

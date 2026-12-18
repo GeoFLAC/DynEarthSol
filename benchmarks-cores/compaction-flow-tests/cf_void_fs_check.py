@@ -3,16 +3,16 @@ control.compaction_cavitation_finite_strain).
 
 The sealed box stretches in x to J = 1.51 (0-16 kyr), then shrinks back to J = 1.13 (16-28 kyr, the open void
 COMPRESSED), between fixed top and bottom walls with gravity off, and carries no melt
-flux, so the finite-strain void must be the closed form vap = 1 - phi - (1 - phi)/J (vap0 = 0: the void
-opens with the first dilation). J is the element's dilation AS THE KERNEL SEES IT: dvol = edvoldt*dt,
+flux. The solid and the melt keep their volumes, so phi = phi0/J and the finite-strain void must be the
+closed form vap = 1 - (1 - phi0)/J - phi0/J = (J - 1)/J (vap0 = 0: the void opens with the first dilation). J is the element's dilation AS THE KERNEL SEES IT: dvol = edvoldt*dt,
 the element -> node -> element patch average, so ln J = that average of each element's own ln(A/A0)
 (the stretch is not uniform: own J spreads 0.12 at 16 kyr, which alone puts 7e-3 between vap and
 the closed form on the element's own J; on the averaged J the residual is 1.1e-4, a ~2-step lag of
 the strain rate behind the coordinates). At every frame, on the interior elements (the pinned top
 band never cavitates):
 
-    the melt fraction is untouched:   max |phi - phi0| <= 1e-12;
-    the void follows the closed form: max |vap - (1 - phi - (1 - phi)/J)| <= DES_VAP_TOL (default 5e-4;
+    the melt volume is kept:          max |phi*J_own - phi0| <= 1e-12 (J_own: the element's own A/A0);
+    the void follows the closed form: max |vap - (J - 1)/J| <= DES_VAP_TOL (default 5e-4;
                                       the small-strain void misses it by 0.077 at 16 kyr);
     the void is open everywhere:      vap > 0, and phi + vap < 1;
     the stretch is real:              peak mean J >= DES_J_MIN (default 1.4), where the small-strain
@@ -72,11 +72,11 @@ for p in frames[1:]:
     J_own = area(X, c) / A0
     J = np.exp(patch_avg(np.log(J_own), X, c))[inner]
     J_own = J_own[inner]
-    closed = 1.0 - phi - (1.0 - phi) / J
+    closed = (J - 1.0) / J
     rows.append({'t_kyr': t / 1e3, 'J_mean': float(J.mean()), 'J_spread': float(J_own.max() - J_own.min()),
                  'vap_mean': float(vap.mean()), 'closed_form_mean': float(closed.mean()),
                  'small_strain_mean': float(np.log(J).mean()), 'err_max': float(np.abs(vap - closed).max()),
-                 'dphi_max': float(np.abs(phi - phi0[inner]).max()), 'vap_min': float(vap.min()),
+                 'dphi_max': float(np.abs(phi * J_own - phi0[inner]).max()), 'vap_min': float(vap.min()),
                  'fill_max': float((phi + vap).max())})
 
 res = {'model': MODEL, 'n_inner': int(inner.sum()), 'same_connectivity': same_conn, 'frames': rows,
@@ -84,14 +84,14 @@ res = {'model': MODEL, 'n_inner': int(inner.sum()), 'same_connectivity': same_co
 j_peak = max((r['J_mean'] for r in rows), default=0.0)
 res['j_peak'] = j_peak
 res['pass'] = bool(same_conn and rows and j_peak >= J_MIN and rows[-1]['J_mean'] <= j_peak - 0.2
-                   # 1e-12: round-off slack (phi has no flux and no melting here)
+                   # 1e-12: round-off slack (phi*V has no flux and no melting here)
                    and all(r['err_max'] <= VAP_TOL and r['dphi_max'] <= 1e-12 and r['vap_min'] > 0.0
                            and r['fill_max'] < 1.0 for r in rows))
 print(f"{res['n_inner']} interior elements; connectivity kept: {same_conn}")
 for r in rows:
     print(f"  {r['t_kyr']:5.1f} kyr: J {r['J_mean']:.4f} (spread {r['J_spread']:.1e}), vap {r['vap_mean']:.5f} vs closed "
           f"form {r['closed_form_mean']:.5f} (max err {r['err_max']:.1e}, tol {VAP_TOL:.0e}); small strain "
-          f"{r['small_strain_mean']:.5f}; |dphi| {r['dphi_max']:.1e}; min vap {r['vap_min']:.4f}; "
+          f"{r['small_strain_mean']:.5f}; |d(phi J)| {r['dphi_max']:.1e}; min vap {r['vap_min']:.4f}; "
           f"max phi + vap {r['fill_max']:.4f}")
 print('PASS' if res['pass'] else 'FAIL')
 if JSON_MODE:

@@ -8,7 +8,7 @@ UNIFORMLY upward (delta_rho_eff from the ref_pressure gradient: rho0 - fluid_rho
 ref_pressure_option 1 in this cfg; the thermal-expansion-corrected value for option 3).
 The lithostat-centered psi projection makes this exact to ~7 digits in the interior
 (measured 2026-07-03: median qz/q0 - 1 = -3.0e-7, interior spread 3.2e-5*q0, lateral (legacy path; the flag-on default settles ~3.9e-5 off nominal as phi self-adjusts)
-|qx| < 5e-5*q0, interior |phi-phi0|/phi0 < 5e-6). Any regression in the projection
+|qx| < 5e-5*q0, interior |phi*J-phi0|/phi0 < 5e-6). Any regression in the projection
 centering, the flux coefficients, the no-flux/valve BCs, or the porosity transport shows up
 here orders of magnitude above those floors. Boundary bands (top drain/relaxation, bottom
 reservoir) are excluded by the interior mask (central 50% in z).
@@ -17,7 +17,8 @@ Checks (the frames of the last 2 kyr, DES_WINDOW_FRAMES = 21; the phi check read
     |mean over the frames of median(qz_interior)/q0 - 1| <= DES_QZ_TOL (default 1e-4)
     largest spread(qz_interior)/q0    <= DES_SPREAD_TOL (default 1e-3)
     largest max|qx_interior|/q0       <= DES_QX_TOL   (default 1e-3)
-    max|phi_interior - phi0|/phi0     <= DES_PHI_TOL  (default 1e-4)
+    max|phi*J - phi0|/phi0 interior   <= DES_PHI_TOL  (default 1e-4; J = volume/vol_ref: the mesh move keeps
+                                                     phi*volume, so the elastic swing moves phi, not phi*J)
 
 Run from the DynEarthSol/ root with a python carrying h5py+numpy (e.g. the conda one):
     DES_MODEL_PATH=path/to/output/cf-noflow-test \
@@ -71,6 +72,7 @@ def frame_numbers(path):
     with h5py.File(path, 'r') as h:
         q = h[BASE + 'PointData/darcy flux'][:]
         phi = h[BASE + 'CellData/melt fraction'][:]
+        vol_ref = h[BASE + 'CellData/vol ref'][:]
         pts = h[BASE + 'Points'][:]
         conn_flat = h[BASE + 'Connectivity'][:]
 
@@ -94,7 +96,14 @@ def frame_numbers(path):
     spread = (qz.max() - qz.min()) / Q0
     lateral = [c for c in range(q.shape[1]) if c != zcol and not np.allclose(q[:, c], 0.0)]
     qx_max = max((np.max(np.abs(q[in_n, c])) for c in lateral), default=0.0) / Q0
-    phi_err = np.max(np.abs(phi[in_e] - PHI0)) / PHI0
+    pe = pts[conn]
+    if is2d:
+        vol = 0.5 * np.abs((pe[:, 1, 0] - pe[:, 0, 0]) * (pe[:, 2, 1] - pe[:, 0, 1])
+                           - (pe[:, 2, 0] - pe[:, 0, 0]) * (pe[:, 1, 1] - pe[:, 0, 1]))
+    else:
+        vol = np.abs(np.einsum('ij,ij->i', pe[:, 1] - pe[:, 0],
+                               np.cross(pe[:, 2] - pe[:, 0], pe[:, 3] - pe[:, 0]))) / 6.0
+    phi_err = np.max(np.abs(phi[in_e] * vol[in_e] / vol_ref[in_e] - PHI0)) / PHI0
     return qz_med, spread, qx_max, phi_err
 
 

@@ -1655,6 +1655,8 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     }
 
     update_element_volumes(var);
+    if (param.control.is_compaction_flow())
+        cf_scale_porosity_by_volume(param, var, *var.porosity);
 
     // Surface marker maintenance, at a mesh check, and deposition into material
     // volume fractions, at each step, can change the element composition; so can the

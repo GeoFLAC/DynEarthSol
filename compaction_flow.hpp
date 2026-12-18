@@ -476,17 +476,16 @@ void cf_subcycle(const Param& param, Variables& var, int nsub);
 // delta_plstrain and the mechanical dt. No-op when off.
 double update_cf_damage(const Param& param, const Variables& var);
 
-// Porosity (conservative melt transport, stiff-matrix limit): Dphi/Dt = -div(q) + Gamma_v, clamped
-// to [porosity_min, porosity_max] (under control.compaction_facet_gate the phi row cf_divq_phi). Run after
-// evolve_pore_pressure, whose div(q) it reads.
-//
-// Stages: PHI_TRANSPORT advances with pf every subcycle; PHI_REGULARIZE runs once per mechanical
-// step with the FULL dt, and must: its stage 2b differences var.volume against var.volume_old,
-// which advance per mechanical step only, so per subcycle it would multiply-count LED_VOLADV.
-// PHI_ALL = both, the single-pass path.
-enum PhiUpdateStages { PHI_TRANSPORT = 1, PHI_REGULARIZE = 2, PHI_ALL = 3 };
-void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
-                     int stages = PHI_ALL);
+// Porosity transport on the frozen mesh of a (sub)step: phi += dt*(-div(q) + Gamma_v), clamped to
+// [porosity_min, porosity_max] (under control.compaction_facet_gate the phi row cf_divq_phi). Run after
+// evolve_pore_pressure, whose div(q) it reads. The rest of D_s phi/Dt: cf_scale_porosity_by_volume.
+void update_porosity(const Param& param, const Variables& var, double_vec& porosity);
+
+// The mesh move keeps each element's melt volume phi*V: phi *= volume_old/volume, right after
+// update_element_volumes; a phi diluted below porosity_min is raised to it (LED_VOLADV). With
+// transport, D_s phi/Dt = -phi*div(v_s) - div(q) + Gamma_v. The exact volume ratio, not a rate
+// -phi*edvoldt*dt: edvoldt is the NMD patch average, so the rate form does not keep phi*V.
+void cf_scale_porosity_by_volume(const Param& param, const Variables& var, double_vec& porosity);
 
 void adjust_mixture_velocity(const Variables& var, array_t& vel);
 

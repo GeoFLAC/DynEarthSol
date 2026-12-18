@@ -1665,7 +1665,8 @@ struct Variables {
     //   LED_CLAMPED      the porosity clamps at porosity_min/max (and freezing's phi >= 0 floor)
     //   LED_PINNED       the base phi pin (fix_bottom_porosity) and the remesh base re-seat
     //   LED_OUTFLUX      net transport outflux dt*sum(divq*vol), after the clip
-    //   LED_VOLADV       attribution only: -sum(phi*dvol), which Dphi/Dt = -div(q) drops
+    //   LED_VOLADV       the melt the mesh move adds or removes outside phi*V: the top elements' surface moves
+    //                    at constant phi, and the porosity_min floor under dilation
     //   LED_SOURCE       the prescribed point source (fluid_source.gaussian_rate)
     //   LED_CLIP         melt created by the porosity-bound div(q) clip in compute_divq
     //   LED_OUTFLUX_RAW  the boundary flux integral dt*sum(divq_raw*vol);

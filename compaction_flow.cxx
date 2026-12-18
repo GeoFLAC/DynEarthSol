@@ -1250,9 +1250,7 @@ void cf_subcycle(const Param& param, Variables& var, int nsub)
         for (int j = 0; j < m; ++j) {
             if (!solved)
                 cf_coupled_sweeps(param, var);   // last substep wins
-            // Transport stages only; the once-per-mechanical-step stage (advective-
-            // volume attribution) runs below with the full dt.
-            update_porosity(param, var, *var.porosity, PHI_TRANSPORT);
+            update_porosity(param, var, *var.porosity);
             #ifndef ACC
             #pragma omp parallel for default(none) shared(var, divq_avg, w)
             #endif
@@ -1262,7 +1260,6 @@ void cf_subcycle(const Param& param, Variables& var, int nsub)
         }
     }
     var.dt = dt_full;
-    update_porosity(param, var, *var.porosity, PHI_REGULARIZE);
     double inv_nsub = 1.0 / nsub;
     #ifndef ACC
     #pragma omp parallel for default(none) shared(var, divq_avg, inv_nsub)
@@ -1825,10 +1822,11 @@ static void evolve_pore_pressure_body(const Param& param, const Variables& var, 
                 const double vap0 = vap_start[e];
                 double vap = vap0 - S_row * head;                    // void after this substep
                 if (vfs && vap0 > 0.0) {
-                    // Finite strain: an open void gains what the solid fraction loses to the dilation, (1 - phi
-                    // - vap0)*dvol/(1 + dvol), not dvol, so phi + vap < 1 (update_porosity checks). An opening substep
-                    // books the small-strain void (pf continuous); corr = 0 gives the flag-off expressions exactly.
-                    const double corr = dvol * (phi + vap0 + dvol) / (1.0 + dvol);
+                    // Finite strain: the solid and the liquid keep their volumes (the move dilutes phi,
+                    // cf_scale_porosity_by_volume), so an open void becomes (vap0 + dvol)/(1 + dvol), a gain of
+                    // (1 - vap0)*dvol/(1 + dvol), not dvol, and phi + vap < 1 (update_porosity checks). An opening
+                    // substep books the small-strain void (pf continuous); corr = 0 gives the flag-off expressions.
+                    const double corr = dvol * (vap0 + dvol) / (1.0 + dvol);
                     vap -= corr;
                     if (vap > 0.0) pf_new = pf_floor;
                     else { vap = 0.0; pf_new = pf_unc - (vap0 - corr) / S_row; }
@@ -1968,12 +1966,9 @@ void evolve_pore_pressure(const Param& param, const Variables& var, double_vec& 
 }
 
 
-// Advance the element melt fraction phi, after evolve_pore_pressure (it needs the current div(q)).
-// PHI_TRANSPORT (stage 1 transport, stage 2 base pin, stage 3 surface pin) advances with pf every
-// (sub)step; PHI_REGULARIZE (stage 2b, the advective-volume attribution) runs once per mechanical
-// step with the FULL dt (cf_subcycle).
-void update_porosity(const Param& param, const Variables& var, double_vec& porosity,
-                     int stages)
+// Advance the element melt fraction phi, after evolve_pore_pressure (it needs the current div(q)):
+// stage 1 transport, stage 2 base pin, stage 3 surface pin, every (sub)step.
+void update_porosity(const Param& param, const Variables& var, double_vec& porosity)
 {
     double* budget = const_cast<Variables&>(var).cf_budget;   // host-resident accumulators
     PROFILE_RANGE(__FUNCTION__);
@@ -1984,16 +1979,11 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     const bool   fix_bottom = param.bc.fix_bottom_porosity;   // pin bottom-boundary phi to the background
     const bool   fix_top    = param.bc.fix_top_porosity;      // pin the free-surface band phi likewise
 
-    // STAGE 1 -- conservative melt transport in the stiff-matrix limit:
-    //     Dphi/Dt = -div(q)          (standard magma-dynamics porosity-wave form)
-    // The DES Lagrangian mesh moves nearly incompressibly (div(v_mix) ~ 0, so the per-element volume
-    // barely changes -- mesh motion advects ~0 net melt), and the matrix compaction is already carried
-    // by div(q) through the compaction/pore-pressure coupling. The melt content then evolves purely by
-    // the Darcy-flux divergence. var.divq is the smoothed, surface-conservative div(q) from
-    // compute_divq (the facet gate's phi row instead under control.compaction_facet_gate), so total melt
-    // changes only by the boundary flux: sum(vol*Dphi) = -dt*sum(div(q)*vol), 0 in a no-flux box.
-    // A solid-dilation form (1-phi)*div(v_s) or -phi*div(v_s)-div(q) leaks here: its div(v_s)
-    // weighting is NOT cancelled by an (absent) advective volume change.
+    // STAGE 1 -- conservative melt transport on the frozen mesh: phi += -dt*div(q); the mesh move's
+    // part is cf_scale_porosity_by_volume (compaction_flow.hpp). var.divq
+    // is the smoothed, surface-conservative div(q) from compute_divq (the facet gate's phi row
+    // instead under control.compaction_facet_gate), so sum(phi*vol) changes only by the boundary flux:
+    // sum(vol*dphi) = -dt*sum(div(q)*vol), 0 in a no-flux box.
     //
     // Surface handling: melt arriving at the top row leaves through the one-way Darcy valve in
     // compute_darcy_flux (counted in the boundary outflux slots), and bc.surface_extrusion
@@ -2006,7 +1996,7 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
     // DEV(tried, 2026-09-09): non-conservative surface interceptors (a top-row drain, a relaxation
     //   toward phi0) were retired (commit "refactor: retire drain, hyperdiffusion, sponge,
     //   pair_top, coeff_smooth").
-    if (stages & PHI_TRANSPORT) {
+    {
         // Prescribed conversion point source (fluid_source.gaussian_rate): the POROSITY side,
         // Dphi/Dt += Gamma_v (the volume the consumed solid vacates).
         // The conjugate fluid-volume mismatch Gamma_v*(r_rho - 1) lives in evolve_pore_pressure
@@ -2216,38 +2206,32 @@ void update_porosity(const Param& param, const Variables& var, double_vec& poros
             budget[LED_PINNED_TOP] += pinned_top;
         }
     }
+}
 
-    // Once-per-mechanical-step stages, run by the subcycled caller (dynearthsol.cxx) with the
-    // FULL dt: the advective-volume attribution only. The split is MANDATORY for it: it
-    // differences var.volume against var.volume_old, which only advance per mechanical step, so a
-    // per-subcycle pass would multiply-count ledger slot LED_VOLADV. It writes no porosity.
-    if (!(stages & PHI_REGULARIZE)) {
-        return;
-    }
 
-    // STAGE 2b -- advective-volume ATTRIBUTION (diagnostic only, once per mechanical step):
-    // led_total = sum(phi*vol) also changes by sum(phi*dvol) when the matrix compacts or
-    // dilates -- the term the stiff-matrix transport Dphi/Dt = -div(q) deliberately drops
-    // (STAGE 1 header). In quiet runs it is hourglass noise, but under vigorous drainage the
-    // matrix compacts by ~the erupted melt volume and the closure ledger drifts by ~phi*dV/M0
-    // (-1.8% on the R=50 chimney, most of it this term). Attribute it to ledger slot LED_VOLADV
-    // with the REMOVED-sign convention so the closure gate stays meaningful in vigorous regimes.
-    // Bookkeeping only -- phi is NOT modified. Remesh steps rebuild volume/volume_old, so the tick
-    // across a remesh is meaningless (remap already breaks exact closure; remesh books the base
-    // re-seat in LED_PINNED). Top elements are skipped: correct_surface_element books their whole
-    // change in the step of the move.
-    {
-        double voladv = 0.0;
-        #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, porosity) reduction(+:voladv)
-        #endif
-        #pragma acc parallel loop gang vector reduction(+:voladv) async
-        for (int e = 0; e < var.nelem; ++e)
-            if (!(*var.is_top_elem)[e])
-                voladv -= porosity[e] * ((*var.volume)[e] - (*var.volume_old)[e]);
-        #pragma acc wait   // reduction result is read on the host next
-        budget[LED_VOLADV] += voladv;
+// See compaction_flow.hpp. volume_old is the volume before the move: update_element_volumes swaps it in.
+// A top element's volume_old already carries its surface move (restore_top_volumes), so it scales
+// here by the solid's own deformation only; correct_surface_element books the surface move.
+void cf_scale_porosity_by_volume(const Param& param, const Variables& var, double_vec& porosity)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    double phi_min = param.mat.porosity_min;  // non-const: named in shared() (gcc-8)
+    double floored = 0.0;                     // LED_VOLADV, removed-sign: LED_CLAMPED stays the transport's clamps
+    #ifndef ACC
+    #pragma omp parallel for default(none) shared(var, porosity, phi_min) reduction(+:floored)
+    #endif
+    #pragma acc parallel loop gang vector reduction(+:floored) async
+    for (int e = 0; e < var.nelem; ++e) {
+        const double phi0 = porosity[e];
+        const double phi = phi0 * (*var.volume_old)[e] / (*var.volume)[e];
+        // The floor holds here, not at the next transport: NMD_stress reads phi < porosity_min as
+        // frozen. A frozen element (phi0 below the floor) keeps its own floor.
+        const double lo = std::min(phi_min, phi0);
+        porosity[e] = std::max(phi, lo);
+        if (phi < lo) floored -= (lo - phi) * (*var.volume)[e];
     }
+    #pragma acc wait   // the reduction is read on the host next
+    const_cast<Variables&>(var).cf_budget[LED_VOLADV] += floored;
 }
 
 
