@@ -824,10 +824,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             const bool plastic_transport = param.control.porosity_evolution_option == 2;
             if (plastic_transport != bin.has_array("transport porosity model"))
                 die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
-            if (plastic_transport || saved_structure)
-                read_required(bin,*var.plastic_porosity,plastic_transport ? "porosity" : "structural porosity",
+            if (plastic_transport || saved_structure) {
+                // A separate storage field identifies frames with plastic history in "porosity".
+                const bool plastic_field = plastic_transport && bin.has_array("storage porosity");
+                read_required(bin,*var.plastic_porosity,plastic_field ? "porosity" : "structural porosity",
                               "Missing plastic porosity.", "Invalid plastic porosity.",
                               [](double x,int) { return x >= 0 && x < 1; });
+            }
             if (var.created_pores) {
                 read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
                               "Invalid created pore volumes.",[&var](double x,int i) {

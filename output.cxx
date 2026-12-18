@@ -413,15 +413,13 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (var.pore_strain || var.mat->permeability_evolution_option) {
         double_vec phi(var.nelem), perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) {
-            phi[e] = var.mat->transport_porosity(e);
+            phi[e] = var.mat->phi(e);
             perm[e] = var.mat->perm(e);
         }
         bin.write_cell_array(phi, "porosity");
         bin.write_cell_array(perm, "permeability");
-        if (param_.control.porosity_evolution_option == 2) {
-            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->phi(e);
-            bin.write_cell_array(phi,"storage porosity");
-        }
+        if (var.plastic_porosity)
+            bin.write_cell_array(*var.plastic_porosity, "structural porosity");
         if (var.created_pores)
             bin.write_point_array(*var.pore_fill,"created pore saturation");
         if (var.created_pores || var.mat->evolving_frame()) {
@@ -429,10 +427,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             bin.write_cell_array(phi,"Biot coefficient");
             for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->bulkm(e);
             bin.write_cell_array(phi,"drained bulk modulus");
-            if (var.mat->evolving_frame()) {
-                for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->shearm(e);
-                bin.write_cell_array(phi,"drained shear modulus");
-            }
+            for (int e = 0; e < var.nelem; ++e) phi[e] = var.mat->shearm(e);
+            bin.write_cell_array(phi,"drained shear modulus");
         }
     }
     if (var.pore_dilation) {
@@ -795,8 +791,6 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     if (var.created_pores) bin.write_aux_array(*var.created_pores,"created pore volume fractions");
     if (param_.control.porosity_evolution_option == 2)
         bin.write_scalar(2,"transport porosity model");
-    else if (var.plastic_porosity)
-        bin.write_cell_array(*var.plastic_porosity,"structural porosity");
     if (var.fluid_split) {
         bin.write_scalar(1,"hydraulic content model");
         bin.write_scalar(2,"hydraulic coupling version");

@@ -253,7 +253,7 @@ public:
     #pragma acc routine seq
     double dilation_capacity(int e, double trial) const;
     #pragma acc routine seq
-    bool has_dilation_limit() const { return !critical_porosity.empty(); }
+    bool has_dilation_limit() const { return !critical_state_porosity.empty(); }
 
     // Volume-weighted properties of the initially intact constituents.
     struct PoreFrame {
@@ -530,7 +530,7 @@ private:
     double_vec pls0, pls1;
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
-    double_vec dilation_angle0, dilation_angle1, critical_porosity;
+    double_vec dilation_angle0, dilation_angle1, critical_state_porosity;
     // Change of cohesion and friction and dilation angles per unit plastic
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;

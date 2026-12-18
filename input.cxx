@@ -830,7 +830,7 @@ static void declare_parameters(opt::Registry &cfg,
          "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
-         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability and output. "
+         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability. "
          "Both evolving models retain elastic water storage. Initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
@@ -1621,7 +1621,9 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilation_angle1", opt::list()->default_value("[0]"),
          "Dilation angle after weakening (degrees). For evolving pores, nonnegative softening "
          "sets the opening capacity. Compaction can restore the ability to dilate.")
-        ("mat.critical_porosity", opt::list()->default_value("[0]"),
+        ("mat.critical_porosity", opt::list(),
+         "Alias for mat.critical_state_porosity.")
+        ("mat.critical_state_porosity", opt::list()->default_value("[0]"),
          "Porosity at which shear dilation stops. Zero estimates it from the positive dilation "
          "angles and pls0, pls1. A measured value overrides that estimate per material. "
          "Requires plasticity with evolving porosity.")
@@ -1972,10 +1974,10 @@ static void resolve_dilation_limits(Param &p)
     const bool active = p.control.porosity_evolution_option && (mat.rheol_type & MatProps::rh_plastic);
     bool signed_flow = false;
     for (int m = 0; m < mat.nmat; ++m) {
-        double &limit = mat.critical_porosity[m];
+        double &limit = mat.critical_state_porosity[m];
         const double ref = p.ic.porosity[m];
         if (limit != 0 && !(active && ref < limit && limit < 1))
-            die(EXIT_CONFIG_VALUE, "mat.critical_porosity requires evolving plastic pores and "
+            die(EXIT_CONFIG_VALUE, "mat.critical_state_porosity requires evolving plastic pores and "
                 "must be zero (automatic) or between initial porosity and one.");
         if (!active) continue;
         const double d0 = mat.dilation_angle0[m], d1 = mat.dilation_angle1[m];
@@ -1989,14 +1991,14 @@ static void resolve_dilation_limits(Param &p)
         if (limit != 0) continue;
         const double start = mat.pls0[m], end = mat.pls1[m];
         if (!(0 <= start && start <= end && std::isfinite(end)))
-            die(EXIT_CONFIG_VALUE, "Automatic critical porosity requires 0 <= pls0 <= pls1.");
+            die(EXIT_CONFIG_VALUE, "Automatic critical state porosity requires 0 <= pls0 <= pls1.");
         const double strain = reference_dilation(start,end,d0,d1);
         limit = ref - (mat.failure_pressure_coeff[m]-ref)*std::expm1(-strain);
         if (!(ref < limit && limit < 1))
-            die_error(EXIT_CONFIG_VALUE,"Cannot estimate mat.critical_porosity for material ",m,
+            die_error(EXIT_CONFIG_VALUE,"Cannot estimate mat.critical_state_porosity for material ",m,
                       ". Check pls0, pls1 and failure_pressure_coeff or supply a measured limit.");
     }
-    if (!signed_flow) mat.critical_porosity.clear();
+    if (!signed_flow) mat.critical_state_porosity.clear();
 }
 
 // Read count numbers per material from key: one group for all materials, or
@@ -3568,7 +3570,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.critical_porosity", p.mat.critical_porosity, p.mat.nmat, nmat_key, true);
+        if (vm.count("mat.critical_porosity") && !vm.defaulted("mat.critical_state_porosity"))
+            die(EXIT_CONFIG_VALUE, "Specify only mat.critical_state_porosity or mat.critical_porosity.");
+        get_numbers(vm, vm.count("mat.critical_porosity") ? "mat.critical_porosity" : "mat.critical_state_porosity",
+                    p.mat.critical_state_porosity, p.mat.nmat, nmat_key, true);
         resolve_dilation_limits(p);
         const bool has_grain_bulk = vm.count("mat.bulk_modulus_s") != 0;
         const bool has_biot = !vm.defaulted("mat.biot_coeff");
