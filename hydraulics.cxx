@@ -1799,7 +1799,7 @@ double_vec hydraulic_reference(const Param &param)
         double(param.control.has_thermal_pressurization),param.mat.fluid_rho0[0],
         param.mat.fluid_bulk_modulus[0],param.mat.fluid_alpha[0],param.mat.fluid_heat_capacity[0],
         double(param.control.has_PT)};
-    if (param.control.porosity_evolution_option == 2)
+    if (param.control.porosity_evolution_option == porosity_evolution_plastic)
         law.push_back(2);
     if (std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end())
         for (int m = 0; m < param.mat.nmat; ++m)

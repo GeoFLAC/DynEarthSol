@@ -3054,7 +3054,7 @@ static void test_heat_remap() {
 static void test_evolving_porosity_plastic_remap() {
     auto* m = new Fixture(); build_mesh(*m);
     m->param.control.has_hydraulic_diffusion = true;
-    m->param.control.porosity_evolution_option = 1;
+    m->param.control.porosity_evolution_option = porosity_evolution_biot;
     bind_fields(*m,273.);
     m->strain.resize(m->var.nelem, 0.);
     m->var.strain = &m->strain;

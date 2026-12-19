@@ -5646,7 +5646,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (!(tau >= 0 && std::isfinite(tau) && t0 > 0 && std::isfinite(t0) &&
                   energy >= 0 && std::isfinite(energy)))
                 die(EXIT_CONFIG_VALUE, "Pore recovery requires finite nonnegative time/activation energy and positive reference temperature.");
-            if (tau > 0 && (p.control.porosity_evolution_option != 1 ||
+            if (tau > 0 && (p.control.porosity_evolution_option != porosity_evolution_biot ||
                             !(p.mat.rheol_type & MatProps::rh_plastic) ||
                             !p.control.has_poroelastic_pressure_feedback))
                 die(EXIT_CONFIG_VALUE, "Pore recovery requires porosity_evolution_option=1, plastic rheology and coupled pressure feedback.");
@@ -5704,7 +5704,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // Option 3, the compaction-flow law, is checked with the fluid lists above.
         if (p.mat.hydraulic_permeability_evolves() && !p.control.hydraulic_porosity_evolves())
             die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");
-        if (p.control.porosity_evolution_option == 2 && !(p.mat.rheol_type & MatProps::rh_plastic))
+        if (p.control.porosity_evolution_option == porosity_evolution_plastic &&
+            !(p.mat.rheol_type & MatProps::rh_plastic))
             std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";
         if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
             die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");

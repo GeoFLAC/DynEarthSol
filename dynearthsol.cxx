@@ -714,7 +714,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Invalid porosity in the restart frame.");
     }
     // Preserve the pore structure even through a stage with zero dilation angles.
-    const bool saved_structure = param.control.porosity_evolution_option == 1 &&
+    const bool saved_structure = param.control.porosity_evolution_option == porosity_evolution_biot &&
                                  bin.has_array("structural porosity");
     allocate_variables(param, var, saved_structure);
     var.init_elem_size_n->resize(var.nnode);
@@ -1045,7 +1045,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                     bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
             } else if (bin.has_array("fluid balance"))
                 bin.read_array(*var.fluid_balance, "fluid balance");
-            const bool plastic_transport = param.control.porosity_evolution_option == 2;
+            const bool plastic_transport =
+                param.control.porosity_evolution_option == porosity_evolution_plastic;
             if (plastic_transport != bin.has_array("transport porosity model"))
                 die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
             if (plastic_transport || saved_structure) {

@@ -171,7 +171,8 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     var.cf_gate_e       = new double_vec(e, 0.0);   // facet-gate phi-row mask
     if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
-    if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
+    if (saved_structure || param.control.porosity_evolution_option == porosity_evolution_plastic ||
+        !param.mat.critical_state_porosity.empty())
         var.plastic_porosity = new double_vec(e,0);
     if (param.control.hydraulic_porosity_evolves() &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {

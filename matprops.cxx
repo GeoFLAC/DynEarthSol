@@ -696,7 +696,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   use_saturated_heat_capacity(p.control.has_hydraulic_diffusion && !has_partial_saturation),
   saturation_weighted_storage(has_partial_saturation && p.mat.pore_saturation_storage_option == 1),
   finite_density(p.control.fluid_mass_option == 1),
-  plastic_transport(p.control.porosity_evolution_option == 2),
+  plastic_transport(p.control.porosity_evolution_option == porosity_evolution_plastic),
   is_plane_strain(p.mat.is_plane_strain),
   visc_min(p.mat.visc_min),
   visc_max(p.mat.visc_max),

@@ -1208,7 +1208,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     if (var.pending_shear_heat)
         bin.write_scalar(1, "shear heat version");
     if (var.created_pores) bin.write_aux_array(*var.created_pores,"created pore volume fractions");
-    if (param_.control.porosity_evolution_option == 2)
+    if (param_.control.porosity_evolution_option == porosity_evolution_plastic)
         bin.write_scalar(2,"transport porosity model");
     if (var.fluid_split) {
         bin.write_scalar(1,"hydraulic content model");
