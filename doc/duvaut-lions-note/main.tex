@@ -286,6 +286,12 @@ zone. All runs below refine $x=30$--70\,km at every mesh.
   DL $\tau=3\times10^7$\,s               & 1.24 & 0.77 & 0.55 & $-28$\,\%\\
   DL $\tau=10^8$\,s                      & 1.51 & 0.99 & 0.83 & $-16$\,\%\\
   DL $\tau=3.3\times10^8$\,s             & 1.62 & 1.34 & \textbf{1.35} & \textbf{0\,\%}\\
+  \multicolumn{5}{l}{\emph{re-measured on current master, $t$ = 15--30\,kyr}}\\
+  elasto-plastic                         & -- & 0.60 & 0.45 & $-25$\,\%\\
+  DL $\tau=3.3\times10^8$\,s             & -- & 1.18 & 1.05 & $-11$\,\%\\
+  \multicolumn{5}{l}{\emph{re-measured on current master, $t$ = 40--50\,kyr}}\\
+  elasto-plastic                         & -- & 0.75 & 0.52 & $-31$\,\%\\
+  DL $\tau=3.3\times10^8$\,s             & -- & 1.38 & 1.35 & $-2$\,\%\\
   \bottomrule
   \end{tabular}
 \end{table}
@@ -430,9 +436,10 @@ example is wider: 1.49\,km, 10\,\% above the fixed 167\,m mesh, and wider at eve
 8--10\,\% at $z=3$, 5 and 7\,km at 40--50\,kyr). This is not an effect of the element size on the
 fault: within 0.5\,km of it the example's elements are as large as those of the fixed 167\,m mesh
 (median $\sqrt{2A}\approx$ 200--225\,m in both, at 43 and 50\,kyr). Without Duvaut--Lions the
-example mesh gives 0.48\,km and the fixed 167\,m mesh 0.52\,km at 40--50\,kyr (0.42 and
-0.45\,km at 15--30\,kyr), against 0.57 and 0.34\,km for the original code at 167\,m in
-Table~\ref{tab:conv}.
+example mesh gives 0.48\,km at 40--50\,kyr. On the fixed meshes without it, the band narrows from
+250 to 167\,m by 25\,\% at 15--30\,kyr and 31\,\% at 40--50\,kyr, against 11 and 2\,\% with
+$\tau=3.3\times10^8$\,s (last rows of Table~\ref{tab:conv}): on master too, the regularization
+greatly reduces the mesh dependence late in the run, and less early.
 
 %======================================================================
 \section{Duvaut--Lions with high-pass damping}
