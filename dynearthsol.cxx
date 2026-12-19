@@ -528,6 +528,19 @@ static const char *no_free_normal_side_wall(const Param &param)
     return nullptr;
 }
 
+// Revisions 1 and 2 hold the compaction-flow records under their earlier names.
+static const char *no_compaction_flow(const Param &param)
+{
+    return param.control.is_compaction_flow()
+        ? "its compaction-flow records have the names before revision 3" : nullptr;
+}
+
+static const char *revision1_refusal(const Param &param)
+{
+    if (const char *why = no_free_normal_side_wall(param)) return why;
+    return no_compaction_flow(param);
+}
+
 // The earlier restart revisions that a restart reads, each with what the run's keys must allow
 // (the function returns why they do not, or nullptr). Others need utils/convert_checkpoint.py.
 struct AcceptedRevision {
@@ -535,7 +548,7 @@ struct AcceptedRevision {
     const char *(*refusal)(const Param &param);
 };
 static const AcceptedRevision accepted_revisions[] = {
-    {1, no_free_normal_side_wall},
+    {1, revision1_refusal},
 };
 
 // Dies unless a restart of this run reads the file path, of restart revision rev.

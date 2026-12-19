@@ -8,6 +8,36 @@ import numpy as np
 YEAR2SEC = 365.2422 * 86400
 
 
+def _compaction_records():
+    '''The compaction-flow records renamed at restart revision 3, old: new, from their one place,
+    utils/convert_checkpoint.py; phi went from "melt fraction" to "liquid porosity".'''
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'utils', 'convert_checkpoint.py')
+    spec = importlib.util.spec_from_file_location('_des_convert_checkpoint', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    renamed = dict(module.COMPACTION_RECORDS, **{'melt fraction': 'liquid porosity'})
+    return dict(renamed, **{new: old for old, new in renamed.items()})
+
+
+_RECORD_ALIAS = None
+
+
+def record_name(f, name):
+    '''NAME, or its other name when only that one is in the open file F: a reader asks for a
+    compaction-flow record by either name, in a frame of either restart revision (scripts that
+    open a frame with h5py use it too). "porosity" has no other name: in a compaction-flow frame
+    of revision 3 it is phi plus the void; one of an earlier revision held the hydraulic porosity,
+    which that solver did not evolve.'''
+    global _RECORD_ALIAS
+    if name in f:
+        return name
+    if _RECORD_ALIAS is None:
+        _RECORD_ALIAS = _compaction_records()
+    other = _RECORD_ALIAS.get(name)
+    return other if other is not None and other in f else name
+
+
 def _scan_frame(fname):
     import h5py
     with h5py.File(fname, 'r') as f:
@@ -185,7 +215,7 @@ class Dynearthsol:
         if frame != self._header_frame: self.read_header(frame)
         import h5py
         with h5py.File(self.get_fn(frame), 'r') as f:
-            field = f[name][:]
+            field = f[record_name(f, name)][:]
         return field
     
     def load_calculation(self, frame, name):

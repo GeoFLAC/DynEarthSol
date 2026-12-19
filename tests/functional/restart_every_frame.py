@@ -57,6 +57,7 @@ from des_test_utils import check_same_fields, read_config, run_des
 CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
 sys.path.insert(0, str(CONVERTER.parent))
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION  # the revisions' one place
+from convert_checkpoint import RECORD_GROUPS
 SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
 
 

@@ -501,7 +501,10 @@ def process_single_frame(args):
             convert_field(des, frame, 'compaction pressure', fvtu)
         except KeyError:
             pass
-        convert_field(des, frame, 'melt fraction', fvtu)
+        try:   # not under compaction flow, which writes 'porosity'
+            convert_field(des, frame, 'melt fraction', fvtu)
+        except KeyError:
+            pass
         try:   # mat.cavitation only
             convert_field(des, frame, 'vapour porosity', fvtu)
         except KeyError:

@@ -56,7 +56,25 @@ HEADERLEN = 4096    # the ASCII header of a des-binary file
 # pair has PAIR_REVISION. A "Serves:" line above a helper for some revisions only names them.
 PAIR_REVISION = 4       # the layout of a .save/.chkpt pair, in both formats
 FILE_REVISION = 5       # one frame holds the checkpoint
-RESTART_REVISION = 2    # the data that a restart reads
+RESTART_REVISION = 3    # the data that a restart reads
+
+# Restart revision 3 names the records of a compaction-flow run (control.porosity_evolution_option
+# = 3) for it; the frame's "porosity" became phi plus the void, and phi went to "liquid porosity".
+COMPACTION_RECORDS = {}
+
+# The groups that hold a record of a frame. DES gives each also a root name: a virtual dataset that
+# maps to the group's dataset by its path, so a rename must build the root anew.
+RECORD_GROUPS = ('Checkpoint/', 'VTKHDF/grid/CellData/', 'VTKHDF/grid/PointData/', 'VTKHDF/grid/')
+
+
+def set_root(f, name):
+    '''Give the record NAME of the open frame F its root name again: a link to the one group
+    dataset of that name (a root virtual dataset would map to the path before a rename).'''
+    held = [group + name for group in RECORD_GROUPS if group + name in f]
+    assert len(held) == 1, (name, held)
+    if name in f:
+        del f[name]
+    f[name] = f[held[0]]
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 

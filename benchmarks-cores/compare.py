@@ -92,7 +92,7 @@ def read_data(des, frame):
         # The transported porosity itself. Without it a change confined to melt
         # transport -- moving phi only where k = 0, hence leaving q, v_d and pf
         # untouched -- compares BIT-EXACT on every other field.
-        stuff.phi = des.read_field(frame, 'melt fraction')
+        stuff.phi = des.read_field(frame, 'liquid porosity')
         # Cavitation void porosity (mat.cavitation): flag-gated field, zero when absent so
         # the restart/pin comparison of a cavitating case checks the void state too.
         try:
