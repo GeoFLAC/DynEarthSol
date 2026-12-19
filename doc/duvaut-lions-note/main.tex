@@ -427,8 +427,12 @@ elements: a band that forms on coarse elements keeps its coarse width after refi
 with the retired \code{remeshing\_option} = 11. Re-measured on master, the fixed meshes reproduce
 them late in the run (42--50\,kyr: 1.40 and 1.36\,km at 250 and 167\,m, within 5\,\%), but the
 example is wider: 1.49\,km, 10\,\% above the fixed 167\,m mesh, and wider at every depth (by
-8--10\,\% at $z=3$, 5 and 7\,km at 40--50\,kyr). Without Duvaut--Lions the example mesh gives
-0.48\,km at 40--50\,kyr.
+8--10\,\% at $z=3$, 5 and 7\,km at 40--50\,kyr). This is not an effect of the element size on the
+fault: within 0.5\,km of it the example's elements are as large as those of the fixed 167\,m mesh
+(median $\sqrt{2A}\approx$ 200--225\,m in both, at 43 and 50\,kyr). Without Duvaut--Lions the
+example mesh gives 0.48\,km and the fixed 167\,m mesh 0.52\,km at 40--50\,kyr (0.42 and
+0.45\,km at 15--30\,kyr), against 0.57 and 0.34\,km for the original code at 167\,m in
+Table~\ref{tab:conv}.
 
 %======================================================================
 \section{Duvaut--Lions with high-pass damping}
