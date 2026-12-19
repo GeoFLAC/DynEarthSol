@@ -329,6 +329,10 @@ REJECTED += [
 # Compaction flow takes its fluid and its permeability law from the hydraulic lists.
 TWO_PHASE = replace("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = no\nporosity_evolution_option = 3")
 REJECTED += [
+    ("the lithostatic pressure start without compaction flow", section_lines("ic", "pore_pressure_option = 3"),
+     EXIT_CONFIG_VALUE, "ic.pore_pressure_option = 3 (lithostatic) is the compaction-flow start"),
+    ("a fluid-pressure offset without compaction flow", section_lines("ic", "pore_pressure_offset = 1e6"),
+     EXIT_CONFIG_VALUE, "ic.pore_pressure_offset applies to compaction flow only"),
     ("the compaction-flow permeability law without compaction flow", mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]"),
      EXIT_CONFIG_VALUE, "is the compaction-flow permeability law"),
     ("a porosity option that has no code", replace("has_hydraulic_diffusion = no",
