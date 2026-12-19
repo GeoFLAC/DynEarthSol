@@ -34,6 +34,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 MODE = os.environ.get('DES_MODE', 'freeze')
@@ -97,7 +99,7 @@ def main():
         sys.exit(f'no {MODEL}.save.*.vtkhdf frames found')
     with h5py.File(files[-1], 'r') as h:
         cd = h['VTKHDF/Assembly/grid/grid/CellData']
-        phi = cd['melt fraction'][:]
+        phi = h[record_name(h, 'liquid porosity')][:]
         phi_eq = cd['rock melt phi_eq'][:]
         vol_ref = cd['vol ref'][:]
         pe = h['VTKHDF/Assembly/grid/grid/Points'][:][:, :2][h['VTKHDF/Assembly/grid/grid/Connectivity'][:].reshape(-1, 3)]

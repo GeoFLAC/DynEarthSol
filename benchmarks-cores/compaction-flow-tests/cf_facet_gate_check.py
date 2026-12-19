@@ -43,6 +43,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 MODEL = os.environ.get('DES_MODEL_PATH', 'benchmarks-cores/cf-facet-tiny-test')
@@ -94,9 +96,9 @@ assert len(frames) >= 2, frames
 worst, border, pairs, nsub, nband = 0.0, 0, 0, 0, 0
 for fa, fb in zip(frames[:-1], frames[1:]):
     with h5py.File(fa, 'r') as f:
-        ca, pa, bc, Xa = f['connectivity'][:], f['melt fraction'][:], f['bcflag'][:], f['coordinate'][:]
+        ca, pa, bc, Xa = f['connectivity'][:], f[record_name(f, 'liquid porosity')][:], f['bcflag'][:], f['coordinate'][:]
     with h5py.File(fb, 'r') as f:
-        cb, pb, Xb = f['connectivity'][:], f['melt fraction'][:], f['coordinate'][:]
+        cb, pb, Xb = f['connectivity'][:], f[record_name(f, 'liquid porosity')][:], f['coordinate'][:]
     if ca.shape != cb.shape or not np.array_equal(ca, cb):
         continue                                       # remeshed in between: elements differ
     conn = ca.reshape(len(pa), -1)
@@ -130,7 +132,7 @@ if MODE == 'extrude':
     top_gated = 0
     for fb in frames:
         with h5py.File(fb, 'r') as f:
-            co, conn, phi, bc, q = (f['coordinate'][:], f['connectivity'][:], f['melt fraction'][:],
+            co, conn, phi, bc, q = (f['coordinate'][:], f['connectivity'][:], f[record_name(f, 'liquid porosity')][:],
                                     f['bcflag'][:], f['darcy flux'][:])
         assert co.shape[1] == 2, 'the top-facet sample is 2-D'
         conn = conn.reshape(len(phi), -1)
@@ -155,7 +157,7 @@ if MODE == 'clamp':
         peaks = []
         for fb in frames:
             with h5py.File(fb, 'r') as f:
-                peaks.append(float(f['melt fraction'][:].max()))
+                peaks.append(float(f[record_name(f, 'liquid porosity')][:].max()))
         res.update(phi_peak_first=peaks[0], phi_peak_later=max(peaks[1:]))
         checks['ceiling_valid'] = peaks[0] <= PHI_MAX
         checks['ceiling_teeth'] = max(peaks[1:]) >= PHI_MAX - 1e-5

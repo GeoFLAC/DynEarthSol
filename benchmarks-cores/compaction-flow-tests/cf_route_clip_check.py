@@ -21,6 +21,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 MODEL = os.environ.get('DES_MODEL_PATH', 'benchmarks-cores/cf-route-tiny-test')
@@ -53,7 +55,7 @@ with h5py.File(last, 'r') as f:
     co = f['coordinate'][:]
     conn = f['connectivity'][:].reshape(-1, 3)
     q = f['darcy flux'][:]
-    phi = f['melt fraction'][:]
+    phi = f[record_name(f, 'liquid porosity')][:]
 p = co[conn]
 x1, y1, x2, y2, x3, y3 = p[:, 0, 0], p[:, 0, 1], p[:, 1, 0], p[:, 1, 1], p[:, 2, 0], p[:, 2, 1]
 det = (x2 - x1) * (y3 - y1) - (x3 - x1) * (y2 - y1)

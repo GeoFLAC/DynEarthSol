@@ -31,6 +31,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 MODEL = os.environ.get('DES_MODEL_PATH', 'benchmarks-cores/cf-void-fs-tiny-test')
@@ -58,7 +60,7 @@ def patch_avg(x, X, c):
 frames = sorted(glob.glob(MODEL + '.save.*.vtkhdf'))
 assert len(frames) >= 2, 'need >= 2 frames of ' + MODEL
 with h5py.File(frames[0], 'r') as f:
-    X0, c0, phi0 = f['coordinate'][:], f['connectivity'][:], f['melt fraction'][:]
+    X0, c0, phi0 = f['coordinate'][:], f['connectivity'][:], f[record_name(f, 'liquid porosity')][:]
     inner = ~np.any((f['bcflag'][:][c0] & TOP) > 0, axis=1)
 A0 = area(X0, c0)
 rows, same_conn = [], True
@@ -68,7 +70,7 @@ for p in frames[1:]:
         if not np.array_equal(c, c0):
             same_conn = False
             break
-        phi, vap, t = f['melt fraction'][:][inner], f['vapour porosity'][:][inner], float(f['time_yr'][0])
+        phi, vap, t = f[record_name(f, 'liquid porosity')][:][inner], f['vapour porosity'][:][inner], float(f['time_yr'][0])
     J_own = area(X, c) / A0
     J = np.exp(patch_avg(np.log(J_own), X, c))[inner]
     J_own = J_own[inner]

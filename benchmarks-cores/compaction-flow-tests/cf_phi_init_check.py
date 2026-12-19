@@ -26,9 +26,12 @@ allocation everything the ICs read before writing or write in part. At frame 0:
 Usage (from benchmarks-cores/, any python with h5py + numpy):
     cf_phi_init_check.py <trigger-leg modelname> <reference-leg modelname> <trigger-leg cfg>
 """
+import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 
@@ -43,7 +46,7 @@ def cfg_value(path, key):
 def load(model):
     with h5py.File(model + '.save.000000.vtkhdf', 'r') as f:
         return {k: f[k][:] for k in ('coordinate', 'connectivity', 'temperature', 'stress', 'strain-rate',
-                                     'melt fraction')}
+                                     'liquid porosity')}
 
 
 def gaussian_ic(d, cfg):
@@ -85,7 +88,7 @@ def main():
     for lab, d in (('trigger', on), ('reference', off)):
         shear = np.abs(d['stress'][:, nd:]).max()
         check('no shear stress, ' + lab, shear == 0.0, 'max |off-diagonal| %.3e Pa' % shear)
-        err = np.abs(d['melt fraction'] - gaussian_ic(d, cfg)).max()
+        err = np.abs(d[record_name(d, 'liquid porosity')] - gaussian_ic(d, cfg)).max()
         check('melt = Gaussian IC, ' + lab, err < 1e-14, 'max |phi - IC| %.2e' % err)
         nsr = np.count_nonzero(d['strain-rate'])
         check('no strain rate, ' + lab, nsr == 0, '%d nonzero components, max %.2e 1/s'

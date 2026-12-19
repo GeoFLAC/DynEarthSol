@@ -20,6 +20,9 @@ the MMG remesher reads:
   refined_elem_size_n  equal to init_elem_size_n, as init() sets it;
   surface dh           zero.
 A checkpoint without max_surf_vel gets it as zero.
+A checkpoint of a compaction-flow run before restart revision 3 gets the names of that
+revision (COMPACTION_RECORDS); its phi goes from "melt fraction" to "liquid porosity", and
+"porosity" becomes phi plus the cavitation void.
 A checkpoint without side wall support reference gets it empty: a restart with gravity then
 builds the support of the free-normal side walls below the checkpoint's surface, as the
 initial surface that a later build keeps is not in such a checkpoint.
@@ -268,6 +271,38 @@ def add_side_support(path):
     return ', added an empty side wall support reference'
 
 
+# Serves: a frame of a compaction-flow run before restart revision 3; it alone holds 'pf elem'.
+def rename_compaction_records(path):
+    '''Give the records of a compaction-flow frame the names of restart revision 3: phi, which the
+    frame held as "melt fraction", goes to "liquid porosity", and "porosity" becomes phi plus the
+    cavitation void. The hydraulic "porosity" and "permeability" that such a frame held are not
+    those of the run and go. Returns a note.'''
+    with h5py.File(path, 'r+') as f:
+        if 'melt fraction' not in f:
+            return ''
+        for old, new in COMPACTION_RECORDS.items():
+            moved = False
+            for group in RECORD_GROUPS:
+                if group + old in f:
+                    f.move(group + old, group + new)
+                    moved = True
+            if moved:
+                if old in f:
+                    del f[old]
+                set_root(f, new)
+        phi = f['melt fraction'][()]
+        for name in ('porosity', 'permeability', 'melt fraction'):
+            for group in ('',) + RECORD_GROUPS:
+                if group + name in f:
+                    del f[group + name]
+        f['Checkpoint/liquid porosity'] = phi
+        set_root(f, 'liquid porosity')
+        pore = phi + f['vapour porosity'][()] if 'vapour porosity' in f else phi
+        f['VTKHDF/grid/CellData/porosity'] = pore
+        set_root(f, 'porosity')
+    return ', renamed the compaction-flow records'
+
+
 # Serves: every converted frame and marker file; a pair and a frame of 5.0 lack restart_revision.
 def set_restart_revision(path):
     '''Mark the file at PATH as one that a restart of RESTART_REVISION reads.'''
@@ -459,7 +494,8 @@ def build_frame(kind, src, out, model, frame):
     is_pair = kind != 'checkpoint frame'
     sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
              if is_pair else '')
-    note = add_element_sizes(out) + sizes + add_surface_speed(out) + add_side_support(out)
+    note = (add_element_sizes(out) + sizes + add_surface_speed(out) + add_side_support(out)
+            + rename_compaction_records(out))
     set_restart_revision(out)
     return note
 

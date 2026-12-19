@@ -57,7 +57,7 @@ from des_test_utils import check_same_fields, read_config, run_des
 CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
 sys.path.insert(0, str(CONVERTER.parent))
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION  # the revisions' one place
-from convert_checkpoint import RECORD_GROUPS
+from convert_checkpoint import COMPACTION_RECORDS, RECORD_GROUPS
 SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
 
 
@@ -360,12 +360,63 @@ def check_later_revision_refused(executable, cfg, output, timeout):
         assert not (output / (name + '-converted')).exists(), f'The converter wrote {name}'
 
 
+def check_compaction_names(executable, cfg, output, timeout, later):
+    '''A compaction-flow frame 1 written back as one of restart revision 2, with the records
+    under their earlier names and phi in "melt fraction": a restart refuses it and names the
+    converter, and converted it restarts to the bits of the run.'''
+    import h5py
+    for kind in ('save', 'marker'):
+        path = output / f'cfold.{kind}.000001.vtkhdf'
+        shutil.copyfile(output / f'split.{kind}.000001.vtkhdf', path)
+        with h5py.File(path, 'r+') as stream:
+            stream.attrs.create('restart_revision', 2, dtype='int32')   # as DES writes it
+    def virtual_root(stream, name, path):
+        # as DES writes a root name: a virtual dataset that maps to the group's dataset by path
+        if name in stream:
+            del stream[name]
+        layout = h5py.VirtualLayout(shape=stream[path].shape, dtype=stream[path].dtype)
+        layout[...] = h5py.VirtualSource('.', path, shape=stream[path].shape)
+        stream.create_virtual_dataset(name, layout)
+    with h5py.File(output / 'cfold.save.000001.vtkhdf', 'r+') as stream:
+        for old, new in COMPACTION_RECORDS.items():
+            for group in RECORD_GROUPS:
+                if group + new in stream:
+                    stream.move(group + new, group + old)
+                    if new in stream:
+                        del stream[new]
+                    virtual_root(stream, old, group + old)
+        phi = stream['liquid porosity'][()]
+        for name in ('liquid porosity', 'porosity'):
+            for group in ('',) + RECORD_GROUPS:
+                if group + name in stream:
+                    del stream[group + name]
+        stream['VTKHDF/grid/CellData/melt fraction'] = phi
+        virtual_root(stream, 'melt fraction', 'VTKHDF/grid/CellData/melt fraction')
+    restart = dict(is_restarting='yes', restarting_from_frame='1', has_separate_marker_file='yes')
+    code = run(executable, cfg, output, 'cfold1', timeout,
+               restarting_from_modelname=str(output / 'cfold'), **restart)
+    assert code == 22, f'A compaction-flow restart of revision 2 exited with {code}'
+    log = (output / 'cfold1.log').read_text()
+    assert 'convert_checkpoint.py' in log and 'compaction-flow records' in log, log
+    converted = convert(output, 'cfold', 1, 'cfold-converted')
+    assert converted.returncode == 0, converted
+    assert run(executable, cfg, output, 'cfold2', timeout,
+               restarting_from_modelname=str(output / 'cfold-converted' / 'cfold'), **restart) == 0
+    return {key + '-cfnames': diff for key, diff in differences(output, 'split', 'cfold2', later).items()
+            if diff}
+
+
 def check_direct_revision(executable, cfg, output, timeout, later):
     '''Split frame 1 as a frame of SIDE_SUPPORT_DIRECT, which lacks the side wall support
     reference: it restarts without the converter, to the bits of its converted copy and, but for
     that record, which it builds below frame 1's surface, of the run; with a side wall of a free
     normal it exits 22 and names the converter, and converted it restarts.'''
     import h5py
+    with h5py.File(output / 'split.save.000001.vtkhdf', 'r') as stream:
+        if 'liquid porosity' in stream:
+            # A compaction-flow frame of revision 1 or 2 holds the records under their earlier
+            # names: it never restarts directly (2d-ep-irregular in CI checks the direct path).
+            return check_compaction_names(executable, cfg, output, timeout, later)
     record = 'side wall support reference'
     for kind in ('save', 'marker'):
         path = output / f'direct.{kind}.000001.vtkhdf'

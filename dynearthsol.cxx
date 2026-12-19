@@ -544,6 +544,7 @@ struct AcceptedRevision {
 };
 static const AcceptedRevision accepted_revisions[] = {
     {1, revision1_refusal},
+    {2, no_compaction_flow},
 };
 
 // Dies unless a restart of this run reads the file path, of restart revision rev.
@@ -706,6 +707,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
+    // The hydraulic pore fraction; a melt fraction comes with the compaction-flow state below.
     if (param.has_porosity() && !param.control.hydraulic_porosity_evolves() && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
@@ -1121,7 +1123,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 var.initial_equilibrium_done = var.steps > 0;
             }
         }
-        if (param.porosity_is_melt()) bin.read_array(*var.porosity, "melt fraction");
+        if (param.porosity_is_melt())
+            bin.read_array(*var.porosity,
+                           param.control.is_compaction_flow()
+                           ? "liquid porosity" : "melt fraction");
         // The previous step's volume, for the volumetric strain rate; a top element's also
         // holds its growth by the surface move.
         bin.read_array(*var.volume_old, "volume_old");

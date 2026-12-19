@@ -40,6 +40,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 MODEL = os.environ.get('DES_MODEL_PATH', 'benchmarks-cores/cf-damage-tiny-test')
@@ -70,7 +72,7 @@ def read_compaction(path):
 def sub_threshold_flux(path):
     """(nodes whose whole support has phi <= phi_c, their |darcy flux|) at one frame"""
     with h5py.File(path, 'r') as f:
-        phi, c3, q = f['melt fraction'][:], f['connectivity'][:].reshape(-1, 3), f['darcy flux'][:]
+        phi, c3, q = f[record_name(f, 'liquid porosity')][:], f['connectivity'][:].reshape(-1, 3), f['darcy flux'][:]
     n_all = np.zeros(len(q), int)
     n_sub = np.zeros(len(q), int)
     np.add.at(n_all, c3.ravel(), 1)
@@ -84,10 +86,10 @@ assert len(frames) >= 3, frames
 with h5py.File(frames[1], 'r') as f:
     conn1 = f['connectivity'][:]
 with h5py.File(frames[-1], 'r') as f:
-    assert 'damage' in f, "no 'damage' field in the last frame"
-    D = f['damage'][:]
+    assert record_name(f, 'damage') in f, "no 'damage' field in the last frame"
+    D = f[record_name(f, 'damage')][:]
     pls = f['plastic strain'][:]
-    phi = f['melt fraction'][:]
+    phi = f[record_name(f, 'liquid porosity')][:]
     conn = f['connectivity'][:]
     bcflag = f['bcflag'][:].astype(int)
 bound = 1.0 - np.exp(-pls / EPS_D)

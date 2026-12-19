@@ -22,9 +22,12 @@ Usage (any python with h5py + numpy):
     cf_nmd_void_check.py <switch-off twin model path> <cavit-n2-tiny model path> <frame>
     cf_nmd_void_check.py --dry <cavit-n2-dry-tiny model path> <frame>
 """
+import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 MIN_VOIDED = 10     # ~20 voided elements at frame 2 (82 at frame 1); 10 only rules out a run whose voids never opened
@@ -42,7 +45,7 @@ def load(model, frame):
 
 def main_dry(model, frame):
     with h5py.File('%s.save.%06d.vtkhdf' % (model, frame), 'r') as f:
-        dt, phi, vap = f['deformation type'][:], f['melt fraction'][:], f['vapour porosity'][:]
+        dt, phi, vap = f['deformation type'][:], f[record_name(f, 'liquid porosity')][:], f['vapour porosity'][:]
     dry = (dt == 3) & (phi < PHI_MIN)
     n = int((dry & (vap <= 0.0)).sum())
     ok = n >= MIN_DRY

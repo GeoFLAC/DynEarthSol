@@ -23,6 +23,8 @@ import subprocess
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 EXE = os.path.abspath(os.environ.get('DES_EXE', 'dynearthsol2d'))
@@ -81,10 +83,10 @@ def main():
     dry, wet = read(dry_f), read(wet_f)
     p_w = RHO_W * G * DEPTH
     m = {'steps_dry': dry['steps'], 'steps_wet': wet['steps'],
-         'nelem_dry': len(dry['fluid pressure']), 'nelem_wet': len(wet['fluid pressure'])}
+         'nelem_dry': len(dry[record_name(dry, 'fluid pressure')]), 'nelem_wet': len(wet[record_name(wet, 'fluid pressure')])}
     same_mesh = m['nelem_dry'] == m['nelem_wet'] and dry['velocity solid'].shape == wet['velocity solid'].shape
     inf = float('inf')   # a different mesh fails every field check
-    m['pf_shift_rel'] = float(np.abs(wet['fluid pressure'] - dry['fluid pressure'] - p_w).max() / p_w) if same_mesh else inf
+    m['pf_shift_rel'] = float(np.abs(wet[record_name(wet, 'fluid pressure')] - dry[record_name(dry, 'fluid pressure')] - p_w).max() / p_w) if same_mesh else inf
     for n in ('compaction pressure', 'velocity solid', 'darcy flux'):
         m[n.replace(' ', '_') + '_rel'] = (float(np.abs(wet[n] - dry[n]).max() / np.abs(dry[n]).max())
                                            if same_mesh else inf)

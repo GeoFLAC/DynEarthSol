@@ -34,6 +34,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 BASE = '/VTKHDF/Assembly/grid/grid/'
@@ -71,7 +73,7 @@ def frame_numbers(path):
     """median(qz)/q0 - 1, spread(qz)/q0, max|qx|/q0 and the phi drift in the interior of one frame"""
     with h5py.File(path, 'r') as h:
         q = h[BASE + 'PointData/darcy flux'][:]
-        phi = h[BASE + 'CellData/melt fraction'][:]
+        phi = h[record_name(h, 'liquid porosity')][:]
         vol_ref = h[BASE + 'CellData/vol ref'][:]
         pts = h[BASE + 'Points'][:]
         conn_flat = h[BASE + 'Connectivity'][:]

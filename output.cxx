@@ -766,6 +766,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_cell_array(relperm, "relative permeability");
         bin.write_cell_array(density, "bulk density");
     }
+    // Compaction flow writes its own porosity below; master's porosity and permeability would be
+    // the hydraulic ones, which it does not evolve.
     if ((var.pore_strain || var.mat->permeability_evolution_option) &&
         !param_.control.is_compaction_flow()) {
         double_vec phi(var.nelem), perm(var.nelem);
@@ -802,8 +804,18 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         bin.write_point_array(*var.pending_temperature,"pending temperature increment");
     }
     bin.write_cell_array(*var.radiogenic_source, "radiogenic source");
-    if (param_.porosity_is_melt()) bin.write_cell_array(*var.porosity, "melt fraction");
     if (param_.control.is_compaction_flow()) {
+        // porosity: the pore fraction, liquid phi plus the cavitation void, as the evolving
+        // hydraulic porosity means it (liquid = porosity - vapour porosity). The checkpoint keeps
+        // phi itself ("liquid porosity"), so a restart is exact.
+        if (param_.mat.cavitation) {
+            double_vec pore(var.nelem);
+            for (int e = 0; e < var.nelem; ++e)
+                pore[e] = (*var.porosity)[e] + (*var.cf_phi_vap)[e];
+            bin.write_cell_array(pore, "porosity");
+        } else {
+            bin.write_cell_array(*var.porosity, "porosity");
+        }
         bin.write_cell_array(*var.fluid_pressure, "fluid pressure");
         bin.write_point_vec_array(*var.vel_s, "velocity solid");
         bin.write_point_vec_array(*var.vel_d, "velocity segregation");
@@ -834,6 +846,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // Plastic damage (mat.damage_strain_scale): persistent state, restored on restart.
         if (param_.mat.damage_strain_scale > 0.0)
             bin.write_cell_array(*var.cf_damage, "damage");
+    } else if (param_.porosity_is_melt()) {
+        bin.write_cell_array(*var.porosity, "melt fraction");
     }
     if (var.shear_heating_rate) {
         bin.write_cell_array(*var.shear_heating_rate, "shear heating");
@@ -1408,6 +1422,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_cell_array(*var.stressyy, "stressyy");
     if (param_.control.is_compaction_flow()) {
         bin.write_cell_array(*var.divq, "divq");
+        bin.write_cell_array(*var.porosity, "liquid porosity");
         // dt_cf: lagged state, checkpointed (its parameters.hpp field).
         bin.write_scalar(var.dt_cf, "dt_compaction");
         // control.compaction_cfl_factor guard state: lagged too (updated only at the compute_dt refresh).

@@ -35,6 +35,8 @@ import os
 import sys
 
 import h5py
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..'))
+from Dynearthsol import record_name  # either name of a renamed record (old pins)
 import numpy as np
 
 BASE = '/VTKHDF/Assembly/grid/grid/'
@@ -74,7 +76,7 @@ def ypc15_lab_speed(A, phi0, n):
 
 def profile(path, zg):
     with h5py.File(path, 'r') as h:
-        phi = h[BASE + 'CellData/melt fraction'][:]
+        phi = h[record_name(h, 'liquid porosity')][:]
         pts = h[BASE + 'Points'][:]
         conn_flat = h[BASE + 'Connectivity'][:]
         t_yr = float(h[BASE + 'FieldData/time_yr'][0])
