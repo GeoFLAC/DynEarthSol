@@ -64,6 +64,15 @@ RESTART_REVISION = 3    # the data that a restart reads
 # Restart revision 3 names the records of a compaction-flow run (control.porosity_evolution_option
 # = 3) for it; the frame's "porosity" became phi plus the void, and phi went to "liquid porosity".
 COMPACTION_RECORDS = {}
+# The compaction-flow records that restart() reads at revision 3 without a fallback; a frame of an
+# earlier build that lacks one cannot be converted (the reader does not guess them).
+REQUIRED_COMPACTION_RECORDS = (
+    'dt_compaction', 'compaction_cfl_eff', 'compaction_pt_resid_win', 'dt_compaction_diff',
+    'dt_compaction_rate', 'phi_n', 'compaction_fluid_clamped', 'compaction_fluid_pinned',
+    'compaction_fluid_outflux', 'compaction_fluid_voladv', 'compaction_fluid_source',
+    'compaction_fluid_clip', 'compaction_fluid_outflux_raw', 'compaction_fluid_pinned_top',
+    'compaction_fluid_rock', 'compaction_heat_adv', 'compaction_heat_rock',
+    'compaction_nsolid_markers')
 
 # The groups that hold a record of a frame. DES gives each also a root name: a virtual dataset that
 # maps to the group's dataset by its path, so a rename must build the root anew.
@@ -300,6 +309,12 @@ def rename_compaction_records(path):
         pore = phi + f['vapour porosity'][()] if 'vapour porosity' in f else phi
         f['VTKHDF/grid/CellData/porosity'] = pore
         set_root(f, 'porosity')
+        missing = [name for name in REQUIRED_COMPACTION_RECORDS if name not in f]
+        if 'compaction_fluid_extruded' in f and 'compaction_heat_extruded' not in f:
+            missing.append('compaction_heat_extruded')
+    if missing:
+        die('%s predates the compaction-flow records %s, which a restart of revision %d reads; '
+            'restart from a frame of a later build' % (path, ', '.join(missing), RESTART_REVISION))
     return ', renamed the compaction-flow records'
 
 

@@ -1197,7 +1197,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             bin.read_array(*var.zeta, "compaction viscosity");
             bin.read_array(*var.pf_target, "fluid pressure target");
             bin.read_array(*var.cf_adv_heat_rate, "fluid heat advection");
-            // dt_cf: lagged state, restored, not recomputed (its parameters.hpp field).
+            // dt_cf: lagged state, restored, not recomputed (its parameters.hpp field). Every record
+            // below is in each checkpoint of restart revision 3; utils/convert_checkpoint.py refuses an
+            // earlier frame that lacks one (no reader fallbacks).
             bin.read_scalar(var.dt_cf, "dt_compaction");
             // control.compaction_cfl_factor guard state, lagged like dt_cf. A cfg that lowers the factor
             // shrinks the restored substep limit with it (conservative: the porosity caps shrink too).
