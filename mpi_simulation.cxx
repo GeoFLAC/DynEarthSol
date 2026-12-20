@@ -1380,6 +1380,7 @@ struct MpiSimulation::Impl {
             const bool hydraulic = op == MpiOp::Mass && param.control.has_hydraulic_diffusion;
             compute_mass(param, var, arg, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass,
                          *var.tmp_result, hydraulic);
+            if (rank == 0) master->boundary_distorted = var.boundary_distorted;
             exchange(MpiEntity::Node, {{var.volume_n->data(), 1}, {var.mass->data(), 1}, {var.tmass->data(), 1},
                                        {var.ymass->data(), 1}, {var.hmass->data(), hydraulic ? 1 : 0}});
             break;

@@ -143,8 +143,10 @@ def check_curved_surface(exe, out, ndims):
     cfg['sim'].update(modelname='surface', max_steps='196', max_time_in_yr='1e20',
                       output_step_interval='10', output_time_interval_in_yr='1e20',
                       has_output_during_remeshing='yes', has_marker_output='yes')
+    # Keep the example's wall tolerance so element quality controls the cadence.
+    # Off-cycle wall crossings are exercised separately by check_wall_crossing.
     cfg['mesh'].update(resolution='1000', quality_check_step_interval='10', min_quality='.95',
-                       max_boundary_distortion='1e-6', mmg_verbose='-1')
+                       mmg_verbose='-1')
     cfg['control']['has_moving_mesh'] = 'yes'
     if ndims == 3:
         cfg['mesh'].update(xlength='10000', ylength='4000', zlength='4000')
@@ -319,6 +321,22 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
+def check_wall_crossing(exe, out):
+    # A wall moves by 1e-4 m in one step, crossing the 5e-5 m limit
+    # before the first scheduled element-quality check.
+    count = 0
+    for wall, option in [('z0', '1'), ('x1', '13')]:
+        cfg = configuration()
+        cfg['mesh'].update(resolution='.2', remeshing_option=option, min_quality='.01',
+                           max_boundary_distortion='.00025', quality_check_step_interval='500')
+        cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='0', vbc_val_z1='0')
+        cfg['bc']['vbc_val_' + wall] = '.1'
+        count += check_continuation(exe, out/wall, cfg)
+        rows = scan_frames(str(out/wall/'fresh/reset'))
+        assert sum(r['steps'] == 1 for r in rows) >= 2
+    return count
+
+
 def check_surface_half_life(exe, out):
     # At rest there is neither plastic production nor deposition. Seed
     # both surface and interior elements to distinguish decay from dilution.
@@ -361,6 +379,7 @@ def main():
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
+    matched += check_wall_crossing(exe, out/'wall-crossing')
     check_close_nodes(exe, out/'close-nodes')
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
