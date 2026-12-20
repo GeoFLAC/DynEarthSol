@@ -21,13 +21,13 @@ Cases with changed_restart restart both executables from checkpoint 1 with those
 values changed, and every later frame must match the parent's restart bit for bit.
 Cases with speed_restart compare the first interval with a fresh run after loading a
 legacy code-6 checkpoint or reducing the speed recorded in a current checkpoint.
-Cases with edge_restart restart from checkpoint 1 with x1 holding, at an x1-n0 edge node,
-the y velocity the run's conditions give the checkpointed one there: the restart must match
-one from the checkpoint without its record of the conditions. Restarting with only n0's
-traction changed, n1 freed, which has no node, z1 holding a velocity it released before the
-checkpoint, x1's period table changed after the checkpoint time, or x0's code 5 given as the
-same letters must keep the checkpointed velocity; one with x1's value changed may change it
-on x1 only, and not where the edge map with n0 leaves no part of that value.
+Cases with edge_restart check that the run's conditions keep the checkpointed velocity at
+the x1-n0 edge, then restart from checkpoint 1 with x1 holding the y velocity of an edge
+node: the restart must match one from the checkpoint without its record of the conditions.
+Restarting with only n0's traction changed, n1 freed, which has no node, z1 holding a
+velocity it released before the checkpoint, x1's period table changed after the checkpoint
+time, or x0's code 5 given as the same letters must keep the checkpointed velocity; one with
+x1's value changed may change it on x1 only, its edge with n0 included.
 Cases with facet_loads run one step with z1 carrying the water load and one without it:
 their forces must differ by the load of every z1 facet, even on the triangle that takes both
 sides of the peak of peak-top-2d.poly, plus the internal force of the water that the loaded
@@ -287,8 +287,14 @@ def cases():
                 others = dict(vbc_x1=str(sides), vbc_z1=str(sides))
                 if nd == 3:
                     others.update(vbc_y0=str(sides), vbc_y1=str(sides))
+                # Where n0 and z1 each hold their normal, at values other than 0, the corner
+                # keeps both.
                 found.append(case(f'{d}-n-c{code}-sides{sides}', nd, dict(vbc_n0=str(code), **others),
-                                  mesh='cut', restart=True))
+                                  mesh='cut', restart=True,
+                                  corner=(('z1',), 3, dict(z=-6e-10)) if (code, sides) == (1, 1) else None))
+        # The same where n0 meets x1, which holds its normal, x, at 2e-9, and z1 is free.
+        found.append(case(f'{d}-n-c1-x1-corner', nd, dict(vbc_n0='1', vbc_x1='1', vbc_z1='0'), mesh='cut',
+                          corner=(('x1',), 3, dict(x=2e-9))))
         # Once z1 is released, n0 sets its normal on their edge, as beside a free z1.
         found.append(case(f'{d}-n-z1-released', nd, dict(vbc_z1='1', vbc_val_z1_loading_period='5e6'),
                           mesh='cut', corner=(('z1',), 3, {})))
@@ -766,16 +772,18 @@ def check_speed_restarts(exe, parent, current):
 
 
 def edge_restart(exe, result):
-    """Restart from checkpoint 1 with x1 holding, at the x1-n0 edge node where the edge map
-    changes it most, the y velocity the run's conditions give the checkpointed one, and n0
-    free but for its traction. The conditions differ, so the restart applies them, as one from
-    the checkpoint without its record does; their result at that node does not tell. With
-    only n0's traction changed, n1 freed, which has no node, z1 holding a velocity it released
-    before the checkpoint, x1's period table changed after the checkpoint time, or x0's code 5
-    given as the same letters, the conditions at the checkpoint are the run's, and the restart
-    keeps the velocity. With x1's value changed, it applies them on x1 only, and not at its
-    edge with n0, where the edge map leaves no part of x1's normal. A checkpoint whose record
-    has another layout version restarts as one without the record."""
+    """A restart from checkpoint 1 without its record applies the run's conditions to the
+    checkpointed velocity; at the x1-n0 edge, where x1 and n0 each hold their normal, it
+    already meets both, so nothing moves beyond rounding. Then restart with x1 holding, at
+    the edge node of the largest y velocity, that y velocity, and n0 free but for its
+    traction. The conditions differ, so the restart applies them, as one from the checkpoint
+    without its record does; their result at that node does not tell. With only n0's traction
+    changed, n1 freed, which has no node, z1 holding a velocity it released before the
+    checkpoint, x1's period table changed after the checkpoint time, or x0's code 5 given as
+    the same letters, the conditions at the checkpoint are the run's, and the restart keeps
+    the velocity. With x1's value changed, it applies them on x1 only, its edge with n0
+    included. A checkpoint whose record has another layout version restarts as one without
+    the record."""
     import h5py
     import numpy as np
     import shutil
@@ -808,9 +816,14 @@ def edge_restart(exe, result):
     saved = velocity(run)
     mapped = velocity(fields(bare/'old.save.000001'))
     edge = np.flatnonzero(flag == FLAG_BITS['n0'] + FLAG_BITS['x1'])
-    node = edge[np.argmax(np.abs(mapped[edge, 1] - saved[edge, 1]))]
-    if mapped[node, 1] == saved[node, 1]:
-        raise RuntimeError('the edge map leaves the y velocity of every node on x1 and n0')
+    if edge.size == 0:
+        raise RuntimeError('no node lies on x1 and n0 only')
+    off = np.abs(mapped - saved).max()
+    if off > 1e-12 * np.abs(saved).max():
+        raise RuntimeError('the run\'s conditions moved the checkpointed velocity by {:.3g} m/s'.format(off))
+    node = edge[np.argmax(np.abs(saved[edge, 1]))]
+    if saved[node, 1] == 0:
+        raise RuntimeError('every node on x1 and n0 has no y velocity')
     if (flag & FLAG_BITS['n1']).any():
         raise RuntimeError('a node lies on n1')
     release, later = 1, 0.5  # in s and yr, before and after checkpoint 1
@@ -834,21 +847,21 @@ def edge_restart(exe, result):
                 what, int((kept != saved).any(axis=1).sum())))
     restart_from_1(exe, folder, result, 'x1', dict(vbc_val_x1='-2e-9'))
     moved = (velocity(fields(folder/'x1.save.000001')) != saved).any(axis=1)
-    elsewhere = ((flag & FLAG_BITS['x1']) == 0) | ((flag & FLAG_BITS['n0']) != 0)
-    if (moved & elsewhere).any() or not moved.any():
-        raise RuntimeError('changing the value of x1 moved {} nodes off it or on n0 and {} elsewhere on '
-                           'it on restart'.format(int((moved & elsewhere).sum()),
-                                                  int((moved & ~elsewhere).sum())))
-    change = dict(vbc_x1='vvf', vbc_val_x1='[0, {!r}, 0]'.format(float(mapped[node, 1])),
+    elsewhere = (flag & FLAG_BITS['x1']) == 0
+    if (moved & elsewhere).any() or not moved[edge].any():
+        raise RuntimeError('changing the value of x1 moved {} nodes off it and {} on its edge with n0 '
+                           'on restart'.format(int((moved & elsewhere).sum()), int(moved[edge].sum())))
+    change = dict(vbc_x1='vvf', vbc_val_x1='[0, {!r}, 0]'.format(float(saved[node, 1])),
                   vbc_val_x1_l='0', vbc_n0='ftf', vbc_val_n0='[0, -2e4, 0]')
     restart_from_1(exe, folder, result, 'changed', change)
     restart_from_1(exe, bare, result, 'changed', change)
     count = same_outputs(bare, folder, 'changed')
-    return 'x1 holding the y velocity of the edge map at node {}: restart matches the one ' \
-           'without the record ({} files), as does one from a record of layout 2 ({} files); ones ' \
-           'changing only the n0 traction, n1, a released z1, a later x1 period or the spelling of ' \
-           'x0 keep the velocity, and x1\'s value changes it on x1 off n0 only ({} nodes)'.format(
-               int(node), count, layout, int(moved.sum()))
+    return 'the run\'s conditions keep the checkpointed velocity (off by {:.3g} m/s); x1 holding ' \
+           'the y velocity of edge node {}: restart matches the one without the record ({} files), ' \
+           'as does one from a record of layout 2 ({} files); ones changing only the n0 traction, ' \
+           'n1, a released z1, a later x1 period or the spelling of x0 keep the velocity, and x1\'s ' \
+           'value changes it on x1 only, its edge with n0 included ({} nodes)'.format(
+               off, int(node), count, layout, int(moved.sum()))
 
 
 def facet_loads(exe, result):
