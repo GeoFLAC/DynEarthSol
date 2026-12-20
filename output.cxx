@@ -366,6 +366,8 @@ void Output::write_cf_budget(const Variables& var, double dt)
     const Param& param = param_;
     double phi_lo = param.mat.porosity_min, phi_hi = param.mat.porosity_max;
     double bound_eps = 1e-12;
+    double dvf_max = param.control.compaction_eigenstrain_max;
+    double pc_ratio = param.control.compaction_pc_limit_ratio, pc_floor = param.control.compaction_pc_limit_floor;
     // This writer re-derives the kernel's clamp/cap criteria and must never drift from it, so it
     // makes the SAME P_s choice as the kernel: the reference lithostat off the pair.
     bool ps_from_ref = !param.control.compaction_yp_pair;
@@ -401,6 +403,13 @@ void Output::write_cf_budget(const Variables& var, double dt)
     // the only place it shows. n_hg is the armed element count.
     double sig_hg_max = 0.0;
     long n_hg = 0;
+
+    #pragma omp parallel for default(none) \
+        shared(param, var, phi_lo, phi_hi, bound_eps, dvf_max, pc_ratio, pc_floor, ps_from_ref, \
+               has_plastic, datum, dt, sref, dw_R, dw_lam) \
+        reduction(+:melt_total, vap_total, n_phi_bound, n_dvf_sat, n_pc_sat, n_hf_cap, dc_h_wsum, dc_h_wacc, n_hg) \
+        reduction(min:phi_min, pf_min, dc_h_min) \
+        reduction(max:phi_max, pf_max, pc_absmax, divq_absmax, sig_hg_max)
     for (int e = 0; e < var.nelem; ++e) {
         const double phi = (*var.porosity)[e];
         const double pf = (*var.fluid_pressure)[e];
@@ -437,7 +446,42 @@ void Output::write_cf_budget(const Variables& var, double dt)
         if ((param.bc.melting_law != cf_melting_off)
                 ? (std::abs(phi - phi_lo) <= bound_eps || std::abs(phi - phi_hi) <= bound_eps)
                 : (phi <= phi_lo + bound_eps || phi >= phi_hi - bound_eps)) ++n_phi_bound;
+        // The dv_fluid clamp this mirrors lives behind !compaction_yp_pair (rheology.cxx): in pair
+        // mode the melt eigenstrain is off, so counting its saturation is meaningless.
+        if (!param.control.compaction_yp_pair && std::abs(divq * dt) >= dvf_max) ++n_dvf_sat;
 
+        // delta_c(local)/h monitor: formula and h convention both come from the shared
+        // compaction_flow.hpp helpers (cf_delta_c, cf_dc_elem_size) -- also consumed by the
+        // delta_c-legality refinement metric, which must never drift from this column.
+        // Percolating elements only.
+        {
+            // dc_elem's floor at porosity_min: only rock freezing takes phi below it
+            const double phi_k = (param.bc.melting_law != cf_melting_off) ? std::max(phi, phi_lo) : phi;
+            const double k = cf_permeability(phi_k, cf_perm0(param), cf_n_perm(param),
+                                              cf_phi_c_eff(cf_phi_c(param),
+                                                            param.mat.percolation_threshold_damaged,
+                                                            (*var.cf_damage)[e]))
+                           * cf_damage_perm(param.mat.damage_permeability_factor, (*var.cf_damage)[e]);
+            if (k > 0.0 && (*var.zeta)[e] > 0.0) {
+                double g_eff = 1.0;
+                if (dw_R > 1.0) {
+                    // P_e as in the compaction_flow.cxx kernel; must stay identical to remeshing.cxx
+                    // dc_elem (never-drift twins).
+                    const double Pe_e = (1.0 - phi)
+                                      * (-trace((*var.stress)[e]) / NDIMS - pf);
+                    g_eff = cf_decomp_g(Pe_e, 1.0 / dw_R, dw_lam);
+                }
+                const double h_e = cf_dc_elem_size(vol);
+                const double dc = cf_delta_c(k, (*var.zeta)[e], g_eff, cf_eta_f(param));
+                if (dc / h_e < dc_h_min) dc_h_min = dc / h_e;
+                // Melt-weighted average of the SAME ratio, weighted by the melt volume above
+                // the porosity floor: w = max(phi - porosity_min, 0)*vol. Drained elements
+                // (phi at the floor) get w = 0 and drop out: they pin the raw minimum.
+                const double w = std::max(phi - phi_lo, 0.0) * vol;
+                dc_h_wsum += w;
+                dc_h_wacc += w * (dc / h_e);
+            }
+        }
 
         // Re-derive the clamp/cap references exactly as the kernel does (compute_compaction /
         // evolve_pore_pressure), so "saturated" means "the limiter is binding right now":
@@ -447,6 +491,14 @@ void Output::write_cf_budget(const Variables& var, double dt)
         for (int d = 0; d < NDIMS; ++d) c[d] = (*var.coord_e)[e][d];
         double P_s = ps_from_ref ? sref.pressure(param, c)
                                  : -trace((*var.stress)[e]) / NDIMS;
+        const double pc_limit = pc_ratio * std::max(std::abs(P_s), pc_floor);
+        // A DEGENERATE limit (P_s ~ 0 with no pc_floor) zeroes P_c outright; counting those as
+        // "saturated" reads ~100% while the clamp is inert. Count saturation only against a
+        // physically meaningful limit; the zeroed-clamp band is the pc_floor documentation's
+        // concern. 1 Pa cut: heuristic, orders below any physical P_s scale here (surface-element
+        // lithostat ~1e4 Pa) -- it only excludes the near-zero degenerate band. A cfg with an
+        // explicit compaction_pc_limit_floor <= 1 Pa hides its saturations from this COLUMN only.
+        if (std::abs(pc) >= 0.999 * pc_limit && pc_limit > 1.0) ++n_pc_sat;
 
         // has_bulk_yield: the kernel skips the hf cap on pair elements (the pair clamp
         // supersedes it) -- mirror that here or n_hf_cap over-counts.
