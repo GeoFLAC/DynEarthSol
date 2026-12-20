@@ -32,7 +32,7 @@ from unsaturated_reference import SaturationLaw, retention_pressure
 
 
 from des_case import expect_exit, reset_boundaries, run_des, run_model, write_json, write_poly
-from des_test_utils import compare_continuation, lumped_volumes, simplex_volumes
+from des_test_utils import compare_continuation, edit_checkpoint, lumped_volumes, simplex_volumes
 
 def write_summary(output, result):
     write_json(output/'summary.json', result)
@@ -313,7 +313,9 @@ def biot_limit_checks(exe, out, timeout=600):
                 folder = out/f'{phi0:g}-{loading}-{magnitude:g}'
                 folder.mkdir()
                 cfg = configuration()
-                cfg['sim'].update(max_steps='10', output_step_interval='10')
+                legacy = magnitude == 1e-3 and loading == 'compression' and phi0 == .2
+                cfg['sim'].update(max_steps='10', output_step_interval='5' if legacy else '10',
+                                  has_marker_output=str(legacy))
                 # Explicit coupling avoids a fixed-stress buffer in this comparison.
                 cfg['control'].update(has_PT='false', is_quasi_static='true', fixed_dt='.01')
                 cfg['ic'].update(porosity_by_mattype=repr([cell.phi0]), pore_pressure_option='2',
@@ -337,6 +339,17 @@ def biot_limit_checks(exe, out, timeout=600):
                     np.testing.assert_array_equal(plastic.read_field(frame, 'porosity'),
                                                   model.read_field(frame, 'porosity'))
                     np.testing.assert_array_equal(plastic.read_field(frame, 'pore pressure'), pressure)
+                    if legacy:
+                        # Restart with distinct storage and structural porosities
+                        # saved under their original option 2 field names.
+                        start = plastic.frames[1]
+                        assert np.any(plastic.read_field(start, 'porosity') != phi0)
+                        edit_checkpoint(folder/f'plastic.save.{start:06d}', rename={
+                            'porosity': 'storage porosity', 'structural porosity': 'porosity'})
+                        cfg['sim'].update(is_restarting='true', restarting_from_modelname='plastic',
+                                          restarting_from_frame=str(start))
+                        resumed = run_model(exe, folder, cfg, 'resumed', timeout=timeout)
+                        assert compare_continuation(folder, 'plastic', resumed) > 0
                 # The same alpha must couple pressure to total stress.
                 axis = model.ndims-1
                 stress = model.read_field(frame, 'stress')[:, axis] - model.read_field(0, 'stress')[:, axis]
