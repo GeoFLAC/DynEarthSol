@@ -319,6 +319,32 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
+def check_surface_half_life(exe, out):
+    # At rest there is neither plastic production nor deposition. Seed
+    # both surface and interior elements to distinguish decay from dilution.
+    cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
+    cfg['sim'].update(modelname='flat', has_marker_output='yes')
+    cfg['mesh'].update(resolution='.25', min_quality='.01')
+    cfg['bc'].update(vbc_val_z1='0')
+    cfg['control'].update(characteristic_speed='1e-9')
+    run_des(exe, out/'seed', 'input', cfg)
+    with h5py.File(out/'seed/flat.save.000000.vtkhdf', 'r+') as f:
+        f['plastic strain'][...] = .5
+        top = ((f['bcflag'][()].ravel()[f['connectivity'][()]] & 32) != 0).any(axis=1)
+        assert top.any() and not top.all()
+    for steps, stride in [(2, 1), (4, 500)]:
+        cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out/'seed/flat'),
+                          restarting_from_frame='0', max_steps=str(steps))
+        cfg['control']['fixed_dt'] = str(100*YEAR2SEC/steps)
+        cfg['mesh']['quality_check_step_interval'] = str(stride)
+        dest = out/str(steps)
+        run_des(exe, dest, 'input', cfg)
+        with h5py.File(dest/f'flat.save.{steps:06d}.vtkhdf') as f:
+            np.testing.assert_allclose(f['time_yr'][0], 100., rtol=1e-13)
+            np.testing.assert_allclose(f['plastic strain'][()].ravel(), np.where(top,.25,.5),
+                                       rtol=1e-13, atol=0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path); parser.add_argument('output', type=Path)
@@ -340,6 +366,7 @@ def main():
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
     if ndims == 2:  # The peaked-top diffusion fixture uses a 2D .poly file.
+        check_surface_half_life(exe, out/'half-life')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
         cases += '/surface'
     check_flattened_bottom(exe, out/'flattened-bottom')

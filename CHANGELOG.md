@@ -718,6 +718,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- In 2D moving meshes, surface plastic strain decays with its 100-year
+  half-life independently of the mesh quality check interval. This changes
+  surface weakening histories, including the core-complex benchmark.
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
 - Basal restoration continues capillary pressure into newly added material

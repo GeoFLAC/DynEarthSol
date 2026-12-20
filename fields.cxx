@@ -1174,10 +1174,12 @@ void update_coordinate(const Variables& var, array_t& coord)
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // double* x = var.coord->data();
-    // const double* v = var.vel->data();
-
-    // for gpu parallelization dt and bound need to be sent to 
+#ifndef THREED
+    // Only the owner updates each top element. This operation runs once per
+    // mesh motion, even when MPI skips surface transport on a flat step.
+    if (var.steps > 0 && var.ntop_elems)
+        surface_plstrain_diffusion(var, *var.plstrain);
+#endif
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
