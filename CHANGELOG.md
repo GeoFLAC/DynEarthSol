@@ -721,6 +721,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - In 2D moving meshes, surface plastic strain decays with its 100-year
   half-life independently of the mesh quality check interval. This changes
   surface weakening histories, including the core-complex benchmark.
+  Previously only the time step at a quality check counted. With a check
+  every 100 equal small steps, the effective half-life was about 10,000
+  years. The 100-year law acts on strength history only. Plastic pore
+  volume and recoverable dilation still follow their own volume laws.
 - Moving meshes now check `mesh.max_boundary_distortion` after every move.
   A bottom boundary (options 1 and 13) or side wall (option 13) can trigger
   remeshing between scheduled element-quality checks.
