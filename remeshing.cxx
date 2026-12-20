@@ -6960,12 +6960,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         rs.spr_blend_weight = std::make_unique<double_vec>(var.nelem);
     }
     rs.spr_p_ref_old = std::make_unique<double_vec>(var.nelem);
-    // Output's held averages of this step, which only the frame after the remesh writes: carried
-    // to the new mesh, or else dropped, as they are of the old mesh. Here, not in the caller, so
-    // that rank zero's remesh inside the MPI op does the same.
-    AveragedFields *averages = param.sim.has_output_during_remeshing
-                               ? var.output->held_averages(var.steps) : nullptr;
-    if (!averages) var.output->drop_held_averages();
+    // A wall can cross its limit mid-window even without remesh output.
+    AveragedFields *averages = var.output->remesh_averages(var);
     rs.averages = averages;
     if (averages && spr_stress)
         rs.avg_stress_n = std::make_unique<tensor_t>(var.nnode);
@@ -7469,6 +7465,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     #pragma acc wait
 
+    var.output->restore_window(var);
     if (!projected_radiogenic_power.empty()) {
         // Recover H using the projected porosity and the restored temperatures.
         for (int e = 0; e < var.nelem; ++e) {

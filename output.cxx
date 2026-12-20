@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdlib>   // For realpath, std::free
 #include <iostream>
+#include <utility>
 #include <random>    // For std::random_device
 
 #include "constants.hpp"
@@ -331,8 +332,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     const bool full_window = window_opened_ && var.steps % average_interval == 0;
     // A regular frame of an averaged run: its dt is the window's.
     const bool averaged = !disable_averaging && full_window;
-    // A window ends on a mesh-check step, the only step that remeshes: the frame before the
-    // remesh holds the window's averages too.
+    // A frame before a remesh holds averages only if the window has ended.
     // Once per step: a second frame of the step writes what the first one held.
     const bool from_window = full_window && held_step_ != var.steps &&
                              (!disable_averaging || stage == checkpoint_before_remesh);
@@ -348,7 +348,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         // average_interval - 1 steps after it.
         dt = (var.time - time0) / (average_interval - 1);
     }
-    if (from_window) hold_window_averages(var);
+    if (from_window) hold_window_averages(var, average_interval);
     const bool use_held = is_checkpoint && held_step_ == var.steps;
     // A frame with no averages to hold (a run's first frame, a remesh's frames without them, a
     // frame after a short window) holds the step's own fields under the averaged names too, so
@@ -651,12 +651,11 @@ void Output::read_averages(HDF5Input& bin, const Variables& var)
 }
 
 
-void Output::hold_window_averages(const Variables& var)
+void Output::hold_window_averages(const Variables& var, int samples)
 {
-    // time0 is the time after the window's first step: the rates span the average_interval - 1
-    // steps after it, and the stress sum holds one sample per step of the window.
-    const double inv_dt = 1.0 / (var.time - time0);
-    const double inv_n = 1.0 / average_interval;
+    // The first sample sets the reference. Only stress has a contribution then.
+    const double inv_dt = samples == 1 ? 0. : 1.0 / (var.time - time0);
+    const double inv_n = 1.0 / samples;
     held_.velocity.resize(coord0.size(), false);
     held_.strain_rate.resize(strain0.size(), false);
     held_.stress.resize(stress_avg.size(), false);
@@ -685,6 +684,39 @@ void Output::hold_window_averages(const Variables& var)
 }
 
 
+AveragedFields* Output::remesh_averages(const Variables& var)
+{
+    if (partial_window(var.steps)) {
+        // Transfer rates and mean stress with the usual field operators.
+        // No intermediate frame may report a partial window as complete.
+        hold_window_averages(var, var.steps % average_interval);
+        held_step_ = -1;
+        return &held_;
+    }
+    if (!param_.sim.has_output_during_remeshing) drop_held_averages();
+    return held_averages(var.steps);
+}
+
+void Output::restore_window(const Variables& var)
+{
+    if (!partial_window(var.steps)) return;
+    // Reconstruct the starting fields relative to the NEW mesh. A wall
+    // reset itself contributes neither displacement nor strain to the rates.
+    const double dt = var.time - time0;
+    const int samples = var.steps % average_interval;
+    coord0 = std::move(held_.velocity);
+    strain0 = std::move(held_.strain_rate);
+    stress_avg = std::move(held_.stress);
+    delta_plstrain_avg.swap(held_.plastic_strain_rate);
+    for (int i = 0; i < coord0.num_elements(); ++i)
+        coord0.data()[i] = var.coord->data()[i] - dt*coord0.data()[i];
+    for (int i = 0; i < strain0.num_elements(); ++i) {
+        strain0.data()[i] = var.strain->data()[i] - dt*strain0.data()[i];
+        stress_avg.data()[i] *= samples;
+    }
+    for (double &increment : delta_plstrain_avg) increment *= dt;
+}
+
 void Output::average_fields(Variables& var)
 {
     // The step on which the average_fields() below opens a window, here or on the compute ranks.
@@ -692,8 +724,9 @@ void Output::average_fields(Variables& var)
         window_opened_ = true;
         awaits_window_ = false;
     }
+    if (!window_opened_) return;
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Average, var)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Average, var, partial_window(var.steps))) return;
 #endif
     average_fields(var, average_interval, time0, coord0, strain0, stress_avg, delta_plstrain_avg);
     // The writers and ~Output (via end()) read these buffers on the host.
@@ -708,7 +741,7 @@ void Output::average_fields(const Variables& var, int interval, double& time0,
     const int coord_components = NDIMS, tensor_components = NSTR;
     // In the first time step of each interval, some old fields are
     // stored for later use.
-    // It is guaranteed that remeshing won't occur within the interval.
+    // A remesh inside this interval transfers the partial window.
     // In GPU builds the loops run on the device: a host loop here would pull
     // the managed fields off the device every step.
     if (var.steps % interval == 1) {

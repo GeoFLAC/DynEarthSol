@@ -337,6 +337,28 @@ def check_wall_crossing(exe, out):
     return count
 
 
+def check_wall_averages(exe, out):
+    # The bottom moves 1e-4 m and is reset on every step. The reset
+    # must not cancel its velocity in a four-step averaging window.
+    cfg = configuration()
+    cfg['sim'].update(max_steps='4', output_step_interval='4', is_outputting_averaged_fields='yes',
+                      is_waiting_for_full_window='yes', has_output_during_remeshing='no')
+    cfg['mesh'].update(resolution='.2', remeshing_option='1', min_quality='.01',
+                       max_boundary_distortion='.00025', quality_check_step_interval='4')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='.1', vbc_val_z1='0')
+    log = run_des(exe, out, 'input', cfg, timeout=90)
+    assert log.stdout.count('Remeshing starts') >= 3
+    with h5py.File(out/'reset.save.000001.vtkhdf') as frame:
+        assert int(frame['steps'][0]) == 4
+        for name in ('velocity', 'strain-rate', 'stress', 'plastic strain-rate'):
+            mean = frame[name+' averaged']
+            assert mean != frame[name] and mean.shape == frame[name].shape
+            assert np.isfinite(mean[()]).all()
+        bottom = (frame['bcflag'][()].ravel() & 16) != 0
+        assert bottom.any()
+        np.testing.assert_allclose(frame['velocity averaged'][()][bottom, -1], .1, atol=1e-10)
+
+
 def check_surface_half_life(exe, out):
     # At rest there is neither plastic production nor deposition. Seed
     # both surface and interior elements to distinguish decay from dilution.
@@ -380,6 +402,7 @@ def main():
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
     matched += check_wall_crossing(exe, out/'wall-crossing')
+    check_wall_averages(exe, out/'wall-averages')
     check_close_nodes(exe, out/'close-nodes')
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
