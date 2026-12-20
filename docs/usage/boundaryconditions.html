@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Velocity and traction boundary conditions | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Velocity and traction boundary conditions | DynEarthSol Documentation"><meta data-rh="true" name="description" content="boundary-conditions}"><meta data-rh="true" property="og:description" content="boundary-conditions}"><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"User guide","item":"https://geoflac.github.io/DynEarthSol/docs/category/user-guide"},{"@type":"ListItem","position":2,"name":"Model setup","item":"https://geoflac.github.io/DynEarthSol/docs/category/model-setup"},{"@type":"ListItem","position":3,"name":"Velocity and traction boundary conditions","item":"https://geoflac.github.io/DynEarthSol/docs/usage/boundaryconditions"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.55ac9dc1.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.045b7ca1.js" defer="defer"></script>
 <script src="/DynEarthSol/assets/js/main.fbcc4eee.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -180,7 +180,19 @@ boundary&#x27;s normal, built as for the box sides. Three patterns are accepted:
 <code>v</code> on the normal with <code>f</code> or <code>t</code> on the tangents, <code>v</code> on every component with
 tangential values 0, or <code>f</code> or <code>t</code> on every component. A slant boundary keeps
 the normal of the starting mesh through the run and its restarts, even where
-the boundary later bends.</p>
+the boundary later bends. A traction <code>t</code> is the exception: on each facet its
+frame turns with the facet, so that a normal traction stays normal to the
+boundary where it bends, like a confining pressure.</p>
+<p><strong>Corners and edges.</strong> Where a slant boundary meets another side, a node on
+both keeps every velocity condition there, values included: a slant boundary
+moving out at 1 cm/yr beside a side held at 0 moves its corner along that
+side. Where two conditions act on the same component, as code <code>11</code> does on x
+beside <code>x0</code> or <code>x1</code>, the side earlier in the order <code>x0</code>, <code>x1</code>, <code>y0</code>, <code>y1</code>,
+<code>z0</code>, <code>z1</code>, <code>n0</code>–<code>n3</code> keeps it. Where a side holds a velocity that takes the
+corner off the slant boundary&#x27;s plane, such as a moving side wall beside a
+held slant boundary, the side wins and the slant boundary no longer meets it
+there; nodes on the slant boundary then slide along its plane past the
+corner, which can collapse the elements beside it.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="restarts">Restarts<a href="#restarts" class="hash-link" aria-label="Direct link to Restarts" title="Direct link to Restarts" translate="no">​</a></h2>
 <p>A frame records the velocity conditions in force at its time. A restart with
 the same conditions continues from the frame&#x27;s velocities and repeats the run
