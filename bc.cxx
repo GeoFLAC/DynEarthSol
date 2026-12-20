@@ -1317,6 +1317,44 @@ void side_axes(const Variables &var, int i, double axes[NDIMS][NDIMS])
     }
 #endif
 }
+
+// Turns the frame axes of an n boundary by the smallest rotation that takes its starting
+// normal axes[0] onto the unit facet normal nf, so that a traction follows the facet as the
+// boundary bends while its tangents stay continuous; a facet still along the starting normal
+// keeps the frame. Nothing where the facet has turned over (nf opposite the normal).
+void turn_axes_to_facet(double axes[NDIMS][NDIMS], const double nf[NDIMS])
+{
+    double c = 0;
+    for (int d=0; d<NDIMS; ++d) c += axes[0][d] * nf[d];
+    if (c <= -1 + 1e-12) return;
+#ifdef THREED
+    // Rodrigues: R a = c a + k x a + k (k.a) / (1 + c), with k = n0 x nf.
+    const double *n0 = axes[0];
+    const double k[3] = {n0[1]*nf[2] - n0[2]*nf[1],
+                         n0[2]*nf[0] - n0[0]*nf[2],
+                         n0[0]*nf[1] - n0[1]*nf[0]};
+    double turned[NDIMS][NDIMS];
+    for (int j=0; j<NDIMS; ++j) {
+        const double *a = axes[j];
+        const double ka = k[0]*a[0] + k[1]*a[1] + k[2]*a[2];
+        const double kxa[3] = {k[1]*a[2] - k[2]*a[1],
+                               k[2]*a[0] - k[0]*a[2],
+                               k[0]*a[1] - k[1]*a[0]};
+        for (int d=0; d<NDIMS; ++d)
+            turned[j][d] = c * a[d] + kxa[d] + k[d] * ka / (1 + c);
+    }
+    for (int j=0; j<NDIMS; ++j)
+        for (int d=0; d<NDIMS; ++d) axes[j][d] = turned[j][d];
+#else
+    // A rotation in the x-z plane by the angle from n0 to nf.
+    const double s = axes[0][0] * nf[1] - axes[0][1] * nf[0];
+    for (int j=0; j<NDIMS; ++j) {
+        const double a0 = axes[j][0], a1 = axes[j][1];
+        axes[j][0] = c * a0 - s * a1;
+        axes[j][1] = s * a0 + c * a1;
+    }
+#endif
+}
 } // anonymous namespace
 
 
@@ -1329,20 +1367,23 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
     // stress_bc_* (codes only) loads each facet with S n_k on component k, n being the
     // facet's area-weighted normal. Code 4 loads every component of S n. A traction t
     // (letters only) loads it with T times
-    // the facet area along the frame axis. The facet's nodes share the load.
+    // the facet area along the frame axis. On an n boundary the frame turns with each facet
+    // (turn_axes_to_facet), so that a normal traction stays normal where the boundary bends;
+    // a side wall or z side keeps its axes. The facet's nodes share the load.
     for (int i = 0; i < nbdrytypes; ++i) {
     const SideBC &side = param.bc.side[i];
     bool any = false;
     for (int c = 0; c < NDIMS; ++c) any = any || side.type[c] == 't';
     if ((!any && side.stress_axis < 0) || !var.bfacets[i] || var.bfacets[i]->empty()) continue;
     double stress[NDIMS] = {0.0}, traction[NDIMS] = {0.0};
+    double axes[NDIMS][NDIMS];
+    const bool follows_facet = any && i >= iboundn0;
     if (side.stress_axis == SideBC::facet_normal_stress) {
         for (double &value : stress) value = side.stress_value;
     }
     else if (side.stress_axis >= 0)
         stress[side.stress_axis] = side.stress_value;
     if (any) {
-        double axes[NDIMS][NDIMS];
         side_axes(var, i, axes);
         for (int c = 0; c < NDIMS; ++c)
             if (side.type[c] == 't')
@@ -1372,9 +1413,22 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
         double area = 0;
         for (int d = 0; d < NDIMS; ++d) area += normal[d] * normal[d];
         area = std::sqrt(area);
+        double facet_traction[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) facet_traction[d] = traction[d];
+        if (follows_facet && area > 0) {
+            double turned[NDIMS][NDIMS], nf[NDIMS];
+            for (int c = 0; c < NDIMS; ++c)
+                for (int d = 0; d < NDIMS; ++d) turned[c][d] = axes[c][d];
+            for (int d = 0; d < NDIMS; ++d) nf[d] = normal[d] / area;
+            turn_axes_to_facet(turned, nf);
+            for (int d = 0; d < NDIMS; ++d) facet_traction[d] = 0;
+            for (int c = 0; c < NDIMS; ++c)
+                if (side.type[c] == 't')
+                    for (int d = 0; d < NDIMS; ++d) facet_traction[d] += side.value[c] * turned[c][d];
+        }
         double load[NDIMS];
         for (int d = 0; d < NDIMS; ++d)
-            load[d] = (side.stress_axis >= 0) ? stress[d] * normal[d] : traction[d] * area;
+            load[d] = (side.stress_axis >= 0) ? stress[d] * normal[d] : facet_traction[d] * area;
 
         // Apply the load to the boundary facet nodes
         for (int j = 0; j < NODES_PER_FACET; ++j) {
