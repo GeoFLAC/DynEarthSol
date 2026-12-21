@@ -1405,7 +1405,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Type of rheology, either 'elastic', 'viscous' (experimental), 'maxwell', "
          "'elasto-plastic', 'elasto-visco-plastic', "
          "'elasto-plastic-rate-state-friction', or 'elasto-visco-plastic-rate-state-friction' "
-         "(short '-rsf' aliases are also accepted)")
+         "(short '-rsf' aliases are also accepted). The Duvaut-Lions types 'elasto-duvautlions', "
+         "'elasto-visco-duvautlions', 'elasto-duvautlions-rate-state-friction' and "
+         "'elasto-visco-duvautlions-rate-state-friction' (also '-rsf') relax the plastic return of "
+         "the matching plastic type over mat.duvaut_lions_time, a numerical regularization of "
+         "the shear-band width.")
         ("mat.is_plane_strain", opt::value<bool>(&p.mat.is_plane_strain)->default_value(false),
          "Use plane-strain constitutive updates in 2D: every rheology carries the out-of-plane "
          "stress (zero out-of-plane strain). The EVP J2, the activation-volume pressure and the "
@@ -1625,6 +1629,29 @@ static void declare_parameters(opt::Registry &cfg,
          "Porosity at which shear dilation stops. Zero estimates it from the positive dilation "
          "angles and pls0, pls1. A measured value overrides that estimate per material. "
          "Requires plasticity with evolving porosity.")
+        ("mat.duvaut_lions_time", opt::list()->default_value("[0]"),
+         "Duvaut-Lions relaxation time tau of the materials '[d0, d1, d2, ...]' (in seconds), used by "
+         "the *-duvautlions rheology types. Each step the stress becomes (1-w)*elastic trial + "
+         "w*rate-independent return, and the plastic-strain increment is scaled by w, with "
+         "w = dt/(tau+dt); tau = 0 is the rate-independent return, bit for bit. The initial "
+         "equilibrium solve keeps the rate-independent return, and with control.has_shear_heating "
+         "the heat includes the work of the overstress.\n"
+         "tau is a numerical regularization: the overstress relaxes over tau and gives a softening "
+         "shear band a width W set by tau and the loading rate, which reduces its dependence on "
+         "the element size. Bands narrower than about 3 elements across W still follow the mesh. "
+         "To choose tau and the mesh: (1) pick a target width W and set tau ~ W*dc/(2.3*G*V), with "
+         "dc the strength lost by softening (cohesion0 - cohesion1), G the shear modulus and V the "
+         "fault slip rate; the prefactor 2.3 was measured on examples/core-complex-dl.cfg "
+         "(tau = 3.3e8 s and V ~ 2e-9 m/s give W ~ 1.15 km), so treat the formula as a scaling. "
+         "(2) Give elements of about W/5 to every place where a fault may start: a refined zone "
+         "(mesh.meshing_option 2) around the initial weak zone, so the band forms on fine elements "
+         "from t = 0, plus MMG plastic-strain refinement (mesh.mmg_metric_refine_coeff, e.g. 100) "
+         "to follow faults as they grow; refinement alone acts too late, since it needs plastic "
+         "strain first. (3) Stop the refinement at about W/5: its floor is sqrt(mesh.smallest_size) * "
+         "mesh.mmg_remesh_defensive_tiny_ratio * mesh.resolution. On that example W/5 and W/7 "
+         "floors, and fixed 250 m and 167 m meshes, gave main-fault widths within 2-5 %; on finer "
+         "fixed meshes the band was still narrowing slowly. A larger tau costs overstress "
+         "(12-19 MPa on that example).")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
@@ -3137,6 +3164,26 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         else if (str == std::string("elasto-visco-plastic-rate-state-friction") ||
                  str == std::string("elasto-visco-plastic-rsf"))
             p.mat.rheol_type = MatProps::rh_evp_rsf;
+        // Duvaut-Lions types: the plastic return of the matching type, relaxed over
+        // mat.duvaut_lions_time (rheology.cxx, plastic_candidate()).
+        else if (str == std::string("elasto-duvautlions")) {
+            p.mat.rheol_type = MatProps::rh_ep;
+            p.mat.duvaut_lions = true;
+        }
+        else if (str == std::string("elasto-visco-duvautlions")) {
+            p.mat.rheol_type = MatProps::rh_evp;
+            p.mat.duvaut_lions = true;
+        }
+        else if (str == std::string("elasto-duvautlions-rate-state-friction") ||
+                 str == std::string("elasto-duvautlions-rsf")) {
+            p.mat.rheol_type = MatProps::rh_ep_rsf;
+            p.mat.duvaut_lions = true;
+        }
+        else if (str == std::string("elasto-visco-duvautlions-rate-state-friction") ||
+                 str == std::string("elasto-visco-duvautlions-rsf")) {
+            p.mat.rheol_type = MatProps::rh_evp_rsf;
+            p.mat.duvaut_lions = true;
+        }
         else {
             die_error(EXIT_CONFIG_VALUE, "unknown rheology: '", str, "'");
         }
@@ -3508,6 +3555,25 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.friction_angle1", p.mat.friction_angle1, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dilation_angle0", p.mat.dilation_angle0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dilation_angle1", p.mat.dilation_angle1, p.mat.nmat, nmat_key, true);
+
+        get_numbers(vm, "mat.duvaut_lions_time", p.mat.duvaut_lions_time, p.mat.nmat, nmat_key, true);
+        for (double tau : p.mat.duvaut_lions_time)
+            if (!(tau >= 0) || !std::isfinite(tau))
+                die(EXIT_CONFIG_VALUE, "mat.duvaut_lions_time must be finite and >= 0.");
+        if (!vm.defaulted("mat.duvaut_lions_time") && !p.mat.duvaut_lions)
+            die(EXIT_CONFIG_VALUE, "mat.duvaut_lions_time needs a *-duvautlions rheology_type.");
+        if (p.mat.duvaut_lions) {
+            const bool relaxed = std::any_of(p.mat.duvaut_lions_time.begin(), p.mat.duvaut_lions_time.end(),
+                                             [](double tau) { return tau > 0; });
+            // The force-balanced remap projects the remeshed stress onto the yield limits,
+            // which would remove the Duvaut-Lions overstress at every remesh.
+            if (relaxed && p.mesh.force_balanced_stress_remap)
+                die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap would remove the Duvaut-Lions "
+                    "overstress at each remesh; use it only with mat.duvaut_lions_time = 0.");
+#ifdef ACC
+            die(EXIT_CONFIG_VALUE, "The *-duvautlions rheologies have not been checked in GPU builds.");
+#endif
+        }
 
         // Hydraulic parameters
         const bool legacy_porosity = !vm.defaulted("mat.porosity");

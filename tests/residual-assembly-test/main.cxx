@@ -2141,9 +2141,85 @@ static void test_evp_candidates() {
     }
 }
 
+// The switch of rh_evp and rh_evp_rsf under Duvaut-Lions (keeps_maxwell() in rheology.cxx).
+// The plastic candidate is then the relaxed stress, outside the yield surface by design, and
+// the Maxwell candidate wins where it is no farther outside. The trial of rows 1 to 3 is a
+// plane shear at a mean stress of -1e5 Pa, 4.5 times the yield deviator; the Maxwell candidate
+// relaxes its deviator to 1/3 (dt * shear modulus / viscosity = 1), which leaves it outside
+// the shear line by 8.7e4 Pa in principal-stress space. With tau = dt (w = 1/2) the relaxed
+// stress is 3.0e5 Pa outside, so the Maxwell stress is kept, which the yield-surface test
+// alone would refuse. With tau = 0 the return lies on the surface with the smaller second
+// invariant and is kept. With tau = 1e6 dt the relaxed stress is nearly the trial. Row 4 is
+// row 7 of test_evp_candidates(), a negative control: only volume_old says that the element
+// dilated. Both candidates take their volume change from trace(de), here zero, so the
+// Maxwell candidate stays inside the surface with the trial and is kept.
+static void test_evp_candidates_duvaut_lions() {
+    std::printf("[Elasto-visco-plastic candidates under Duvaut-Lions]\n");
+    struct Case { const char* name; double trial[3]; double tau_per_dt; bool keeps_maxwell;
+                  double dilation; };
+    const Case cases[]={
+        {"Maxwell outside, nearer than the relaxed stress", {-7.15e5,5.15e5,-1e5}, 1,   true,  0},
+        {"the same trial without relaxation (tau = 0)",     {-7.15e5,5.15e5,-1e5}, 0,   false, 0},
+        {"the same trial, long relaxation time",            {-7.15e5,5.15e5,-1e5}, 1e6, true,  0},
+        {"volume change only in volume_old, Maxwell inside with the trial",
+                                                            {-3.264e5,0,-1.6e5},   1,   true,  1e-6}};
+    for(bool pure_2d : {false,true}) for(bool rsf : {false,true})
+    for(const Case& c : cases) {
+        if(pure_2d && NDIMS==3) continue;
+        const int models[2]={rsf ? MatProps::rh_evp_rsf : MatProps::rh_evp,
+                             c.keeps_maxwell ? MatProps::rh_maxwell
+                                             : rsf ? MatProps::rh_ep_rsf : MatProps::rh_ep};
+        const int nstored=NSTR+(NDIMS==2 && !pure_2d);   // with the out-of-plane stress
+        double stress[2][NSTR+1], history[2];
+        for(int k=0;k<2;++k) {
+            MaterialFixture f(models[k], 0);
+            auto& p=f.m->param.mat;
+            set_mc_material(f, 0);
+            if(pure_2d) p.is_plane_strain=false;
+            if(c.dilation!=0) p.visc_min=p.visc_max=1e13;   // the Maxwell candidate keeps its deviator
+            p.direct_a={0}; p.evolution_b={0};
+            p.characteristic_velocity={1e-6}; p.characteristic_distance={0.01};
+            p.state_var_model=0;
+            p.duvaut_lions=true;
+            p.duvaut_lions_time={c.tau_per_dt*f.m->var.dt};
+            f.set_material();
+            f.set_principal(c.trial);
+            if(c.dilation==0) f.update();
+            else {
+                // On the heap: a device kernel cannot read a vector on the host stack.
+                auto* volume_old=new double_vec(f.m->volume);
+                for(double& v : *volume_old) v/=1+c.dilation;
+                f.m->var.volume_old=volume_old;
+                f.update(false);   // the path that reads the element's own volume change
+                delete volume_old;
+            }
+            for(int i=0;i<NSTR;++i) stress[k][i]=f.m->stress[0][i];
+            stress[k][NSTR]=(*f.yy)[0];
+            history[k]=(*f.pls)[0];
+        }
+        char prefix[160], name[200];
+        std::snprintf(prefix,sizeof prefix,"%s%s%s",pure_2d ? "pure 2D, " : "",
+                      rsf ? "rate-and-state, " : "",c.name);
+        for(int i=0;i<nstored;++i) {
+            std::snprintf(name,sizeof name,"%s: stored stress %d",prefix,i);
+            check(name,stress[0][i],stress[1][i]);
+        }
+        std::snprintf(name,sizeof name,"%s: plastic strain",prefix);
+        check(name,history[0],history[1]);
+        // Rows the plastic model wins test nothing if it does not yield.
+        if(!c.keeps_maxwell && c.dilation==0) {
+            std::snprintf(name,sizeof name,"%s: the plastic model yields",prefix);
+            check(name,history[1]>0,1);
+        }
+    }
+}
+
 // Laws that jump up where the return would land, so that no increment records
 // itself: the run stops with status 54 and that cause.
-static void test_rejected_jump(bool cap, int model=MatProps::rh_ep) {
+// tau_per_dt: with rh_evp, the Duvaut-Lions relaxation time in time steps (0: off). A
+// rejected return leaves no relaxed stress to compare the Maxwell stress with, so the run must
+// stop at every tau.
+static void test_rejected_jump(bool cap, int model=MatProps::rh_ep, double tau_per_dt=0) {
     // Option 1 for the cap: the fixture reads it when it is built.
     return_mapping_option=cap ? 1 : 0;
     MaterialFixture f(model, 0);
@@ -2172,6 +2248,10 @@ static void test_rejected_jump(bool cap, int model=MatProps::rh_ep) {
         // A viscosity, read by rh_evp only, that leaves the Maxwell candidate outside the
         // surface too, with the smaller second invariant. No candidate can be stored.
         p.visc_min=p.visc_max=1e13;
+        if(tau_per_dt>0) {
+            p.duvaut_lions=true;
+            p.duvaut_lions_time={tau_per_dt*f.m->var.dt};
+        }
         f.set_material();
         const double trial[3]={-1.2e6,-2e5,-1e5};
         f.set_principal(trial);
@@ -3919,6 +3999,10 @@ int main(int argc, char** argv) {
         test_rejected_jump(false, MatProps::rh_evp);
         return 1;  // check.sh requires status 54 from update_stress
     }
+    if(argc==2 && std::strncmp(argv[1],"--reject-evp-jump-tau=",22)==0) {
+        test_rejected_jump(false, MatProps::rh_evp, std::atof(argv[1]+22));
+        return 1;  // check.sh requires status 54 from update_stress
+    }
     test_heat_remap();
     test_evolving_porosity_plastic_remap();
     test_fluid_state();
@@ -3951,6 +4035,7 @@ int main(int argc, char** argv) {
         test_mohr_coulomb_law_returns();
         test_rsf_law_returns();
         test_evp_candidates();
+        test_evp_candidates_duvaut_lions();
 #ifndef THREED
         test_pure_2d_softening_return();
         test_pure_2d_law_returns();

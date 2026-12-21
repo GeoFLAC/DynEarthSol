@@ -17,6 +17,15 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Experimental Duvaut-Lions rheology types `elasto-duvautlions`,
+  `elasto-visco-duvautlions` and their `-rate-state-friction` variants relax
+  the plastic return over the per-material `mat.duvaut_lions_time` tau, a
+  numerical regularization that gives a softening shear band a width set by
+  tau and reduces its dependence on the element size; `examples/core-complex-dl.cfg`
+  shows how to choose tau and the mesh. tau = 0 reproduces the plastic types.
+  In `elasto-visco-duvautlions`, the Maxwell stress may lie outside the yield
+  surface, but not farther than the relaxed stress; where the plastic return is
+  rejected the run stops with exit 54, as without Duvaut-Lions ([#196]).
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
@@ -1409,6 +1418,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
+[#196]: https://github.com/GeoFLAC/DynEarthSol/pull/196
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200

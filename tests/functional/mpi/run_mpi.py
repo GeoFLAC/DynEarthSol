@@ -8,6 +8,7 @@ Both executables must use HDF5 output; full physical datasets are checked exactl
 except the sums over nodes in NODE_SUMS, which the ranks add in another order.
 """
 import argparse
+import copy
 import json
 import os
 from pathlib import Path
@@ -67,6 +68,21 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
         cfg["mesh"].update(xlength="10000", ylength="4000", zlength="4000")
     return cfg
 
+
+def plastic_flow(directory):
+    """The volume-integrated plastic strain rate, summed over the frames after the first:
+    positive when the run flows plastically. Unlike the plastic strain, remeshing does not
+    erase it (in 3D the remeshes here lose more of the weak-zone seed than the run gains)."""
+    import h5py
+    import numpy as np
+    total = 0.
+    for path in sorted(directory.glob("result.save.*.vtkhdf"))[1:]:
+        with h5py.File(path, "r") as f:
+            corners = f["coordinate"][()][f["connectivity"][()].astype(int)]
+            edges = corners[:, 1:, :] - corners[:, :1, :]
+            size = np.abs(np.linalg.det(edges)) / (2 if edges.shape[1] == 2 else 6)
+            total += float(np.sum(np.ravel(f["plastic strain-rate"][()]) * size))
+    return total
 
 def configure_slip(ndims, kind, work):
     year_seconds = 365.2422 * 86400
@@ -849,6 +865,37 @@ def main():
                        - set(f["VTKHDF/grid/CellData"]) - set(f["VTKHDF/grid/PointData"]))
         if missing:
             raise RuntimeError(f"{label}: the frame holds no {sorted(missing)}")
+        frames = sorted(int(p.name.split(".")[2]) for p in reference.glob("result.save.*.vtkhdf"))
+        for ranks in (r for r in args.ranks if r > 1):
+            current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
+            exact = all([compare(reference, current, frame, env) for frame in frames])
+            results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact,
+                                           frames=frames, timing=timing))
+            print(f"{label}: ranks={ranks}: bit-exact", flush=True)
+
+    # The Duvaut-Lions rheology relaxes each element's plastic return over its relaxation time;
+    # the update is per element, so the ranks must reproduce the serial run bit for bit,
+    # through the remeshes, in both dimensions. With the example's cohesion nothing yields in
+    # 40 steps, and the plastic strain is only the weak-zone seed; 1 MPa makes the run flow, so
+    # the comparison covers the relaxed return. Before comparing, the serial run must flow
+    # plastically, and tau must slow the flow: an unrelaxed run (tau = 0) is a control.
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
+        cfg["mat"].update(rheology_type="elasto-duvautlions", duvaut_lions_time="[1e10]",
+                          cohesion0="[1e6]", cohesion1="[1e6]")
+        suffix = "" if ndims == 2 else "3d"
+        label = f"duvaut-lions-{ndims}d"
+        reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+        control_cfg = copy.deepcopy(cfg)
+        control_cfg["mat"]["duvaut_lions_time"] = "[0]"
+        control, _ = run(label + "-tau0", control_cfg, executables["serial" + suffix])
+        relaxed, unrelaxed = plastic_flow(reference), plastic_flow(control)
+        if not (relaxed > 0 and relaxed < 0.5 * unrelaxed):
+            raise RuntimeError(f"{label}: the case must yield and tau must slow the plastic flow; "
+                               f"integrated plastic strain rate {relaxed:.3e} with tau = 1e10 s "
+                               f"and {unrelaxed:.3e} with tau = 0")
+        print(f"{label}: integrated plastic strain rate {relaxed:.3e} (tau = 1e10 s), "
+              f"{unrelaxed:.3e} (tau = 0)", flush=True)
         frames = sorted(int(p.name.split(".")[2]) for p in reference.glob("result.save.*.vtkhdf"))
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)
