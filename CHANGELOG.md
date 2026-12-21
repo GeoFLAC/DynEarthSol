@@ -17,6 +17,15 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Experimental Duvaut-Lions rheology types `elasto-duvautlions`,
+  `elasto-visco-duvautlions` and their `-rate-state-friction` variants relax
+  the plastic return over the per-material `mat.duvaut_lions_time` tau, a
+  numerical regularization that gives a softening shear band a width set by
+  tau and reduces its dependence on the element size; `examples/core-complex-dl.cfg`
+  shows how to choose tau and the mesh. tau = 0 reproduces the plastic types.
+  In `elasto-visco-duvautlions`, the Maxwell stress may lie outside the yield
+  surface, but not farther than the relaxed stress; where the plastic return is
+  rejected the run stops with exit 54, as without Duvaut-Lions ([#196]).
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
@@ -723,6 +732,21 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Where a slant boundary that holds its normal velocity meets another side
+  that holds its normal, the corner or edge now keeps both values. Before,
+  a nonzero value of either side was lost there, and in 2D such a corner
+  kept only its vertical velocity, so a moving margin left a fixed corner
+  behind and the mesh could tangle. Results change near such corners and
+  edges ([#221]).
+- A traction on a slant boundary (letter `t`) now turns with each facet
+  where the boundary bends, so that a normal traction stays normal, like a
+  confining pressure. Before, it kept the direction of the starting normal
+  and gained a part along the boundary that could drive a node past a
+  corner ([#221]).
+- A slant boundary with code 11 now holds its value along the horizontal
+  part of its normal in explicit runs. Before, part of the previous velocity
+  stayed each step and the speed drifted, to about seven times the value in
+  six steps of a test model ([#221]).
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
 - Basal restoration continues capillary pressure into newly added material
@@ -1414,6 +1438,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#181]: https://github.com/GeoFLAC/DynEarthSol/pull/181
 [#186]: https://github.com/GeoFLAC/DynEarthSol/pull/186
 [#188]: https://github.com/GeoFLAC/DynEarthSol/pull/188
+[#196]: https://github.com/GeoFLAC/DynEarthSol/pull/196
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
@@ -1424,3 +1449,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
+[#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221

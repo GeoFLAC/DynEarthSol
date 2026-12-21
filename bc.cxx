@@ -388,82 +388,52 @@ void create_boundary_edges(const Param &param, const Variables &var, double_vec&
 #endif
         }
     }
-
-    // apply_vbcs projects the velocity onto this edge for any node flagged on both
-    // boundaries of a pair, from inside a device kernel that can neither report nor
-    // abort. A pair can be flagged on a node while the loop above skipped it -- either
-    // boundary having no facets is enough -- and the constraint is then dropped in
-    // silence. Report it here, the last place with somewhere to say it, for the pairs
-    // the kernel can actually ask about.
-    for (int ib=iboundn0; ib<=iboundn3; ib++) {
-        if (!normal_only(param.bc.side[ib])) continue;
-        for (int ic=iboundx0; ic<ib; ic++) {
-            const SideBC &s = param.bc.side[ic];
-            if (!normal_only(s) || s.horizontal_normal) continue;
-            if (edge_slot[ic*nbdrytypes + ib] >= 0) continue;
-            for (int n=0; n<var.nnode; ++n) {
-                uint flag = (*var.bcflag)[n];
-                if (!(flag & (1U << ib)) || !(flag & (1U << ic))) continue;
-                std::cerr << "Warning: boundaries " << ic << " and " << ib << " meet at node "
-                          << n << " but share no edge; apply_vbcs leaves the edge-parallel "
-                          << "velocity constraint unapplied there\n";
-                break;
-            }
-        }
-    }
 }
 
 
 namespace {
 #pragma acc routine seq
+// Adds the normal constraint of n boundary ib at a node where side ic, which holds only its
+// normal, meets it, keeping the normal component ic fixed (the normalized basis of the PT
+// solver; apply_vbcs uses set_normal_outside otherwise).
 void project_boundary_intersection(const Variables& var, int ic, int ib,
-                                   ConstArrayAccessor n, ArrayAccessor v, bool normalized,
+                                   ConstArrayAccessor n, ArrayAccessor v,
                                    double prescribed_normal, bool horizontal_earlier,
                                    bool horizontal_current)
 {
-    if (normalized) {
-        // Add the new affine normal constraint while preserving the normal
-        // component fixed by the earlier boundary. This retains imposed motion
-        // at edges; projecting onto an edge through the origin would erase it.
-        double earlier[NDIMS] = {}, current[NDIMS] = {};
-        if (ic < iboundn0) {
-            const int direction = ic <= iboundx1 ? 0 : (ic <= iboundy1 ? 1 : NDIMS-1);
-            earlier[direction] = 1;
-        } else {
-            for (int d=0; d<NDIMS; ++d) earlier[d] = (*var.bnormals)[ic][d];
-            if (horizontal_earlier) earlier[NDIMS-1] = 0;
-        }
-        double aa = 0, bb = 0;
-        for (int d=0; d<NDIMS; ++d) {
-            current[d] = (horizontal_current && d == NDIMS-1) ? 0 : n[d];
-            aa += earlier[d]*earlier[d];
-            bb += current[d]*current[d];
-        }
-        if (!(aa > 0 && bb > 0)) return; // invalid normals rejected before kernel
-        const double earlier_length = std::sqrt(aa);
-        const double current_length = std::sqrt(bb);
-        double ab = 0, vn = 0;
-        for (int d=0; d<NDIMS; ++d) {
-            earlier[d] /= earlier_length;
-            current[d] /= current_length;
-            ab += earlier[d]*current[d];
-            vn += v[d]*current[d];
-        }
-        const double determinant = 1-ab*ab;
-        const double delta = prescribed_normal-vn;
-        for (int d=0; d<NDIMS; ++d)
-            v[d] += determinant > 1e-12
-                ? delta*(current[d]-ab*earlier[d])/determinant
-                : delta*current[d]; // parallel normals: later boundary wins
-        return;
+    // Add the new affine normal constraint while preserving the normal
+    // component fixed by the earlier boundary. This retains imposed motion
+    // at edges; projecting onto an edge through the origin would erase it.
+    double earlier[NDIMS] = {}, current[NDIMS] = {};
+    if (ic < iboundn0) {
+        const int direction = ic <= iboundx1 ? 0 : (ic <= iboundy1 ? 1 : NDIMS-1);
+        earlier[direction] = 1;
+    } else {
+        for (int d=0; d<NDIMS; ++d) earlier[d] = (*var.bnormals)[ic][d];
+        if (horizontal_earlier) earlier[NDIMS-1] = 0;
     }
-    // Otherwise keep only the velocity component along the precomputed edge.
-    const int slot = var.edge_slot[ic*nbdrytypes + ib];
-    if (slot < 0) return;
-    const double* edge = &var.edge_vec[slot*NDIMS];
-    double ve = 0;
-    for (int d=0; d<NDIMS; ++d) ve += v[d]*edge[d];
-    for (int d=0; d<NDIMS; ++d) v[d] = ve*edge[d];
+    double aa = 0, bb = 0;
+    for (int d=0; d<NDIMS; ++d) {
+        current[d] = (horizontal_current && d == NDIMS-1) ? 0 : n[d];
+        aa += earlier[d]*earlier[d];
+        bb += current[d]*current[d];
+    }
+    if (!(aa > 0 && bb > 0)) return; // invalid normals rejected before kernel
+    const double earlier_length = std::sqrt(aa);
+    const double current_length = std::sqrt(bb);
+    double ab = 0, vn = 0;
+    for (int d=0; d<NDIMS; ++d) {
+        earlier[d] /= earlier_length;
+        current[d] /= current_length;
+        ab += earlier[d]*current[d];
+        vn += v[d]*current[d];
+    }
+    const double determinant = 1-ab*ab;
+    const double delta = prescribed_normal-vn;
+    for (int d=0; d<NDIMS; ++d)
+        v[d] += determinant > 1e-12
+            ? delta*(current[d]-ab*earlier[d])/determinant
+            : delta*current[d]; // parallel normals: later boundary wins
 }
 }
 
@@ -743,9 +713,6 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
     const int *meets = c.meets, *held_axes = c.held_axes;
     const bool *held = c.held, *horizontal = c.horizontal, *full = c.full;
     const double *n_value = c.n_value;
-    uint held_n_sides = 0;
-    for (int ib=iboundn0; ib<=iboundn3; ++ib)
-        if (held[ib]) held_n_sides |= 1U << ib;
 
 #ifndef THREED
     // The wall extents scale the depth profiles, and zmin locates the base of the taper.
@@ -802,11 +769,11 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
 #ifdef THREED
     #pragma omp parallel for default(none) \
         shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-               n_value, held_n_sides)
+               n_value)
 #else
     #pragma omp parallel for default(none) \
         shared(var, vel, normalized, walls, any_z, meets, held_axes, held, horizontal, full, \
-        n_value, held_n_sides, zmin, thickness, \
+        n_value, zmin, thickness, \
         vbc_vertical_divisions_x0, vbc_vertical_divisions_x1, \
         vbc_vertical_ratios_x0, vbc_vertical_ratios_x1)
 #endif
@@ -876,23 +843,29 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
             }
 
             const int components = horizontal_normal ? NDIMS-1 : NDIMS;
-            const double scale = horizontal_normal && normalized ? 1/fac : fac;
-            const double divisor = normalized ? length2 : 1.0;
-            // A later n side with a free velocity adds no constraint at the node.
-            const uint earlier_sides = (1U << ib) - 1;
-            if ((flag & (earlier_sides | held_n_sides)) == (1U << ib)) {
-                set_normal_velocity(n, v, components, speed, scale, divisor);
-                continue;
-            }
-
+            // Code 11 sets the speed along the unit horizontal normal: the target speed |h| on
+            // the horizontal part h of the normal, corrected along h / |h|^2.
+            const double scale = horizontal_normal ? 1/fac : fac;
+            const double divisor = length2;
+            // The sides before this one at the node that hold a velocity. With none, this side
+            // sets its normal, also where a later n side meets it: that one keeps it.
             int axes = 0;
-            bool held_other = false;
+            bool held_other = false, constrained = false;
             for (int ic=iboundx0; ic<ib; ++ic) {
                 if (!(flag & (1U << ic)) || meets[ic] == MEETS_FREE) continue;
                 axes |= held_axes[ic];
                 held_other |= meets[ic] == MEETS_HELD;
+                constrained = true;
             }
-            if (held_other) {
+            if (!constrained) {
+                set_normal_velocity(n, v, components, speed, scale, divisor);
+                continue;
+            }
+            // Set the normal by the smallest change that keeps what the earlier sides hold,
+            // their values included. (Projecting onto the edge they share, a line through the
+            // origin, would drop any nonzero normal value of either side, and in 2D, where
+            // two sides meet at a point, keep only the vertical velocity.)
+            if (held_other || !normalized) {
                 set_normal_outside(var, ib, flag, axes, meets, horizontal, walls, v,
                                    horizontal_normal ? speed / fac : speed);
                 continue;
@@ -903,7 +876,7 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
                 if (meets[ic] == MEETS_FREE)
                     set_normal_velocity(n, v, components, speed, scale, divisor);
                 else if (meets[ic] == MEETS_NORMAL || (normalized && meets[ic] == MEETS_HORIZONTAL_NORMAL))
-                    project_boundary_intersection(var, ic, ib, n, v, normalized, speed,
+                    project_boundary_intersection(var, ic, ib, n, v, speed,
                                                   horizontal[ic], horizontal_normal);
             }
         }
@@ -1346,6 +1319,44 @@ void side_axes(const Variables &var, int i, double axes[NDIMS][NDIMS])
     }
 #endif
 }
+
+// Turns the frame axes of an n boundary by the smallest rotation that takes its starting
+// normal axes[0] onto the unit facet normal nf, so that a traction follows the facet as the
+// boundary bends while its tangents stay continuous; a facet still along the starting normal
+// keeps the frame. Nothing where the facet has turned over (nf opposite the normal).
+void turn_axes_to_facet(double axes[NDIMS][NDIMS], const double nf[NDIMS])
+{
+    double c = 0;
+    for (int d=0; d<NDIMS; ++d) c += axes[0][d] * nf[d];
+    if (c <= -1 + 1e-12) return;
+#ifdef THREED
+    // Rodrigues: R a = c a + k x a + k (k.a) / (1 + c), with k = n0 x nf.
+    const double *n0 = axes[0];
+    const double k[3] = {n0[1]*nf[2] - n0[2]*nf[1],
+                         n0[2]*nf[0] - n0[0]*nf[2],
+                         n0[0]*nf[1] - n0[1]*nf[0]};
+    double turned[NDIMS][NDIMS];
+    for (int j=0; j<NDIMS; ++j) {
+        const double *a = axes[j];
+        const double ka = k[0]*a[0] + k[1]*a[1] + k[2]*a[2];
+        const double kxa[3] = {k[1]*a[2] - k[2]*a[1],
+                               k[2]*a[0] - k[0]*a[2],
+                               k[0]*a[1] - k[1]*a[0]};
+        for (int d=0; d<NDIMS; ++d)
+            turned[j][d] = c * a[d] + kxa[d] + k[d] * ka / (1 + c);
+    }
+    for (int j=0; j<NDIMS; ++j)
+        for (int d=0; d<NDIMS; ++d) axes[j][d] = turned[j][d];
+#else
+    // A rotation in the x-z plane by the angle from n0 to nf.
+    const double s = axes[0][0] * nf[1] - axes[0][1] * nf[0];
+    for (int j=0; j<NDIMS; ++j) {
+        const double a0 = axes[j][0], a1 = axes[j][1];
+        axes[j][0] = c * a0 - s * a1;
+        axes[j][1] = s * a0 + c * a1;
+    }
+#endif
+}
 } // anonymous namespace
 
 
@@ -1358,20 +1369,23 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
     // stress_bc_* (codes only) loads each facet with S n_k on component k, n being the
     // facet's area-weighted normal. Code 4 loads every component of S n. A traction t
     // (letters only) loads it with T times
-    // the facet area along the frame axis. The facet's nodes share the load.
+    // the facet area along the frame axis. On an n boundary the frame turns with each facet
+    // (turn_axes_to_facet), so that a normal traction stays normal where the boundary bends;
+    // a side wall or z side keeps its axes. The facet's nodes share the load.
     for (int i = 0; i < nbdrytypes; ++i) {
     const SideBC &side = param.bc.side[i];
     bool any = false;
     for (int c = 0; c < NDIMS; ++c) any = any || side.type[c] == 't';
     if ((!any && side.stress_axis < 0) || !var.bfacets[i] || var.bfacets[i]->empty()) continue;
     double stress[NDIMS] = {0.0}, traction[NDIMS] = {0.0};
+    double axes[NDIMS][NDIMS];
+    const bool follows_facet = any && i >= iboundn0;
     if (side.stress_axis == SideBC::facet_normal_stress) {
         for (double &value : stress) value = side.stress_value;
     }
     else if (side.stress_axis >= 0)
         stress[side.stress_axis] = side.stress_value;
     if (any) {
-        double axes[NDIMS][NDIMS];
         side_axes(var, i, axes);
         for (int c = 0; c < NDIMS; ++c)
             if (side.type[c] == 't')
@@ -1401,9 +1415,22 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
         double area = 0;
         for (int d = 0; d < NDIMS; ++d) area += normal[d] * normal[d];
         area = std::sqrt(area);
+        double facet_traction[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) facet_traction[d] = traction[d];
+        if (follows_facet && area > 0) {
+            double turned[NDIMS][NDIMS], nf[NDIMS];
+            for (int c = 0; c < NDIMS; ++c)
+                for (int d = 0; d < NDIMS; ++d) turned[c][d] = axes[c][d];
+            for (int d = 0; d < NDIMS; ++d) nf[d] = normal[d] / area;
+            turn_axes_to_facet(turned, nf);
+            for (int d = 0; d < NDIMS; ++d) facet_traction[d] = 0;
+            for (int c = 0; c < NDIMS; ++c)
+                if (side.type[c] == 't')
+                    for (int d = 0; d < NDIMS; ++d) facet_traction[d] += side.value[c] * turned[c][d];
+        }
         double load[NDIMS];
         for (int d = 0; d < NDIMS; ++d)
-            load[d] = (side.stress_axis >= 0) ? stress[d] * normal[d] : traction[d] * area;
+            load[d] = (side.stress_axis >= 0) ? stress[d] * normal[d] : facet_traction[d] * area;
 
         // Apply the load to the boundary facet nodes
         for (int j = 0; j < NODES_PER_FACET; ++j) {
