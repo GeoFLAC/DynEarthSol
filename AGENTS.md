@@ -32,3 +32,6 @@ you cannot infer from the tree.
   `if(des_acc_offload_enabled())`: in a GPU MPI build that mesh stays on the
   host. To make a kernel run on every MPI rank, follow "Adding a distributed
   kernel" in `doc/mpi.md`.
+- When a user asks to learn DES, to be tutored, or to set up a case themselves
+  with your guidance, follow `skills/des-guided-setup/SKILL.md`: the user
+  chooses the cfg values and predicts their effect, and you question and check.
