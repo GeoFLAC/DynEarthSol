@@ -843,8 +843,10 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
             }
 
             const int components = horizontal_normal ? NDIMS-1 : NDIMS;
-            const double scale = horizontal_normal && normalized ? 1/fac : fac;
-            const double divisor = normalized ? length2 : 1.0;
+            // Code 11 sets the speed along the unit horizontal normal: the target speed |h| on
+            // the horizontal part h of the normal, corrected along h / |h|^2.
+            const double scale = horizontal_normal ? 1/fac : fac;
+            const double divisor = length2;
             // The sides before this one at the node that hold a velocity. With none, this side
             // sets its normal, also where a later n side meets it: that one keeps it.
             int axes = 0;

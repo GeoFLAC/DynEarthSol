@@ -729,6 +729,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   confining pressure. Before, it kept the direction of the starting normal
   and gained a part along the boundary that could drive a node past a
   corner ([#221]).
+- A slant boundary with code 11 now holds its value along the horizontal
+  part of its normal in explicit runs. Before, part of the previous velocity
+  stayed each step and the speed drifted, to about seven times the value in
+  six steps of a test model ([#221]).
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
 - Basal restoration continues capillary pressure into newly added material
