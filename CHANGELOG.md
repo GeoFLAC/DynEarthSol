@@ -47,7 +47,19 @@ For a release, the full auto-generated list of merged pull requests is in its
   Erosion exports the local water and heat. Deposited sediment enters
   at local pressure and temperature with its initial porosity. Erosion
   checks the local solid mass before dividing up the stored inventory.
-- Increasing `control.hydraulic_dt_multiplier` above its default of 1
+- **Breaking default change.** Explicit finite-density flow with
+  `control.fixed_dt = 0` now defaults to
+  `control.hydraulic_dt_multiplier = 0`. Mechanics chooses the step and
+  the pressure solver enforces diffusion stability internally. Set the
+  multiplier to 1 to keep the global diffusion limit, including on restart.
+  Linear storage, prescribed steps and PT keep their default of 1. The
+  finite-density solver can use stabilized RKL2 stages and local time
+  steps. Local clocks can synchronize early when a pore first fills.
+  Disconnected saturated regions can use separate exponential responses
+  within the same mechanical step. Large connected regions can use
+  Chebyshev sweeps over neighboring nodes to avoid storing a dense
+  pressure response.
+- Increasing `control.hydraulic_dt_multiplier` above 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
   diffusion and `control.fixed_dt = 0` ([#197]).

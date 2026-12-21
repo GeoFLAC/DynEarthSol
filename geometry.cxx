@@ -63,11 +63,9 @@ static inline double current_strain_rate_invariant(
 
 #pragma acc routine seq
 static inline double mass_scaling_modulus(
-    const Param& param, const MatProps& mat, int e)
+    const Param& param, double bulk, double shear)
 {
-    return (param.control.mass_scaling_reference_speed ==
-            mass_scaling_speed_bulk) ?
-        mat.bulkm(e) : mat.shearm(e);
+    return param.control.mass_scaling_reference_speed == mass_scaling_speed_bulk ? bulk : shear;
 }
 
 /* Given two points, returns the distance^2 */
@@ -1742,13 +1740,79 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
-double compute_dt(const Param& param, Variables& var)
+// The coupling estimate uses the full CFL ceiling even when the
+// water inventory imposes a shorter step.
+static double inventory_step(double dt, double single, double opening_rate, double relative_mass_rate,
+                             bool resolve, double target)
+{
+    const double fine = std::max(single, 0.25*dt);
+    // Near a new hydraulic connection, approach the predicted
+    // contact by halving the remaining time. Stop at the inventory
+    // tolerance on the fine interval or the single-rate step. Never
+    // compound cuts on an already shortened step.
+    const double floor = resolve ? std::max(single,target*fine) : fine;
+    if (opening_rate*dt >= 1) {
+        const double approach = resolve ? std::max(floor,0.5/opening_rate) : fine;
+        dt = std::min({dt,fine,approach});
+    }
+    else if (relative_mass_rate*dt > target)
+        dt = std::min(dt,std::max(floor,target/relative_mass_rate));
+    return dt;
+}
+
+// Rectangle versus trapezoid in each direction of the split.
+// Predict a quadratic local defect relative to the integral
+// scale of one unrestricted mechanical interval. Even a sealed
+// material can exchange stress with the fluid.
+static double coupling_step(double ceiling, double previous, double ratio, double target)
+{
+    if (ratio*ceiling > 2*target*previous) {
+        const double factor = std::sqrt((2*target/ratio)*(previous/ceiling));
+        return ceiling*std::max(0.25,factor);
+    }
+    return ceiling;
+}
+
+#pragma acc routine seq
+static inline void update_coupling_rate_maxima(const Variables &var, int e, const array_t &start,
+                                               ConstArrayIndirectAccessor v, double feedback, double modulus,
+                                               double &rate_change, double &rate_scale)
+{
+    // Compare both endpoints on the same simplex. The velocity
+    // difference includes the pressure kick and imposed constraints.
+    double g[NDIMS][NODES_PER_ELEM];
+    get_shape_gradients(var,e,g);
+    const auto old = start.view_const((*var.connectivity)[e]);
+    double before = 0, after = 0;
+    for (int i = 1; i < NODES_PER_ELEM; ++i)
+        for (int d = 0; d < NDIMS; ++d) {
+            before += (old[i][d]-old[0][d])*g[d][i];
+            after += (v[i][d]-v[0][d])*g[d][i];
+        }
+    // The undrained increment converts the omitted volumetric
+    // rate into a stress rate and vanishes for uncoupled rock.
+    rate_change = std::max(rate_change,feedback*std::fabs(after-before));
+    rate_scale = std::max(rate_scale,modulus*std::max(std::fabs(after),std::fabs(before)));
+}
+
+#pragma acc routine seq
+static inline double darcy_heat_advection_dt(const Param &param, const Variables &var, int e, double minh)
+{
+    double q[NDIMS], norm = 0;
+    hydraulic_element_flux(param, var, e, q);
+    for (int d = 0; d < NDIMS; ++d) norm += q[d]*q[d];
+    const double speed = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+        std::sqrt(norm)/var.mat->vol_heat_capacity(e);
+    return speed > 0 ? 0.5*minh/speed : std::numeric_limits<double>::max();
+}
+
+double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled)
 {
     const bool fixed_step = param.control.fixed_dt != 0;
     if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, 0.0)) {
+    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, coupled ? 1.0 : 0.0)) {
         const double dt = var.mpi->result();
         // The op reports a NaN velocity or dt <= 0 below and returns a non-positive
         // dt. The error frame gathers every field to rank zero, and die() stops the workers.
@@ -1773,7 +1837,16 @@ double compute_dt(const Param& param, Variables& var)
     double dt_maxwell = std::numeric_limits<double>::max();
     double dt_rsf = std::numeric_limits<double>::max();
     double dt_diffusion = std::numeric_limits<double>::max();
-    double hydro_diffusivity = 0;
+    const bool subcycled = param.control.hydraulic_dt_multiplier != 1;
+    const bool adaptive = hydraulic_adaptive_step(param,var);
+    double opening_rate = var.opening_rate, relative_mass_rate = var.max_relative_water_mass_rate;
+    const bool estimate = coupled != nullptr;
+    const array_t &start = estimate ? coupled->start_velocity() : *var.vel;
+    double correction = estimate ? coupled->correction_peak : 0;
+    double normal = estimate ? coupled->normal_scale : 0;
+    double rate_change = 0, rate_scale = 0;
+    var.opening_rate = var.max_relative_water_mass_rate = 0;
+    double hydro_bound = 0;
     double dt_hydro_wave = std::numeric_limits<double>::max();
     double hydro_wave_length = std::numeric_limits<double>::max();
     double hydro_wave_floor = std::numeric_limits<double>::max();
@@ -1785,7 +1858,7 @@ double compute_dt(const Param& param, Variables& var)
         param.mat.state_var_model == 1 &&
         param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_total_strain_rate;
-    const double rsf_dtheta_max = uses_rsf_state_step_limit ?
+    const double rsf_step_fraction = uses_rsf_state_step_limit ?
         param.control.rsf_dtheta_max : 0.0;
 
     // double_vec velocity_x_element(var.nelem, 0.0);
@@ -1800,12 +1873,12 @@ double compute_dt(const Param& param, Variables& var)
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
-        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
-        default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
+        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) \
+        default(none) shared(param, var, start) firstprivate(estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
-        reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -1873,6 +1946,8 @@ double compute_dt(const Param& param, Variables& var)
             minh = 2 * (*var.volume)[e] / maxl;
         }
 #endif
+        double bulk, shear;
+        var.mat->elastic_moduli(e,bulk,shear);
 #ifndef ACC
         const double ti_modulus = uses_ti ? var.mat->ti_stiffness_bound(e) : 0;
         if (uses_ti) {
@@ -1884,18 +1959,18 @@ double compute_dt(const Param& param, Variables& var)
         } else
 #endif
             dt_maxwell = std::min(dt_maxwell,
-                                  0.5 * var.mat->visc_min / (1e-40 + var.mat->shearm(e)));
-        if (rsf_dtheta_max > 0) {
+                                  0.5 * var.mat->visc_min / (1e-40 + shear));
+        if (rsf_step_fraction > 0) {
             const double rate =
                 2.0 * minh * current_strain_rate_invariant(var, e);
             const double dc = var.mat->d_c(e);
             if (rate > 0 && dc > 0)
                 dt_rsf = std::min(
-                    dt_rsf, rsf_dtheta_max * dc / rate);
+                    dt_rsf, rsf_step_fraction * dc / rate);
             const double theta = (*var.state_variable)[e];
             if (theta > 0)
                 dt_rsf = std::min(
-                    dt_rsf, rsf_dtheta_max * theta);
+                    dt_rsf, rsf_step_fraction * theta);
         }
         if (param.control.has_thermal_diffusion)
             dt_diffusion = std::min(dt_diffusion,
@@ -1903,32 +1978,30 @@ double compute_dt(const Param& param, Variables& var)
         
         const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e, var.mat->phi0(e)) : 0;
-        const double diffusivity = hydraulic
-            ? var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) /
-              hydraulic_storage(param, *var.mat, e, inverse_biot) : 0;
-        hydro_diffusivity = std::max(hydro_diffusivity, diffusivity);
+        if (hydraulic) {
+            // With subcycling, pair D with its own altitude before the global
+            // reduction. The transport solver enforces the assembled limit.
+            double storage = hydraulic_storage(param, *var.mat, e, inverse_biot);
+            if (subcycled) storage *= minh * minh;
+            hydro_bound = std::max(hydro_bound,
+                var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) / storage);
+        }
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
-        const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
+        const double inertial_modulus = mass_scaling_modulus(param, bulk, shear);
 
-        if (hydraulic && param.control.has_darcy_heat_advection) {
-            double q[NDIMS], norm = 0;
-            hydraulic_element_flux(param, var, e, q);
-            for (int d = 0; d < NDIMS; ++d) norm += q[d]*q[d];
-            const double speed = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
-                std::sqrt(norm)/var.mat->vol_heat_capacity(e);
-            if (speed > 0)
-                dt_thermal_advection = std::min(dt_thermal_advection, 0.5*minh/speed);
-        }
+        if (hydraulic && param.control.has_darcy_heat_advection)
+            dt_thermal_advection = std::min(dt_thermal_advection, darcy_heat_advection_dt(param, var, e, minh));
 
         if (hydraulic && hydraulic_explicit_coupling(param)) {
-            double bulk, shear;
-            var.mat->elastic_moduli(e,bulk,shear);
             double modulus = bulk + 4.0/3.0*shear;
 #ifndef ACC
             if (uses_ti) modulus = ti_modulus;
 #endif
-            if (!drained_wave_limit) modulus += hydraulic_wave_increment(var,e,inverse_biot);
+            const double feedback = drained_wave_limit ? 0 : hydraulic_wave_increment(var,e,inverse_biot);
+            modulus += feedback;
+            if (estimate)
+                update_coupling_rate_maxima(var, e, start, v, feedback, modulus, rate_change, rate_scale);
             // Use the same CFL safety factor (1/5) as global_dt_min below.
             if (!param.control.is_quasi_static) {
                 // Pores at residual saturation give the lowest density, and the
@@ -1957,7 +2030,7 @@ double compute_dt(const Param& param, Variables& var)
             const double pseudo_speed = std::max(var.max_vbc_val, param.control.characteristic_speed)
                 * param.control.inertial_scaling;
             const double speed = param.control.is_quasi_static
-                ? pseudo_speed * std::sqrt(ti_modulus / var.mat->bulkm(e))
+                ? pseudo_speed * std::sqrt(ti_modulus / bulk)
                 : std::sqrt(ti_modulus / dry_density);
             global_dt_min = std::min(global_dt_min, minh / speed / 5.0);
         } else
@@ -1979,9 +2052,12 @@ double compute_dt(const Param& param, Variables& var)
             global_dt_min=limits[4]; dt_hydro_wave=limits[5];
             hydro_wave_length=limits[6]; hydro_wave_floor=limits[7]; dt_thermal_advection=limits[8];
         }
-        double maxima[] = {global_max_vem, hydro_diffusivity};
-        var.mpi->maximum(maxima, fixed_step ? 1 : 2);
-        global_max_vem=maxima[0]; hydro_diffusivity=maxima[1];
+        double maxima[] = {global_max_vem, hydro_bound, opening_rate, relative_mass_rate,
+                           correction, normal, rate_change, rate_scale};
+        var.mpi->maximum(maxima, fixed_step ? 1 : estimate ? 8 : adaptive ? 4 : 2);
+        correction=maxima[4]; normal=maxima[5]; rate_change=maxima[6]; rate_scale=maxima[7];
+        global_max_vem=maxima[0]; hydro_bound=maxima[1];
+        opening_rate=maxima[2]; relative_mass_rate=maxima[3];
         nan_elem_count=var.mpi->sum(nan_elem_count);
     }
 #endif
@@ -2050,18 +2126,39 @@ double compute_dt(const Param& param, Variables& var)
         dt_elastic = std::min(dt_elastic, global_dt_min);
 #endif
     // The step is the smallest of the limits, times dt_fraction.
-    const double dt_hydro_diffusion = hydro_diffusivity > 0
-        ? 0.5 * minl * minl / hydro_diffusivity : std::numeric_limits<double>::max();
-    const double dt_hydro_global = hydro_diffusivity > 0
-        ? dt_hydro_diffusion * param.control.hydraulic_dt_multiplier : dt_hydro_diffusion;
+    // The single-rate estimate uses max D and the minimum mesh altitude.
+    double dt_hydro_global = std::numeric_limits<double>::max();
+    // At zero the pressure solver alone enforces the diffusion limit.
+    // Keep the elementwise bound for the coupling predictor below.
+    if (hydro_bound > 0 && param.control.hydraulic_dt_multiplier != 0)
+        dt_hydro_global = subcycled ? 0.5 * param.control.hydraulic_dt_multiplier / hydro_bound
+                                    : 0.5 * minl * minl / hydro_bound;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
                           dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
                 param.control.dt_fraction;
+    const double ceiling = dt;
+    constexpr double target = 0.05;
+    if (adaptive && hydro_bound > 0) {
+        const double single = 0.5 * param.control.dt_fraction / hydro_bound;
+        dt = inventory_step(dt,single,opening_rate,relative_mass_rate,estimate && var.new_porosity_at_vertex,target);
+    }
+    double stress_ratio = 0, volume_ratio = 0;
+    if (estimate) {
+        stress_ratio = normal > 0 ? correction/normal : 0;
+        volume_ratio = rate_scale > 0 ? rate_change/rate_scale : 0;
+        dt = std::min(dt,coupling_step(ceiling,var.dt,std::max(stress_ratio,volume_ratio),target));
+    }
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
                   << dt_hydro_global << " " << dt_advection << " " << dt_elastic
                   << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
+        if (estimate)
+            std::printf("  Coupled step %d: h=%.17g ceiling=%.17g stress=%.17g volume=%.17g next=%.17g\n",
+                        var.steps,var.dt,ceiling,stress_ratio,volume_ratio,dt);
+        if (param.control.hydraulic_dt_multiplier == 0)
+            std::cout << "  Automatic mechanics step = " << dt
+                      << " sec, diffusion intervals = " << 2*hydro_bound*dt << "\n";
     }
     if (dt <= 0) {
         if (mpi_reports(var))
@@ -2075,6 +2172,27 @@ double compute_dt(const Param& param, Variables& var)
     }
     
     return dt;
+}
+
+constexpr int pressure_storage_index = 4, invalid_storage_index = 5;
+
+#pragma acc routine seq
+static inline void assemble_hydraulic_storage(const Param &param, const Variables &var,
+                                             int e, ElemCacheAccessor tr)
+{
+    if (hydraulic_element(*var.mat, e)) {
+        const double storage = hydraulic_storage(param, *var.mat, e);
+        const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
+        tr[pressure_storage_index] = storage * (*var.volume)[e] / NODES_PER_ELEM;
+        tr[invalid_storage_index] = !(storage > 0 && std::isfinite(storage)) ||
+                                  !std::isfinite(diffusivity) || diffusivity < 0 ||
+                                  (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e))) ||
+                                  (var.structural_porosity && !((*var.structural_porosity)[e] >= 0 &&
+                                                            (*var.structural_porosity)[e] < 1));
+    } else {
+        tr[pressure_storage_index] = 0;
+        tr[invalid_storage_index] = 0;
+    }
 }
 
 void compute_mass(const Param &param, const Variables &var,
@@ -2097,13 +2215,14 @@ void compute_mass(const Param &param, const Variables &var,
     const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
     if (hydraulic) var.hydro_step_limit = 0;
     var.thermal_step_limit = 0;
-    constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, nodal_pressure_storage, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, nodal_pressure_storage, ymass, \
+        pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, nodal_pressure_storage, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, nodal_pressure_storage, ymass, \
+        tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
 #endif
     {
@@ -2120,7 +2239,7 @@ void compute_mass(const Param &param, const Variables &var,
             if (param.control.is_quasi_static) {
                 const double speed = param.control.use_global_velocity_scaling
                     ? std::min(pseudo_speed_ATP,
-                               std::sqrt(mass_scaling_modulus(param, *var.mat, e) / var.mat->rho(e)))
+                               std::sqrt(mass_scaling_modulus(param, bulk, shear) / var.mat->rho(e)))
                     : pseudo_speed;
                 rho = bulk / (speed * speed);
             } else if (param.control.has_hydraulic_diffusion) {
@@ -2134,21 +2253,7 @@ void compute_mass(const Param &param, const Variables &var,
             double m = rho * (*var.volume)[e] / NODES_PER_ELEM;
             const double tm = has_temperature_transport(param)
                 ? var.mat->vol_heat_capacity(e) * (*var.volume)[e] / NODES_PER_ELEM : 0.0;
-            if (hydraulic) {
-                if (hydraulic_element(*var.mat, e)) {
-                    const double storage = hydraulic_storage(param, *var.mat, e);
-                    const double diffusivity = hydraulic_mobility(*var.mat, e) / storage;
-                    tr[hydraulic_mass_slot] = storage * (*var.volume)[e] / NODES_PER_ELEM;
-                    tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
-                                              !std::isfinite(diffusivity) || diffusivity < 0 ||
-                                              (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e))) ||
-                                              (var.structural_porosity && !((*var.structural_porosity)[e] >= 0 &&
-                                                                        (*var.structural_porosity)[e] < 1));
-                } else {
-                    tr[hydraulic_mass_slot] = 0;
-                    tr[hydraulic_check_slot] = 0;
-                }
-            }
+            if (hydraulic) assemble_hydraulic_storage(param, var, e, tr);
             const double ym = 9 * bulk * shear / (3 * bulk + shear) / NODES_PER_ELEM; // Young's modulus
 
             tr[0] = (*var.volume)[e];
@@ -2161,7 +2266,7 @@ void compute_mass(const Param &param, const Variables &var,
         #pragma omp master
 #endif
         {
-            mpi_begin_gather(var,tmp_result,hydraulic ? hydraulic_check_slot : hydraulic_mass_slot);
+            mpi_begin_gather(var,tmp_result,hydraulic ? invalid_storage_index : pressure_storage_index);
         }
 #if !defined(ACC) && defined(USEMPI)
         #pragma omp barrier
@@ -2198,7 +2303,7 @@ void compute_mass(const Param &param, const Variables &var,
                     mass[n] += tr[1];
                     if (has_temperature_transport(param))
                         tmass[n] += tr[2];
-                    if (hydraulic) nodal_pressure_storage[n] += tr[hydraulic_mass_slot];
+                    if (hydraulic) nodal_pressure_storage[n] += tr[pressure_storage_index];
                     ymass[n] += tr[3];
                 }
             }
@@ -2212,7 +2317,7 @@ void compute_mass(const Param &param, const Variables &var,
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
         for (int e = mpi_eb; e < mpi_ee; ++e)
-            invalid_hydraulics |= tmp_result[e][hydraulic_check_slot] != 0;
+            invalid_hydraulics |= tmp_result[e][invalid_storage_index] != 0;
         #pragma acc wait
         if (mpi_any(var, invalid_hydraulics))
             die_together(EXIT_RUNTIME_NAN, "Invalid current hydraulic properties.");

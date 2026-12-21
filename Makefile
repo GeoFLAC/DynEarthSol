@@ -630,6 +630,7 @@ SRCS =	\
 	fields.cxx \
 	geometry.cxx \
 	hydraulics.cxx \
+	hydraulic_response.cxx \
 	point_sources.cxx \
 	ic.cxx \
 	ic-read-temp.cxx \
@@ -670,6 +671,7 @@ INCS =	\
 	geometry.hpp \
 	gwb.hpp \
 	hydraulics.hpp \
+	hydraulic_response.hpp \
 	ic.hpp \
 	ic-read-temp.hpp \
 	input.hpp \

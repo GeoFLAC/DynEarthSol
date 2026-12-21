@@ -55,14 +55,514 @@ python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechan
 
 ### Separate mechanics and Darcy time steps
 
-`control.hydraulic_dt_multiplier` multiplies the diffusion bound on the
-automatic global step. The pressure solver uses its assembled diffusion bound to choose the actual
-substep count. The explicit hydraulic wave limit
+With explicit finite-density flow and an automatic mechanics step, DES
+defaults to `hydraulic_dt_multiplier = 0`. Omit the multiplier in this case.
+
+```ini
+[control]
+has_hydraulic_diffusion = yes
+fluid_mass_option = 1
+fixed_dt = 0
+```
+
+The default is 1 for linear storage, prescribed steps and PT. An explicit
+value of 1 keeps the global diffusion limit for automatic stepping.
+Use it to reproduce a run that used that limit, including on restart.
+
+At zero, DES takes the minimum of the wave CFL and all other applicable
+mechanics, advection and thermal limits, scales it by `dt_fraction`, and
+applies the finite-density predictions below when applicable. Darcy
+diffusion constrains the internal pressure steps. This requires explicit
+pressure coupling (no PT, and pressure feedback in quasistatic runs).
+The linear storage solver uses explicit pressure substeps. The finite-density
+solver can also use stabilized stages, local time stepping and a compact
+exponential response for fast pressure differences.
+
+For positive values, `control.hydraulic_dt_multiplier` adds a diffusion
+limit to the mechanics step. Let $h_e$ be the smallest altitude of element
+$e$ and $D_e$ its hydraulic diffusivity bound. At a multiplier
+of one DES uses $(\min_e h_e)^2/(2\max_e D_e)$. For a multiplier $m>1$
+DES uses $m\min_{e:D_e>0} h_e^2/(2D_e)$ so a fine, impermeable cell
+cannot set the diffusion scale for distant permeable rock. If every
+$D_e$ vanishes, diffusion imposes no limit. The pressure solver uses
+its assembled bound to choose the substeps. The explicit hydraulic wave limit
 applies to explicit mechanics. With pseudo-transient mechanics, check
 accuracy by reducing the multiplier or timestep when deformation and pressure
 change on comparable time scales. In Terzaghi's instantaneous loading problem,
 resolve the load and initial transient with small common steps before
 increasing the multiplier during consolidation.
+
+For finite-density water with explicit pressure coupling, automatic steps
+at $m=0$ or $m>1$ can shorten near first wetting. Let $h$ be the
+proposed mechanics interval after all limits and `dt_fraction`. For
+$B=\max_e(D_e/h_e^2)>0$, define $h_D=\mathrm{dt\_fraction}/(2B)$ and
+$h_f=\max(h/4,h_D)$. The wetting adjustment never increases $h$.
+
+* At the wet edge of an initially intact element, DES extrapolates one
+  elastic stress increment at fixed strength. Let $t_y$ be the predicted
+  time to the shear or tensile surface. If $t_y\le h$, automatic coupling
+  ($m=0$) approaches contact with $\min(h,h_f,\max(h_{min},t_y/2))$.
+  Here $h_{min}=\max(h_D,0.05h_f)$. Recomputing this floor from the
+  unrestricted interval avoids a sequence of cuts tending to zero.
+  The stress update locates contact on the actual elastic trial path.
+* Otherwise the preceding interval $\Delta t$ gives an inventory rate
+  $r=\max |M_1-M_0|/(\Delta t\max(M_0,M_1))$. Here $M_i$ is physical water
+  mass on a nodal patch, excluding the splitting buffer. The maximum covers
+  free nodes with positive final mass and a pressure change. For $r>0$
+  the next interval is $\min(h,\max(h_{min},0.05/r))$. Filling at constant
+  vent pressure alone does not shorten the step.
+* For $m>1$ or without evolving openings the floor remains $h_f$ and the
+  forecast selects $\min(h,h_f)$. Fixed steps and $m=1$ retain their
+  usual limits. The 5% target guides step selection. Check the achieved
+  accuracy by refining the time interval.
+
+To predict whether incoming water can pressurize a new pore, the solver
+first computes the dilation without that water. This trial uses the same
+plastic return and dilation limit as the stress update. A negative
+pressure-shifted yield intercept can rule out the closed form. In that
+case the full return still determines how much water the opening needs.
+The trial changes no history. Only the accepted transport step moves water.
+
+### Automatic coupling interval
+
+At $m=0$ explicit finite-density runs also compare two time integrals
+after the pressure correction, momentum update and velocity constraints.
+Let $H$ be the CFL and other mechanical limits after `dt_fraction`,
+before the wetting adjustments above, and $h$ the step just completed.
+The estimates compare endpoint quadrature with a linear ramp over $h$.
+
+* For the load on the solid, use the maximum absolute isotropic stress
+  correction divided by the largest absolute mean normal stress just
+  before or after correction in the coupled cells. This is $r_s$.
+* For the loading of the water, evaluate the velocity divergence $d_0$
+  and $d_1$ at the two endpoints on the same final simplex. Let $L$
+  denote the longitudinal modulus used by the wave limit and $B_u$ its
+  undrained increment. In a homogeneous saturated material
+  $B_u=\alpha^2 M$ with Biot modulus $M$. Use the same corner bound as
+  the wave calculation for evolving pores. The second ratio is
+  $r_v=\max_e B_{u,e}|d_1-d_0|/\max_e[L_e\max(|d_0|,|d_1|)]$.
+  This scales the variation of the volumetric loading by its mechanical
+  effect. The ratio vanishes when the fluid provides no stiffness.
+
+Take a ratio with zero scale as zero. For $r=\max(r_s,r_v)>0$, the
+normalized endpoint discrepancy is $hr/(2H)$. With smooth loading the
+local discrepancy is quadratic in the step for fixed reference scales.
+Using the [first-order step controller](https://sundials.readthedocs.io/en/v6.0.0/arkode/Mathematics_link.html)
+with a 5% target gives a prospective interval
+$\sqrt{0.1hH/r}$. Clip it to $[H/4,H]$ and take the smaller of this
+interval and the wetting prediction. Without a signal the coupling
+estimate allows $H$. Even sealed pores can change the interval.
+Remeshing may shorten it again. Restart uses the saved next interval
+when the timestep controls are unchanged.
+
+The two ratios are indicators. They do not bound the accumulated
+error in pressure, strain or velocity. A first step has no preceding
+signal. Abrupt loading, yielding and changes in wetting can violate
+the smoothness assumption. No step is repeated by this controller.
+Use smaller `dt_fraction` values to check the coupled solution at
+matched physical times.
+
+With `debug.dt` enabled, the automatic mode reports the selected interval
+$\Delta t$ in seconds and the dimensionless ratio $2 B\Delta t$. This
+ratio compares the interval to the elementwise diffusion estimate before
+safety scaling. The assembled pressure rows and integration method
+determine the actual stage count. The `Coupled step` line gives the
+completed interval, ceiling and next interval in seconds and the
+dimensionless stress and volume ratios.
+
+For explicit finite-density coupling, `debug.dt` also reports the
+largest local discrepancy in the time integral of the isotropic
+stress correction, in Pa s. With $h$ the mechanical step and
+$c_e$ the normal stress increment applied by the hydraulic corrector,
+the diagnostic is $h\max_e |c_e|/2$. It compares holding the final
+correction over the step with a linear ramp from zero to that value.
+It includes the change of frame stiffness in the mean stress and is
+evaluated before nodal smoothing. For smooth loading it scales as
+$O(h^2)$ per step. It omits deviatoric rescaling and cannot bound
+trajectory error or detect a pulse that returns to its initial value.
+It does not change the mechanical CFL or require a second solve.
+
+For finite-density water, a prescribed pressure contributes to boundary
+exchange and donor limits. Only free pressures constrain pressure diffusion.
+In isothermal flow without sources or imposed fluxes, a vented opening
+with no host pores can be empty or drain at zero pressure. While it
+receives no water, a mass change affects its fill. Its saturated pressure
+slope sets neither the diffusion nor the density drift limit. The local
+flux sampling and donor inventory checks still apply. Each assembly
+restores both pressure limits as soon as inflow occurs. If the net
+rate equals the negative outgoing rate, a small incoming transfer
+may have been lost to rounding. In that case the solver checks the
+signed pairs before dropping either limit. Empty, isolated nodes
+need no pair scan.
+
+DES can group up to eight initial hydraulic step lengths when the mechanics
+interval spans at least sixteen such steps. This applies to isothermal
+transport with constant pressure or sealed boundaries, without wells or
+point sources. Other cases use a common hydraulic step.
+
+Elements touching a node with a shorter local limit recompute their Darcy
+flux on each fine step. All corners of these elements update pressure on
+that step. A smooth slow element uses one shared Darcy flux over its
+window $W$. Predict the midpoint pressure at a free node from the net
+mass inflow $q_i$ and the local storage slope $C_i$ including lag,
+
+$$p_i^*=p_i+\frac{W q_i}{2 C_i}.$$
+
+Keep prescribed pressures fixed. Evaluate the same P1 gradient, gravity,
+density and upwind rule at these pressures. This centers the transport
+term for frozen geometry. Retention, a changing wet front or a predicted
+log-density change above 0.05 keeps the initial sample. Neither motion
+nor a shortened window is guaranteed second-order accuracy. The donor
+limit and the two opposite mass transfers still apply on each fine step. After a rejected Euler step, the donor
+can supply the same mass over a shorter time. DES recomputes the limit
+from the original edge fluxes for the new step. Advected heat follows
+the accepted mass transfer. Conduction is unchanged. All pressures
+synchronize before surface exchange, remeshing or output. As with other first-order
+[flux partitions](https://arxiv.org/abs/1310.7168), check transient accuracy
+by reducing the physical step.
+
+For explicit mechanics, a step spanning at least 64 initial hydraulic
+limits can use [RKL2](https://arxiv.org/abs/1702.05487), an
+explicit stabilized Runge–Kutta–Legendre scheme. It uses the same
+isothermal boundary and source conditions as the local integrator.
+For a cycle of duration $t$ and current row limit $d$, DES uses the
+smallest odd $s\ge 3$ satisfying $t/d \le (s-1)(s+2)/4$. This is a
+stability requirement for the frozen diffusion operator. It does not
+bound the error in the coupled solution.
+
+The quadratic extension assumes a real nonpositive diffusion spectrum.
+Density upwinding and gravity can break symmetry. For each free row,
+sum $\beta (|F|+\rho_{max}|Q_g|)$ over pairs in its incident elements.
+Here $F$ is the instantaneous mass flux and $Q_g$ is the volumetric
+gravity contribution. Call this conservative bound $D_i$. DES checks
+$t D_i \le C_i/2$ over the entire RKL2 cycle. The exponential update
+checks the explicit remainder over each stage. This extra screen
+limits drift independently of the Legendre stage count. It does not
+prove stability for every nonlinear or nonsymmetric operator.
+
+A quiescent state can use one cycle for the entire physical step $h$.
+This requires zero volume, pore and shear motion, no opening material
+or carried mass correction, and both incoming and outgoing transfers
+over $h$ below one machine epsilon times local mass (or zero).
+The usual first cycle spans $u=h/7$. When $64\le h/d\le 640$,
+DES can probe the transient in a three-stage cycle of length $2d$
+instead. At the first common time it measures the change in flux
+before choosing the remaining cycles.
+
+- If the row limit grows by a factor of eight or more, each remaining
+  seventh splits into three to damp the pressure transient.
+- Otherwise DES retains seven cycles for large changes in log density,
+  pressure or net flow. The density check is
+  $\beta |q|h>0.05(dM/dp+\mathrm{lag})$ on free active rows, where $q$
+  is endpoint net inflow and $\beta$ is fluid compressibility. Rows
+  with a limit below $h$ also check $|p(u)-p(0)|>0.05|p(0)|$.
+  For free rows with positive storage slope and limit below $6h$, the
+  flow check compares the signed transfer $Q$ over $u$ to $u q$.
+  The defect is $E=\max |u q-Q|$. Scale it by
+  $A=\max_i\max(|Q_i|, u|q_i|,0.05u(q_{in,i}+q_{out,i}))$.
+  The last term limits sensitivity to cancellation. Grouping requires
+  $(h-u)E\le 0.05uA$. After a short probe with $E>0.05A$, the
+  regular damping schedule adds one cycle per factor of two in
+  $\min(1,E/A)/0.05^2$, rounded up. This estimates damping cost.
+  It is independent of the conservation check.
+- For smoother flow the middle $5u$ initially uses one cycle per 128
+  current row limits, rounded up and bounded between two and five
+  cycles. A suffix of this block can shift time into the last cycle.
+  DES tests each suffix and maximizes the net saving in odd stages,
+  allocating time in proportion to stage capacities. This cannot
+  lengthen the longest cycle.
+- When two interior cycles remain and the above free storage rows
+  also satisfy $6|p(u)-p(0)|\le 0.05|p(0)|$, DES compares this schedule
+  with two alternatives. The first combines the interior into $5u$
+  and retains the final $u$. The second combines the entire remaining
+  $6u$. Each merge must reduce both stage count and predicted work.
+
+A cycle costs $W+(s-1)A$ visits, counting one per element and per
+pressure row. $W$ counts the full mesh and $A$ counts the fine set.
+The first partition estimates three fine sets using local row limits
+below $h$, $5h$ and $6h$. The first set gives a lower bound for the
+unmerged schedule under frozen row limits. The two larger sets account
+for promotions during longer cycles, including nodes shared by several
+elements. Counts exclude MPI ghosts and reuse existing reductions.
+Actual masks and stage counts are recomputed at synchronization.
+
+These are scheduling heuristics. Each stage still checks stability
+and donor inventory. In a mesh without initial host pores, the intrinsic
+mobility is fixed during transport. A cell with exactly zero mobility
+then contributes neither a flux nor a diffusion row and cannot promote
+a neighbor to the fine time grid. For other cells the flux may be frozen
+only if every corner permits both the physical step and seven times the
+proposed interval. Nodes touching a fast element update pressure at every
+stage. Other nodes accumulate the constant transfer once at the
+common time, including any donor corrections incurred along the way.
+The signed transfers at the two ends of each edge remain opposite.
+At a depleted donor the pair history records the accepted transfer.
+With `debug.dt`, the donor-limited RKL2 count includes each accepted
+stage that rewrites the history for a later stage, once across all ranks.
+A rejected cycle clears its count. If a limiter is active, the nominal
+RKL2 order can drop.
+A tighter stability limit, a
+partly saturated retention law, or a failed inverse restarts the
+mechanical step with Euler transport. A vented opening can still fill
+or drain. Limiting transfers at that front can reduce the time order.
+
+When a new pore tightens the diffusion bound, Euler resolves the first
+inflow. If the fine step shrinks during a frozen interval, the next
+synchronization uses the shorter of the scheduled interval and eight
+current fine steps, with the same half-step allowance at the end.
+Both endpoints receive the transfer integrated over the actual elapsed
+time. This lets the solver reassess a new pressure mode without waiting
+for a clock chosen before the pore filled.
+
+At a common time, each newly active node that still violates the
+initial Euler bound or the rejected polynomial bound must have positive
+pressure and satisfy
+`|dM/dt - M/t| ΔT ≤ (dM/dp + lag) p` before RKL2 can resume. Here
+`t` is elapsed time in the mechanical step, `dM/dt` is net inflow and
+`ΔT` is one seventh of the mechanical step. For initially zero mass and storage,
+`M/t` estimates the demand of the growing pore. This estimate only selects
+the integrator. Both methods conserve paired fluxes and invert the same
+mass law. For a newly open corner with water, positive liquid pressure
+indicates filling is complete even before the corner history is saved.
+The diffusion bound can then use the common density on a fully wet
+stencil. RKL2 can restart once, spacing at least seven new endpoints
+at equal ratios of elapsed time. If density drift restricts the first
+span, DES increases the number of remaining endpoints. This balances
+the stage counts when storage grows in proportion to time. These restart intervals keep the physical
+step as the threshold for freezing flux. The donor depletion limit applies
+to each attempted stage. A second rejection repeats the full step with Euler.
+
+### Exponential integration of fast pressure differences
+
+During isothermal, explicit finite-density transport a few saturated
+nodes can set a much smaller diffusion limit than the rest of the mesh.
+DES can integrate their linearized pressure response over a local step
+instead of resolving the decay with RKL2 stages. This selection leaves
+the permeability, water law and mechanical CFL unchanged.
+
+Let $F$ be the selected free pressure nodes and $r$ the instantaneous
+net mass inflow, including gravity and donor density. At the start of
+the mechanical step, assemble the columns $K_{:F}$ of the positive P1
+diffusion operator using the element mean density. The diagonal $C$
+samples the derivative of stored mass with respect to pressure halfway
+along the prescribed deformation at the starting pressure. The forcing
+$g$ on $F$ includes $r_F$, the carried split correction and the mass
+rate needed to account for changing pore volume at fixed pressure.
+For a local step of length $d$, freeze these coefficients in
+$C\dot u=g-K_{FF}u$, with $u(0)=0$. The mean pressure increment is
+
+$$
+ \bar u=d C^{-1/2}\varphi_2(-d C^{-1/2} K_{FF} C^{-1/2}) C^{-1/2}g,
+ \qquad \varphi_2(z)=(e^z-1-z)/z^2,\quad \varphi_2(0)=1/2.
+$$
+
+Accumulate $d(r-K_{:F}\bar u)$ on all recipients, including prescribed
+pressure reservoirs. Each correction column sums to zero. A zero net
+inflow at a fast node can still sustain flow between its neighbors.
+The usual mass inverse recovers pressure and liquid content. For the
+frozen linear problem the decaying modes approach equilibrium as their
+rates grow, while conserved modes retain their storage. Frozen exterior
+pressures and coefficients give a first-order approximation in general.
+
+DES tries this path at 256 or more initial stabilized row times per
+mechanical step. The exponential already damps the fast linear modes.
+DES prices two through seven equal updates, keeping at least one
+interior evaluation of the nonlinear flux. For shorter steps it also
+prices seven intervals with two through eight local subdivisions.
+All choices must satisfy the explicit drift and inventory bounds and
+at least halve the nominal RKL2 stage count. For longer steps DES also
+checks estimated changes in log density and log volume against the
+squared motion allowance. An initially empty node gaining water rules
+out these longer steps.
+
+A stationary element with a closed vertex can share saturated nodes
+with fully open elements. Only complete elements enter $K$. The whole
+flux of the incomplete element stays in $r$, with its full explicit
+row bound checked at setup and during transport. This keeps both ends
+of every pair together and preserves symmetry of the frozen operator.
+A dry endpoint or a new opening on that stencil still excludes the
+affected column. No water or permeability threshold is needed.
+
+An explicit exterior row with pressure rate $v_i$ and row time
+$\tau_i$ contributes a rectangle-rule estimate
+$\beta_i d^2 |v_i|/(4\tau_i)$ for the change in log density.
+It uses the local rate as a proxy for the rate across the stencil.
+Reject the clock if this estimate exceeds the squared motion allowance.
+This screen estimates a local error in freezing the exterior pressure.
+It cannot bound the temporal error of the coupled model.
+
+For each remaining clock, compare the cost of visiting all nodes, pairs
+and storage corners with the estimated cost of each pressure response.
+Include setup and repeated applications. Stop searching once the visits
+alone would cost as much as the best complete plan. The selected clock
+still has to pass the stability tests at each stage.
+
+For each candidate clock, join two free pressure nodes when either
+off-diagonal entry of the assembled $K_{FF}$ is nonzero. The resulting
+connected components give diagonal blocks up to permutation. A matrix
+function acts independently on these blocks. A slow node or a pressure
+reservoir can receive corrections from several blocks. DES sums those
+contributions before recovering the nodal pressure.
+
+For small blocks DES computes the response once per mechanical step
+by [scaling and doubling](https://doi.org/10.1016/j.apnum.2008.03.035).
+For block orders $b_i$, it compares the storage $\sum_i b_i^2$ with the
+element stencil footprint and the setup work $\sum_i b_i^3$ with the
+RKL2 visits saved. MPI ranks reduce the packed blocks and capacities
+together. Each fine step then needs a reduction of the compact forcing
+vector and a multiplication by the cached response weights.
+
+For larger blocks DES can compute the same mean increment as a
+[matrix function applied to a vector](https://doi.org/10.1017/S0962492910000048).
+It stores the P1 neighbor weights as compressed sparse rows.
+The work of each polynomial sweep scales with the number of active
+links. The same weights deliver the final flux correction to all rows,
+including slow nodes and reservoirs.
+
+**Choose a spectral interval.** The matrix $A=d C^{-1}K_{FF}$ is
+similar to a symmetric positive semidefinite matrix. For any positive
+vector $v$, its eigenvalues lie between zero and
+$B(v)=\max_i (|A|v)_i/v_i$, by diagonal scaling and the row norm.
+Compare unit weights, $v_i=1/\sqrt{\tau_i}$ from the row times, and one
+additional scaling by $|A|v$. Keep a positive weight on a zero row.
+
+To evaluate this last bound across MPI ranks, use a block diagonal
+upper bound on the quadratic form of $K_{FF}$. A cross-rank entry
+obeys
+$$
+ 2 K_{ij} u_i u_j \le |K_{ij}|\left((v_j/v_i)u_i^2+(v_i/v_j)u_j^2\right).
+$$
+Moving these terms to the two local diagonals leaves the first absolute
+row product unchanged. Each rank can now test both scalings on its own
+block. The maximum of their local bounds covers the full operator.
+The actual recurrence still uses every cross-rank link.
+
+**Choose the degree.** With spectral bound $B$, apply the interpolant
+of $f(z)=\varphi_2(B(z-1)/2)$ at $I-2A/B$ by the three-term recurrence
+starting from $d C^{-1}g$. The [cosine expansion of the exponential](https://dlmf.nist.gov/10.35#E2)
+in $f(z)=\int_0^1(1-t)e^{-Bt/2}e^{Btz/2}\,dt$ gives nonnegative
+Chebyshev coefficients. At the extrema of $T_m$, each omitted mode
+aliases to a mode with absolute value at most one on $[-1,1]$.
+The interpolation error is at most twice the coefficient tail.
+Since $T_k(\cosh s)\ge e^{ks}/2$, for $a=B(\cosh s-1)/2>0$ this gives
+$$
+ \|f-p_m\|_\infty \le 4 f(\cosh s)e^{-(m+1)s}
+ < 4 e^{a-(m+1)s}/a^2.
+$$
+DES sets $a=-\log(\epsilon)$ and chooses the smallest positive degree
+meeting this bound at double precision $\epsilon$. The cosine transform
+pairs opposite samples. The constant term enforces $\varphi_2(0)=1/2$.
+The estimate controls interpolation in the storage-weighted norm in
+exact arithmetic. It excludes roundoff, coefficient freezing and
+splitting between mechanics and flow.
+
+Setup uses $O(m^2)$ scalar work for the cosine transform. Each application
+takes $m$ sweeps over the selected rows and their links. An increasing
+diffusion rate or a larger time step can increase $m$. The scheduler
+compares setup and row visits with the flux pairs and nodal inversions
+saved over seven nominal RKL2 cycles. If neither exponential method fits,
+the stabilized or Euler path remains available. The cost estimates do
+not change stability or mass checks.
+
+For a pressure region crossing MPI partitions, the first application
+measures the cost of exchanging a single layer relative to local work.
+When communication dominates, DES can advance several Chebyshev terms
+per exchange using a [matrix powers kernel](https://bebop.cs.berkeley.edu/pubs/mohiyuddin2008-ipdps-akx.pdf).
+For $s$ remaining products in a batch, the current term needs $s$ layers
+of neighbors. The previous term enters pointwise, so it needs only $s-1$
+layers, as do the matrix rows. Each product drops the outermost layer.
+This gives the same owned terms as exchanging every product. The first
+batch needs no previous term. A shorter final batch requests only its
+own layers. Each owner sums its terms and exchanges one layer for the
+flux correction. Depth one retains the ordinary neighbor exchange.
+
+The depth is a performance estimate. With $r$ the largest rank ratio
+of communication to local time (capped at one) and $f$ the largest
+ghost-to-owned node ratio, DES balances $r/s$ against $s(f+1/m)$ for
+overlap work and setup. Only sparse rows cross the network during setup,
+with collective message counts. A wider overlap can send more bytes
+while reducing synchronization. It changes neither $m$ nor the time step.
+
+The local clocks and explicit bounds remain active outside the selected
+rows. The step must use explicit isothermal transport with no active
+retention law, imposed flux, time-varying boundary or well source.
+The selected patch needs positive storage and fully occupied conducting
+corners. An existing saturated pore can have zero new-pore filling
+when the node has no newly created or growing pore space. The node
+owner checks its incident elements, including ghost cells, before
+admitting the node to the pressure block. The selection uses the 5% motion
+allowance to check capacity drift, tightening row limits and changes
+in log density. A rejected trial restores the step and retries the
+ordinary stabilized or Euler path. These guards do not estimate the
+full coupling error. Check convergence under timestep refinement,
+particularly across wetting fronts and remeshing.
+
+### Vanishing storage in connected pores
+
+Water in a small pore can equilibrate rapidly even when very little
+water moves. When the limiting row time is below $\sqrt{\epsilon}$
+times the mechanical interval $H$, DES checks stationary created pores
+for fast pressure relaxation. A pressure row needs positive storage and
+weak feedback on exterior inventories. A single row uses the secant of
+mass inflow against stored mass, including a possible vent event.
+
+For connected saturated rows, freeze the exterior pressures and let
+$r_F$ be the signed mass inflow assembled from Darcy pairs. Let $M_F$
+be the corresponding patch masses. Solve two local balances by explicit
+residual relaxation on the incident elements,
+
+$$
+ r_F(p_*) = 0, \qquad
+ r_F(\bar p) = \frac{M_F(p_*,t+H)-M_F(p^n,t)}{H}.
+$$
+
+For affine flux at fixed exterior pressures the first equation gives
+the steady limit. Integrating the mass balance gives the second equation
+when the endpoint has equilibrated. This is related to
+[eliminating interior pressures](https://arxiv.org/abs/1102.2950)
+in a grounded conductance network. A disconnected cluster with no
+exterior pressure retains its constant mode and stays on the ordinary
+transport path. For nonlinear density and evolving exterior pressures
+these equations approximate the endpoint and integrated transfer.
+
+Each simplex contributes the same signed transfer to its endpoints.
+Preserve the small endpoint inventory directly and pass the remaining
+balance residual along decreasing graph distance to exterior storage.
+A pressure reservoir records its share as a boundary reaction.
+Reject a component if the residual stops decreasing or the mean and
+endpoint differ by more than the squared motion allowance in log
+density. Independent components retain their accepted updates. Ranks
+exchange trial values only for shared patches and reuse the active halo.
+
+### Diagnostics and checks
+
+Use `debug.dt` to inspect Euler startup steps, local intervals, RKL2
+cycles and stages, and exponential steps with their selected row and block counts.
+The `local-steps` case in `check_mass.py` compares a saturated block between
+two reservoirs with an independent Radau integration, including a
+case with an isolated intact layer. The `surface` case checks initially
+intact sediment deposited between mesh checks, plastic work at closure
+and in mixed cells, and the pressure response of vanishing trapped pores.
+It also tests the filling limit and the
+[local dilation response](pore-storage.md#pressure-feedback-during-dilation)
+with and without drainage, distinguishing point contact from an
+exposed pressure facet.
+
+The `local-steps` case checks the transition from Euler to RKL2 during
+first wetting and compares both schemes with an independent time
+integration of the two-layer diffusion problem. A separate case uses
+two aquifers with different permeabilities separated by an impermeable
+layer and compares both pressure fields to a single Radau solve. It checks
+that one cycle preserves uniform pressure and that a boundary jump
+gets more cycles than the subsequent smoother flow. A gravity-driven
+column checks the explicit drift limit against the full density-dependent
+flux. Its hydrostatic pressure scale equals one fluid bulk modulus. A traction
+test checks both coupling indicators and restarts while the step is
+restricted. It compares pressure, stress, strain and velocity against
+two finer fixed-step runs at the same physical time.
+The `biot-limit` case checks the first stress correction against the
+independent sealed-cell law in compression and extension. The stability limit alone
+does not ensure that mechanical loading or a wetting transient is resolved.
 
 The regression compares a high-permeability Terzaghi column with a finer
 common step. A wave-limited case with physical inertia and zero damping

@@ -514,11 +514,11 @@ struct RunningMinimum {
 // isochoric extension creeps (mode_eta[2]). The dashpot acts at the midpoint
 // stress, and a null mode_eta gives the elastic increment.
 KelvinVector local_ti_increment(const TIStiffness& c, const KelvinVector& strain, const KelvinVector& old,
-                                double dt, const double* mode_eta, double pressure_shift)
+                                double dt, const double* mode_eta, double isotropic_stress_increment)
 {
     const double half_sum = 0.5 * (strain[0] + strain[1]);
-    double dmean = 2 * (c.a - c.n) * half_sum + c.f * strain[2] + pressure_shift;
-    double daxial = 2 * c.f * half_sum + c.c * strain[2] + pressure_shift;
+    double dmean = 2 * (c.a - c.n) * half_sum + c.f * strain[2] + isotropic_stress_increment;
+    double daxial = 2 * c.f * half_sum + c.c * strain[2] + isotropic_stress_increment;
     double axis_shear = 0, plane_shear = 0;
     if (mode_eta) {
         axis_shear = 0.5 * dt / mode_eta[0] * c.l;
@@ -1789,7 +1789,7 @@ double MatProps::mix_fluidity(int e, Add add, Scale scale) const
 // each mode viscosity harmonically and takes the closed form in its axis frame.
 // An element that mixes groups solves the 6 x 6 system.
 KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& old,
-                                           double dt, double pressure_shift, double& viscosity,
+                                           double dt, double isotropic_stress_increment, double& viscosity,
                                            double* viscous_work) const
 {
     const MaterialAnisotropy& a = *anisotropy;
@@ -1815,7 +1815,7 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
         const KelvinVector local_old = rotate_kelvin(a.to_axis[form], old, false);
         const KelvinVector local = local_ti_increment(
             a.element_love[e], rotate_kelvin(a.to_axis[form], strain, false), local_old,
-            dt, maxwell ? mode_eta : nullptr, pressure_shift);
+            dt, maxwell ? mode_eta : nullptr, isotropic_stress_increment);
         if (viscous_work && maxwell) {
             // Squared Kelvin projections onto the three dashpot modes.
             const auto s = deviatoric_midpoint(local_old, local);
@@ -1831,7 +1831,7 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
     KelvinVector rhs{};
     if (!maxwell) {
         for (int i = 0; i < KELVIN_DIM; ++i) {
-            rhs[i] = pressure_shift * identity[i];
+            rhs[i] = isotropic_stress_increment * identity[i];
             for (int j = 0; j < KELVIN_DIM; ++j) rhs[i] += elastic[i][j] * strain[j];
         }
         return rhs;
@@ -1859,7 +1859,7 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
     for (int i = 0; i < KELVIN_DIM; ++i) {
         rhs[i] = strain[i];
         for (int j = 0; j < KELVIN_DIM; ++j)
-            rhs[i] += pressure_shift * elastic[i][j] * identity[j] -
+            rhs[i] += isotropic_stress_increment * elastic[i][j] * identity[j] -
                 dt_over_eta * fluidity[i][j] * old[j];
     }
     const auto increment = solve_cholesky(cholesky(system), rhs);
@@ -2391,7 +2391,7 @@ MatProps::PoreFrame MatProps::intact_frame(int e, double &opening_biot_slope) co
 
 double MatProps::created_porosity(int e) const
 {
-    if (!can_open(e)) return 0;
+    if (!has_opening_material_fraction(e)) return 0;
     double pore = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j)
         pore += (*new_porosity_at_vertex)[e*NODES_PER_ELEM+j];
@@ -2517,7 +2517,7 @@ double MatProps::mu_fluid(int e) const
 
 double MatProps::alpha_biot(int e) const
 {
-    if (!can_open(e)) return host_coupling(e);
+    if (!has_opening_material_fraction(e)) return host_coupling(e);
     return host_coupling(e)+opened_biot(e,created_porosity(e));
 }
 

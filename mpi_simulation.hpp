@@ -14,6 +14,13 @@ enum class MpiEntity { Node, Element };
 #include <utility>
 #include <vector>
 
+// Entries are ordered by graph distance. end[d] counts the rows
+// needed for d matrix-vector products without another exchange.
+struct MpiStencilRows {
+    int_vec ids;
+    std::vector<std::size_t> end{0};
+};
+
 enum class MpiEntity { Node, Element };
 // Call before parsing parameters: managed allocations must use this rank's GPU.
 void mpi_select_device();
@@ -52,6 +59,15 @@ public:
     void exchange(MpiEntity, std::initializer_list<std::pair<double*,int>>);
     void begin_exchange(MpiEntity, std::initializer_list<std::pair<double*,int>>);
     void finish_exchange();
+    // A non-null owner mask builds a subset during a full exchange.
+    // Subsequent exchanges use that subset until the next selection.
+    void exchange_active(std::initializer_list<std::pair<double*,int>>, double* mask = nullptr);
+    // Variable-depth halo for repeated sparse pressure products.
+    std::pair<double,double> clock_and_communication() const;
+    int_vec column_ends(int end);
+    void route(std::vector<double_vec>& messages);
+    void stencil_plan(std::vector<MpiStencilRows> send, std::vector<MpiStencilRows> recv);
+    void exchange_stencil(int depth, double* current, double* previous = nullptr);
     MpiNodeRows gather_rows(int pass) const;
     void collect(const Variables&, bool averages = false);
     void geometry(const Variables&);
@@ -64,6 +80,7 @@ public:
     void sum(double* data, int count);
     void maximum(double* data, int count);
     int sum(int value);
+    int prefix(int value);
     void maximum(int* data, int count);
     void report();
     // The manifest's [runtime.mpi] fields, gathered from every rank at start.

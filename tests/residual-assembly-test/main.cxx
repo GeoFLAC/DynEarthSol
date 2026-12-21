@@ -18,6 +18,7 @@
 #include "parameters.hpp"
 #include "fields.hpp"
 #include "hydraulics.hpp"
+#include "hydraulic_response.hpp"
 #include "point_sources.hpp"
 #include "bc.hpp"
 #include "rheology.hpp"
@@ -3364,6 +3365,33 @@ static void test_strain_pressure(bool scaled = false) {
     delete m->var.mat; delete m;
 }
 
+static void test_pressure_series() {
+    // Sample between interpolation nodes, including the conserved mode
+    // and both parities of the cosine transform.
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (double bound : {0.01, 1., 10., 100., 1000.}) {
+        const int degree = phi2_chebyshev_degree(bound);
+        const double a = -std::log(eps), s = std::acosh(1+2*a/bound);
+        check("pressure series tail",degree > 0 && 4*std::exp(a-(degree+1)*s)/(a*a) <= eps,1);
+        if (degree <= 0) continue;
+        double_vec coeff;
+        phi2_chebyshev_coefficients(bound,degree,coeff);
+        for (int i = 0; i <= 2*degree; ++i) {
+            const double z = 1.-double(i)/degree;
+            const long double x = .5L*bound*(1-z);
+            const long double exact = x == 0 ? .5L : (x+std::expm1(-x))/(x*x);
+            double sum = coeff[0], previous = 1., current = z;
+            for (int k = 1; k <= degree; ++k) {
+                sum += coeff[k]*current;
+                const double next = 2*z*current-previous;
+                previous = current;
+                current = next;
+            }
+            check("mean pressure mode",std::fabs(sum-exact) < 1.e-12L,1);
+        }
+    }
+}
+
 static void test_fluid_heat_transport() {
     std::printf("[Darcy heat transport, mixed capacity and bounded substeps]\n");
     auto* m = new Fixture(); build_mesh(*m);
@@ -4189,6 +4217,7 @@ int main(int argc, char** argv) {
     test_fluid_state();
     test_point_sources();
     test_well_screens();
+    test_pressure_series();
     test_fluid_heat_transport();
     test_strain_pressure();
     test_strain_pressure(true);

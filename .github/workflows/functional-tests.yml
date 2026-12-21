@@ -94,7 +94,7 @@ jobs:
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass opening surface relaxed-opening biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap repeated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass opening surface relaxed-opening local-steps biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap repeated-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
         python3 hydromechanics/check_hydraulic_input.py ../../dynearthsol2d
         python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
@@ -273,7 +273,7 @@ jobs:
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass opening surface relaxed-opening biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass opening surface relaxed-opening local-steps biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
 

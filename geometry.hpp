@@ -218,7 +218,8 @@ constexpr int dt_controls_version = 2;
 constexpr int dt_controls_v1_size = 11;
 double_vec dt_controls(const Param& param);
 
-double compute_dt(const Param& param, Variables& var);
+class HydraulicStep;
+double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled = nullptr);
 
 
 void compute_mass(const Param &param, const Variables &var,

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <vector>
 
@@ -344,6 +345,19 @@ inline bool hydraulic_dilation_predictor(const Param &param, const Variables &va
            (param.mat.rheol_type & MatProps::rh_plastic) && hydraulic_explicit_coupling(param);
 }
 
+// Only reduce the additional time allowed for subcycling.
+#pragma acc routine seq
+inline bool hydraulic_adaptive_step(const Param &param, const Variables &var)
+{
+    return param.control.hydraulic_dt_multiplier != 1 && !param.control.fixed_dt &&
+           var.fixed_stress_buffer && hydraulic_explicit_coupling(param);
+}
+
+inline bool hydraulic_coupling_control(const Param &param, const Variables &var)
+{
+    return param.control.hydraulic_dt_multiplier == 0 && hydraulic_adaptive_step(param,var);
+}
+
 #pragma acc routine seq
 inline bool hydraulic_strain_form(const Param &param)
 {
@@ -404,9 +418,11 @@ inline void fluid_means(const Variables &var, int e, double &p, double &t)
 #pragma acc routine seq
 inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p, double t)
 {
+    // Evolving frames recover porosity from strain at the trial pressure.
+    const double phi = var.mat->evolving_frame() ? 0 : var.mat->existing_porosity(e);
     auto state = fluid_state(*var.mat,e,(*var.ppressure)[n],(*var.temperature)[n],
-                             var.fluid_reference_temperature,var.mat->existing_porosity(e),p,t);
-    if (var.mat->can_open(e)) {
+                             var.fluid_reference_temperature,phi,p,t);
+    if (var.mat->has_opening_material_fraction(e)) {
         const auto frame = var.mat->pore_frame(e);
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             if ((*var.connectivity)[e][i] != n) continue;
@@ -438,7 +454,7 @@ inline double hydraulic_wave_increment(const Variables &var, int e, double inver
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         const auto state = nodal_fluid_state(var,e,conn[j],p,t);
         double coupling = alpha;
-        if (var.mat->can_open(e)) {
+        if (var.mat->has_opening_material_fraction(e)) {
             const double pore = (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j];
             coupling = var.mat->host_coupling(e)+var.mat->opened_biot(e,pore);
             if (coupling == 0) continue;
@@ -487,13 +503,13 @@ inline double hydraulic_bulk_density(const Param &param, const Variables &var, i
                    ratio*state.density*state.water_fraction/NODES_PER_ELEM;
         // Use the corner volumes of the mass balance for both saturations.
         // Created space has zero residual water and no capillary entry pressure.
-        if (water_sat && (var.mat->can_open(e) || var.mat->mixed_frame(e))) {
+        if (water_sat && (var.mat->has_opening_material_fraction(e) || var.mat->mixed_frame(e))) {
             capacity += state.porosity + (var.new_porosity_at_vertex ? (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j] : 0);
             water += state.water_fraction;
             mobile += state.porosity*state.host_effective + state.opened_water;
         }
     }
-    if (water_sat && (var.mat->can_open(e) || var.mat->mixed_frame(e))) {
+    if (water_sat && (var.mat->has_opening_material_fraction(e) || var.mat->mixed_frame(e))) {
         *water_sat = capacity > 0 ? water/capacity : 0;
         if (effective) *effective = capacity > 0 ? mobile/capacity : 0;
     }
@@ -757,24 +773,129 @@ public:
     void project_trial(const Param &param, Variables &var);
     void advance(const Param &param, Variables &var);
     void surface_exchange(const Param &param, Variables &var);
+    // Accepted explicit step only, consumed before remeshing.
+    const array_t &start_velocity() const { return initial_velocity; }
+    double correction_peak = 0, normal_scale = 0;
 private:
+    // Host only. Graph labels depend on the nonzero pattern, whereas
+    // a block response also depends on every entry of C, K and its clock.
+    struct PressureCache {
+        std::vector<std::array<int,2>> edges;
+        std::vector<int_vec> partitions;
+        int_vec widths;
+        double duration = 0;
+        double_vec packed, response;
+    };
+    std::unique_ptr<PressureCache> pressure_cache;
+    struct Subcycle;
+    struct Substep;
+    void capture_elements(const Param &param, const Variables &var, bool use_frame);
+    void capture_inventory(const Param &param, const Variables &var, int owned_nodes);
+#ifdef USEMPI
+    void exchange_transport_state(const Param &param, Variables &var, Subcycle &run, bool frame);
+#endif
+    void prepare_transport_heat(const Param &param, const Variables &var, const Subcycle &run);
+    void initialize_subcycling(const Param &param, const Variables &var, Subcycle &run);
+    void prepare_transport(const Param &param, Variables &var, Subcycle &run);
+    void resize_flux_history(int nelem);
+    void compute_transport_geometry(const Param &param, const Variables &var);
+
+    struct StageFluxAssembler;
+    struct RowClock;
+    void assemble_flux_rates(const Param &param, Variables &var, Subcycle &run, Substep &pass);
+    double boundary_flux_limit(const Param &param, const Variables &var, int owned_nodes,
+                               double time, double limit) const;
+    void compute_fluxes_and_dt(const Param &param, Variables &var, Subcycle &run, Substep &pass);
+    bool collect_equilibrium_cells(const Variables &var, const Subcycle &run, const int_vec &nodes, int_vec &cells) const;
+    void exclude_unresolved_pores(const Variables &var, int owned_nodes, int_vec &cells);
+    void route_equilibrium_residual(const Variables &var, Subcycle &run, const int_vec &cells,
+                                    const std::vector<int_vec> &layers, bool halo);
+    struct PoreBalance;
+    void solve_equilibrium_pressure(const Param &param, const Variables &var, Subcycle &run,
+                                    const int_vec &nodes, const int_vec &cells, bool halo,
+                                    PoreBalance &work);
+    void compute_equilibrium_fluxes(const Param &param, const Variables &var, Subcycle &run,
+                                    const int_vec &nodes, const std::vector<int_vec> &layers);
+    void find_fast_pores(const Variables &var, const Subcycle &run, double quasi_steady_dt_limit, int_vec &pending);
+    void exclude_unsafe_pores(const Variables &var, double tol, int_vec &pending);
+    void group_connected_pores(const Variables &var, Subcycle &run, int_vec &pending,
+                               std::vector<int_vec> &layers, int_vec &coupled);
+    void defer_pore_fluxes(const Variables &var, Subcycle &run);
+    enum class FluxAssembly { keep, recompute };
+    FluxAssembly select_quasi_steady_pores(const Param &param, const Variables &var, Subcycle &run, const Substep &pass);
+    FluxAssembly select_transport_method(const Param &param, const Variables &var, Subcycle &run, const Substep &pass);
+    struct ResponsePlan;
+    bool prepare_pressure_response(const Variables &var, Subcycle &run, double limit);
+    void plan_cycle(Subcycle &run, const Substep &pass) const;
+    bool compute_integration_stage_dt(Subcycle &run, Substep &pass) const;
+    void select_active_nodes_and_elements(const Param &param, const Variables &var, Subcycle &run, Substep &pass);
+    #pragma acc routine seq
+    void predict_slow_flux(const Param &param, const Variables &var, int e, double half);
+    struct LevelCounts;
+    void classify_elements(const Param &param, const Variables &var, const Subcycle &run,
+                           bool midpoint, bool predict, LevelCounts &counts);
+    int classify_nodes(const Variables &var, const Subcycle &run, bool midpoint,
+                       LevelCounts &counts);
+    void pack_active_rows(const Variables &var, Subcycle &run, int slow, bool changed);
+    void classify_transport(const Param &param, const Variables &var, Subcycle &run, const Substep &pass);
+
+    struct StageTrial;
+    void prepare_forcing(const Variables &var, Subcycle &run);
+    void compute_integration_stage_sources(const Param &param, const Variables &var, const Subcycle &run,
+                               const StageTrial &trial, double time, double stop);
+    int advance_nodes(const Param &param, Variables &var, const Subcycle &run, const Substep &pass,
+                      StageTrial trial, double &boundary);
+    bool advance_stage(const Param &param, Variables &var, Subcycle &run, Substep &pass);
+    void restore_initial_fluid_state(Variables &var, Subcycle &run, const Substep &pass);
+    void commit_euler(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
+    static void advance_hydraulic_time(Subcycle &run, const Substep &pass);
+    void synchronize_transport(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
+    void relax_pores(const Param &param, Variables &var, Subcycle &run);
+    void update_pore_saturation(Variables &var);
+    void update_pore_history(Variables &var);
+    void report_transport(const Param &param, const Variables &var, const Subcycle &run) const;
+    void check_sensible_heat_balance(Variables &var, Subcycle &run) const;
+    void check_fluid_mass_balance(Variables &var, Subcycle &run, double stored, double buffer,
+                                  double reset, double scale) const;
+    void update_fluid_state(const Param &param, Variables &var, Subcycle &run);
+
+    #pragma acc routine seq
+    bool solve_shear_pore_correction(const Param &param, const Variables &var, int e, bool trial,
+                                     MatProps::ElasticFrame &end);
     double prepare_motion(const Param &param, Variables &var, bool trial);
     void correct_mechanics(const Param &param, Variables &var);
     #pragma acc routine seq
-    void correct_element(const Param &param, Variables &var, int e, const MatProps::ElasticFrame *trial);
+    double correct_elastic_frame(const Param &param, Variables &var, int e,
+                                 const MatProps::ElasticFrame *trial);
+    #pragma acc routine seq
+    double correct_element_stress(const Param &param, Variables &var, int e, const MatProps::ElasticFrame *trial);
     double interval = 0;
     double trial_deformation = 0;
     struct TransportGeometry {
         double grad[NDIMS][NODES_PER_ELEM];
         double row[NODES_PER_ELEM];
+        double mobility, drift, mean_density;
     };
     std::vector<TransportGeometry> geometry;
     std::vector<std::array<double,NODES_PER_ELEM*(NODES_PER_ELEM-1)/2>> conduction, edge_flux;
+    struct FluxHistory {
+        double initial, last, older;
+        #pragma acc routine seq
+        void constrain(double flux, double dc, bool first);
+    };
+    std::vector<FluxHistory> flux_history;
     elem_cache reference, transport, aux_transport;
     uint_vec pressure_tags;
-    double_vec pressure, temperature, initial_mass, initial_split;
-    double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
-    double_vec candidate, candidate_mass, candidate_fill;
+    double_vec initial_pressure, temperature, initial_mass, initial_split;
+    double_vec mass, target, target_roundoff, fixed_stress_mass_per_pressure, rate, storage_slope, outgoing;
+    // The source-free multirate path reuses the source buffer for the
+    // pressure predictor and the local equilibrium iteration.
+    double_vec boundary_rate, source_rate;
+    // Before Euler trials, reuse trial_pressure for pore layers and
+    // response columns. RKL2 uses it for the active halo mask.
+    double_vec trial_pressure, candidate_mass, candidate_fill;
+    double_vec local_limit, saved_slope;
+    std::vector<int> fine_element, fine_node;
     struct OpeningStep {
         double pore, pressure;
     };

@@ -635,11 +635,23 @@ struct MpiSimulation::Impl {
     std::vector<MpiPartition> parts; // only rank zero retains global partition maps
     struct Buffers {
         double_vec send, recv;
+        int_vec active_send, active_recv;
 #ifdef ACC
         MpiGpuBuffer gpu_send, gpu_recv;
 #endif
     };
     std::vector<Buffers> peer;
+    struct StencilPeer {
+        int rank;
+        MpiStencilRows sending, receiving;
+#ifdef ACC
+        MpiGpuBuffer send, recv;
+#else
+        double_vec send, recv;
+#endif
+    };
+    std::vector<StencilPeer> stencil;
+    mpi_host_vector<int> layout;
     std::vector<MPI_Request> requests;
     std::vector<MpiPeerBuffer> transfers;
     int rank = 0, size = 1, global_n = 0, global_e = 0, generation = 0;
@@ -657,7 +669,7 @@ struct MpiSimulation::Impl {
     std::vector<std::pair<std::string, std::string>> runtime;
     bool pending_active = false;
     int pending = 0;
-    bool pending_nodes = false;
+    bool pending_nodes = false, pending_subset = false;
     Fields pending_fields;
     std::uint64_t geometry_version = ~std::uint64_t(0), topography_version = ~std::uint64_t(0);
     // SurfaceTopography has changed the surface accumulators on the ranks since root last had them.
@@ -1402,7 +1414,7 @@ struct MpiSimulation::Impl {
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
             break;
         case MpiOp::TimeStep:
-            scalar = compute_dt(param, var);
+            scalar = compute_dt(param, var, arg ? &hydraulic_step : nullptr);
             if (rank == 0) {
                 master->max_global_vel_mag = var.max_global_vel_mag;
                 master->global_dt_min = var.global_dt_min;
@@ -1599,33 +1611,40 @@ struct MpiSimulation::Impl {
         inside = false;
     }
 
-    void begin_exchange(MpiEntity entity, std::initializer_list<std::pair<double*,int>> arrays) {
+    void pack_transfer(Buffers& buffer, MpiPeerBuffer& transfer, int destination, const Fields& fields,
+                       const int_vec& sending, const int_vec& receiving) {
+        const int ns = count(sending.size()*fields.columns);
+        const int nr = count(receiving.size()*fields.columns);
+#ifdef ACC
+        buffer.gpu_recv.resize(nr);
+        pack_device(fields,sending,buffer.gpu_send);
+        transfer = {destination,buffer.gpu_send.host(),buffer.gpu_recv.host(),ns,nr};
+#else
+        buffer.recv.resize(nr);
+        pack(fields,sending,buffer.send);
+        transfer = {destination,buffer.send.data(),buffer.recv.data(),ns,nr};
+#endif
+        payload_bytes += std::uint64_t(ns)*sizeof(double);
+    }
+
+    void begin_exchange(MpiEntity entity, std::initializer_list<std::pair<double*,int>> arrays,
+                        bool subset = false, double* mask = nullptr) {
         if (pending_active) die(EXIT_INTERNAL_ASSERT, "overlapping halo buffers reused before completion");
         const bool nodes = entity == MpiEntity::Node;
         Fields fields;
+        if (mask) fields.add(mask,local.nnode,1);
         for (auto array : arrays) fields.add(array.first, nodes ? local.nnode : local.nelem, array.second);
         #pragma acc wait
         double start = MPI_Wtime();
-        for (int i=0; i<int(part.halos.size()); ++i) {
+        for (std::size_t i = 0; i < peer.size(); ++i) {
             const auto& halo = part.halos[i];
-            const auto& receiving = nodes ? halo.recv_nodes : halo.recv_elements;
-#ifdef ACC
-            const auto& sending = nodes ? halo.send_nodes : halo.send_elements;
-            const int send_count = count(std::size_t(sending.size()) * fields.columns);
-            const int recv_count = count(std::size_t(receiving.size()) * fields.columns);
-            peer[i].gpu_recv.resize(recv_count);
-            pack_device(fields, sending, peer[i].gpu_send);
-            transfers[i] = {halo.rank, peer[i].gpu_send.host(), peer[i].gpu_recv.host(), send_count, recv_count};
-            payload_bytes += std::uint64_t(send_count) * sizeof(double);
-#else
-            peer[i].recv.resize(std::size_t(receiving.size()) * fields.columns);
-            pack(fields, nodes ? halo.send_nodes : halo.send_elements, peer[i].send);
-            transfers[i] = {halo.rank, peer[i].send.data(), peer[i].recv.data(),
-                            count(peer[i].send.size()), count(peer[i].recv.size())};
-            payload_bytes += peer[i].send.size() * sizeof(double);
-#endif
+            auto& b = peer[i];
+            pack_transfer(b,transfers[i],halo.rank,fields,
+                          subset ? b.active_send : nodes ? halo.send_nodes : halo.send_elements,
+                          subset ? b.active_recv : nodes ? halo.recv_nodes : halo.recv_elements);
         }
-        pending = mpi_post_buffers(transfers.data(), transfers.size(), nodes ? 30 : 31, requests.data());
+        pending = mpi_post_buffers(transfers.data(),peer.size(),nodes ? 30 : 31,requests.data());
+        pending_subset = subset;
         pending_nodes = nodes;
         pending_fields = fields;
         pending_active = true;
@@ -1636,12 +1655,12 @@ struct MpiSimulation::Impl {
         if (!pending_active) die(EXIT_INTERNAL_ASSERT, "halo completion without a posted exchange");
         const double started = MPI_Wtime();
         mpi_finish_buffers(pending, requests.data());
-        for (int i=0; i<int(part.halos.size()); ++i) {
+        for (std::size_t i = 0; i < peer.size(); ++i) {
+            const auto& rows = pending_subset ? peer[i].active_recv :
+                               pending_nodes ? part.halos[i].recv_nodes : part.halos[i].recv_elements;
 #ifdef ACC
-            unpack_device(pending_fields, pending_nodes ? part.halos[i].recv_nodes : part.halos[i].recv_elements,
-                          peer[i].gpu_recv);
+            unpack_device(pending_fields, rows, peer[i].gpu_recv);
 #else
-            const auto& rows = pending_nodes ? part.halos[i].recv_nodes : part.halos[i].recv_elements;
             unpack(pending_fields, rows.data(), rows.size(), peer[i].recv.data());
 #endif
         }
@@ -1908,8 +1927,147 @@ void MpiSimulation::begin_exchange(MpiEntity entity, std::initializer_list<std::
     impl_->begin_exchange(entity, arrays);
 }
 
+void MpiSimulation::exchange_active(std::initializer_list<std::pair<double*,int>> arrays, double* mask) {
+    impl_->begin_exchange(MpiEntity::Node, arrays, !mask, mask);
+    impl_->finish_exchange();
+    if (!mask) return;
+    // Use the owner flags already staged for MPI. A ghost does not have
+    // its full support and cannot decide its own clock independently.
+    auto select = [](const int_vec& rows, const double* flags, int_vec& active) {
+        active.clear();
+        active.reserve(rows.size());
+        for (std::size_t j=0; j<rows.size(); ++j)
+            if (flags[j]) active.push_back(rows[j]);
+    };
+    for (std::size_t i=0; i<impl_->part.halos.size(); ++i) {
+        const auto& halo = impl_->part.halos[i];
+        auto& peer = impl_->peer[i];
+        select(halo.send_nodes, impl_->transfers[i].send, peer.active_send);
+        select(halo.recv_nodes, impl_->transfers[i].receive, peer.active_recv);
+    }
+}
+
 void MpiSimulation::finish_exchange() {
     impl_->finish_exchange();
+}
+
+// Build a sparse overlap once per frozen pressure operator. Only requests
+// and their stencil rows travel during setup, never a global matrix.
+int_vec MpiSimulation::column_ends(int end) {
+    auto& impl = *impl_;
+    mpi_host_vector<int> ends(impl.size);
+    const double start = MPI_Wtime();
+    MPI_Allgather(&end, 1, MPI_INT, ends.data(), 1, MPI_INT, MPI_COMM_WORLD);
+    impl.communication_s += MPI_Wtime()-start;
+    return int_vec(ends.begin(),ends.end());
+}
+
+void MpiSimulation::route(std::vector<double_vec>& messages) {
+    auto& impl = *impl_;
+    const int ranks = impl.size;
+    auto& layout = impl.layout;
+    layout.resize(4*std::size_t(ranks));
+    int *out = layout.data(), *in = out+ranks, *from = in+ranks, *to = from+ranks;
+    std::size_t total = 0;
+    for (int i = 0; i < ranks; ++i) {
+        out[i] = count(messages[i].size());
+        from[i] = count(total);
+        total += messages[i].size();
+    }
+    // Size the pinned staging area once before copying the sparse rows.
+    impl.send.resize(total);
+    for (int i = 0; i < ranks; ++i)
+        std::copy(messages[i].begin(),messages[i].end(),impl.send.begin()+from[i]);
+    const double start = MPI_Wtime();
+    MPI_Alltoall(out,1,MPI_INT,in,1,MPI_INT,MPI_COMM_WORLD);
+    std::size_t size = 0;
+    for (int i = 0; i < ranks; ++i) {
+        to[i] = count(size);
+        size += in[i];
+    }
+    impl.recv.resize(size);
+    MPI_Alltoallv(impl.send.data(),out,from,MPI_DOUBLE,impl.recv.data(),in,to,MPI_DOUBLE,MPI_COMM_WORLD);
+    impl.communication_s += MPI_Wtime()-start;
+    impl.payload_bytes += impl.send.size()*sizeof(double);
+    for (int i = 0; i < ranks; ++i)
+        messages[i].assign(impl.recv.begin()+to[i],impl.recv.begin()+to[i]+in[i]);
+}
+
+void MpiSimulation::stencil_plan(std::vector<MpiStencilRows> send, std::vector<MpiStencilRows> recv) {
+    auto& impl = *impl_;
+    std::size_t n = 0;
+    for (int i = 0; i < impl.size; ++i) {
+        if (send[i].ids.empty() && recv[i].ids.empty()) continue;
+        if (n == impl.stencil.size()) impl.stencil.emplace_back();
+        auto& peer = impl.stencil[n++];
+        peer.rank = i;
+        peer.sending = std::move(send[i]);
+        peer.receiving = std::move(recv[i]);
+    }
+    impl.stencil.resize(n);
+    if (n > impl.transfers.size()) {
+        impl.transfers.resize(n);
+        impl.requests.resize(2*n);
+    }
+}
+
+// Only the current term enters the sparse product. The previous term
+// enters pointwise, so it needs one less layer. Pack both in one pass.
+template<bool Pack>
+static void stencil_values(const int* ids, int split, int size, double* current, double* previous, double* data) {
+    if (!size) return;
+    #pragma acc parallel loop deviceptr(ids,current,previous,data)
+    for (int i = 0; i < size; ++i) {
+        double* field = i < split ? current : previous;
+        const int n = ids[i < split ? i : i-split];
+        if (Pack) data[i] = field[n];
+        else field[n] = data[i];
+    }
+}
+
+void MpiSimulation::exchange_stencil(int depth, double* current, double* previous) {
+    auto& impl = *impl_;
+    if (impl.pending_active) die(EXIT_INTERNAL_ASSERT, "stencil overlaps a pending halo exchange");
+    const auto size = [&](const MpiStencilRows& rows) {
+        return count(rows.end[depth]+(previous ? rows.end[depth-1] : 0));
+    };
+    #pragma acc wait
+    const double start = MPI_Wtime();
+    for (std::size_t i = 0; i < impl.stencil.size(); ++i) {
+        auto& b = impl.stencil[i];
+        const int ns = size(b.sending), nr = size(b.receiving);
+        b.send.resize(ns);
+        b.recv.resize(nr);
+#ifdef ACC
+        auto* data = b.send.device();
+        impl.transfers[i] = {b.rank,b.send.host(),b.recv.host(),ns,nr};
+#else
+        auto* data = b.send.data();
+        impl.transfers[i] = {b.rank,data,b.recv.data(),ns,nr};
+#endif
+        stencil_values<true>(b.sending.ids.data(),b.sending.end[depth],ns,current,previous,data);
+#ifdef ACC
+        b.send.download();
+#endif
+        impl.payload_bytes += std::uint64_t(ns)*sizeof(double);
+    }
+    const int pending = mpi_post_buffers(impl.transfers.data(),impl.stencil.size(),30,impl.requests.data());
+    mpi_finish_buffers(pending,impl.requests.data());
+    for (std::size_t i = 0; i < impl.stencil.size(); ++i) {
+        auto& b = impl.stencil[i];
+#ifdef ACC
+        b.recv.upload();
+        auto* data = b.recv.device();
+#else
+        auto* data = b.recv.data();
+#endif
+        stencil_values<false>(b.receiving.ids.data(),b.receiving.end[depth],b.recv.size(),current,previous,data);
+    }
+    impl.communication_s += MPI_Wtime()-start;
+}
+
+std::pair<double,double> MpiSimulation::clock_and_communication() const {
+    return {MPI_Wtime(),impl_->communication_s};
 }
 
 MpiNodeRows MpiSimulation::gather_rows(int pass) const {
@@ -1965,6 +2123,14 @@ void MpiSimulation::sum(double* data, int count) {
 
 void MpiSimulation::maximum(double* data, int count) {
     impl_->allreduce(data, count, MPI_DOUBLE, MPI_MAX, impl_->reduced);
+}
+
+int MpiSimulation::prefix(int value) {
+    int offset = 0;
+    const double start = MPI_Wtime();
+    MPI_Exscan(&value, &offset, 1, MPI_INT, MPI_SUM, MPI_COMM_WORLD);
+    impl_->communication_s += MPI_Wtime()-start;
+    return is_root() ? 0 : offset;
 }
 
 int MpiSimulation::sum(int value) {
