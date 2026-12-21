@@ -17,6 +17,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- An optional agent skill, `skills/des-guided-setup`, for students and new
+  users: the user builds a case in stages and predicts what each cfg value
+  does, and the agent questions and checks the predictions against the run.
+  It builds on Jane Street's `socratic-tutor` skill and comes with a reading
+  list by stage and a walkthrough of `examples/core-complex.cfg` ([#208]).
 - Experimental Duvaut-Lions rheology types `elasto-duvautlions`,
   `elasto-visco-duvautlions` and their `-rate-state-friction` variants relax
   the plastic return over the per-material `mat.duvaut_lions_time` tau, a
@@ -1440,6 +1445,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
+[#208]: https://github.com/GeoFLAC/DynEarthSol/pull/208
 [#209]: https://github.com/GeoFLAC/DynEarthSol/pull/209
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
