@@ -27,8 +27,10 @@ for des_option in --reject-mc-return --reject-mc-return-pure-2d; do
     expect_rejection "$des_option" 'non-finite trial stress'
 done
 # A law that jumps up where the return lands: no increment records itself.
-# --reject-evp-jump: the same law under rh_evp, where the Maxwell stress is outside too.
-for des_option in --reject-mc-jump --reject-mc-cap-jump --reject-evp-jump; do
+# --reject-evp-jump: the same law under rh_evp, where the Maxwell stress is outside too;
+# --reject-evp-jump-tau=r: and under Duvaut-Lions with tau = r dt.
+for des_option in --reject-mc-jump --reject-mc-cap-jump --reject-evp-jump \
+    --reject-evp-jump-tau=1e-6 --reject-evp-jump-tau=1 --reject-evp-jump-tau=1e6; do
     expect_rejection "$des_option" 'no plastic increment returns the stress'
 done
 

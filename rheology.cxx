@@ -928,14 +928,18 @@ static double return_tolerance(const double p[3], double amc, int nd = 3)
     return 1e-12*scale;
 }
 
-// Whether the stress s lies on or inside the Mohr-Coulomb surface with its tension cut-off,
-// for a stress that did not come from a plastic return. syy is the out-of-plane stress of a
-// plane-strain candidate, else null.
+// The principal stresses that the yield tests below read, for a stress s that did not come from
+// a plastic return: the smallest in p[0] and the largest in p[1]. syy is the out-of-plane
+// stress of a plane-strain candidate, else null. Returns 1 where the 3D pre-filter already
+// places s inside the surface (p is then not set), -1 where it places s outside (p is then the
+// eigenvalue estimate), and 0 where p is exact.
 #pragma acc routine seq
 template <typename T>
-static bool stress_admissible(T s, const double* syy, double amc, double anphi, double ten_max)
+static int yield_principal(T s, const double* syy, double amc, double anphi, double ten_max,
+                           double p[3])
 {
-    double p[3] = {0, 0, 0};   // principal stresses; p[0], p[1] end as the smallest and the largest
+    p[0] = p[1] = p[2] = 0;
+    int screen = 0;
 #ifdef THREED
     // No principal stress is farther from the mean than 2*sqrt(J2/3). Where the surface is
     // clear of both bounds by the band, it is clear of the principal stresses too: a
@@ -945,15 +949,17 @@ static bool stress_admissible(T s, const double* syy, double amc, double anphi, 
     const double size = std::fabs(mean) + reach;
     const double wide = yield_prefilter_band(size, size, anphi, amc);
     if (mean - reach - (mean + reach) * anphi + amc > wide && mean + reach - ten_max < -wide)
-        return true;
+        return 1;
     principal_values3(s, p);
     const double band = yield_prefilter_band(std::fabs(p[0]), std::fabs(p[2]), anphi, amc);
     const double fs = p[0] - p[2] * anphi + amc, ft = p[2] - ten_max;
-    if (fs > band && ft < -band) return true;
-    if (fs < -band || ft > band) return false;
-    // Inside the band of the pre-filter: decide as elasto_plastic does, by the full solve.
-    double v[3][3];
-    principal_stresses3(s, p, v);
+    if (fs > band && ft < -band) return 1;
+    if (fs < -band || ft > band) screen = -1;
+    else {
+        // Inside the band of the pre-filter: decide as elasto_plastic does, by the full solve.
+        double v[3][3];
+        principal_stresses3(s, p, v);
+    }
     p[1] = p[2];
 #else
     double cos2t, sin2t;
@@ -963,8 +969,60 @@ static bool stress_admissible(T s, const double* syy, double amc, double anphi, 
         p[1] = std::max(p[1], *syy);
     }
 #endif
+    return screen;
+}
+
+// Whether the stress s lies on or inside the Mohr-Coulomb surface with its tension cut-off,
+// for a stress that did not come from a plastic return. syy is the out-of-plane stress of a
+// plane-strain candidate, else null.
+#pragma acc routine seq
+template <typename T>
+static bool stress_admissible(T s, const double* syy, double amc, double anphi, double ten_max)
+{
+    double p[3];
+    const int screen = yield_principal(s, syy, amc, anphi, ten_max, p);
+    if (screen != 0) return screen > 0;
     const double tolerance = return_tolerance(p, amc, 2);
     return p[0] - p[1] * anphi + amc >= -tolerance && p[1] - ten_max <= tolerance;
+}
+
+// How far the stress s lies outside the Mohr-Coulomb surface with its tension cut-off, for a
+// stress that did not come from a rate-independent return: 0 or less on or inside the
+// surface, else the larger of its distances, in principal-stress space, past the shear plane
+// sigma_min - anphi*sigma_max + amc = 0 and past the cut-off sigma_max = ten_max. Both are in
+// Pa, so a stress past the cut-off and one past the shear line compare on one scale; the
+// value inside the surface is not a distance. syy is the out-of-plane stress of a plane-strain
+// candidate, else null: in plane strain every element carries it (#213).
+#pragma acc routine seq
+template <typename T>
+static double yield_overstress(T s, const double* syy, double amc, double anphi, double ten_max)
+{
+    double p[3];
+    if (yield_principal(s, syy, amc, anphi, ten_max, p) > 0) return -1;
+    const double tolerance = return_tolerance(p, amc, 2);
+    const double shear = (-(p[0] - p[1] * anphi + amc) - tolerance) / std::sqrt(1 + anphi * anphi);
+    return std::max(shear, p[1] - ten_max - tolerance);
+}
+
+// The choice between the Maxwell candidate M and the plastic candidate P of rh_evp and
+// rh_evp_rsf, which act in series: the weaker one wins. M wins if its second invariant is the
+// smaller and it lies on or inside the yield surface (stress_admissible(), as without
+// Duvaut-Lions, w = 1, where P lies on the surface). With Duvaut-Lions, P is the relaxed
+// stress, outside the surface by design, and M may lie outside too, but not farther. That
+// comparison needs a P: where the plastic return was rejected (returned = false) there is
+// none, and M outside the surface is not kept. As the relaxation time grows (w -> 0), P
+// becomes the elastic trial and the choice the smaller second invariant.
+#pragma acc routine seq
+template <typename T, typename U>
+static bool keeps_maxwell(double svII, double spII, T sv, const double* svyy, U sp,
+                          const double* spyy, double w, bool returned, double amc, double anphi,
+                          double ten_max)
+{
+    if (!(svII < spII)) return false;
+    if (stress_admissible(sv, svyy, amc, anphi, ten_max)) return true;
+    return w < 1 && returned &&
+        yield_overstress(sv, svyy, amc, anphi, ten_max) <=
+        yield_overstress(sp, spyy, amc, anphi, ten_max);
 }
 
 // Rejected candidates never replace the caller's stress or plastic increment.
@@ -2389,6 +2447,53 @@ static void elasto_plastic2d(double bulkm, double shearm,
     rotate_stress2d(p, n1, n2, n3, cos2t, sin2t, s, syy);
 }
 
+// The plastic stress of rh_ep and rh_evp: the rate-independent return of
+// elasto_plastic{,2d}(), relaxed by Duvaut-Lions viscoplasticity when w < 1.
+//
+// Backward Euler on dsigma/dt = -(sigma - sigma_RI)/tau gives
+//   sigma = (1-w) sigma_trial + w sigma_RI,   w = dt/(tau+dt),
+// and the plastic-strain increment is scaled by the same w. The blend is linear, so the
+// irreversible strain that plastic_heat() recovers from the stress change is w times that
+// of the return, and its work includes the overstress. w = 1 (option off or tau = 0)
+// calls the return alone and is bit-identical to it.
+#pragma acc routine seq
+template <typename T>
+static void plastic_candidate(bool is_plane_strain, double w, double bulkm, double shearm,
+                              const double* de, double& depls, T s, double& syy,
+                              int& failure_mode, bool has_hydraulic_diffusion, double& dpp,
+                              const StrengthLaw& law)
+{
+    if (w >= 1) {
+        if (is_plane_strain)
+            elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
+                             has_hydraulic_diffusion, dpp, law);
+        else
+            elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
+                           has_hydraulic_diffusion, dpp, law);
+        return;
+    }
+
+    // The elastic trial, the stress elasto_plastic{,2d}() start their return from.
+    double st[NSTR];
+    for (int i=0; i<NSTR; ++i) st[i] = s[i];
+    double styy = syy;
+    if (has_hydraulic_diffusion)
+        elastic_effective(bulkm, shearm, de, st, dpp, styy);
+    else
+        elastic(bulkm, shearm, de, st, styy);
+
+    if (is_plane_strain)
+        elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
+                         has_hydraulic_diffusion, dpp, law);
+    else
+        elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
+                       has_hydraulic_diffusion, dpp, law);
+
+    for (int i=0; i<NSTR; ++i) s[i] = (1 - w) * st[i] + w * s[i];
+    if (is_plane_strain) syy = (1 - w) * styy + w * syy;
+    depls *= w;
+}
+
 // The strength law of element e at its plastic strain pls, shifted by the
 // Biot-weighted pore pressure q. The piece of the weakening law at pls gives
 // the strength here and is reused by the plastic returns: piece must outlive
@@ -2536,6 +2641,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     const double strain_dt = (param.control.use_global_velocity_scaling &&
                               !trial_reference_geometry && var.motion_dt > 0.0)
         ? var.motion_dt : var.dt;
+    // The *-duvautlions rheologies: the plastic return relaxes over mat.duvaut_lions_time,
+    // w = dt/(tau+dt) (plastic_candidate()). The initial equilibrium solve keeps the
+    // rate-independent return.
+    const bool duvaut_lions = param.mat.duvaut_lions && !initial_equilibrium && strain_dt > 0;
     // This step's share of the prescribed-slip eigenstrain; none while the initial
     // stress is equilibrated.
     const double slip_fraction = (var.slip_eigenstrain && !initial_equilibrium)
@@ -2553,7 +2662,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti) \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti, \
+                     duvaut_lions) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
 #endif
@@ -2748,14 +2858,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                       pore_pressure_shift, start_angles,
                                                       piece);
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
+                                  failure_mode, coupled, dpp, law);
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
@@ -2783,21 +2888,15 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
+                                  failure_mode, coupled, dpp, law);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
-                // Keep the candidate with the smaller second invariant, but the Maxwell stress only
-                // inside the yield surface: a smaller radius does not put it there.
-                if (svII < spII &&
-                    stress_admissible(sv, plane_strain ? &svyy : nullptr, law.strength.amc,
-                                      law.strength.anphi, law.strength.ten_max)) {
+                // The weaker candidate wins: see keeps_maxwell().
+                if (keeps_maxwell(svII, spII, sv, plane_strain ? &svyy : nullptr,
+                                  sp, plane_strain ? &spyy : nullptr, w, failure_mode >= 0,
+                                  law.strength.amc, law.strength.anphi, law.strength.ten_max)) {
                     heat_maxwell = true;
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
@@ -2837,14 +2936,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                        initial_equilibrium,
                                                        pore_pressure_shift, start_angles);
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
+                                  failure_mode, coupled, dpp, law);
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
@@ -2887,20 +2981,15 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 #pragma acc loop seq
                 for (int i=0; i<NSTR; ++i) sp[i] = s[i];
                 int failure_mode;
-                if (plane_strain) {
-                    elasto_plastic2d(bulkm, shearm, de, depls, sp, spyy, failure_mode,
-                                     coupled, dpp, law);
-                }
-                else {
-                    elasto_plastic(bulkm, shearm, de, depls, sp, failure_mode,
-                                   coupled, dpp, law);
-                }
+                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
+                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
+                                  failure_mode, coupled, dpp, law);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
-                // As in rh_evp: the Maxwell stress is kept only inside the yield surface.
-                if (svII < spII &&
-                    stress_admissible(sv, plane_strain ? &svyy : nullptr, law.strength.amc,
-                                      law.strength.anphi, law.strength.ten_max)) {
+                // The weaker candidate wins: see keeps_maxwell().
+                if (keeps_maxwell(svII, spII, sv, plane_strain ? &svyy : nullptr,
+                                  sp, plane_strain ? &spyy : nullptr, w, failure_mode >= 0,
+                                  law.strength.amc, law.strength.anphi, law.strength.ten_max)) {
                     heat_maxwell = true;
                     #pragma acc loop seq
                     for (int i=0; i<NSTR; ++i) s[i] = sv[i];
