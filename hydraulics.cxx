@@ -2217,6 +2217,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         die(EXIT_INTERNAL_ASSERT,"Finite-density physical step requires fixed topology until transport accepts.");
     auto *const step = this;
     const int owned_elements = mpi_element_end(var);
+    // Use material volumes before the surface exchanges sediment.
     const bool frame = var.mat->evolving_frame();
     const double deformation = param.control.has_PT && frame && !param.control.has_moving_mesh ?
         trial_deformation : prepare_motion(param,var,false);
@@ -2742,6 +2743,15 @@ void HydraulicStep::advance(const Param &param, Variables &var)
             if (next_fraction == 1) {
                 r[fluid_pressure] = p;
                 r[fluid_temperature] = t;
+                if (param.control.surface_process_option == 1) {
+                    // Reuse the finished flux buffer before deposition can
+                    // change the material mix. A moving cell carries its
+                    // initial solid inventory into its deformed volume.
+                    auto cell = step->transport[e];
+                    cell[0] = (*var.volume)[e];
+                    cell[1] = r[fluid_volume]*(1-r[fluid_phi]-var.mat->created_porosity(e))*var.mat->rho(e);
+                    cell[2] = cell[1]*var.mat->cp(e);
+                }
             }
         }
         elapsed += dt;
@@ -2876,6 +2886,121 @@ void HydraulicStep::advance(const Param &param, Variables &var)
     // Even the rank writing the checkpoint may own no elements. Pressure
     // ownership is a property of the model, independent of partition size.
     if (!param.control.has_PT || frame) correct_mechanics(param,var);
+}
+
+#pragma acc routine seq
+static inline double apply_surface_volume_changes(const Variables &var, const elem_cache &transport,
+                                                  int n, double &removed, double &added)
+{
+    double current = 0;
+    const int *patch = var.support.patch(n);
+    for (int k = 0; k < var.support.size(n); ++k) {
+        const int e = patch[k];
+        const double before = transport[e][0], after = (*var.volume)[e];
+        current += after;
+        if (after > before) {
+            added += after-before;
+            if (var.new_porosity_at_vertex)
+                (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+var.support.local(n)[k]] *= before/after;
+        } else {
+            removed += before-after;
+        }
+    }
+    return current;
+}
+
+// Mass and heat capacity have different weights in a mixed patch.
+// The common corner factor 1/N cancels in each ratio.
+#pragma acc routine seq
+static inline bool eroded_solid(const Variables &var, const elem_cache &transport,
+                               int n, double &lost_mass, double &lost_capacity)
+{
+    const int *patch = var.support.patch(n);
+    double mass = 0, capacity = 0;
+    for (int k = 0; k < var.support.size(n); ++k) {
+        const int e = patch[k];
+        const auto cell = transport[e];
+        const double loss = std::max(0.,cell[0]-(*var.volume)[e])/cell[0];
+        mass += cell[1];
+        capacity += cell[2];
+        lost_mass += loss*cell[1];
+        lost_capacity += loss*cell[2];
+    }
+    if (!(mass > 0 && std::isfinite(mass) && capacity >= 0 && std::isfinite(capacity)))
+        return false;
+    lost_mass *= (*var.solid_mass)[n]/mass;
+    if (capacity > 0) lost_capacity *= (*var.solid_capacity)[n]/capacity;
+    return true;
+}
+
+// After Darcy transport the surface exchanges material at the receiving
+// pressure and temperature. The transport scratch holds the material volumes,
+// before the surface moved. Erosion exports the local mixture. Deposition adds
+// fresh sediment, whose intact part has no opening history or water.
+void HydraulicStep::surface_exchange(const Param &param, Variables &var)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::SurfaceExchange,var)) return;
+    auto *mpi = var.mpi && var.mpi->in_kernel() ? var.mpi : nullptr;
+#endif
+    auto *const step = this;
+    const int owned = mpi_node_end(var);
+    const int sediment = param.mat.mattype_sediment;
+    const double density = (1-param.ic.porosity[sediment])*param.mat.rho0[sediment];
+    const double cp = param.mat.heat_capacity[sediment], cf = param.mat.fluid_heat_capacity[0];
+    const double expansion = param.mat.alpha[sediment];
+    double water = 0, heat = 0;
+    int invalid = 0;
+    // Per-corner storage must be diluted on the ghosts too. Each node
+    // writes only its own corner before reading the new patch mass.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param,var) firstprivate(step,owned,density,cp,cf,expansion) \
+        reduction(+:water,heat) reduction(|:invalid) if(var.nnode >= 256)
+#endif
+    #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned,density,cp,cf,expansion) \
+        reduction(+:water,heat) reduction(|:invalid) if(des_acc_offload_enabled() && var.nnode >= 256)
+    for (int n = 0; n < var.nnode; ++n) {
+        double removed = 0, added = 0;
+        const double current = apply_surface_volume_changes(var, step->transport, n, removed, added);
+        if (n >= owned) continue;
+        // The force corrector and mixed stress use the post-surface mesh.
+        (*var.volume_n)[n] = current;
+        if (removed == 0 && added == 0) continue;
+        const double t = (*var.temperature)[n];
+        double lost_mass = 0, lost_capacity = 0;
+        if (removed > 0 && !eroded_solid(var, step->transport, n, lost_mass, lost_capacity)) {
+            invalid = 1;
+            continue;
+        }
+        const double incoming = density*(1-expansion*(t-273.))*added/NODES_PER_ELEM;
+        const double dc = incoming*cp-lost_capacity;
+        (*var.solid_mass)[n] += incoming-lost_mass;
+        (*var.solid_capacity)[n] += dc;
+        double slope;
+        const double m = patch_fluid_content(var,CurrentReference{param,var},n,
+            (*var.ppressure)[n],t,0,slope,nullptr);
+        if (!(m >= 0 && std::isfinite(m) && (*var.solid_mass)[n] > 0 && (*var.solid_capacity)[n] >= 0))
+            invalid = 1;
+        const double dm = m-step->mass[n];
+        water += dm;
+        heat += (dc+cf*dm)*t;
+    }
+    if (invalid) die(EXIT_RUNTIME_NAN,"Invalid surface material inventory.");
+#ifdef USEMPI
+    if (mpi) {
+        double sums[] = {water,heat};
+        mpi->sum(sums,2);
+        water = sums[0]; heat = sums[1];
+        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1}});
+    }
+#endif
+    // Include sediment exchange in both the storage change and net boundary input.
+    (*var.fluid_balance)[0] += water;
+    (*var.fluid_balance)[3] += water;
+    if (var.energy_balance) {
+        (*var.energy_balance)[0] += heat;
+        (*var.energy_balance)[3] += heat;
+    }
 }
 
 namespace {

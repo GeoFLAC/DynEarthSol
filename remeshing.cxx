@@ -4736,8 +4736,9 @@ PrescribedInlet prescribed_side_inlet(const Param &param, const Variables &var,
     const bool prescribed = param.bc.tbc[face] == 1;
     const double temperature = prescribed ? thermal_boundary_value(param, face) : profile.node_temperature.front();
     const double heating = profile.elem_radiogenic_source.front();
-    const auto source = uniform_side_values(profile.elem_radiogenic_source, heating) ?
-        std::optional<double>{heating} : std::nullopt;
+    std::optional<double> source;
+    if (uniform_side_values(profile.elem_radiogenic_source, heating))
+        source = heating;
     auto inlet = prescribed_inlet(param, {axis, plane, lower ? -1. : 1.}, material, temperature,
                                   prescribed || uniform_side_values(profile.node_temperature, temperature), source);
     if (prescribed) {
@@ -6700,6 +6701,13 @@ struct OldMesh {
 
 } // anonymous namespace
 
+void seed_material_fractions(const Param &param, const Variables &var, double_vec2D &fractions)
+{
+    fractions.assign(var.nelem, double_vec(param.mat.nmat, 0.));
+    for (int e = 0; e < var.nelem; ++e)
+        add_marker_fractions((*var.elemmarkers)[e], 1., fractions[e]);
+}
+
 void validate_stress_remap_boundaries(const Param &param, const Variables &var)
 {
     if (!param.mesh.force_balanced_stress_remap) return;
@@ -6903,11 +6911,8 @@ void prepare_remap_stress(const Param &param, Variables &var, RemeshScratch &rs)
 void capture_donor_fields(const Param &param, Variables &var, RemeshScratch &rs, RemapDonors &donor)
 {
     const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
-    if (remap_material && !var.material_fractions) {
-        donor.seed_fractions.assign(var.nelem, double_vec(param.mat.nmat, 0.));
-        for (int e = 0; e < var.nelem; ++e)
-            add_marker_fractions((*var.elemmarkers)[e], 1., donor.seed_fractions[e]);
-    }
+    if (remap_material && !var.material_fractions)
+        seed_material_fractions(param, var, donor.seed_fractions);
     donor.saturated_heat = var.mat->use_saturated_heat_capacity;
     record_basal_saturation(param, var, rs);
     if (param.mesh.conservative_radiogenic_remap) {

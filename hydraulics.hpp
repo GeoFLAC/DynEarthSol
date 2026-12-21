@@ -756,6 +756,7 @@ public:
     void begin(const Param &param, const Variables &var);
     void project_trial(const Param &param, Variables &var);
     void advance(const Param &param, Variables &var);
+    void surface_exchange(const Param &param, Variables &var);
 private:
     double prepare_motion(const Param &param, Variables &var, bool trial);
     void correct_mechanics(const Param &param, Variables &var);

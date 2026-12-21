@@ -2192,6 +2192,54 @@ void restore_top_volumes(const Variables& var, double_vec& volume)
     #pragma acc wait   // update_mesh swaps the pointers that these kernels read
 }
 
+#pragma acc routine seq
+static inline void mix_surface_sediment(const Variables& var, int i, int e, double rdv,
+                                 double *pore_volume_fractions, bool mix_porosity, double sediment_phi,
+                                 bool mix_fractions, int sediment, int nmat, bool hydraulic)
+{
+    // Only volume added by the surface process contributes new pores and sediment.
+    const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
+    const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
+        (var.porosity ? (*var.porosity)[e] : 0.);
+    if (pore_volume_fractions) {
+        // Newly created voids are separate corner volumes. Only host pores
+        // enter the inverse for the pre-existing pore component.
+        const double host = var.mat->existing_porosity(e);
+        pore_volume_fractions[2*i] = host + (sediment_phi - host) * added;
+        if (var.structural_porosity && added > 0.) {
+            double &transport = (*var.structural_porosity)[e];
+            transport += (sediment_phi-transport)*added;
+        }
+        const double recoverable = var.recoverable_dilation
+            ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),host,(*var.recoverable_dilation)[e])
+            : 0.;
+        pore_volume_fractions[2*i+1] = recoverable * (1. - added);
+    }
+    if (rdv > 1 && (mix_porosity || mix_fractions)) {
+        if (mix_porosity && !pore_volume_fractions) {
+            double& phi = (*var.porosity)[e];
+            if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
+        }
+        if (mix_fractions) {
+            // Fractions of the solid, which is the whole cell in a dry run, as in
+            // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
+            // solid (1 - sediment_phi) added, per new volume.
+            const double kept = (hydraulic ? 1 - phi0 : 1.) * (1 - added);
+            const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
+            if (kept + deposited > 0) {
+                double* f = (*var.material_fractions)[e].data();
+                double total = deposited;
+                for (int m=0; m<nmat; ++m) {
+                    f[m] *= kept;
+                    total += f[m];
+                }
+                f[sediment] += deposited;
+                for (int m=0; m<nmat; ++m) f[m] /= total;
+            }
+        }
+    }
+}
+
 void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
     double *pore_volume_fractions)
@@ -2225,49 +2273,14 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
         double new_volumes = compute_volume(coord1);
-        // The growth by the surface move alone (volume_old holds the volume before it);
-        // volume_old then carries the previous volume, scaled by that growth.
-        double rdv =  new_volumes / (*var.volume_old)[e];
-        (*var.volume_old)[e] = volume[e] * rdv;
+        // With finite-density flow the material update has already swapped
+        // the volumes. Scale the previous volume by surface growth alone.
+        const bool material_step = var.fixed_stress_buffer && mix_porosity && var.steps != 0;
+        const double rdv = new_volumes / (material_step ? volume[e] : (*var.volume_old)[e]);
+        (*var.volume_old)[e] = (material_step ? (*var.volume_old)[e] : volume[e]) * rdv;
         volume[e] = new_volumes;
-        // Only volume added by the surface process contributes new pores and sediment.
-        const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
-        const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
-            (var.porosity ? (*var.porosity)[e] : 0.);
-        if (pore_volume_fractions) {
-            pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
-            if (var.structural_porosity && added > 0.) {
-                double &transport = (*var.structural_porosity)[e];
-                transport += (sediment_phi-transport)*added;
-            }
-            const double recoverable = var.recoverable_dilation
-                ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),phi0,(*var.recoverable_dilation)[e])
-                : 0.;
-            pore_volume_fractions[2*i+1] = recoverable * (1. - added);
-        }
-        if (rdv > 1 && (mix_porosity || mix_fractions)) {
-            if (mix_porosity && !pore_volume_fractions) {
-                double& phi = (*var.porosity)[e];
-                if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
-            }
-            if (mix_fractions) {
-                // Fractions of the solid, which is the whole cell in a dry run, as in
-                // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
-                // solid (1 - sediment_phi) added, per new volume.
-                const double kept = (hydraulic ? 1 - phi0 : 1.) * (1 - added);
-                const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
-                if (kept + deposited > 0) {
-                    double* f = (*var.material_fractions)[e].data();
-                    double total = deposited;
-                    for (int m=0; m<nmat; ++m) {
-                        f[m] *= kept;
-                        total += f[m];
-                    }
-                    f[sediment] += deposited;
-                    for (int m=0; m<nmat; ++m) f[m] /= total;
-                }
-            }
-        }
+        mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
+                             mix_fractions, sediment, nmat, hydraulic);
         if (rdv <= 1.0) continue;
 
         // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
@@ -2322,7 +2335,7 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     for (int i = 0; i < var.ntop_elems; ++i) {
         const int e = (*var.top_elems)[i];
         const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
-        const double alpha = var.mat->alpha_biot(e);
+        const double alpha = var.mat->existing_biot(e);
         restore_host_porosity(var,e,phi);
         if (var.recoverable_dilation) {
             const double gap = alpha-phi;
@@ -2471,7 +2484,8 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     // Without a surface process no top node moves and the correction changes nothing, but on a
     // marker step it puts the volume at the present coordinates in volume for the marker updates.
     const bool correct = topography_active || marker_step;
-    if (correct) save_surface_element_volumes(var, *var.volume_old);
+    const bool material_step = var.fixed_stress_buffer && topography_active && var.steps != 0;
+    if (correct && !material_step) save_surface_element_volumes(var, *var.volume_old);
     update_surface_topography(param, var, coord, surfinfo);
 
     if (correct)
@@ -2526,7 +2540,10 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 #endif
 
     // Last: the marker updates above read the volume after the move.
-    if (correct) restore_top_volumes(var, volume);
+    if (correct && !material_step) restore_top_volumes(var, volume);
+    else if (material_step) {
+        #pragma acc wait   // the composition and surface pore targets are read on the host
+    }
 
 
 

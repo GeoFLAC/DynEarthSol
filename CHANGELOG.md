@@ -43,6 +43,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   the factor by which slow motion, gravity-driven adjustment included, is
   slowed. It is refused with `control.use_global_velocity_scaling`, and so
   with every RSF rheology ([#137]).
+- Finite-density flow now supports surface diffusion on moving meshes.
+  Erosion exports the local water and heat. Deposited sediment enters
+  at local pressure and temperature with its initial porosity. Erosion
+  checks the local solid mass before dividing up the stored inventory.
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
@@ -761,6 +765,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only
   when the plane-strain field exists.
+- Depositing initially intact sediment on a porous surface now keeps
+  hydraulic communication consistent across MPI partitions.
 - Nearly closed, liquid-filled pores retain small plastic dilation increments
   that can control the pressure response during undrained shear.
 - In a mixture of saturated rock and vented openings, plastic heating uses
