@@ -1666,13 +1666,14 @@ static void declare_parameters(opt::Registry &cfg,
          "(12-19 MPa on that example).")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
-         "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law from current porosity. "
-         "Models 1 and 2 require evolving porosity.")
+         "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law. "
+         "Models 1 and 2 require evolving porosity. Both use the porosity field under "
+         "porosity_evolution_option=1 and structural porosity under option 2.")
         ("mat.reference_porosity", opt::list()->default_value("[]"),
          "Measurement porosity for bulk_modulus, shear_modulus, biot_coeff and hydraulic_perm. "
          "Defaults to the initial porosity. A different initial state requires a positive reference "
          "and finite grain modulus. Finite-density flow updates calibrated isotropic moduli and "
-         "Biot coupling with storage porosity using spherical modified DEM.")
+         "Biot coupling with storage porosity (output field 'porosity') using spherical modified DEM.")
         ("mat.permeability_reference_porosity", opt::list()->default_value("[]"),
          "Legacy permeability-only measurement porosity. Cannot be combined with mat.reference_porosity.")
         ("mat.permeability_exponent", opt::list()->default_value("[3]"),

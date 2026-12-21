@@ -226,11 +226,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   weakening laws can dilate again past `pls1` without restoring strength.
   Restart converts stored strains at fixed pore
   volume and checks the saved water mass ([#207]).
-- `porosity` gives the physical pore fraction in both evolving models.
-  For option 2, scripts should read `structural porosity` for permeability
-  and `porosity` in place of `storage porosity`. Restart accepts both
-  field layouts. The drained moduli are output together. The shear limit
-  accepts `mat.critical_porosity` as an alias for `mat.critical_state_porosity`.
 - With finite-density water and an evolving elastic frame, recoverable
   shear now changes pore storage and stress in both explicit and
   pseudo-transient (PT) steps, including after first opening. PT
@@ -421,6 +416,13 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking** With `control.porosity_evolution_option = 2`, `porosity` now
+  gives the physical pore fraction and `structural porosity` tracks the
+  plastic history used for permeability. In older frames containing
+  `storage porosity`, that field gives the physical fraction and `porosity`
+  holds the plastic history. Restarts accept either layout ([#219]).
+- The shear dilation limit is now `mat.critical_state_porosity`.
+  Existing inputs can still use `mat.critical_porosity` ([#219]).
 - **Breaking.** Frames hold the support of the free-normal side walls of a
   run with gravity, and their revision is 5.2. A frame of revision 5.1
   restarts directly while no side wall has a free normal, or without
@@ -1449,4 +1451,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
+[#219]: https://github.com/GeoFLAC/DynEarthSol/pull/219
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221

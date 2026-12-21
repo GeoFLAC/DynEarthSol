@@ -85,7 +85,7 @@ volume (m³) over a step. For constant phase densities, conservation of
 each mass gives
 
 $$
-V_s'=(1-\phi)V-m/\rho_s,\qquad V_l'=\phi V+m/\rho_l,
+V_s'=(1-\phi)V-m/\rho_s,\qquad V_l'=\phi V+m/\rho_l-Q,
 \qquad \phi'=\frac{V_l'}{V_s'+V_l'}.
 $$
 
@@ -142,7 +142,8 @@ dx=d\epsilon_v+dp/K_s,\qquad
 $$
 
 Evaluate $K_d$, $G$ and $\alpha$ at the **storage porosity** even when
-only plastic deformation changes the permeability.
+only plastic deformation changes the permeability. The output field
+`porosity` gives this storage porosity in both evolving models.
 
 For $G_s/K_s=3/4$, both moduli scale as $(1-\phi/\phi_r)^2$ and the
 pore-strain equation is logistic. Otherwise DES tabulates
