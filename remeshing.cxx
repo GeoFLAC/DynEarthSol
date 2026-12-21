@@ -3897,8 +3897,8 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
                           " [flag ", segflag[s][0], "] (", p1[0], ",", p1[1], ")-(", p2[0], ",",
                           p2[1], ") and #", t, " [flag ", segflag[t][0], "] (", p3[0], ",", p3[1],
                           ")-(", p4[0], ",", p4[1],
-                          ") cross.\n       The free surface has self-collapsed (self-intersecting "
-                             "boundary); the mesh can no longer be repaired by remeshing. Stopping.");
+                          ") cross.\n       The boundary has crossed itself; the mesh can no "
+                             "longer be repaired by remeshing. Stopping.");
             }
         }
     }

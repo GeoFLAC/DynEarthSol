@@ -42,9 +42,12 @@ The viscosity's activation-volume factor is checked against exp(P·V/(nRT)).
 The elasto-visco-plastic fixture gives `rh_evp` and `rh_evp_rsf` a Maxwell
 candidate with the smaller second invariant, on each side of the yield surface;
 the stored stress and plastic strain must be those of the Maxwell model inside
-it and those of the plastic model outside. `--reject-evp-jump` has both
+it and those of the plastic model outside. Under Duvaut-Lions the plastic candidate is the
+relaxed stress: a Maxwell candidate outside the surface but nearer to it than
+the relaxed stress must be kept. `--reject-evp-jump` has both
 candidates outside with the plastic return rejected; the run must stop with
-status 54.
+status 54. `--reject-evp-jump-tau=r` does the same under Duvaut-Lions with
+tau = r dt: a rejected return leaves no relaxed stress to compare with.
 
 `../functional/pt_initial_checkpoint.py EXECUTABLE CONFIG OUTPUT_DIRECTORY`
 uses a supplied short PT case to check that frame-zero initialization
