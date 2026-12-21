@@ -98,6 +98,9 @@ jobs:
         python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
 
+    - name: test 2D slant-boundary conditions alone and at corners over several steps
+      run: python3 bc/check_slant_corners.py ../../dynearthsol2d --ndims 2 --workdir "$RUNNER_TEMP/slant-corners-2d"
+
     - name: test 2D yield and prescribed velocities through stress remapping
       env:
         OMP_NUM_THREADS: 1
@@ -272,6 +275,9 @@ jobs:
         python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
+
+    - name: test 3D slant-boundary conditions alone and at corners over several steps
+      run: python3 bc/check_slant_corners.py ../../dynearthsol3d --ndims 3 --workdir "$RUNNER_TEMP/slant-corners-3d"
 
     - name: test 3D yield, prescribed velocities, and hinge modes in stress remapping
       env:

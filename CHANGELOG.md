@@ -727,6 +727,21 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Where a slant boundary that holds its normal velocity meets another side
+  that holds its normal, the corner or edge now keeps both values. Before,
+  a nonzero value of either side was lost there, and in 2D such a corner
+  kept only its vertical velocity, so a moving margin left a fixed corner
+  behind and the mesh could tangle. Results change near such corners and
+  edges ([#221]).
+- A traction on a slant boundary (letter `t`) now turns with each facet
+  where the boundary bends, so that a normal traction stays normal, like a
+  confining pressure. Before, it kept the direction of the starting normal
+  and gained a part along the boundary that could drive a node past a
+  corner ([#221]).
+- A slant boundary with code 11 now holds its value along the horizontal
+  part of its normal in explicit runs. Before, part of the previous velocity
+  stayed each step and the speed drifted, to about seven times the value in
+  six steps of a test model ([#221]).
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
 - Basal restoration continues capillary pressure into newly added material
@@ -1429,3 +1444,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
+[#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
