@@ -1632,7 +1632,8 @@ int main(int argc, const char* argv[])
 
     // The rest of a restart step at a quality check, in time-loop order: the remesh stage (which a
     // frame written after the remesh already holds), then the progress line's next step.
-    if (param.sim.is_restarting && var.steps % param.mesh.quality_check_step_interval == 0) {
+    if (param.sim.is_restarting && (var.boundary_distorted ||
+        var.steps % param.mesh.quality_check_step_interval == 0)) {
         if (var.steps > 0 && var.checkpoint_stage != checkpoint_after_remesh)
             remesh_if_needed(param, var, var.checkpoint_stage == checkpoint_before_remesh);
         if (var.steps >= var.info_display_next_step)
@@ -1869,7 +1870,7 @@ int main(int argc, const char* argv[])
         if (!continues() && var.output->last_frame_step() != var.steps)
             var.output->write(var);
 
-        if (var.steps % param.mesh.quality_check_step_interval == 0) {
+        if (var.boundary_distorted || var.steps % param.mesh.quality_check_step_interval == 0) {
             double min_quality = remesh_if_needed(param, var);
 
             if (var.steps >= var.info_display_next_step) {

@@ -2164,16 +2164,15 @@ namespace {
 void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    double half_life = 1.e2 * YEAR2SEC;
-    double lambha = 0.69314718056 / half_life; // ln2
-    // Top elements only, but a host loop here would drag plstrain off the device on every call.
+    // Exact decay over one physical step, independent of marker maintenance.
+    const double factor = std::exp2(-var.motion_dt / (100. * YEAR2SEC));
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, plstrain, lambha)
+    #pragma omp parallel for default(none) shared(var, plstrain) firstprivate(factor) if(var.ntop_elems >= 256)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(factor)
     for (int ti = 0; ti < var.ntop_elems; ++ti) {
         const int e = (*var.top_elems)[ti];
-        plstrain[e] -= plstrain[e] * lambha * var.dt;
+        plstrain[e] *= factor;
     }
 }
 
@@ -2527,10 +2526,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     }
 
 #ifndef THREED
-    if (!(var.steps % param.mesh.quality_check_step_interval &&  var.steps != 0))
-        // correct the plastic strain of urface element for preventing surface landslide.
-        surface_plstrain_diffusion(var,plstrain);
-
     if ( param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 &&  var.steps != 0  ) {
         double max_dh = 0., min_dh = 0.;
         for (int i=0;i<var.surfinfo.ntop;i++) {

@@ -734,6 +734,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- In 2D moving meshes, surface plastic strain decays with its 100-year
+  half-life independently of the mesh quality check interval. This changes
+  surface weakening histories, including the core-complex benchmark.
+  Previously only the time step at a quality check counted. With a check
+  every 100 equal small steps, the effective half-life was about 10,000
+  years. The 100-year law acts on strength history only. Plastic pore
+  volume and recoverable dilation still follow their own volume laws ([#220]).
+- Moving meshes now check `mesh.max_boundary_distortion` after every move.
+  A bottom boundary (options 1 and 13) or side wall (option 13) can trigger
+  remeshing between scheduled element-quality checks ([#220]).
 - Where a slant boundary that holds its normal velocity meets another side
   that holds its normal, the corner or edge now keeps both values. Before,
   a nonzero value of either side was lost there, and in 2D such a corner
@@ -1452,4 +1462,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
 [#219]: https://github.com/GeoFLAC/DynEarthSol/pull/219
+[#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221

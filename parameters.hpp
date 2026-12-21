@@ -1126,6 +1126,7 @@ struct Variables {
     bool output_schedule_restored;
     CheckpointStage checkpoint_stage;  // of the frame a restart read
     int steps;
+    bool boundary_distorted = false;  // derived from current coordinates, also on restart
     int nremesh;        // this run's remeshes, which the time summary and the manifest count
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
                         // remesh #N continues across a restart
