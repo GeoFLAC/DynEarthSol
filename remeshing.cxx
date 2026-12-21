@@ -322,7 +322,7 @@ void interpolate_curve(const array_t &input_points, array_t &output_points, int 
 
 
 // use linear interpolation to calculate uniformly distributed 2D curve points
-void interpolate_uniform_curve(const Param &param,const array_t &input_points, 
+void interpolate_uniform_curve(const Param &param,const array_t &input_points,
                                array_t &output_points, int primary_index) {
     int np = input_points.size();
 
@@ -377,8 +377,8 @@ void interpolate_uniform_curve(const Param &param,const array_t &input_points,
 
         for (int k = 0; k < NDIMS; k++) {
             if (k != primary_index) {
-                output_points[ind][k] = 
-                    (1 - t) * input_points[j][k] + 
+                output_points[ind][k] =
+                    (1 - t) * input_points[j][k] +
                     t * input_points[(j + 1)][k];
             }
         }
@@ -386,8 +386,8 @@ void interpolate_uniform_curve(const Param &param,const array_t &input_points,
 }
 
 
-double quadraticInterpolation(double x, 
-                              double x0, double x1, double x2, 
+double quadraticInterpolation(double x,
+                              double x0, double x1, double x2,
                               double y0, double y1, double y2) {
     return y0 * ((x - x1) * (x - x2)) / ((x0 - x1) * (x0 - x2)) +
            y1 * ((x - x0) * (x - x2)) / ((x1 - x0) * (x1 - x2)) +
@@ -396,7 +396,7 @@ double quadraticInterpolation(double x,
 
 
 void new_equilateral_info(const Param& param, const Variables& var, double xlength, int *nx, int *nz, int *nnode, int *nelem, int *nseg) {
-    
+
     double sqrt3_to_2 = 2./std::sqrt(3.0);
 
     double x_mid = xlength / 2;
@@ -431,7 +431,7 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
 {
     int nx_new, nz_new, nnode_new, nelem_new, nseg_new;
 
-    // find sides    
+    // find sides
     int_vec side_top(var.nx), side_bottom(var.nx+1-var.nz%2), side_left(var.nz), side_right(var.nz);
 
     get_side_nodes(var, old_segflag, old_segment, BOUNDZ1, side_top.data());
@@ -646,12 +646,177 @@ void new_uniformed_equilateral_mesh(const Param &param, Variables &var,
 }
 
 
-void new_uniformed_regular_mesh(const Param &param, Variables &var,
-              const array_t &old_coord, const conn_t &old_conn,
-              const segment_t &old_segment, const segflag_t &old_segflag)
-{
-    PROFILE_RANGE_DETAIL(__FUNCTION__);
+using GridIndex = std::array<int,NDIMS>;
 
+int grid_node(const GridIndex &size, const GridIndex &index)
+{
+#ifdef THREED
+    return (index[0]*size[1]+index[1])*size[2]+index[2];
+#else
+    return index[0]*size[1]+index[1];
+#endif
+}
+
+int grid_stride(const GridIndex &size, int axis)
+{
+    int stride = 1;
+    for (int d=axis+1; d<NDIMS; ++d) stride *= size[d];
+    return stride;
+}
+
+bool prescribed_grid_coordinate(const Mesh &mesh, int axis, int side, double &value)
+{
+    if (axis == NDIMS-1) {
+        if (side || (mesh.remeshing_option != 1 && mesh.remeshing_option != 13)) return false;
+        value = -mesh.zlength;
+    } else {
+        if (mesh.remeshing_option != 13) return false;
+        value = side ? (axis == 0 ? mesh.xlength : mesh.ylength) : 0.;
+    }
+    return true;
+}
+
+// The vertical edges precede the horizontal ones, which own the corners.
+void redistribute_grid_edges(const Param &param, array_t &coord, const array_t &old_coord,
+                             const GridIndex &size)
+{
+    for (int axis=NDIMS-1; axis>=0; --axis) {
+#ifdef THREED
+        #pragma omp parallel for default(none) shared(param,coord,old_coord,size,axis)
+#endif
+        for (int edge=0; edge<(1 << (NDIMS-1)); ++edge) {
+            GridIndex index{};
+            int mask = edge;
+            for (int d=0; d<NDIMS; ++d) {
+                if (d == axis) continue;
+                index[d] = (mask & 1)*(size[d]-1);
+                mask >>= 1;
+            }
+            const int first = grid_node(size,index);
+            const int stride = grid_stride(size,axis);
+            array_t in(size[axis]), out(size[axis]);
+            for (int d=0; d<NDIMS; ++d) {
+                double value;
+                if (d != axis && prescribed_grid_coordinate(param.mesh,d,index[d]!=0,value)) {
+                    for (int j=0; j<size[axis]; ++j) in[j][d] = value;
+                } else {
+                    for (int j=0; j<size[axis]; ++j) in[j][d] = old_coord[first+j*stride][d];
+                }
+            }
+            interpolate_uniform_curve(param,in,out,axis);
+            for (int j=0; j<size[axis]; ++j)
+                for (int d=0; d<NDIMS; ++d) coord[first+j*stride][d] = out[j][d];
+        }
+    }
+}
+
+void interpolate_grid_line(array_t &coord, const GridIndex &size, GridIndex index, int axis)
+{
+    index[axis] = 0;
+    const int first = grid_node(size,index);
+    const int stride = grid_stride(size,axis);
+    const int last = first+(size[axis]-1)*stride;
+    const double start = coord[first][axis];
+    const double step = (coord[last][axis]-start)/(size[axis]-1);
+    for (int j=1; j<size[axis]-1; ++j) coord[first+j*stride][axis] = start+j*step;
+}
+
+#ifdef THREED
+// Center a three-point stencil on the first point above the target.
+int grid_stencil(const array_t &coord, const GridIndex &size, GridIndex index, int axis)
+{
+    const int n = grid_node(size,index);
+    const double target = coord[n][axis];
+    const int stride = grid_stride(size,axis);
+    const int first = n-index[axis]*stride;
+    for (int j=0; j<size[axis]; ++j) {
+        if (coord[first+j*stride][axis] > target)
+            return std::clamp(j,1,size[axis]-2);
+    }
+    return size[axis]-2;
+}
+
+double grid_face_height(const array_t &coord, const array_t &old_coord, const GridIndex &size,
+                        GridIndex index, int a, int b, int normal)
+{
+    const int n = grid_node(size,index);
+    const int i = grid_stencil(coord,size,index,a);
+    const int j = grid_stencil(coord,size,index,b);
+    const int da = grid_stride(size,a), db = grid_stride(size,b);
+    const int center = n+(i-index[a])*da+(j-index[b])*db;
+    double x[3], height[3];
+    for (int row=0; row<3; ++row) {
+        const int m = center+(row-1)*da;
+        const auto low = old_coord[m-db];
+        const auto mid = old_coord[m];
+        const auto high = old_coord[m+db];
+        x[row] = mid[a];
+        height[row] = quadraticInterpolation(coord[n][b], low[b],mid[b],high[b],
+                                             low[normal],mid[normal],high[normal]);
+    }
+    return quadraticInterpolation(coord[n][a],x[0],x[1],x[2],height[0],height[1],height[2]);
+}
+
+void interpolate_grid_faces(const Mesh &mesh, array_t &coord, const array_t &old_coord,
+                            const GridIndex &size)
+{
+    for (int normal=NDIMS-1; normal>=0; --normal) {
+        const int a = normal == 0 ? 1 : 0;
+        const int b = normal == NDIMS-1 ? 1 : NDIMS-1;
+        for (int side=0; side<2; ++side) {
+            GridIndex index{};
+            index[normal] = side*(size[normal]-1);
+            for (int i=1; i<size[a]-1; ++i) {
+                index[a] = i;
+                interpolate_grid_line(coord,size,index,b);
+            }
+            for (int j=1; j<size[b]-1; ++j) {
+                index[b] = j;
+                interpolate_grid_line(coord,size,index,a);
+            }
+
+            double value = 0.;
+            const bool prescribed = prescribed_grid_coordinate(mesh,normal,side,value);
+            #pragma omp parallel for default(none) shared(coord,old_coord,size,a,b,normal,prescribed,value) firstprivate(index) collapse(2)
+            for (int i=1; i<size[a]-1; ++i) {
+                for (int j=1; j<size[b]-1; ++j) {
+                    index[a] = i;
+                    index[b] = j;
+                    coord[grid_node(size,index)][normal] = prescribed ? value :
+                        grid_face_height(coord,old_coord,size,index,a,b,normal);
+                }
+            }
+        }
+    }
+}
+#endif
+
+void interpolate_grid_interior(array_t &coord, const GridIndex &size)
+{
+    for (int axis=0; axis<NDIMS; ++axis) {
+        const int a = axis == 0 ? 1 : 0;
+#ifdef THREED
+        const int b = axis == NDIMS-1 ? 1 : NDIMS-1;
+        #pragma omp parallel for default(none) shared(coord,size,a,b,axis)
+#endif
+        for (int i=1; i<size[a]-1; ++i) {
+            GridIndex index{};
+            index[a] = i;
+#ifdef THREED
+            for (int j=1; j<size[b]-1; ++j) {
+                index[b] = j;
+                interpolate_grid_line(coord,size,index,axis);
+            }
+#else
+            interpolate_grid_line(coord,size,index,axis);
+#endif
+        }
+    }
+}
+
+void copy_grid_topology(Variables &var, const conn_t &old_conn, const segment_t &old_segment,
+                        const segflag_t &old_segflag)
+{
     *var.coord = array_t(var.nnode);
     *var.connectivity = conn_t(var.nelem);
     *var.segment = segment_t(var.nseg);
@@ -659,385 +824,31 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
 
     #pragma omp parallel for default(none) shared(var,old_conn)
     for (int i = 0; i < var.nelem; ++i) {
-        ConnAccessor  p = (*var.connectivity)[i];
-        p[0] = old_conn[i][0];
-        p[1] = old_conn[i][1];
-        p[2] = old_conn[i][2];
-#ifdef THREED
-        p[3] = old_conn[i][3];
-#endif
+        for (int j=0; j<NODES_PER_ELEM; ++j) (*var.connectivity)[i][j] = old_conn[i][j];
     }
     #pragma omp parallel for default(none) shared(var,old_segment,old_segflag)
     for (int i = 0; i < var.nseg; ++i) {
-        SegmentAccessor  p = (*var.segment)[i];
-        p[0] = old_segment[i][0];
-        p[1] = old_segment[i][1];
-#ifdef THREED
-        p[2] = old_segment[i][2];
-#endif
+        for (int j=0; j<NODES_PER_FACET; ++j) (*var.segment)[i][j] = old_segment[i][j];
         (*var.segflag)[i][0] = old_segflag[i][0];
     }
+}
 
-    // interpolate coordinates
+void new_uniformed_regular_mesh(const Param &param, Variables &var,
+              const array_t &old_coord, const conn_t &old_conn,
+              const segment_t &old_segment, const segflag_t &old_segflag)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    copy_grid_topology(var,old_conn,old_segment,old_segflag);
 #ifdef THREED
-    int_vec nxyz = {var.nx, var.ny, var.nz};
-
-    // interpolate edges
-    for (int n0=0;n0<NDIMS;n0++) {
-        for (int n1=n0+1;n1<NDIMS;n1++) {
-            if (n0 >= n1) continue;
-            int n2 = 3 - n0 - n1;
-
-            #pragma omp parallel for default(none) shared(param,var,old_coord,nxyz,n0,n1,n2) collapse(2)
-            for (int ii=0; ii<2; ii++) {
-                for (int jj=0; jj<2; jj++) {
-                    array_t in(nxyz[n2]);
-                    array_t out(nxyz[n2]);
-                    int_vec idx(3);
-                    idx[n0] = ii*(nxyz[n0]-1);
-                    idx[n1] = jj*(nxyz[n1]-1);
-
-                    for (int kk=0; kk<nxyz[n2]; kk++) {
-                        idx[n2] = kk;
-                        ConstArrayAccessor p = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        in[kk][0] = p[0];
-                        in[kk][1] = p[1];
-                        in[kk][2] = p[2];
-                    }
-                    switch (param.mesh.remeshing_option)
-                    {
-                    case 1:
-                        if (idx[2] == 0 && n2 != 2)
-                            for (int kk=0; kk<nxyz[n2]; ++kk)
-                                in[kk][2] = -param.mesh.zlength;
-                        break;
-                    case 13:
-                        if (idx[2] == 0 && n2 != 2)
-                            for (int kk=0; kk<nxyz[n2]; ++kk)
-                                in[kk][2] = -param.mesh.zlength;
-
-                        if (idx[0] == 0 && n2 != 0)
-                            for (int kk=0; kk<nxyz[n2]; ++kk)
-                                in[kk][0] = 0;
-
-                        if (idx[0] == nxyz[0]-1 && n2 != 0)
-                            for (int kk=0; kk<nxyz[n2]; ++kk)
-                                in[kk][0] = param.mesh.xlength;
-
-                        if (idx[1] == 0 && n2 != 1)
-                            for (int kk=0; kk<nxyz[n2]; ++kk)
-                                in[kk][1] = 0;
-
-                        if (idx[1] == nxyz[1]-1 && n2 != 1)
-                            for (int kk=0; kk<nxyz[n2]; ++kk)
-                                in[kk][1] = param.mesh.ylength;
-
-                        break;
-                    default:
-                        break;
-                    }
-    
-                    interpolate_uniform_curve(param, in, out, n2);
-
-                    for (int kk=0; kk<nxyz[n2]; kk++) {
-                        idx[n2] = kk;
-                        ArrayAccessor p = (*var.coord)[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        p[0] = out[kk][0];
-                        p[1] = out[kk][1];
-                        p[2] = out[kk][2];
-                    }
-                }
-            }
-        }
-    }
-
-    // interpolation x, y, z in each plane
-    for (int n0=0; n0<NDIMS; n0++) {
-        #pragma omp parallel for default(none) shared(param,var,old_coord,nxyz,n0)
-        for (int ii=1; ii<nxyz[n0]-1; ii++) {
-            for (int n1=0; n1<NDIMS; n1++) {
-                if (n0 == n1) continue;
-                int n2 = 3 - n0 - n1;
-                int i0 = 0;
-                int i1 = nxyz[n1]-1;
-                int_vec idx(3);
-                idx[n0] = ii;
-                for (int jj=0; jj<2; jj++) {
-                    idx[n2] = jj * (nxyz[n2]-1);
-                    idx[n1] = i0;
-                    int ind0 = idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2];
-                    idx[n1] = i1;
-                    int ind1 = idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2];
-                    double delta = ((*var.coord)[ind1][n1] - (*var.coord)[ind0][n1]) / i1;
-                    for (int kk=1; kk<nxyz[n1]-1; kk++) {
-                        idx[n1] = kk;
-                        int ind = idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2];
-                        (*var.coord)[ind][n1] = (*var.coord)[ind0][n1] + kk * delta;
-                    }
-                }
-            }
-        }   
-    }
-
-    // 2D interpolation of x-y, y-z, x-z plane
-    for (int n0=0; n0<NDIMS; n0++) {
-        for (int n1=0; n1<NDIMS; n1++) {
-            if (n0 >= n1) continue;
-            int n2 = 3 - n0 - n1;
-
-            #pragma omp parallel for default(none) shared(param,var,old_coord,nxyz,n0,n1,n2) collapse(2)
-            for (int ii=1; ii<nxyz[n0]-1;ii++) {
-                for (int jj=1; jj<nxyz[n1]-1;jj++) {
-                    for (int kk=0; kk<2; kk++) {
-                        int_vec idx(3);
-                        idx[n0] = ii;
-                        idx[n1] = jj;
-                        idx[n2] = kk * (nxyz[n2]-1);
-                        int ind = idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2];
-
-
-                        switch (param.mesh.remeshing_option)
-                        {
-                        case 1:
-                            if (n2==2 && kk==0) {
-                                (*var.coord)[ind][2] = -param.mesh.zlength;
-                                continue;
-                            }
-                            break;
-                        case 13:
-                            if (n2==2 && kk==0) {
-                                (*var.coord)[ind][2] = -param.mesh.zlength;
-                                continue;
-                            } else if (n2==0 && kk==0) {
-                                (*var.coord)[ind][0] = 0;
-                                continue;
-                            } else if (n2==0 && kk==1) {
-                                (*var.coord)[ind][0] = param.mesh.xlength;
-                                continue;
-                            } else if (n2==1 && kk==0) {
-                                (*var.coord)[ind][1] = 0;
-                                continue;
-                            } else if (n2==1 && kk==1) {
-                                (*var.coord)[ind][1] = param.mesh.ylength;
-                                continue;
-                            }
-                            break;
-                        default:
-                            break;
-                        }
-
-                        // Grid indices of the 3-point stencil bracketing p0 and p1. All -1
-                        // until a search below finds the first grid coordinate above its
-                        // target; a target at or above the top of the grid never matches,
-                        // and the stencil is then the last three points.
-                        int ind_x0=-1, ind_x1=-1, ind_x2=-1, ind_y0=-1, ind_y1=-1, ind_y2=-1;
-                        double p0 = (*var.coord)[ind][n0];
-                        double p1 = (*var.coord)[ind][n1];
-
-                        for (int iii=0; iii<nxyz[n0]; iii++) {
-                            idx[n0] = iii;
-                            if ((*var.coord)[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]][n0] > p0) {
-                                ind_x0 = iii - 1;
-                                ind_x1 = iii;
-                                ind_x2 = iii + 1;
-                                break;
-                            }
-                        }
-                        // ind_x2 < 0 is the no-match case; it takes the same last-three
-                        // stencil as a match whose upper point ran off the end.
-                        if (ind_x2 < 0 || ind_x2 > nxyz[n0] - 1) {
-                            ind_x2 = nxyz[n0] - 1;
-                            ind_x1 = nxyz[n0] - 2;
-                            ind_x0 = nxyz[n0] - 3;
-                        }
-                        if (ind_x0 < 0) {
-                            ind_x2 = 2;
-                            ind_x1 = 1;
-                            ind_x0 = 0;
-                        }
-                        if (ind_x2 > nxyz[n0] - 1) {
-                            ind_x2 = nxyz[n0] - 1;
-                        }
-
-                        idx[n0] = ii;
-                        for (int jjj=0; jjj<nxyz[n1]; jjj++) {
-                            idx[n1] = jjj;
-                            if ((*var.coord)[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]][n1] > p1) {
-                                ind_y0 = jjj - 1;
-                                ind_y1 = jjj;
-                                ind_y2 = jjj + 1;
-                                break;
-                            }
-                        }
-                        if (ind_y2 < 0 || ind_y2 > nxyz[n1] - 1) {
-                            ind_y2 = nxyz[n1] - 1;
-                            ind_y1 = nxyz[n1] - 2;
-                            ind_y0 = nxyz[n1] - 3;
-                        }
-                        if (ind_y0 < 0) {
-                            ind_y2 = 2;
-                            ind_y1 = 1;
-                            ind_y0 = 0;
-                        }
-                        if (ind_y2 > nxyz[n1] - 1) {
-                            ind_y2 = nxyz[n1] - 1;
-                        }
-                        idx[n0] = ind_x0;
-                        idx[n1] = ind_y0;
-                        ConstArrayAccessor x0y0 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n1] = ind_y1;
-                        ConstArrayAccessor x0y1 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n1] = ind_y2;
-                        ConstArrayAccessor x0y2 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n0] = ind_x1;
-                        idx[n1] = ind_y0;
-                        ConstArrayAccessor x1y0 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n1] = ind_y1;
-                        ConstArrayAccessor x1y1 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n1] = ind_y2;
-                        ConstArrayAccessor x1y2 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n0] = ind_x2;
-                        idx[n1] = ind_y0;
-                        ConstArrayAccessor x2y0 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n1] = ind_y1;
-                        ConstArrayAccessor x2y1 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-                        idx[n1] = ind_y2;
-                        ConstArrayAccessor x2y2 = old_coord[idx[0]*nxyz[1]*nxyz[2] + idx[1]*nxyz[2] + idx[2]];
-
-                        double interp0 = quadraticInterpolation(p1,
-                            x0y0[n1], x0y1[n1], x0y2[n1], x0y0[n2], x0y1[n2], x0y2[n2]);
-                        double interp1 = quadraticInterpolation(p1, 
-                            x1y0[n1], x1y1[n1], x1y2[n1], x1y0[n2], x1y1[n2], x1y2[n2]);
-                        double interp2 = quadraticInterpolation(p1, 
-                            x2y0[n1], x2y1[n1], x2y2[n1], x2y0[n2], x2y1[n2], x2y2[n2]);
-                        (*var.coord)[ind][n2] = quadraticInterpolation(p0, 
-                            x0y1[n0], x1y1[n0], x2y1[n0], interp0, interp1, interp2);
-                    }
-                }
-            }
-        }
-    }
-
-    // interpolate x,y,z inside the mesh
-    for (int n0=0; n0<NDIMS;n0++) {
-        for (int n1=0; n1<NDIMS;n1++) {
-            if (n0 >= n1) continue;
-            int n2 = 3 - n0 - n1;
-
-            #pragma omp parallel for default(none) shared(var,nxyz,n0,n1,n2) collapse(2)
-            for (int ii=1; ii<nxyz[n0]-1;ii++) {
-                for (int jj=1; jj<nxyz[n1]-1; jj++) {
-                    int_vec idx0(3);
-                    idx0[n0] = ii;
-                    idx0[n1] = jj;
-                    idx0[n2] = 0;
-                    double zs = (*var.coord)[idx0[0] * var.ny * var.nz + idx0[1] * var.nz + idx0[2]][n2];
-                    idx0[n2] = nxyz[n2] - 1;
-                    double ze = (*var.coord)[idx0[0] * var.ny * var.nz + idx0[1] * var.nz + idx0[2]][n2];
-                    double delta = (ze - zs) / (nxyz[n2] - 1);
-                    for (int kk=1; kk<nxyz[n2]-1; kk++) {
-                        idx0[n2] = kk;
-                        (*var.coord)[idx0[0] * var.ny * var.nz + idx0[1] * var.nz + idx0[2]][n2] = zs + kk * delta;
-                    }
-                }
-            }
-        }
-    }
-
+    const GridIndex size = {var.nx,var.ny,var.nz};
 #else
-    array_t inz(var.nz);
-    array_t outz(var.nz);
-    array_t inx(var.nx);
-    array_t outx(var.nx);
-    // interpolate left side
-    for (int j = 0; j < var.nz; ++j) {
-        ConstArrayAccessor p = old_coord[j];
-        inz[j][1] = p[1];
-
-        switch (param.mesh.remeshing_option) {
-        case 13:
-            inz[j][0] = 0;
-            break;
-        default:
-            inz[j][0] = p[0];
-        }
-    }
-    interpolate_uniform_curve(param, inz, outz, 1);
-    for (int j = 0; j < var.nz; ++j) {
-        ArrayAccessor p = (*var.coord)[j];
-        p[0] = outz[j][0];
-        p[1] = outz[j][1];
-    }
-
-    // interpolate right side
-    for (int j = 0; j < var.nz; ++j) {
-        ConstArrayAccessor p = old_coord[(var.nx - 1) * var.nz + j];
-        inz[j][1] = p[1];
-
-        switch (param.mesh.remeshing_option) {
-        case 13:
-            inz[j][0] = param.mesh.xlength;
-            break;
-        default:
-            inz[j][0] = p[0];
-        }
-    }
-    interpolate_uniform_curve(param, inz, outz, 1);
-    for (int j = 0; j < var.nz; ++j) {
-        ArrayAccessor p = (*var.coord)[(var.nx - 1) * var.nz + j];
-        p[0] = outz[j][0];
-        p[1] = outz[j][1];
-    }
-    // interpolate botton side
-    for (int i = 0; i < var.nx; ++i) {
-        ConstArrayAccessor p = old_coord[var.nz * i];
-        inx[i][0] = p[0];
-        switch (param.mesh.remeshing_option) {
-        case 1:
-        case 13:
-            inx[i][1] = -param.mesh.zlength;
-            break;
-        default:
-            inx[i][1] = p[1];
-        }
-    }
-    interpolate_uniform_curve(param, inx, outx, 0);
-    for (int i = 0; i < var.nx; ++i) {
-        ArrayAccessor p = (*var.coord)[var.nz * i];
-        p[0] = outx[i][0];
-        p[1] = outx[i][1];
-    }
-    // interpolate top side
-    for (int i = 0; i < var.nx; ++i) {
-        ConstArrayAccessor p = old_coord[var.nz * (i + 1) - 1];
-        inx[i][0] = p[0];
-        inx[i][1] = p[1];
-    }
-    interpolate_uniform_curve(param, inx, outx, 0);
-    for (int i = 0; i < var.nx; ++i) {
-        ArrayAccessor p = (*var.coord)[var.nz * (i + 1) - 1];
-        p[0] = outx[i][0];
-        p[1] = outx[i][1];
-    }
-    // interpolate the x with left and right side nodes
-    for (int j = 1; j < var.nz - 1; ++j) {
-        double xi = (*var.coord)[j][0];
-        double xe = (*var.coord)[(var.nx - 1) * var.nz + j][0];
-        double dx = (xe - xi) / (var.nx - 1);
-        for (int i = 1; i < var.nx - 1; ++i)
-            (*var.coord)[i * var.nz + j][0] = xi + i * dx;
-    }
-    // interpolate the z with bottom and top side nodes
-    for (int i = 1; i < var.nx - 1; ++i) {
-        double zi = (*var.coord)[i * var.nz][1];
-        double ze = (*var.coord)[(i + 1) * var.nz - 1][1];
-        double dz = (ze - zi) / (var.nz - 1);
-        for (int j = 1; j < var.nz - 1; ++j)
-            (*var.coord)[i * var.nz + j][1] = zi + j * dz; 
-    }
+    const GridIndex size = {var.nx,var.nz};
 #endif
-
-        // create_uniform_interpolated_mesh(param, var, old_coord, var.coord);
+    redistribute_grid_edges(param,*var.coord,old_coord,size);
+#ifdef THREED
+    interpolate_grid_faces(param.mesh,*var.coord,old_coord,size);
+#endif
+    interpolate_grid_interior(*var.coord,size);
 }
 
 // ----------------------------------------------------------------------------
@@ -3088,6 +2899,51 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
 
 
 #ifdef THREED
+void prepare_adapt_boundary(const Param &param, const uint_vec &old_bcflag, double *qcoord,
+                            int_vec &points_to_delete, const RefineFloors &floors)
+{
+    const double min_dist = floors.min_dist;
+    switch (param.mesh.remeshing_option) {
+    case 0:
+        // DO NOT change the boundary
+        break;
+    case 1:
+        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+                       points_to_delete, floors);
+        break;
+    case 13:
+        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
+                       points_to_delete, floors);
+        flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
+        flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
+        flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
+        flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
+        break;
+    default:
+        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
+    }
+}
+
+void load_adapted_mesh(Variables &var, MMGOutput &mmg_out)
+{
+    var.nnode = mmg_out.nnode;
+    var.nelem = mmg_out.nelem;
+    var.nseg  = mmg_out.nseg;
+
+    array_t   new_coord(var.nnode);
+    conn_t    new_connectivity(var.nelem);
+    segment_t new_segment(var.nseg);
+    segflag_t new_segflag(var.nseg);
+    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
+    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
+    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
+    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
+    *var.coord = std::move(new_coord);
+    *var.connectivity = std::move(new_connectivity);
+    *var.segment = std::move(new_segment);
+    *var.segflag = std::move(new_segflag);
+}
+
 void optimize_mesh(const Param &param, Variables &var, int bad_quality,
               const array_t &original_coord, const conn_t &original_connectivity,
               const segment_t &original_segment, const segflag_t &original_segflag,
@@ -3129,26 +2985,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
     int_vec points_to_delete;
     double x0plane = 0.;   // where flatten_* puts the x0 wall; remeshing_option 12 moves it
 
-    /* choosing which way to remesh the boundary */
-    switch (param.mesh.remeshing_option) {
-    case 0:
-        // DO NOT change the boundary
-        break;
-    case 1:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        break;
-    case 13:
-        flatten_bottom(old_bcflag, qcoord, -param.mesh.zlength,
-                       points_to_delete, floors);
-        flatten_x0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_x1(old_bcflag, qcoord, param.mesh.xlength, points_to_delete, min_dist);
-        flatten_y0(old_bcflag, qcoord, points_to_delete, min_dist);
-        flatten_y1(old_bcflag, qcoord, param.mesh.ylength, points_to_delete, min_dist);
-        break;
-    default:
-        die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
-    }
+    prepare_adapt_boundary(param, old_bcflag, qcoord, points_to_delete, floors);
 
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
     // Compute the nodal metric (target element size) on the current mesh.
@@ -3218,22 +3055,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
     MMGOutput mmg_out;
     mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
 
-    var.nnode = mmg_out.nnode;
-    var.nelem = mmg_out.nelem;
-    var.nseg  = mmg_out.nseg;
-
-    array_t   new_coord(var.nnode);
-    conn_t    new_connectivity(var.nelem);
-    segment_t new_segment(var.nseg);
-    segflag_t new_segflag(var.nseg);
-    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
-    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
-    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
-    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
-    *var.coord = std::move(new_coord);
-    *var.connectivity = std::move(new_connectivity);
-    *var.segment = std::move(new_segment);
-    *var.segflag = std::move(new_segflag);
+    load_adapted_mesh(var, mmg_out);
 }
 
 #else
@@ -4396,36 +4218,19 @@ int nearest_patch_node(const Variables &var, int n, int nd, Use use)
     return m;
 }
 
-// Re-impose the recorded profile (SideProfile) on the material that entered through each
-// receiving restored wall (sis.in) since the last remesh. The band's new nodes outside the old mesh
-// (node_outside, RemeshScratch) get temperature, init_elem_size_n and the coord0 depth from the profile
-// at their position, the wall-normal coord0 from SideProfile::wall_shift and, in 3D, the
-// along-strike coord0 from a neighbour. The band's elements get zero strain and the profile
-// radiogenic source; stress and RSF keep their remap. Then, inflow or not, the coord0 that the
-// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated horizontally.
-// MUST run before the plstrain_remesh snapshot, so the zeroed plstrain seeds the freeze baseline.
-// averages: the averaged fields on the new mesh, or null; a band element's plastic rate is 0 too.
-void restore_side_fields(const Param &param, Variables &var,
-                         const SideInflowState &sis, const std::vector<char> &node_outside,
-                         AveragedFields *averages)
+struct InflowCounts {
+    int nodes = 0, elements = 0;
+    int strike = 0, restored_strike = 0;
+    int top = 0, restored_top = 0, bottom = 0, restored_bottom = 0, other = 0;
+};
+
+void restore_inflow_profiles(const Param &param, Variables &var, const SideInflowState &sis,
+                             const std::vector<char> &node_outside, AveragedFields *averages,
+                             std::vector<char> &node_done, InflowCounts &counts)
 {
-    if (param.mesh.remeshing_option != 13) return;
-
-    // Accumulate each profiled wall's signed snap-back to its plane (SideProfile::wall_shift). A
-    // wall still profiled here receives, or has an inflow vbc and no drift, which adds 0 (remesh()'s
-    // side-profile lifecycle erased the other columns).
-    for (int t = 0; t < NSIDEWALL; ++t) {
-        SideProfile &prof = var.side_profile[t];
-        if (!prof.empty()) prof.wall_shift += side_wall_plane(param.mesh, t) - sis.pos_in[t];
-    }
-    // barycentric_node_interpolation recorded it for every new node
-    if ((int)node_outside.size() != var.nnode)
-        die(EXIT_INTERNAL_ASSERT, "restore_side_fields: node_outside is not per new node");
-
     // in-band tolerance = the flatten_* deletion distance (min_dist)
     const double tol = refine_floors(param.mesh).min_dist;
-    int count_n = 0, count_e = 0;   // distinct: two 3D walls' bands can overlap
-    std::vector<char> node_done(var.nnode, 0), elem_done(var.nelem, 0);
+    std::vector<char> elem_done(var.nelem, 0);
     for (int t = 0; t < NSIDEWALL; ++t) {
         if (!sis.in[t]) continue;   // no incoming material at this side
         SideProfile &prof = var.side_profile[t];
@@ -4457,7 +4262,7 @@ void restore_side_fields(const Param &param, Variables &var,
             (*var.coord0)[n][NDIMS-1] = side_profile_value(at, prof.node_coord0_z);
             (*var.init_elem_size_n)[n] = side_profile_value(at, prof.node_init_elem_size);
             (*var.refined_elem_size_n)[n] = (*var.init_elem_size_n)[n];   // pristine: unrefined
-            if (!node_done[n]) ++count_n;
+            if (!node_done[n]) ++counts.nodes;
             node_done[n] |= 1 << axis;   // bit = the horizontal component this band set
         }
 
@@ -4502,27 +4307,34 @@ void restore_side_fields(const Param &param, Variables &var,
             // radiogenic source of the recorded wall element at this position
             side_profile_locate(prof, cs, ref_z - cz, at);
             (*var.radiogenic_source)[e] = prof.elem_radiogenic_source[at.elem];
-            if (!elem_done[e]) { elem_done[e] = 1; ++count_e; }
+            if (!elem_done[e]) { elem_done[e] = 1; ++counts.elements; }
         }
     }
+}
 
+void restore_inflow_strike(Variables &var, const std::vector<char> &node_outside,
+                           const std::vector<char> &node_done, InflowCounts &counts)
+{
     // 3D: no band sets the along-strike coord0, so it is the fallback's copy, up to a wall spacing
     // off. Take the displacement (coord - coord0) of the nearest connected node inside the old mesh.
     // A 2D band sets every horizontal component.
     const char all_horizontal = (1 << (NDIMS-1)) - 1;   // node_done if bands set every one
     auto inside_old = [&node_outside](int p) { return !node_outside[p]; };
-    int n_strike = 0, count_strike = 0;
     for (int n = 0; n < var.nnode; ++n) {
         if (!node_done[n] || node_done[n] == all_horizontal) continue;
-        ++n_strike;
+        ++counts.strike;
         const int m = nearest_patch_node(var, n, NDIMS, inside_old);
         if (m < 0) continue;   // keeps the copy; the log below counts it
         for (int d = 0; d < NDIMS-1; ++d)
             if (!(node_done[n] & (1 << d)))
                 (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        ++count_strike;
+        ++counts.restored_strike;
     }
+}
 
+void restore_outside_reference(Variables &var, const std::vector<char> &node_outside,
+                               const std::vector<char> &node_done, InflowCounts &counts)
+{
     // Outside TOP and side-wall BOTTOM nodes beyond every band: a regenerated top or bottom can run
     // just outside the old one, so the fallback copied coord0 from the nearest old node, up to an
     // element away. Re-seat the horizontal components from the displacement of the nearest
@@ -4536,7 +4348,6 @@ void restore_side_fields(const Param &param, Variables &var,
     auto not_copy = [&node_outside, &node_done](int p) { return !node_outside[p] || node_done[p]; };
     auto top_source = [&var, &not_copy](int p) { return ((*var.bcflag)[p] & BOUNDZ1) && not_copy(p); };
     auto above_floor = [&var, &not_copy](int p) { return !((*var.bcflag)[p] & BOUNDZ0) && not_copy(p); };
-    int n_top = 0, count_top = 0, n_bot = 0, count_bot = 0, n_other = 0;
     for (int n = 0; n < var.nnode; ++n) {
         if (!node_outside[n] || node_done[n]) continue;
         const uint f = (*var.bcflag)[n];
@@ -4547,26 +4358,30 @@ void restore_side_fields(const Param &param, Variables &var,
                 if (f & SIDEWALL_FLAG[t]) wall_bottom = true;
         int m;
         if (top) {
-            ++n_top;
+            ++counts.top;
             m = nearest_patch_node(var, n, NDIMS-1, top_source);
         } else if (wall_bottom) {
-            ++n_bot;
+            ++counts.bottom;
             m = nearest_patch_node(var, n, NDIMS-1, above_floor);
         } else {
-            if (!(f & BOUNDZ0)) ++n_other;
+            if (!(f & BOUNDZ0)) ++counts.other;
             continue;
         }
         if (m < 0) continue;   // keeps the copy; the log below counts it
         for (int d = 0; d < NDIMS-1; ++d)
             (*var.coord0)[n][d] = (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-        if (top) ++count_top;
-        else ++count_bot;
+        if (top) ++counts.restored_top;
+        else ++counts.restored_bottom;
     }
+}
 
+void report_inflow(const Param &param, const Variables &var, const SideInflowState &sis,
+                   const InflowCounts &counts)
+{
     if (param.mesh.meshing_verbosity >= 0) {
-        if (count_n || count_e) {
+        if (counts.nodes || counts.elements) {
             // the RECEIVING walls' cumulative shift and top rise only -- a static wall's is noise
-            std::cout << "      [restore] " << count_n << " node(s), " << count_e
+            std::cout << "      [restore] " << counts.nodes << " node(s), " << counts.elements
                       << " element(s) in through";
             const char *sep = " ";
             for (int t = 0; t < NSIDEWALL; ++t) {
@@ -4590,17 +4405,51 @@ void restore_side_fields(const Param &param, Variables &var,
             }
             std::cout << " m\n";
         }
-        if (n_strike || n_top || n_bot) {
+        if (counts.strike || counts.top || counts.bottom) {
             std::cout << "      [restore] re-seated coord0: ";
-            if (n_strike) std::cout << count_strike << "/" << n_strike << " along-strike, ";
-            std::cout << count_top << "/" << n_top << " top, "
-                      << count_bot << "/" << n_bot << " side-wall bottom node(s)\n";
+            if (counts.strike) std::cout << counts.restored_strike << "/" << counts.strike << " along-strike, ";
+            std::cout << counts.restored_top << "/" << counts.top << " top, "
+                      << counts.restored_bottom << "/" << counts.bottom << " side-wall bottom node(s)\n";
         }
     }
-    if (n_other)
-        std::cout << "      [restore] WARNING: " << n_other << " node(s) outside the old mesh off the "
+    if (counts.other)
+        std::cout << "      [restore] WARNING: " << counts.other << " node(s) outside the old mesh off the "
                      "top and bottom and beyond any inflow band keep the coord0 copied from the "
                      "nearest old node, up to an element away.\n";
+}
+
+// Re-impose the recorded profile (SideProfile) on the material that entered through each
+// receiving restored wall (sis.in) since the last remesh. The band's new nodes outside the old mesh
+// (node_outside, RemeshScratch) get temperature, init_elem_size_n and the coord0 depth from the profile
+// at their position, the wall-normal coord0 from SideProfile::wall_shift and, in 3D, the
+// along-strike coord0 from a neighbour. The band's elements get zero strain and the profile
+// radiogenic source; stress and RSF keep their remap. Then, inflow or not, the coord0 that the
+// nearest-node fallback copied at the other outside top and side-wall bottom nodes is re-seated horizontally.
+// MUST run before the plstrain_remesh snapshot, so the zeroed plstrain seeds the freeze baseline.
+// averages: the averaged fields on the new mesh, or null; a band element's plastic rate is 0 too.
+void restore_side_fields(const Param &param, Variables &var,
+                         const SideInflowState &sis, const std::vector<char> &node_outside,
+                         AveragedFields *averages)
+{
+    if (param.mesh.remeshing_option != 13) return;
+
+    // Accumulate each profiled wall's signed snap-back to its plane (SideProfile::wall_shift). A
+    // wall still profiled here receives, or has an inflow vbc and no drift, which adds 0 (remesh()'s
+    // side-profile lifecycle erased the other columns).
+    for (int t = 0; t < NSIDEWALL; ++t) {
+        SideProfile &prof = var.side_profile[t];
+        if (!prof.empty()) prof.wall_shift += side_wall_plane(param.mesh, t) - sis.pos_in[t];
+    }
+    // barycentric_node_interpolation recorded it for every new node
+    if ((int)node_outside.size() != var.nnode)
+        die(EXIT_INTERNAL_ASSERT, "restore_side_fields: node_outside is not per new node");
+
+    InflowCounts counts;
+    std::vector<char> node_done(var.nnode, 0);
+    restore_inflow_profiles(param, var, sis, node_outside, averages, node_done, counts);
+    restore_inflow_strike(var, node_outside, node_done, counts);
+    restore_outside_reference(var, node_outside, node_done, counts);
+    report_inflow(param, var, sis, counts);
 }
 
 #ifndef THREED
@@ -5241,6 +5090,59 @@ long double distribute_heat_defects(Variables &var, const int_vec &cells, const 
     return remaining;
 }
 
+long double assemble_heat_defects(const Variables &var, const int_vec &cells, const double_vec &base,
+                                  const std::vector<long double> &target, double_vec &capacity,
+                                  std::vector<long double> &defect)
+{
+    std::fill(capacity.begin(),capacity.end(),0.);
+    long double tolerance = 0.;
+    for (int e : cells) {
+        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
+        const auto conn = (*var.connectivity)[e];
+        long double t = 0., scale = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const int n = conn[j];
+            capacity[n] += lump;
+            t += base[n] - sensible_heat_reference;
+            scale += std::max(std::fabs(base[n]),sensible_heat_reference);
+        }
+        defect[e] = target[e] - t*lump;
+        const long double roundoff = 8*std::numeric_limits<double>::epsilon()*lump*scale;
+        tolerance += roundoff;
+        if (std::fabs(defect[e]) <= roundoff)
+            defect[e] = 0.;
+    }
+    return tolerance;
+}
+
+void check_heat_distribution(const Variables &var, const int_vec &cells,
+                             const std::vector<long double> &target, const std::vector<long double> &defect)
+{
+    const auto &temperature = *var.temperature;
+    long double residual = 0., unplaced = 0., scale = 0.;
+    int unclosed = 0;
+    for (int e : cells) {
+        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
+        const auto conn = (*var.connectivity)[e];
+        long double heat = 0., magnitude = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double t = temperature[conn[j]];
+            heat += t - sensible_heat_reference;
+            magnitude += std::max(std::fabs(t),sensible_heat_reference);
+        }
+        residual += target[e] - heat*lump;
+        scale += magnitude*lump;
+        if (std::fabs(defect[e]) > 8*std::numeric_limits<double>::epsilon()*lump*magnitude) {
+            unplaced += std::fabs(defect[e]);
+            ++unclosed;
+        }
+    }
+    if (unclosed || std::fabs(residual) > 8*std::numeric_limits<double>::epsilon()*scale)
+        std::fprintf(stderr,"Temperature remap: heat residual (target minus actual) %.17Lg %s; "
+                     "unplaced absolute defect %.17Lg across %d cells.\n",
+                     residual,NDIMS == 2 ? "J/m" : "J",unplaced,unclosed);
+}
+
 void restore_sensible_heat(const Param &param, Variables &var, const std::vector<TemperatureCell> &cell_heat,
                            const PrescribedInlet &side, const PrescribedInlet &bottom,
                            const std::vector<SimplexValues> &swept_bottom)
@@ -5293,24 +5195,7 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
     std::vector<long double> defect(var.nelem);
     constexpr int max_passes = 50;
     for (int pass = 0; pass < max_passes; ++pass) {
-        std::fill(capacity.begin(),capacity.end(),0.);
-        long double tolerance = 0.;
-        for (int e : cells) {
-            const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
-            const auto conn = (*var.connectivity)[e];
-            long double t = 0., scale = 0.;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const int n = conn[j];
-                capacity[n] += lump;
-                t += base[n] - sensible_heat_reference;
-                scale += std::max(std::fabs(base[n]),sensible_heat_reference);
-            }
-            defect[e] = target[e] - t*lump;
-            const long double roundoff = 8*std::numeric_limits<double>::epsilon()*lump*scale;
-            tolerance += roundoff;
-            if (std::fabs(defect[e]) <= roundoff)
-                defect[e] = 0.;
-        }
+        const long double tolerance = assemble_heat_defects(var, cells, base, target, capacity, defect);
         const double_vec previous = expands ? temperature : double_vec{};
         temperature = base;
         long double remaining = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,false);
@@ -5324,28 +5209,7 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
             break;
     }
 
-    long double residual = 0., unplaced = 0., scale = 0.;
-    int unclosed = 0;
-    for (int e : cells) {
-        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
-        const auto conn = (*var.connectivity)[e];
-        long double heat = 0., magnitude = 0.;
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            const double t = temperature[conn[j]];
-            heat += t - sensible_heat_reference;
-            magnitude += std::max(std::fabs(t),sensible_heat_reference);
-        }
-        residual += target[e] - heat*lump;
-        scale += magnitude*lump;
-        if (std::fabs(defect[e]) > 8*std::numeric_limits<double>::epsilon()*lump*magnitude) {
-            unplaced += std::fabs(defect[e]);
-            ++unclosed;
-        }
-    }
-    if (unclosed || std::fabs(residual) > 8*std::numeric_limits<double>::epsilon()*scale)
-        std::fprintf(stderr,"Temperature remap: heat residual (target minus actual) %.17Lg %s; "
-                     "unplaced absolute defect %.17Lg across %d cells.\n",
-                     residual,NDIMS == 2 ? "J/m" : "J",unplaced,unclosed);
+    check_heat_distribution(var, cells, target, defect);
 }
 
 // Initialize the composition from the same marker weights used by legacy
@@ -6898,37 +6762,40 @@ static void report_material_remap(const Variables &var)
               << 100.*different/total << "% of the domain volume\n";
 }
 
-void remesh(const Param &param, Variables &var, int bad_quality)
+namespace {
+
+// Donor arrays live until the overlap traversal finishes. Only the target
+// integrals and boundary data survive the change of mesh.
+struct RemapDonors {
+    double_vec surface_area, temperature, heat_capacity, radiogenic_power;
+    double_vec2D seed_fractions;
+    std::pair<array_t,conn_t> bottom_geometry;
+    bool saturated_heat = false;
+};
+
+struct RemapTargets {
+    PrescribedInlet side, bottom;
+    std::vector<SimplexValues> swept_bottom;
+    std::vector<TemperatureCell> heat;
+    double_vec radiogenic_power, uncovered_fraction;
+    std::vector<char> stress_rebuilt;
+};
+
+void report_remesh_memory(const Param &param, const char *stage)
 {
-    ScopedTimer timer(var.func_time.remesh_time);
-#ifdef USEMPI
-    // The time of the whole op, the gather to rank zero and the repartitioning
-    // included, replaces what the remesh on rank zero's mesh inside it adds.
-    if (var.mpi && var.mpi->dispatch(MpiOp::Remesh, var, bad_quality)) {
-        timer.exclusive();
-        return;
+#ifdef ACC
+    if (param.mesh.meshing_verbosity >= 0) {
+        size_t free_bytes, total_bytes;
+        knn_bvh_mem_info(&free_bytes, &total_bytes);
+        std::cout << "      [GPU mem] " << stage << " free="
+                  << free_bytes/(1<<20) << " MB / total=" << total_bytes/(1<<20) << " MB\n";
     }
 #endif
+}
 
-    PROFILE_RANGE(__FUNCTION__);
-    // Where the sources sit in the material, to place them again on the new mesh.
-    const SourcePositions sources = source_positions(var);
-
-    if (var.fluid_pressure_consumed) {
-        #pragma acc wait
-        std::fill(var.pending_pressure_drop->begin(),var.pending_pressure_drop->end(),0.0);
-        var.fluid_pressure_consumed = false;
-    }
-    ContentRemap fluid_remap(param,var);
-
-    std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
-              << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
-
+SideInflowState prepare_side_inflow(const Param &param, Variables &var)
+{
     SideInflowState side_inflow;
-    // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
-    // wall neither receives (side_inflow_state) nor has an inflow vbc; LATE-DETECT a wall with no
-    // profile once it receives, whatever its vbc (a time-varying vbc, or a vbc or remeshing_option
-    // changed at restart).
     if (param.mesh.remeshing_option == 13) {
         const double t_now = var.time / YEAR2SEC;
         side_inflow = side_inflow_state(param, t_now, var.nnode, *var.coord, *var.bcflag);
@@ -6947,25 +6814,25 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         if (late)
             detect_side_profile(param, var, late);
     }
-#ifdef ACC
-    if (param.mesh.meshing_verbosity >= 0) {
-        size_t free_bytes, total_bytes;
-        knn_bvh_mem_info(&free_bytes, &total_bytes);
-        std::cout << "      [GPU mem] remesh start: free="
-                  << free_bytes/(1<<20) << " MB / total=" << total_bytes/(1<<20) << " MB\n";
-    }
-#endif
+    return side_inflow;
+}
 
-    double_vec old_surface_area(var.surfinfo.etop);
-
+void compute_surface_areas(Variables &var, double_vec &area)
+{
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,old_surface_area)
+    #pragma omp parallel for default(none) shared(var,area)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<var.surfinfo.etop; ++i) {
         ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
-        old_surface_area[i] = compute_area_facet(coord);
+        area[i] = compute_area_facet(coord);
     }
+}
+
+void prepare_interpolation(Variables &var, double_vec &old_surface_area)
+{
+    old_surface_area.resize(var.surfinfo.etop);
+    compute_surface_areas(var, old_surface_area);
 
     // convert value field to average field
 #ifndef ACC
@@ -6984,28 +6851,18 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (*var.volume_old)[e] - 1.0;
+}
 
-    // Superconvergent patch recovery for stress before remeshing -- but only where
-    // an element can actually take the SPR average. A rheology with no viscous
-    // component never relaxes stress, so its Maxwell time is infinite, De = inf and
-    // every element keeps the NN stress: the recovery, its nodal transfer across the
-    // remesh, the free-surface pin and the Deborah blend are then all dead work.
-    // Leaving these pointers null is what switches them off; each consumer tests the
-    // one it uses. Note visc() would not have revealed this -- it answers for every
-    // rheology, clamping the viscous law into [min_viscosity, max_viscosity], so
-    // those two knobs would have picked the remap operator for a run that otherwise
-    // never touches them.
-    // what this remesh's steps pass each other (remesh-scratch.hpp); freed on return
-    RemeshScratch rs;
+void prepare_remap_stress(const Param &param, Variables &var, RemeshScratch &rs)
+{
     rs.conservative_plstrain_remap = param.mesh.conservative_plstrain_remap;
 
     const bool remap_stress = param.mesh.force_balanced_stress_remap;
     rs.force_balanced_stress_remap = remap_stress;
-    // 1 for each new cell that repeats no old cell (matching_cell_donor).
-    std::vector<char> stress_rebuilt;
     if (remap_stress)
         rs.stress_remap_acceleration = donor_stress_acceleration(param,var,rs.stress_remap_platen_acceleration);
 
+    // Only viscous elements can use the recovered nodal stress.
     const bool spr_stress = !remap_stress && (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
         rs.stress_n = std::make_unique<tensor_t>(var.nnode);
@@ -7041,317 +6898,337 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                                  nullptr);
         }
     }
+}
 
-    PrescribedInlet side_inlet, bottom_inlet;
+void capture_donor_fields(const Param &param, Variables &var, RemeshScratch &rs, RemapDonors &donor)
+{
     const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
-    std::vector<SimplexValues> swept_bottom;
-    double_vec projected_radiogenic_power, radiogenic_uncovered_fraction;
-    const bool remap_temperature = param.mesh.conservative_temperature_remap;
-    std::vector<TemperatureCell> cell_heat;
+    if (remap_material && !var.material_fractions) {
+        donor.seed_fractions.assign(var.nelem, double_vec(param.mat.nmat, 0.));
+        for (int e = 0; e < var.nelem; ++e)
+            add_marker_fractions((*var.elemmarkers)[e], 1., donor.seed_fractions[e]);
+    }
+    donor.saturated_heat = var.mat->use_saturated_heat_capacity;
+    record_basal_saturation(param, var, rs);
+    if (param.mesh.conservative_radiogenic_remap) {
+        donor.radiogenic_power.resize(var.nelem);
+        for (int e = 0; e < var.nelem; ++e)
+            donor.radiogenic_power[e] = radiogenic_mass_density(*var.mat, e) * (*var.radiogenic_source)[e];
+    }
+    if (param.mesh.conservative_temperature_remap) {
+        donor.temperature = *var.temperature;
+        if (!std::all_of(donor.temperature.begin(), donor.temperature.end(),
+                         [](double t) { return std::isfinite(t); }))
+            die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite donor temperature.");
+        donor.heat_capacity.resize(var.nelem);
+        for (int e = 0; e < var.nelem; ++e)
+            donor.heat_capacity[e] = checked_heat_capacity(*var.mat, e);
+    }
+}
 
-    // var.mat binds var's fields by reference (MatProps), and from here they are moved out, swapped
-    // for the new mesh's (nearest_neighbor_interpolation, barycentric_node_interpolation) or
-    // recreated (remap_markers, reallocate_variables). reallocate_variables rebuilds it once they
-    // are all new; until then it is null, so a use fails at once instead of reading freed memory.
-    #pragma acc wait   // the kernels above that read var.mat's device copies
-    {
-        double_vec2D seed_fractions;
-        if (remap_material && !var.material_fractions) {
-            seed_fractions.assign(var.nelem, double_vec(param.mat.nmat, 0.));
-            for (int e = 0; e < var.nelem; ++e)
-                add_marker_fractions((*var.elemmarkers)[e], 1., seed_fractions[e]);
-        }
-        const bool saturated_heat = var.mat->use_saturated_heat_capacity;
-        record_basal_saturation(param, var, rs);
-        double_vec old_radiogenic_power;
-        if (param.mesh.conservative_radiogenic_remap) {
-            old_radiogenic_power.resize(var.nelem);
-            for (int e = 0; e < var.nelem; ++e)
-                old_radiogenic_power[e] = radiogenic_mass_density(*var.mat, e) * (*var.radiogenic_source)[e];
-        }
-        double_vec old_temperature, old_heat_capacity;
-        if (remap_temperature) {
-            old_temperature = *var.temperature;
-            if (!std::all_of(old_temperature.begin(), old_temperature.end(),
-                             [](double t) { return std::isfinite(t); }))
-                die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite donor temperature.");
-            old_heat_capacity.resize(var.nelem);
-            for (int e = 0; e < var.nelem; ++e)
-                old_heat_capacity[e] = checked_heat_capacity(*var.mat, e);
-        }
-        delete var.mat;
-        var.mat = nullptr;
-
-        OldMesh old(var);
-        std::pair<array_t,conn_t> bottom_geometry;
-
-        const int old_nnode = old.coord.size();
-        const int old_nelem = old.connectivity.size();
-        const int old_nseg  = old.segment.size();
-        const char *remesh_engine = "?";
-
-        // filled by the meshing routine (detect_flatten_broken)
-        rs.affected_old_node.assign(old_nnode, 0);
-
-        if (remap_temperature || remap_material || !old_radiogenic_power.empty()) {
-            side_inlet = prescribed_side_inlet(param, var, old.coord, side_inflow);
-            bottom_inlet = prescribed_bottom_inlet(param, var, old.coord);
-            if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power))
-                bottom_geometry = basal_sweep(param,var,old.coord,old.connectivity,bottom_inlet.plane.position);
-            if (saturated_heat) {
-                for (auto *inlet : {&side_inlet, &bottom_inlet}) {
-                    if (inlet->material < 0) continue;
-                    const int material = inlet->material;
-                    const double pore = param.ic.porosity[material];
-                    if (inlet->radiogenic_power) *inlet->radiogenic_power *= 1. - pore;
-                    if (inlet->sensible_heat) {
-                        const double fluid = param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
-                        *inlet->sensible_heat = (1. - pore) * *inlet->sensible_heat +
-                            pore * fluid * (inlet->temperature - sensible_heat_reference);
-                    }
+void prepare_inlets(const Param &param, Variables &var, const OldMesh &old, const SideInflowState &side_inflow,
+                    RemapDonors &donor, RemapTargets &target)
+{
+    const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
+    if (param.mesh.conservative_temperature_remap || remap_material || !donor.radiogenic_power.empty()) {
+        target.side = prescribed_side_inlet(param, var, old.coord, side_inflow);
+        target.bottom = prescribed_bottom_inlet(param, var, old.coord);
+        if (target.bottom.swept && (target.bottom.sensible_heat || target.bottom.radiogenic_power))
+            donor.bottom_geometry = basal_sweep(param,var,old.coord,old.connectivity,target.bottom.plane.position);
+        if (donor.saturated_heat) {
+            for (auto *inlet : {&target.side, &target.bottom}) {
+                if (inlet->material < 0) continue;
+                const int material = inlet->material;
+                const double pore = param.ic.porosity[material];
+                if (inlet->radiogenic_power) *inlet->radiogenic_power *= 1. - pore;
+                if (inlet->sensible_heat) {
+                    const double fluid = param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                    *inlet->sensible_heat = (1. - pore) * *inlet->sensible_heat +
+                        pore * fluid * (inlet->temperature - sensible_heat_reference);
                 }
             }
         }
+    }
+}
 
+void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const OldMesh &old, int bad_quality)
+{
+    const int old_nnode = old.coord.size();
+    const int old_nelem = old.connectivity.size();
+    const int old_nseg  = old.segment.size();
+    const char *remesh_engine = "?";
+
+    // filled by the meshing routine (detect_flatten_broken)
+    rs.affected_old_node.assign(old_nnode, 0);
 #ifdef THREED
-        if (param.mesh.meshing_elem_shape == 0) {
-            remesh_engine = "MMG";
-            optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                    old.segment, old.segflag, rs.affected_old_node);
-        } else if (param.mesh.meshing_elem_shape == 1) {
-            remesh_engine = "uniform regular";
-            new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
-                    old.segment, old.segflag);
-        } else {
-            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
-                      param.mesh.meshing_elem_shape);
-        }
-#else  // if 2d
-        if (param.mesh.meshing_elem_shape == 0) {
-            remesh_engine = "MMG";
-            optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
+    if (param.mesh.meshing_elem_shape == 0) {
+        remesh_engine = "MMG";
+        optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
                 old.segment, old.segflag, rs.affected_old_node);
-        } else if (param.mesh.meshing_elem_shape == 1) {
-            remesh_engine = "uniform regular";
-            new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
+    } else if (param.mesh.meshing_elem_shape == 1) {
+        remesh_engine = "uniform regular";
+        new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
                 old.segment, old.segflag);
-        } else if (param.mesh.meshing_elem_shape == 2) {
-            remesh_engine = "uniform equilateral";
-            new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
-                old.segment, old.segflag);
-        } else {
-            die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
-                      param.mesh.meshing_elem_shape);
-        }        
+    } else {
+        die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                  param.mesh.meshing_elem_shape);
+    }
+#else  // if 2d
+    if (param.mesh.meshing_elem_shape == 0) {
+        remesh_engine = "MMG";
+        optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
+            old.segment, old.segflag, rs.affected_old_node);
+    } else if (param.mesh.meshing_elem_shape == 1) {
+        remesh_engine = "uniform regular";
+        new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
+            old.segment, old.segflag);
+    } else if (param.mesh.meshing_elem_shape == 2) {
+        remesh_engine = "uniform equilateral";
+        new_uniformed_equilateral_mesh(param, var, old.coord, old.connectivity,
+            old.segment, old.segflag);
+    } else {
+        die_error(EXIT_CONFIG_VALUE, "unknown meshing_elem_shape: ",
+                  param.mesh.meshing_elem_shape);
+    }
 #endif
 
-        // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.
-        int old_ntop_facets = 0;
-        for (int i=0; i<old_nseg; ++i)
-            if (static_cast<uint>(old.segflag[i][0]) & BOUNDZ1) ++old_ntop_facets;
-        int new_ntop_facets = 0;
-        for (int i=0; i<var.nseg; ++i)
-            if (static_cast<uint>((*var.segflag)[i][0]) & BOUNDZ1) ++new_ntop_facets;
-        std::cout << "    New mesh (" << remesh_engine << "): nodes " << old_nnode << " -> " << var.nnode
-                  << ", elements " << old_nelem << " -> " << var.nelem
-                  << ", top surface facets " << old_ntop_facets << " -> " << new_ntop_facets << "\n";
-        // Fail fast on a tangled mesh before interpolating onto it.
-        check_mesh_tangle("post-remesh", *var.coord, *var.connectivity, var.nelem,
-                          *var.segment, *var.segflag, var.nseg);
-        // Drain all async GPU work before freeing/reallocating temporary arrays.
-        // This gives CUDA a sync point to reclaim migrated managed-memory pages.
-        #pragma acc wait
-#ifdef ACC
-        if (param.mesh.meshing_verbosity >= 0) {
-            size_t free_bytes, total_bytes;
-            knn_bvh_mem_info(&free_bytes, &total_bytes);
-            std::cout << "      [GPU mem] before reallocate_tmp: free="
-                      << free_bytes/(1<<20) << " MB / total=" << total_bytes/(1<<20) << " MB\n";
-        }
-#endif
-        reallocate_tmp(param, var);
+    // Per-engine remesh report, with the free-surface (BOUNDZ1) facet count.
+    int old_ntop_facets = 0;
+    for (int i=0; i<old_nseg; ++i)
+        if (static_cast<uint>(old.segflag[i][0]) & BOUNDZ1) ++old_ntop_facets;
+    int new_ntop_facets = 0;
+    for (int i=0; i<var.nseg; ++i)
+        if (static_cast<uint>((*var.segflag)[i][0]) & BOUNDZ1) ++new_ntop_facets;
+    std::cout << "    New mesh (" << remesh_engine << "): nodes " << old_nnode << " -> " << var.nnode
+              << ", elements " << old_nelem << " -> " << var.nelem
+              << ", top surface facets " << old_ntop_facets << " -> " << new_ntop_facets << "\n";
+    // Fail fast on a tangled mesh before interpolating onto it.
+    check_mesh_tangle("post-remesh", *var.coord, *var.connectivity, var.nelem,
+                      *var.segment, *var.segflag, var.nseg);
+}
 
-        // Per-NEW-element is_changed mapping, filled by the element NN pass
-        // and consumed by spr_node_to_elem and restore_stress_from_ref.
-        rs.remesh_is_changed = std::make_unique<int_vec>(var.nelem);
+void rebuild_mesh_topology(const Param &param, Variables &var, RemeshScratch &rs, const SideInflowState &side_inflow)
+{
+    report_remesh_memory(param, "before reallocate_tmp:");
+    reallocate_tmp(param, var);
 
-        if (param.mesh.meshing_elem_shape == 0) {
-            // renumbering mesh
-            renumbering_mesh(param, *var.coord, *var.connectivity, *var.segment, nullptr);
-        }
+    // Per-NEW-element is_changed mapping, filled by the element NN pass
+    // and consumed by spr_node_to_elem and restore_stress_from_ref.
+    rs.remesh_is_changed = std::make_unique<int_vec>(var.nelem);
 
-        create_boundary_flags(var);
-        for (int i=0; i<nbdrytypes; ++i)
-            var.bfacets[i]->clear();
-        create_boundary_facets(var);
+    if (param.mesh.meshing_elem_shape == 0) {
+        // renumbering mesh
+        renumbering_mesh(param, *var.coord, *var.connectivity, *var.segment, nullptr);
+    }
+
+    create_boundary_flags(var);
+    for (int i=0; i<nbdrytypes; ++i)
+        var.bfacets[i]->clear();
+    create_boundary_facets(var);
 
 #ifndef THREED
-        // before the field/marker remap (see relocate_wall_division_nodes)
-        if (param.mesh.remeshing_option == 13)
-            relocate_wall_division_nodes(param, var, side_inflow);
+    // before the field/marker remap (see relocate_wall_division_nodes)
+    if (param.mesh.remeshing_option == 13)
+        relocate_wall_division_nodes(param, var, side_inflow);
 #endif
+}
 
-        {
-            Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
+void interpolate_mesh_fields(const Param &param, Variables &var, RemeshScratch &rs, const OldMesh &old, double_vec &old_surface_area)
+{
+    Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
 
-            // interpolating fields defined on elements
-            nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
+    // interpolating fields defined on elements
+    nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
 
-            Barycentric_transformation bary_surface(old.coord, old.connectivity_surface, old_surface_area, true);
+    Barycentric_transformation bary_surface(old.coord, old.connectivity_surface, old_surface_area, true);
 
-            // interpolating fields defined on surface elements
-            nearest_neighbor_interpolation(var, bary_surface, old.coord, old.connectivity_surface,
-                                           rs, true);
+    // interpolating fields defined on surface elements
+    nearest_neighbor_interpolation(var, bary_surface, old.coord, old.connectivity_surface,
+                                   rs, true);
 
-            // interpolating fields defined on nodes
-            barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.connectivity_surface, rs);
-        }
+    // interpolating fields defined on nodes
+    barycentric_node_interpolation(param, var, bary, old.coord, old.connectivity, old.connectivity_surface, rs);
+}
 
-        create_support(var);
-        // delete var.neighbor;
-        // delete var.contact;
-        // delete var.ctmp;
-        // create_neighbor(var);
+void transfer_markers_and_inflow(const Param &param, Variables &var, RemeshScratch &rs,
+                                 const OldMesh &old, const SideInflowState &side_inflow)
+{
+    create_support(var);
+    // remap markers. elemmarkers and markers_in_elem are updated here, too.
+    remap_markers(param, var, old.coord, old.connectivity, rs.split_parent);
 
-        // remap markers. elemmarkers and markers_in_elem are updated here, too.
-        remap_markers(param, var, old.coord, old.connectivity, rs.split_parent);
+    // reset stray marker mattypes in the inflow band before they advect inland
+    correct_inflow_band_marker_mattype(param, var, side_inflow.in);
 
-        // reset stray marker mattypes in the inflow band before they advect inland
-        correct_inflow_band_marker_mattype(param, var, side_inflow.in);
-
-        #pragma acc wait
-        restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
-        var.volume->resize(var.nelem);
-        compute_volume(*var.coord, *var.connectivity, *var.volume);
-        if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power)) {
-            swept_bottom.resize(var.nelem);
-            visit_cell_overlaps(bottom_geometry.first,bottom_geometry.second,*var.coord,*var.connectivity,false,true,
-                [&](int e, const std::vector<CellOverlap> &overlaps, double) {
-                    const double volume = (*var.volume)[e];
-                    for (const auto &overlap : overlaps)
-                        for (int j=0; j<NODES_PER_ELEM; ++j)
-                            swept_bottom[e][j] += overlap.intersection.target_moment[j]/volume;
-                });
-        }
-        if (!old_radiogenic_power.empty()) {
-            projected_radiogenic_power.resize(var.nelem);
-            radiogenic_uncovered_fraction.resize(var.nelem);
-        }
-        if (remap_temperature) cell_heat.resize(var.nelem);
-        std::unique_ptr<double_vec2D> old_fractions;
-        if (remap_material) {
-            old_fractions.reset(var.material_fractions);
-            var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
-        }
-        const auto &donors = old_fractions ? *old_fractions : seed_fractions;
-        const double_vec2D bulk = remap_material && var.new_porosity_at_vertex
-            ? fluid_remap.bulk_fractions(param,donors) : double_vec2D{};
-        const FractionInterfaces interfaces = remap_material
-            ? fraction_interfaces(old.coord, old.connectivity, bulk.empty() ? donors : bulk,
-                                  repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity))
-            : FractionInterfaces{};
-        ContentRemap::CellTransfer transfer_cells;
-        if (remap_stress) stress_rebuilt.assign(var.nelem, 1);
-        if (remap_material || rs.old_plstrain || !old_radiogenic_power.empty() ||
-            remap_temperature || remap_stress) {
-            const auto *bottom_plane = bottom_inlet.radiogenic_power && swept_bottom.empty() ? &bottom_inlet.plane : nullptr;
-            const auto *side_plane = (side_inlet.radiogenic_power || (bottom_plane && side_inlet.material >= 0)) ?
-                &side_inlet.plane : nullptr;
-            transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
-                                 double covered, double uncovered, const double_vec &old_porosity,
-                                 std::vector<ContentRemap::PoreOverlap> &pores) {
-                if (remap_stress) {
-                    stress_rebuilt[e] = matching_cell_donor(overlaps, var.coord->view_const((*var.connectivity)[e]),
-                                                        old.coord, old.connectivity) < 0;
-                }
-                if (remap_stress && stress_rebuilt[e]) {
-                    // The overlap mean of the old stress, with the injected stress on the part
-                    // of the cell that no old cell covers. A kept cell keeps the old cell's
-                    // stress from the nearest-neighbor pass.
-                    std::array<double, NSTR> integral{};
-                    for (const auto &row : overlaps) {
-                        const auto donor = (*rs.old_centered_stress)[row.donor];
-                        for (int d = 0; d < NSTR; ++d)
-                            integral[d] += row.intersection.volume * donor[d];
-                    }
-                    auto stress = (*var.stress)[e];
-                    for (int d = 0; d < NSTR; ++d)
-                        stress[d] = (integral[d] + uncovered * stress[d]) / (covered + uncovered);
-                    if (param.mat.is_plane_strain)
-                        (*var.stressyy)[e] = project_cell_average(overlaps, *rs.old_centered_stressyy, covered,
-                                                                  uncovered, (*var.stressyy)[e]);
-                }
-                std::optional<double> porosity;
-                if (remap_material)
-                    porosity = transfer_material_fractions(
-                        param, var, e, donors, interfaces, overlaps, old_porosity,
-                        uncovered, side_inlet, bottom_inlet, swept_bottom.empty() ? nullptr : &swept_bottom[e],
-                        bulk, fluid_remap, pores);
-                if (rs.old_plstrain)
-                    (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
-                if (!old_radiogenic_power.empty()) {
-                    const double volume = covered + uncovered;
-                    projected_radiogenic_power[e] = project_cell_average(overlaps, old_radiogenic_power,
-                                                                         covered, uncovered, 0);
-                    double unassigned = uncovered;
-                    if ((uncovered > 0. && side_plane) || bottom_inlet.radiogenic_power) {
-                        const auto conn = (*var.connectivity)[e];
-                        SimplexValues side_moments{}, bottom_moments{};
-                        auto [side, bottom] = inlet_fractions(var,conn,side_plane,bottom_plane,
-                            side_inlet.adiabatic_gradient != 0. ? &side_moments : nullptr,
-                            bottom_inlet.adiabatic_gradient != 0. ? &bottom_moments : nullptr);
-                        if (!swept_bottom.empty() && bottom_inlet.radiogenic_power) {
-                            bottom_moments = swept_bottom[e];
-                            bottom = std::accumulate(bottom_moments.begin(),bottom_moments.end(),0.);
-                        }
-                        if (side > 0. && side_inlet.radiogenic_power) {
-                            const double supplied = std::min(uncovered, volume * side);
-                            projected_radiogenic_power[e] += inlet_density_fraction(param,var,conn,side_inlet,
-                                side_moments,supplied/volume) * *side_inlet.radiogenic_power;
-                            unassigned -= supplied;
-                        }
-                        if (bottom > 0.) {
-                            const double supplied = (*var.volume)[e] * bottom;
-                            projected_radiogenic_power[e] += inlet_density_fraction(param,var,conn,bottom_inlet,
-                                bottom_moments,supplied/volume) * *bottom_inlet.radiogenic_power;
-                            if (unassigned - supplied < -1e-9 * volume)
-                                die(EXIT_MESH_QUALITY, "Bottom inflow exceeds the uncovered volume.");
-                            unassigned = std::max(0., unassigned - supplied);
-                        }
-                    }
-                    radiogenic_uncovered_fraction[e] = unassigned / volume;
-                }
-                if (remap_temperature)
-                    temperature_overlap(cell_heat[e], overlaps, old.coord, old.connectivity,
-                                        var.coord->view_const((*var.connectivity)[e]), old_temperature,
-                                        old_heat_capacity, (*var.volume)[e]);
-                return porosity;
-            };
-        }
-        fluid_remap.transfer(param, var, old.coord, old.connectivity,
-                             remap_temperature, transfer_cells);
-        if (remap_material) report_material_remap(var);
-        rs.old_plstrain.reset();
-        rs.old_centered_stress.reset();
-        rs.old_centered_stressyy.reset();
-  
-        // old is destroyed before exiting this block
-    }
-
-    // Drain GPU queue before freeing old field arrays and reallocating new ones.
-    // Interpolation functions above may have launched async GPU work; syncing here
-    // gives CUDA a chance to reclaim managed-memory pages before new allocations.
     #pragma acc wait
-#ifdef ACC
-    if (param.mesh.meshing_verbosity >= 0) {
-        size_t free_bytes, total_bytes;
-        knn_bvh_mem_info(&free_bytes, &total_bytes);
-        std::cout << "      [GPU mem] before reallocate_variables: free="
-                  << free_bytes/(1<<20) << " MB / total=" << total_bytes/(1<<20) << " MB\n";
-    }
-#endif
+    restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
+    var.volume->resize(var.nelem);
+    compute_volume(*var.coord, *var.connectivity, *var.volume);
+}
 
-    // memory for new fields
+void prepare_cell_targets(const Param &param, Variables &var, const RemapDonors &donor, RemapTargets &target)
+{
+    if (target.bottom.swept && (target.bottom.sensible_heat || target.bottom.radiogenic_power)) {
+        target.swept_bottom.resize(var.nelem);
+        visit_cell_overlaps(donor.bottom_geometry.first,donor.bottom_geometry.second,*var.coord,*var.connectivity,false,true,
+            [&](int e, const std::vector<CellOverlap> &overlaps, double) {
+                const double volume = (*var.volume)[e];
+                for (const auto &overlap : overlaps)
+                    for (int j=0; j<NODES_PER_ELEM; ++j)
+                        target.swept_bottom[e][j] += overlap.intersection.target_moment[j]/volume;
+            });
+    }
+    if (!donor.radiogenic_power.empty()) {
+        target.radiogenic_power.resize(var.nelem);
+        target.uncovered_fraction.resize(var.nelem);
+    }
+    if (param.mesh.conservative_temperature_remap) target.heat.resize(var.nelem);
+}
+
+void project_centered_stress(const Param &param, Variables &var, RemeshScratch &rs, int e,
+                             const std::vector<CellOverlap> &overlaps, double covered, double uncovered)
+{
+    // The overlap mean of the old stress, with the injected stress on the part
+    // of the cell that no old cell covers. A kept cell keeps the old cell's
+    // stress from the nearest-neighbor pass.
+    std::array<double, NSTR> integral{};
+    for (const auto &row : overlaps) {
+        const auto donor = (*rs.old_centered_stress)[row.donor];
+        for (int d = 0; d < NSTR; ++d)
+            integral[d] += row.intersection.volume * donor[d];
+    }
+    auto stress = (*var.stress)[e];
+    for (int d = 0; d < NSTR; ++d)
+        stress[d] = (integral[d] + uncovered * stress[d]) / (covered + uncovered);
+    if (param.mat.is_plane_strain)
+        (*var.stressyy)[e] = project_cell_average(overlaps, *rs.old_centered_stressyy, covered,
+                                                  uncovered, (*var.stressyy)[e]);
+}
+
+void project_radiogenic_power(const Param &param, Variables &var, int e, const RemapDonors &donor,
+                              RemapTargets &target, const std::vector<CellOverlap> &overlaps,
+                              double covered, double uncovered, const InletPlane *side_plane,
+                              const InletPlane *bottom_plane)
+{
+    const double volume = covered + uncovered;
+    target.radiogenic_power[e] = project_cell_average(overlaps, donor.radiogenic_power,
+                                                         covered, uncovered, 0);
+    double unassigned = uncovered;
+    if ((uncovered > 0. && side_plane) || target.bottom.radiogenic_power) {
+        const auto conn = (*var.connectivity)[e];
+        SimplexValues side_moments{}, bottom_moments{};
+        auto [side, bottom] = inlet_fractions(var,conn,side_plane,bottom_plane,
+            target.side.adiabatic_gradient != 0. ? &side_moments : nullptr,
+            target.bottom.adiabatic_gradient != 0. ? &bottom_moments : nullptr);
+        if (!target.swept_bottom.empty() && target.bottom.radiogenic_power) {
+            bottom_moments = target.swept_bottom[e];
+            bottom = std::accumulate(bottom_moments.begin(),bottom_moments.end(),0.);
+        }
+        if (side > 0. && target.side.radiogenic_power) {
+            const double supplied = std::min(uncovered, volume * side);
+            target.radiogenic_power[e] += inlet_density_fraction(param,var,conn,target.side,
+                side_moments,supplied/volume) * *target.side.radiogenic_power;
+            unassigned -= supplied;
+        }
+        if (bottom > 0.) {
+            const double supplied = (*var.volume)[e] * bottom;
+            target.radiogenic_power[e] += inlet_density_fraction(param,var,conn,target.bottom,
+                bottom_moments,supplied/volume) * *target.bottom.radiogenic_power;
+            if (unassigned - supplied < -1e-9 * volume)
+                die(EXIT_MESH_QUALITY, "Bottom inflow exceeds the uncovered volume.");
+            unassigned = std::max(0., unassigned - supplied);
+        }
+    }
+    target.uncovered_fraction[e] = unassigned / volume;
+}
+
+void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &rs, ContentRemap &fluid_remap,
+                             const OldMesh &old, const RemapDonors &donor, RemapTargets &target)
+{
+    const bool remap_material = param.mesh.conservative_material_remap && param.mat.nmat > 1;
+    std::unique_ptr<double_vec2D> old_fractions;
+    if (remap_material) {
+        old_fractions.reset(var.material_fractions);
+        var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
+    }
+    const auto &donors = old_fractions ? *old_fractions : donor.seed_fractions;
+    const double_vec2D bulk = remap_material && var.new_porosity_at_vertex
+        ? fluid_remap.bulk_fractions(param,donors) : double_vec2D{};
+    const FractionInterfaces interfaces = remap_material
+        ? fraction_interfaces(old.coord, old.connectivity, bulk.empty() ? donors : bulk,
+                              repeated_cells(old.coord, old.connectivity, *var.coord, *var.connectivity))
+        : FractionInterfaces{};
+    ContentRemap::CellTransfer transfer_cells;
+    if (rs.force_balanced_stress_remap) target.stress_rebuilt.assign(var.nelem, 1);
+    if (remap_material || rs.old_plstrain || !donor.radiogenic_power.empty() ||
+        param.mesh.conservative_temperature_remap || rs.force_balanced_stress_remap) {
+        const auto *bottom_plane = target.bottom.radiogenic_power && target.swept_bottom.empty() ? &target.bottom.plane : nullptr;
+        const auto *side_plane = (target.side.radiogenic_power || (bottom_plane && target.side.material >= 0)) ?
+            &target.side.plane : nullptr;
+        transfer_cells = [&, side_plane, bottom_plane](int e, const std::vector<CellOverlap> &overlaps,
+                             double covered, double uncovered, const double_vec &old_porosity,
+                             std::vector<ContentRemap::PoreOverlap> &pores) {
+            if (rs.force_balanced_stress_remap) {
+                target.stress_rebuilt[e] = matching_cell_donor(overlaps, var.coord->view_const((*var.connectivity)[e]),
+                                                    old.coord, old.connectivity) < 0;
+            }
+            if (rs.force_balanced_stress_remap && target.stress_rebuilt[e])
+                project_centered_stress(param, var, rs, e, overlaps, covered, uncovered);
+            std::optional<double> porosity;
+            if (remap_material)
+                porosity = transfer_material_fractions(
+                    param, var, e, donors, interfaces, overlaps, old_porosity,
+                    uncovered, target.side, target.bottom, target.swept_bottom.empty() ? nullptr : &target.swept_bottom[e],
+                    bulk, fluid_remap, pores);
+            if (rs.old_plstrain)
+                (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
+            if (!donor.radiogenic_power.empty())
+                project_radiogenic_power(param, var, e, donor, target, overlaps, covered, uncovered,
+                                         side_plane, bottom_plane);
+            if (param.mesh.conservative_temperature_remap)
+                temperature_overlap(target.heat[e], overlaps, old.coord, old.connectivity,
+                                    var.coord->view_const((*var.connectivity)[e]), donor.temperature,
+                                    donor.heat_capacity, (*var.volume)[e]);
+            return porosity;
+        };
+    }
+    fluid_remap.transfer(param, var, old.coord, old.connectivity,
+                         param.mesh.conservative_temperature_remap, transfer_cells);
+    if (remap_material) report_material_remap(var);
+}
+
+void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs, ContentRemap &fluid_remap,
+                          RemapTargets &target, int bad_quality)
+{
+    const auto side_inflow = prepare_side_inflow(param, var);
+    report_remesh_memory(param, "remesh start:");
+    RemapDonors donor;
+    prepare_interpolation(var, donor.surface_area);
+    prepare_remap_stress(param, var, rs);
+
+    // Finish device reads before moving the fields referenced by MatProps.
+    #pragma acc wait
+    capture_donor_fields(param, var, rs, donor);
+    delete var.mat;
+    var.mat = nullptr;
+    OldMesh old(var);
+    prepare_inlets(param, var, old, side_inflow, donor, target);
+    adapt_geometry(param, var, rs, old, bad_quality);
+    rebuild_mesh_topology(param, var, rs, side_inflow);
+    interpolate_mesh_fields(param, var, rs, old, donor.surface_area);
+    transfer_markers_and_inflow(param, var, rs, old, side_inflow);
+    prepare_cell_targets(param, var, donor, target);
+    transfer_cell_integrals(param, var, rs, fluid_remap, old, donor, target);
+    rs.old_plstrain.reset();
+    rs.old_centered_stress.reset();
+    rs.old_centered_stressyy.reset();
+}
+
+void rebuild_mesh_fields(const Param &param, Variables &var)
+{
+    // Finish interpolation before reallocating fields on the new mesh.
+    #pragma acc wait
+    report_remesh_memory(param, "before reallocate_variables:");
     reallocate_variables(param, var);
 
     // updating other arrays
@@ -7363,39 +7240,24 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     create_top_elems(var);
 
     update_surface_info(var, var.surfinfo);
+}
 
-    fluid_remap.prepare_inlet(var, rs.inlet_pressure);
-    {
-        SurfaceReference surface_new;
-        surface_new.build(param, var);   // new mesh: create_boundary_nodes already ran
-        double_vec *stressyy = param.mat.is_plane_strain ? var.stressyy : nullptr;
-        restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy);
-        if (averages)
-            restore_stress_from_ref(param, var, surface_new, rs, &averages->stress, nullptr, true);
-        update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
-    }
+void restore_stress_and_reference_pressure(const Param &param, Variables &var, RemeshScratch &rs)
+{
+    SurfaceReference surface_new;
+    surface_new.build(param, var);   // new mesh: create_boundary_nodes already ran
+    double_vec *stressyy = param.mat.is_plane_strain ? var.stressyy : nullptr;
+    restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy);
+    if (rs.averages)
+        restore_stress_from_ref(param, var, surface_new, rs, &rs.averages->stress, nullptr, true);
+    update_ref_pressure_e(param, var, surface_new, *var.ref_pressure_e);
+}
 
-    // Timescale reference for the next remesh's Deborah-number stress blend.
-    var.last_remesh_time = var.time;
-
-    // the next remesh's R2 baseline (Variables::plstrain_remesh), on the new mesh
-    renew(var.plstrain_remesh, *var.plstrain);
-
-    validate_hydraulic_boundaries(param, var);
-    place_sources(param, var, &sources);
-
+void restore_interpolated_volumes(Variables &var)
+{
     double_vec surface_area(var.surfinfo.etop);
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var,surface_area)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int i=0; i<var.surfinfo.etop; ++i) {
-        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity_surface)[i]);
-        surface_area[i] = compute_area_facet(coord);
-    }
-
-    // convert value field back to portional field for nn interpolation
+    compute_surface_areas(var, surface_area);
+    // Restore the extensive surface field after interpolation.
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,surface_area)
 #endif
@@ -7413,65 +7275,79 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
 
     #pragma acc wait
+}
 
-    {
-        PROFILE_RANGE_DETAIL("reset boundary condition");
+void restore_bottom_conditions(const Param &param, Variables &var)
+{
+    PROFILE_RANGE_DETAIL("reset boundary condition");
 
-        if (param.mesh.remeshing_option==1 ||
-            param.mesh.remeshing_option==13) {
-            /* Reset coord0 of the bottom nodes */
-            const bool reset_bottom_temperature = legacy_bottom_temperature(param);
-            int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
+    if (param.mesh.remeshing_option==1 ||
+        param.mesh.remeshing_option==13) {
+        /* Reset coord0 of the bottom nodes */
+        const bool reset_bottom_temperature = legacy_bottom_temperature(param);
+        int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
+        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_bottom_temperature)
-            for (int i=0; i<nbot; ++i) {
-                int n = (*var.bnodes[iboundz0])[i];
-                (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
-                if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
-            }
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_bottom_temperature)
+        for (int i=0; i<nbot; ++i) {
+            int n = (*var.bnodes[iboundz0])[i];
+            (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+            if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
         }
+    }
 
-        // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
-        // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
-        // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
-        // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
-        // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
-        if (param.mesh.remeshing_option==13) {
-            int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
-            auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
+    // Option 13: re-seat the HORIZONTAL coord0 of the pure-bottom nodes. The bottom is
+    // re-discretized every remesh, and the interpolation re-samples the OLD bottom, which never gets
+    // the wall shift: a spurious coord0 jump at the inflow bottom corner. Copy the displacement
+    // (coord - coord0) of the nearest connected node above the floor. Side-wall bottom nodes are
+    // skipped: restore_side_fields re-seats those outside the old mesh, the others keep their remap.
+    if (param.mesh.remeshing_option==13) {
+        int nbot13 = static_cast<int>(var.bnodes[iboundz0]->size());   // not const: named in shared(), gcc 8 rejects a const there
+        auto above_floor = [&var](int p) { return !((*var.bcflag)[p] & BOUNDZ0); };
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(var, nbot13, above_floor)
+        #pragma omp parallel for default(none) shared(var, nbot13, above_floor)
 #endif
-            for (int i=0; i<nbot13; ++i) {
-                const int n = (*var.bnodes[iboundz0])[i];
-                const uint f = (*var.bcflag)[n];
-                if (is_x0(f) || is_x1(f)
+        for (int i=0; i<nbot13; ++i) {
+            const int n = (*var.bnodes[iboundz0])[i];
+            const uint f = (*var.bcflag)[n];
+            if (is_x0(f) || is_x1(f)
 #ifdef THREED
-                    || is_y0(f) || is_y1(f)
+                || is_y0(f) || is_y1(f)
 #endif
-                   ) continue;                       // on a side wall: see above
-                const int m = nearest_patch_node(var, n, NDIMS-1, above_floor);
-                if (m < 0) continue;
-                for (int d=0; d<NDIMS-1; ++d)
-                    (*var.coord0)[n][d] =
-                        (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
-            }
+               ) continue;                       // on a side wall: see above
+            const int m = nearest_patch_node(var, n, NDIMS-1, above_floor);
+            if (m < 0) continue;
+            for (int d=0; d<NDIMS-1; ++d)
+                (*var.coord0)[n][d] =
+                    (*var.coord)[n][d] - ((*var.coord)[m][d] - (*var.coord0)[m][d]);
         }
     }
     #pragma acc wait
+}
 
+void restore_remesh_boundaries(const Param &param, Variables &var, const SourcePositions &sources)
+{
+    validate_hydraulic_boundaries(param, var);
+    place_sources(param, var, &sources);
+    restore_interpolated_volumes(var);
+    restore_bottom_conditions(param, var);
+}
+
+void restore_pore_volume_and_temperature(const Param &param, Variables &var, ContentRemap &fluid_remap,
+                                         const RemapTargets &target)
+{
     // Thermal capacity and the next diffusion limit use the remapped pore geometry.
     if (var.pore_strain) fluid_remap.restore_pore_volume(var);
     validate_temperature_bcs(param, var, var.temperature);
-    if (remap_temperature) {
+    if (param.mesh.conservative_temperature_remap) {
         #pragma acc wait
-        restore_sensible_heat(param, var, cell_heat, side_inlet, bottom_inlet, swept_bottom);
+        restore_sensible_heat(param, var, target.heat, target.side, target.bottom, target.swept_bottom);
     }
+}
 
-    if (remap_stress) apply_vbcs(param, var, *var.vel);
-
+void restore_fluid_and_inertia(const Param &param, Variables &var, RemeshScratch &rs, ContentRemap &fluid_remap)
+{
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
     if (var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
@@ -7479,43 +7355,84 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
 
     if (!var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
+}
 
-    if (remap_stress)
-        correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,
-                               rs.stress_remap_platen_acceleration);
-
+void restore_remesh_output(const Param &param, Variables &var)
+{
     if (param.sim.has_output_during_remeshing) {
-        // the following variables need to be re-computed only when we are
-        // outputing right after remeshing
         update_strain_rate(var, *var.strain_rate);
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
     }
 
     #pragma acc wait
+}
 
-    if (!projected_radiogenic_power.empty()) {
+void restore_radiogenic_source(Variables &var, const RemapTargets &target)
+{
+    if (!target.radiogenic_power.empty()) {
         // Recover H using the projected porosity and the restored temperatures.
         for (int e = 0; e < var.nelem; ++e) {
             const double density = radiogenic_mass_density(*var.mat, e);
             if (density == 0.) {
-                if (projected_radiogenic_power[e] != 0.)
+                if (target.radiogenic_power[e] != 0.)
                     die(EXIT_RUNTIME_NAN, "Radiogenic remapping assigns power to a cell without solid mass.");
                 continue;
             }
             double &source = (*var.radiogenic_source)[e];
-            source = projected_radiogenic_power[e] / density + radiogenic_uncovered_fraction[e] * source;
+            source = target.radiogenic_power[e] / density + target.uncovered_fraction[e] * source;
         }
     }
+}
 
-#ifdef ACC
-    if (param.mesh.meshing_verbosity >= 0) {
-        size_t free_bytes, total_bytes;
-        knn_bvh_mem_info(&free_bytes, &total_bytes);
-        std::cout << "      [GPU mem] remesh end:   free="
-                  << free_bytes/(1<<20) << " MB / total=" << total_bytes/(1<<20) << " MB\n";
+} // anonymous namespace
+
+
+void remesh(const Param &param, Variables &var, int bad_quality)
+{
+    ScopedTimer timer(var.func_time.remesh_time);
+#ifdef USEMPI
+    // The time of the whole op, the gather to rank zero and the repartitioning
+    // included, replaces what the remesh on rank zero's mesh inside it adds.
+    if (var.mpi && var.mpi->dispatch(MpiOp::Remesh, var, bad_quality)) {
+        timer.exclusive();
+        return;
     }
 #endif
 
+    PROFILE_RANGE(__FUNCTION__);
+    // Where the sources sit in the material, to place them again on the new mesh.
+    const SourcePositions sources = source_positions(var);
+
+    if (var.fluid_pressure_consumed) {
+        #pragma acc wait
+        std::fill(var.pending_pressure_drop->begin(),var.pending_pressure_drop->end(),0.0);
+        var.fluid_pressure_consumed = false;
+    }
+    ContentRemap fluid_remap(param,var);
+
+    std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
+              << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
+
+    RemeshScratch rs;
+    RemapTargets target;
+    transfer_to_new_mesh(param, var, rs, fluid_remap, target, bad_quality);
+    rebuild_mesh_fields(param, var);
+    fluid_remap.prepare_inlet(var, rs.inlet_pressure);
+    restore_stress_and_reference_pressure(param, var, rs);
+    var.last_remesh_time = var.time;
+    renew(var.plstrain_remesh, *var.plstrain);
+
+    restore_remesh_boundaries(param, var, sources);
+    restore_pore_volume_and_temperature(param, var, fluid_remap, target);
+    if (rs.force_balanced_stress_remap) apply_vbcs(param, var, *var.vel);
+    restore_fluid_and_inertia(param, var, rs, fluid_remap);
+
+    if (rs.force_balanced_stress_remap)
+        correct_remapped_stress(param,var,*rs.stress_remap_acceleration,target.stress_rebuilt,
+                               rs.stress_remap_platen_acceleration);
+    restore_remesh_output(param, var);
+    restore_radiogenic_source(var, target);
+    report_remesh_memory(param, "remesh end:  ");
     std::cout << "  Remeshing finished.\n";
 
     if (param.control.has_PT && param.control.PT_use_running_scale)
