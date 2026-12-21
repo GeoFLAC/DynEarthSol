@@ -530,10 +530,10 @@ namespace {
         } else {
             const int e = var.nelem;
 
-            // pore_recovery is rebuilt from pore_dilation at the start of every
+            // pore_closure_strain is rebuilt from recoverable_dilation at the start of every
             // step (prepare_pore_recovery); reallocate_variables only resizes it.
             for (double_vec **history : {&var.pore_strain, &var.matrix_pressure,
-                                        &var.pore_dilation, &var.pore_plastic_increment}) {
+                                        &var.recoverable_dilation, &var.plastic_volume_strain_increment}) {
                 if (!*history) continue;
                 double_vec *mapped = new double_vec(e);
                 inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, **history, *mapped, e);

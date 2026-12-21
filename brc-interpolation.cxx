@@ -527,7 +527,7 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
     interpolate_field(brc, el, old_connectivity, *var.ppressure, *new_ppressure, n, gravity != 0);
 
     double_vec *new_dppressure = new double_vec(n);
-    interpolate_field(brc, el, old_connectivity, *var.dppressure, *new_dppressure, n);
+    interpolate_field(brc, el, old_connectivity, *var.pending_pressure_drop, *new_dppressure, n);
 
     double_vec *new_init_elem_size_n = new double_vec(n);
     interpolate_field(brc, el, old_connectivity, *var.init_elem_size_n, *new_init_elem_size_n, n);
@@ -569,8 +569,8 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
     delete var.ppressure;
     var.ppressure = new_ppressure;
 
-    delete var.dppressure;
-    var.dppressure = new_dppressure;
+    delete var.pending_pressure_drop;
+    var.pending_pressure_drop = new_dppressure;
 
     delete var.init_elem_size_n;
     var.init_elem_size_n = new_init_elem_size_n;

@@ -712,68 +712,7 @@ def thermal_check(exe, folder, ndims, replay=False):
                 scope='Uniform prescribed heating plus compression; nonzero solid expansion and two-face plastic return. No shear-heating or open-enthalpy claim.')
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('executable', type=Path); parser.add_argument('output', type=Path)
-    parser.add_argument('--ndims', type=int, choices=(2, 3), default=2)
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument('--replay', action='store_true', help='Verify all hashes and reconstruct references without running DES')
-    mode.add_argument('--pore-coupling', action='store_true', help='Check saturated plastic pore content and work')
-    args = parser.parse_args()
-    exe, output = args.executable.resolve(), args.output.resolve()
-    if args.pore_coupling:
-        output.mkdir(parents=True, exist_ok=False)
-        cases = [plastic_pore_coupling(exe, output/method, args.ndims, method) for method in ('pt', 'explicit')]
-        write_json(output/'summary.json', dict(cases=cases, executable_sha256=digest(exe)))
-        print(json.dumps(cases, indent=2))
-        return
-    if args.replay:
-        report = json.loads((output/'summary.json').read_text())
-        assert report['passed']
-        for name, sha in report['artifacts_sha256'].items():
-            assert digest(output/name) == sha, name
-        for index, previous in enumerate(report['cases']):
-            name = previous['case']; folder = output/name
-            dim = previous['dimension']
-            if name == 'pt-gardner':
-                current = saturation_check(exe, folder, dim, replay=True)
-            elif 'mixed_stress' in previous:
-                current = pt_mixed_stress_content(exe, folder, dim, previous['mixed_stress'], replay=True)
-            elif 'sediment_markers' in previous:
-                current = sediment_porosity(exe, folder, name.split('-', 1)[0], dim, replay=True,
-                                            hydraulic='-dry-' not in name)
-            elif 'sediment_mesh_check' in previous:
-                method = name.split('-', 1)[0]
-                current = sediment_stress(exe, folder, method, previous['sediment_mesh_check'],
-                                          dim=dim, viscous=previous.get('viscous', False),
-                                          saturation_law=SEDIMENT_LAW if previous.get('unsaturated') else None,
-                                          replay=True)
-            elif 'surface_process' in previous:
-                method = name.split('-', 1)[0]
-                current = moving_surface(exe, folder, dim, method, previous['surface_process'], replay=True)
-            elif name == 'pt-rsf':
-                current = rsf_check(exe, folder, dim, replay=True)
-            elif name == 'pt-thermal':
-                current = thermal_check(exe, folder, dim, replay=True)
-            else:
-                method = 'pt' if name.startswith('pt-') else 'explicit'
-                current = dict(case=name, **analyze(folder, method,
-                                                   open_boundary=name.endswith('-drained')))
-                if isinstance(previous['changed_step'], dict):
-                    resumed = Dynearthsol(str(folder/'changed/column'))
-                    current['changed_step'] = analyze(folder, method, (resumed, 20))
-                    same = Dynearthsol(str(folder/'restart/resumed'))
-                    current['exact_restart_payloads'] = compare_continuation(folder/'restart', str(folder/'column'), same)
-            assert current == previous, (name, current, previous)
-            report['cases'][index] = current
-        for name, sha in report['artifacts_sha256'].items():
-            assert digest(output/name) == sha, ('replay changed an artifact', name)
-        report['analyzer_sha256'] = digest(__file__)
-        write_json(output/'summary.json', report)
-        print('PASS: all hashes, content references and restart payloads replayed')
-        return
-    output.mkdir(parents=True, exist_ok=False)
-    report = dict(executable=str(exe), executable_sha256=digest(exe), runner_sha256=digest(__file__), cases=[])
+def check_constitutive_cases(args, exe, output, report):
     cases = [('pt', 0, 'elastic', False, True), ('pt', 0, 'elasto-plastic', False, True),
              ('pt', 10, 'elasto-plastic', False, True), ('pt', -10, 'elasto-plastic', False, True),
              ('explicit', 10, 'elasto-plastic', False, True), ('pt', 10, 'elasto-plastic', True, True),
@@ -807,19 +746,9 @@ def main():
         report['cases'].append(item)
         write_json(output/'summary.json', report)
         print(json.dumps(item), flush=True)
-    retained = output/'pt-gardner'; retained.mkdir()
-    report['cases'].append(saturation_check(exe, retained, args.ndims))
-    print(json.dumps(report['cases'][-1]), flush=True)
-    rsf = output/'pt-rsf'; rsf.mkdir()
-    report['cases'].append(rsf_check(exe, rsf, args.ndims))
-    print(json.dumps(report['cases'][-1]), flush=True)
-    for mixed in (False, True):
-        folder = output/f'pt-mixed-stress-content-{int(mixed)}'
-        report['cases'].append(pt_mixed_stress_content(exe, folder, args.ndims, mixed))
-        print(json.dumps(report['cases'][-1]), flush=True)
-    thermal = output/'pt-thermal'; thermal.mkdir()
-    report['cases'].append(thermal_check(exe, thermal, args.ndims))
-    print(json.dumps(report['cases'][-1]), flush=True)
+
+
+def check_drained_and_sediment_cases(args, exe, output, report):
     for method in ('pt', 'explicit'):
         drained = output/f'{method}-drained'; drained.mkdir()
         cfg = configuration(method, 10, flowing=True)
@@ -849,6 +778,93 @@ def main():
     folder = output/'explicit-dry-sediment-porosity'
     report['cases'].append(sediment_porosity(exe, folder, 'explicit', args.ndims, hydraulic=False))
     print(json.dumps(report['cases'][-1]), flush=True)
+
+
+def check_pressure_couplings(args, exe, output, report):
+    retained = output/'pt-gardner'; retained.mkdir()
+    report['cases'].append(saturation_check(exe, retained, args.ndims))
+    print(json.dumps(report['cases'][-1]), flush=True)
+    rsf = output/'pt-rsf'; rsf.mkdir()
+    report['cases'].append(rsf_check(exe, rsf, args.ndims))
+    print(json.dumps(report['cases'][-1]), flush=True)
+    for mixed in (False, True):
+        folder = output/f'pt-mixed-stress-content-{int(mixed)}'
+        report['cases'].append(pt_mixed_stress_content(exe, folder, args.ndims, mixed))
+        print(json.dumps(report['cases'][-1]), flush=True)
+    thermal = output/'pt-thermal'; thermal.mkdir()
+    report['cases'].append(thermal_check(exe, thermal, args.ndims))
+    print(json.dumps(report['cases'][-1]), flush=True)
+
+
+def replay_checks(exe, output):
+    report = json.loads((output/'summary.json').read_text())
+    assert report['passed']
+    for name, sha in report['artifacts_sha256'].items():
+        assert digest(output/name) == sha, name
+    for index, previous in enumerate(report['cases']):
+        name = previous['case']; folder = output/name
+        dim = previous['dimension']
+        if name == 'pt-gardner':
+            current = saturation_check(exe, folder, dim, replay=True)
+        elif 'mixed_stress' in previous:
+            current = pt_mixed_stress_content(exe, folder, dim, previous['mixed_stress'], replay=True)
+        elif 'sediment_markers' in previous:
+            current = sediment_porosity(exe, folder, name.split('-', 1)[0], dim, replay=True,
+                                        hydraulic='-dry-' not in name)
+        elif 'sediment_mesh_check' in previous:
+            method = name.split('-', 1)[0]
+            current = sediment_stress(exe, folder, method, previous['sediment_mesh_check'],
+                                      dim=dim, viscous=previous.get('viscous', False),
+                                      saturation_law=SEDIMENT_LAW if previous.get('unsaturated') else None,
+                                      replay=True)
+        elif 'surface_process' in previous:
+            method = name.split('-', 1)[0]
+            current = moving_surface(exe, folder, dim, method, previous['surface_process'], replay=True)
+        elif name == 'pt-rsf':
+            current = rsf_check(exe, folder, dim, replay=True)
+        elif name == 'pt-thermal':
+            current = thermal_check(exe, folder, dim, replay=True)
+        else:
+            method = 'pt' if name.startswith('pt-') else 'explicit'
+            current = dict(case=name, **analyze(folder, method,
+                                               open_boundary=name.endswith('-drained')))
+            if isinstance(previous['changed_step'], dict):
+                resumed = Dynearthsol(str(folder/'changed/column'))
+                current['changed_step'] = analyze(folder, method, (resumed, 20))
+                same = Dynearthsol(str(folder/'restart/resumed'))
+                current['exact_restart_payloads'] = compare_continuation(folder/'restart', str(folder/'column'), same)
+        assert current == previous, (name, current, previous)
+        report['cases'][index] = current
+    for name, sha in report['artifacts_sha256'].items():
+        assert digest(output/name) == sha, ('replay changed an artifact', name)
+    report['analyzer_sha256'] = digest(__file__)
+    write_json(output/'summary.json', report)
+    print('PASS: all hashes, content references and restart payloads replayed')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('executable', type=Path); parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3), default=2)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--replay', action='store_true', help='Verify all hashes and reconstruct references without running DES')
+    mode.add_argument('--pore-coupling', action='store_true', help='Check saturated plastic pore content and work')
+    args = parser.parse_args()
+    exe, output = args.executable.resolve(), args.output.resolve()
+    if args.pore_coupling:
+        output.mkdir(parents=True, exist_ok=False)
+        cases = [plastic_pore_coupling(exe, output/method, args.ndims, method) for method in ('pt', 'explicit')]
+        write_json(output/'summary.json', dict(cases=cases, executable_sha256=digest(exe)))
+        print(json.dumps(cases, indent=2))
+        return
+    if args.replay:
+        replay_checks(exe, output)
+        return
+    output.mkdir(parents=True, exist_ok=False)
+    report = dict(executable=str(exe), executable_sha256=digest(exe), runner_sha256=digest(__file__), cases=[])
+    check_constitutive_cases(args, exe, output, report)
+    check_pressure_couplings(args, exe, output, report)
+    check_drained_and_sediment_cases(args, exe, output, report)
     assert digest(exe) == report['executable_sha256']
     report['artifacts_sha256'] = file_hashes((p for p in output.rglob('*') if p.name != 'summary.json'), output)
     report['passed'] = True

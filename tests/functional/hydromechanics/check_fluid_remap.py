@@ -922,8 +922,28 @@ def damage_repair_neighborhood(x, cells, flags, center, threshold):
     raise AssertionError(f'could not create a local mesh repair near {center}')
 
 
-def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *,
-                         finite_density=False, matrix=False, evolving=False):
+def check_finite_repair_inventory(x, flow, before, after, new_x, donor, untouched):
+    temp_before = flow.read_field(before, 'temperature')
+    temp_after = flow.read_field(after, 'temperature')
+    np.testing.assert_array_equal(temp_after[untouched], temp_before[donor[untouched]])
+
+    def finite_inventory(frame, points):
+        mass = flow.read_field(frame, 'fluid mass')
+        capacity = flow.read_field(frame, 'solid heat capacity')
+        temperature = flow.read_field(frame, 'temperature')
+        buffer = flow.read_field(frame, 'hydraulic split buffer')
+        energy = (capacity + 4180*(mass+buffer))*temperature
+        left = points[:, 0] < 4
+        return np.array([[mass[region].sum(), energy[region].sum()] for region in (left, ~left)])
+
+    target = finite_inventory(before, x)
+    actual = finite_inventory(after, new_x)
+    np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
+    return dict(case='two-finite-density-repairs', untouched_nodes=int(untouched.sum()),
+                nodes=len(new_x), water_and_heat_relative_residuals=((actual-target)/target).tolist())
+
+
+def local_repair_configuration(dim, law, storage_option, thermal, finite_density, matrix, evolving):
     cfg = stationary_remesh_configuration(dim)
     cfg['sim'].update(max_steps='0')
     cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
@@ -950,6 +970,23 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         cfg['control']['porosity_evolution_option'] = '1'
     if matrix:
         cfg['mat'].update(dual_porosity_storage='[1e-9]', dual_porosity_exchange='[1e-12]')
+    return cfg
+
+
+def match_repaired_cells(x, cells, new_x, new_cells):
+    nodal_distance, donor = cKDTree(x).query(new_x, p=np.inf)
+    old_indices = {tuple(sorted(conn)): e for e, conn in enumerate(cells)}
+    repeated = np.array([old_indices.get(tuple(sorted(donor[conn])), -1) for conn in new_cells])
+    repeated[np.max(nodal_distance[new_cells], axis=1) > 1e-12] = -1
+    movable = np.zeros(len(new_x), dtype=bool)
+    movable[new_cells[repeated < 0]] = True
+    untouched = ~movable
+    assert untouched.any() and movable.any()
+    np.testing.assert_array_equal(nodal_distance[untouched] < 1e-12, True)
+    return donor, repeated, movable, untouched
+
+
+def seed_two_repairs(exe, folder, dim, cfg):
     seed = run_model(exe, folder, cfg, 'seed')
     assert seed.ndims == dim
     x, cells, flags = (seed.read_field(0, name) for name in ('coordinate', 'connectivity', 'bcflag'))
@@ -959,7 +996,13 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         center = np.full(dim, .7)
         center[0], center[-1] = horizontal, -.7
         damage_repair_neighborhood(x, cells, flags.ravel(), center, threshold)
+    return x, cells, threshold
 
+
+def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *,
+                         finite_density=False, matrix=False, evolving=False):
+    cfg = local_repair_configuration(dim, law, storage_option, thermal, finite_density, matrix, evolving)
+    x, cells, threshold = seed_two_repairs(exe, folder, dim, cfg)
     pressure = (3e4 if law is None else -2e4) + 7e3*np.sin(4*x[:, 0])*np.cos(3*x[:, -1])
     increment = 4e3*np.cos(3*x[:, 0])*np.sin(2*x[:, -1])
     if finite_density:
@@ -997,15 +1040,7 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
         assert checkpoint_array(checkpoint, 'checkpoint stage').item() == stage
     np.testing.assert_array_equal(flow.read_field(before, 'pore pressure'), pressure)
     new_x, new_cells = (flow.read_field(after, name) for name in ('coordinate', 'connectivity'))
-    nodal_distance, donor = cKDTree(x).query(new_x, p=np.inf)
-    old_indices = {tuple(sorted(conn)): e for e, conn in enumerate(cells)}
-    repeated = np.array([old_indices.get(tuple(sorted(donor[conn])), -1) for conn in new_cells])
-    repeated[np.max(nodal_distance[new_cells], axis=1) > 1e-12] = -1
-    movable = np.zeros(len(new_x), dtype=bool)
-    movable[new_cells[repeated < 0]] = True
-    untouched = ~movable
-    assert untouched.any() and movable.any()
-    np.testing.assert_array_equal(nodal_distance[untouched] < 1e-12, True)
+    donor, repeated, movable, untouched = match_repaired_cells(x, cells, new_x, new_cells)
     p_new = flow.read_field(after, 'pore pressure')
     dp_new = flow.read_field(after, 'pending pore pressure increment')
     np.testing.assert_array_equal(p_new[untouched], pressure[donor[untouched]])
@@ -1045,24 +1080,7 @@ def local_pressure_remap(exe, folder, dim, law, storage_option, thermal=False, *
     xs = new_x[changed_cells, 0]
     assert np.all((xs.max(axis=1) < 4) | (xs.min(axis=1) > 4))
     if finite_density:
-        temp_before = flow.read_field(before, 'temperature')
-        temp_after = flow.read_field(after, 'temperature')
-        np.testing.assert_array_equal(temp_after[untouched], temp_before[donor[untouched]])
-
-        def finite_inventory(frame, points):
-            mass = flow.read_field(frame, 'fluid mass')
-            capacity = flow.read_field(frame, 'solid heat capacity')
-            temperature = flow.read_field(frame, 'temperature')
-            buffer = flow.read_field(frame, 'hydraulic split buffer')
-            energy = (capacity + 4180*(mass+buffer))*temperature
-            left = points[:, 0] < 4
-            return np.array([[mass[region].sum(), energy[region].sum()] for region in (left, ~left)])
-
-        target = finite_inventory(before, x)
-        actual = finite_inventory(after, new_x)
-        np.testing.assert_allclose(actual, target, rtol=3e-12, atol=0)
-        return dict(case='two-finite-density-repairs', untouched_nodes=int(untouched.sum()),
-                    nodes=len(new_x), water_and_heat_relative_residuals=((actual-target)/target).tolist())
+        return check_finite_repair_inventory(x, flow, before, after, new_x, donor, untouched)
     target, old_phi = side_content(x, cells, pressure, increment, before)
     actual, new_phi = side_content(new_x, new_cells, p_new, dp_new, after)
     np.testing.assert_allclose(actual, target, rtol=1e-9, atol=1e-16)

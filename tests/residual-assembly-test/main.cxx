@@ -179,7 +179,7 @@ static void bind_fields(Fixture& m, double temperature, double pressure = 0,
     m.markers.assign(m.var.nelem, int_vec(1, 1));
     m.var.temperature = &m.temperature;
     m.var.ppressure = &m.pressure;
-    m.var.dppressure = &m.pressure_increment;
+    m.var.pending_pressure_drop = &m.pressure_increment;
     m.var.elemmarkers = &m.markers;
     m.var.log_table = m.var.tan_table = m.var.sin_table = &m.lookup;
 }
@@ -957,8 +957,8 @@ static void test_material_trials() {
             auto* pending_heat = new double_vec(ne,17.);
             m->var.shear_heating_rate = heat;
             m->var.pending_shear_heat = pending_heat;
-            m->var.pore_plastic_increment = new double_vec(ne,19.);
-            m->var.pore_dilation = new double_vec(ne,23.);
+            m->var.plastic_volume_strain_increment = new double_vec(ne,19.);
+            m->var.recoverable_dilation = new double_vec(ne,23.);
             m->param.control.has_shear_heating = true;
             auto& p=m->param.mat;
             auto* baseline=new MechanicalState(ne);
@@ -1016,7 +1016,7 @@ static void test_material_trials() {
                     check("plastic increment",(*dpls)[e],0);
                     check("state unchanged",(*state)[e],10);
                     // Deliberately contaminate every snapshot scalar to check restore.
-                    (*m->var.pore_plastic_increment)[e]=99;
+                    (*m->var.plastic_volume_strain_increment)[e]=99;
                     (*yy)[e]=(*dp)[e]=(*visc)[e]=(*pls)[e]=(*dpls)[e]=(*friction)[e]=(*state)[e]=99;
                 }
                 baseline->restore(m->var);
@@ -1028,8 +1028,9 @@ static void test_material_trials() {
                     check("restore delta_plstrain exact",(*m->var.delta_plstrain)[e]==baseline->delta_plstrain[e],1);
                     check("restore dyn_fric_coeff exact",(*m->var.dyn_fric_coeff)[e]==baseline->dyn_fric_coeff[e],1);
                     check("restore state_variable exact",(*m->var.state_variable)[e]==baseline->state_variable[e],1);
-                    check("restore plastic volume exact",(*m->var.pore_plastic_increment)[e]==baseline->pore_plastic_increment[e],1);
-                    check("trial retains recoverable dilation",(*m->var.pore_dilation)[e],23);
+                    check("restore plastic volume exact",
+                          (*m->var.plastic_volume_strain_increment)[e]==baseline->plastic_volume_strain_increment[e],1);
+                    check("trial retains recoverable dilation",(*m->var.recoverable_dilation)[e],23);
                 }
             }
             // Nonzero shear increment: a discarded trial must not accumulate
@@ -2477,7 +2478,7 @@ static void test_darcy_gravity_limit() {
     auto* rate=new double_vec(nn,0.0);
     auto* old_mean=new double_vec(ne,0.0);
     auto* flags=new uint_vec(nn,0);
-    m->var.hmass=mass; m->var.bcflag=flags; m->var.dt=1;
+    m->var.nodal_pressure_storage=mass; m->var.bcflag=flags; m->var.dt=1;
     bind_darcy_material(m);
     auto& p=m->param.mat;
     double_vec reference(nn,0.0);
@@ -3130,7 +3131,7 @@ static void test_strain_pressure(bool scaled = false) {
     auto& flags=m->boundary_flags;
     hmass.resize(nn); old_temperature.assign(nn,273);
     vol_rate.resize(ne); balance.resize(5); flags.assign(nn,0);
-    m->var.hmass=&hmass; m->var.bcflag=&flags; m->var.dt=2;
+    m->var.nodal_pressure_storage=&hmass; m->var.bcflag=&flags; m->var.dt=2;
     m->var.edvoldt=&vol_rate; m->var.old_temperature=&old_temperature;
     m->var.fluid_balance=&balance;
     for(int e=0;e<ne;++e) {
@@ -3611,7 +3612,7 @@ static void test_directional_transport()
     auto& mass = m.hydraulic_mass; mass.assign(nn, 1);
     auto& source = m.heat_source; source.assign(ne, 0);
     auto& flags = m.boundary_flags; flags.assign(nn, 0);
-    m.var.hmass = m.var.tmass = &mass;
+    m.var.nodal_pressure_storage = m.var.tmass = &mass;
     m.var.bcflag = &flags;
     m.var.radiogenic_source = &source;
     m.var.dt = 0.01;

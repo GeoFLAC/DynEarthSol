@@ -2236,12 +2236,12 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             (var.porosity ? (*var.porosity)[e] : 0.);
         if (pore_volume_fractions) {
             pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
-            if (var.plastic_porosity && added > 0.) {
-                double &transport = (*var.plastic_porosity)[e];
+            if (var.structural_porosity && added > 0.) {
+                double &transport = (*var.structural_porosity)[e];
                 transport += (sediment_phi-transport)*added;
             }
-            const double recoverable = var.pore_dilation
-                ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),phi0,(*var.pore_dilation)[e])
+            const double recoverable = var.recoverable_dilation
+                ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),phi0,(*var.recoverable_dilation)[e])
                 : 0.;
             pore_volume_fractions[2*i+1] = recoverable * (1. - added);
         }
@@ -2290,7 +2290,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         double load = 0;
         if (viscous && porous) {
             // The pore load, with the retained equivalent pore pressure at the mechanical time.
-            const auto p = element_pressure<false>(var, e, *var.ppressure, *var.dppressure,
+            const auto p = element_pressure<false>(var, e, *var.ppressure, *var.pending_pressure_drop,
                                                    lagged, true);
             load = var.mat->alpha_biot(e) * (p.equivalent + p.equivalent_increment);
         }
@@ -2324,9 +2324,9 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
         const double phi = surface_pores[2*i], recoverable = surface_pores[2*i+1];
         const double alpha = var.mat->alpha_biot(e);
         restore_host_porosity(var,e,phi);
-        if (var.pore_dilation) {
+        if (var.recoverable_dilation) {
             const double gap = alpha-phi;
-            double &dilation = (*var.pore_dilation)[e];
+            double &dilation = (*var.recoverable_dilation)[e];
             const double ref = var.mat->phi0(e);
             if (recoverable != recovered_porosity(ref,alpha,phi,dilation)) {
                 if (!(gap > 0. && recoverable < phi))

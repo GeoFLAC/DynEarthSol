@@ -1437,7 +1437,7 @@ static const double_vec* remesh_pore_excess(const Param &param, const Variables 
     for (int n = 0; n < var.nnode; ++n) {
         const double z = (*var.coord)[n][NDIMS-1];
         excess[n] = (*var.ppressure)[n] - hydrostatic_pore_pressure(weight, z, head);
-        if (lagged) excess[n] += (*var.dppressure)[n];
+        if (lagged) excess[n] += (*var.pending_pressure_drop)[n];
     }
     return &excess;
 }
@@ -2079,7 +2079,7 @@ double compute_dt(const Param& param, Variables& var)
 
 void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
-                  double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
+                  double_vec &mass, double_vec &tmass, double_vec &nodal_pressure_storage, double_vec &ymass,
                   elem_cache &tmp_result, bool rebuild_hydraulics)
 
 {
@@ -2101,9 +2101,9 @@ void compute_mass(const Param &param, const Variables &var,
 
 #ifndef ACC
 #ifdef GPP1X
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, nodal_pressure_storage, ymass, pseudo_speed, pseudo_speed_ATP, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #else
-    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, hmass, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
+    #pragma omp parallel default(none) shared(var, param, volume_n, mass, tmass, nodal_pressure_storage, ymass, tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,hydraulic)
 #endif
 #endif
     {
@@ -2142,8 +2142,8 @@ void compute_mass(const Param &param, const Variables &var,
                     tr[hydraulic_check_slot] = !(storage > 0 && std::isfinite(storage)) ||
                                               !std::isfinite(diffusivity) || diffusivity < 0 ||
                                               (var.pore_strain && !biot_porosity_valid(*var.mat,e,var.mat->phi(e))) ||
-                                              (var.plastic_porosity && !((*var.plastic_porosity)[e] >= 0 &&
-                                                                        (*var.plastic_porosity)[e] < 1));
+                                              (var.structural_porosity && !((*var.structural_porosity)[e] >= 0 &&
+                                                                        (*var.structural_porosity)[e] < 1));
                 } else {
                     tr[hydraulic_mass_slot] = 0;
                     tr[hydraulic_check_slot] = 0;
@@ -2187,7 +2187,7 @@ void compute_mass(const Param &param, const Variables &var,
                 volume_n[n]=0;
                 mass[n]=0;
                 tmass[n]=0;
-                if (hydraulic) hmass[n]=0;
+                if (hydraulic) nodal_pressure_storage[n]=0;
                 ymass[n]=0;
         
                 const int npatch = var.support.size(n);
@@ -2198,7 +2198,7 @@ void compute_mass(const Param &param, const Variables &var,
                     mass[n] += tr[1];
                     if (has_temperature_transport(param))
                         tmass[n] += tr[2];
-                    if (hydraulic) hmass[n] += tr[hydraulic_mass_slot];
+                    if (hydraulic) nodal_pressure_storage[n] += tr[hydraulic_mass_slot];
                     ymass[n] += tr[3];
                 }
             }

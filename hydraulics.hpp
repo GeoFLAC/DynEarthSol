@@ -340,7 +340,7 @@ inline bool hydraulic_explicit_coupling(const Param &param)
             param.control.has_poroelastic_pressure_feedback);
 }
 
-// In the predictor's hmass scratch, zero is a free corner at first
+// In the predictor's nodal_pressure_storage scratch, zero is a free corner at first
 // opening. A fixed reservoir has zero response even for a filled pore.
 constexpr double fixed_pressure_storage = -1.;
 
@@ -355,13 +355,13 @@ inline double& post_yield_fraction(const Variables &var, int e)
 #pragma acc routine seq
 inline double& predictor_storage(const Variables &var, int n)
 {
-    return (*var.hmass)[n];
+    return (*var.nodal_pressure_storage)[n];
 }
 
 #pragma acc routine seq
 inline bool hydraulic_dilation_predictor(const Param &param, const Variables &var)
 {
-    return var.created_pores && param.control.fluid_mass_option == 1 &&
+    return var.new_porosity_at_vertex && param.control.fluid_mass_option == 1 &&
            (param.mat.rheol_type & MatProps::rh_plastic) && hydraulic_explicit_coupling(param);
 }
 
@@ -431,12 +431,12 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
         const auto frame = var.mat->pore_frame(e);
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             if ((*var.connectivity)[e][i] != n) continue;
-            const double pore = (*var.created_pores)[e*NODES_PER_ELEM+i];
-            state.opened_water = pore*(*var.pore_fill)[n];
+            const double pore = (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i];
+            state.opened_water = pore*(*var.water_saturation_in_new_pores)[n];
             state.water_fraction += state.opened_water;
             const double coupling = var.mat->opened_biot(e,pore);
             state.pressure_slope += state.density*pore_weighted(pore,coupling,var.mat->beta_fluid(e),frame.beta);
-            state.temperature_slope -= state.density*(*var.pore_fill)[n]*
+            state.temperature_slope -= state.density*(*var.water_saturation_in_new_pores)[n]*
                 pore_weighted(pore,coupling,var.mat->alpha_fluid(e),var.mat->alpha_solid(e));
         }
     }
@@ -450,7 +450,7 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
 inline double hydraulic_wave_increment(const Variables &var, int e, double inverse_biot)
 {
     const double alpha = var.mat->alpha_biot(e);
-    if (!var.fluid_split || !(var.fluid_reference_temperature > 0))
+    if (!var.fixed_stress_buffer || !(var.fluid_reference_temperature > 0))
         return alpha*alpha/inverse_biot;
     const auto conn = (*var.connectivity)[e];
     double p, t;
@@ -460,7 +460,7 @@ inline double hydraulic_wave_increment(const Variables &var, int e, double inver
         const auto state = nodal_fluid_state(var,e,conn[j],p,t);
         double coupling = alpha;
         if (var.mat->can_open(e)) {
-            const double pore = (*var.created_pores)[e*NODES_PER_ELEM+j];
+            const double pore = (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j];
             coupling = var.mat->host_coupling(e)+var.mat->opened_biot(e,pore);
             if (coupling == 0) continue;
         }
@@ -495,7 +495,7 @@ inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
 inline double hydraulic_bulk_density(const Param &param, const Variables &var, int e, double sat = 1,
                                      double *water_sat = nullptr, double *effective = nullptr)
 {
-    if (!var.fluid_split) return hydraulic_bulk_density(*var.mat,e,sat);
+    if (!var.fixed_stress_buffer) return hydraulic_bulk_density(*var.mat,e,sat);
     double p, t, strain = 0, density = 0, capacity = 0, water = 0, mobile = 0;
     for (int d = 0; d < NDIMS; ++d) strain += (*var.strain)[e][d];
     const double ratio = param.control.has_moving_mesh ? 1 : std::exp(strain);
@@ -509,7 +509,7 @@ inline double hydraulic_bulk_density(const Param &param, const Variables &var, i
         // Use the corner volumes of the mass balance for both saturations.
         // Created space has zero residual water and no capillary entry pressure.
         if (water_sat && (var.mat->can_open(e) || var.mat->mixed_frame(e))) {
-            capacity += state.porosity + (var.created_pores ? (*var.created_pores)[e*NODES_PER_ELEM+j] : 0);
+            capacity += state.porosity + (var.new_porosity_at_vertex ? (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j] : 0);
             water += state.water_fraction;
             mobile += state.porosity*state.host_effective + state.opened_water;
         }
@@ -844,6 +844,9 @@ public:
     void restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure);
 private:
     bool fluid, nonlinear;
+    struct Projection;
+    struct LinearRestore;
+    struct InventoryRestore;
     struct CellBudget {
         double target[2] = {}, magnitude[2] = {}, difference[2] = {};
         double dilatation = 0;
@@ -856,17 +859,27 @@ private:
     std::vector<CellBudget> budget;
     double total = 0.0;
     double mapped = 0.0;
-    struct MatrixOverlap {
-        double retained = 0;
+    struct DualPorosityOverlap {
+        double matrix_fluid_volume = 0;
         double uncovered_volume = 0;
     };
-    double_vec old_matrix_content;
-    std::vector<MatrixOverlap> matrix_overlap;
-    double matrix_total = 0;
-    static constexpr int inventory_channels = 7;
+    double_vec old_dual_porosity_matrix_content;
+    std::vector<DualPorosityOverlap> dual_porosity_overlap;
+    double total_matrix_fluid_volume = 0;
+    // The projected node carries both the physical inventory and the
+    // numerical corrections needed to resume the split solve.
+    enum NodeInventory {
+        water_mass_index, buffer_mass_index, solid_mass_index, solid_heat_capacity_index,
+        sensible_heat_index, previous_temperature_index, buffer_heat_index, inventory_channels
+    };
+    // Only the physical inventory is redistributed over the cell overlap.
+    enum CellInventory {
+        overlap_water_mass, overlap_solid_mass, overlap_solid_heat_capacity,
+        overlap_sensible_heat, overlap_field_count
+    };
     Array2D<double,inventory_channels*NODES_PER_ELEM> inventory;
     Array2D<double,inventory_channels> projected;
-    Array2D<double,4> retained_cell_inventory;
+    Array2D<double,overlap_field_count> cell_overlap_inventory;
     double_vec old_pore_fraction;
     std::vector<PoreVolumes> old_pore_support;
     struct CreatedInventory {
@@ -875,7 +888,7 @@ private:
     };
     std::vector<CreatedInventory> old_created;
     double_vec mapped_capacity;
-    Array2D<double,2> retained_pore_volume; // pore and bulk volumes of each rebuilt cell's overlap
+    Array2D<double,2> overlap_pore_and_bulk_volume; // pore and bulk volumes of each rebuilt cell's overlap
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
@@ -885,18 +898,18 @@ private:
 // Hydraulic state changes belong to initialization or accepted physical steps;
 // PT constitutive trials must not advance transport or its stress reference.
 void initial_hydrostatic_state(const Param &param, const Variables &var,
-                              double_vec &ppressure, double_vec &dppressure);
+                              double_vec &ppressure, double_vec &pending_pressure_drop);
 // Stops a conversion between materials that hold different saturations at
 // the same pressure. Before stores the material weights by element.
 void check_saturation_phase_change(const Variables &var, const double_vec &before);
 void update_old_mean_stress(const Param &param, const Variables &var,
                            tensor_t &stress, double_vec &old_mean_stress);
 
-// dppressure is the negative pressure change across one physical interval.
+// pending_pressure_drop is the negative pressure change across one physical interval.
 // hydraulic_strain_form selects the pressure order. tdot and tmp_result
 // are assembly scratch.
 void update_pore_pressure(const Param &param, const Variables &var,
-                         double_vec &ppressure, double_vec &dppressure,
+                         double_vec &ppressure, double_vec &pending_pressure_drop,
                          double_vec &tdot, elem_cache &tmp_result,
                          tensor_t &stress, double_vec &old_mean_stress);
 

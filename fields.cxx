@@ -28,23 +28,15 @@ static void allocate_source_fields(const Param &param, Variables &var)
     var.injected_heat_rate = param.fluid_point_sources.temperature.empty() ? nullptr : new double_vec(n,0);
 }
 
-void allocate_variables(const Param &param, Variables& var, bool saved_structure)
+static void allocate_pore_fields(const Param &param, Variables &var, bool saved_structure)
 {
     const int n = var.nnode;
     const int e = var.nelem;
 
-    var.volume = new double_vec(e);
-    var.volume_n = new double_vec(n);
-
-    var.mass = new double_vec(n);
-    var.tmass = new double_vec(n);
-    var.ymass = new double_vec(n);
-    var.edvoldt = new double_vec(e);
-
     allocate_hydraulic_state(var);
     if (param.control.fluid_mass_option == 1) {
         var.fluid_reference_temperature = param.bc.surface_temperature;
-        var.fluid_split = new double_vec(n,0);
+        var.fixed_stress_buffer = new double_vec(n,0);
         var.solid_mass = new double_vec(n,0);
         var.solid_capacity = new double_vec(n,0);
         var.pending_temperature = new double_vec(n,0);
@@ -70,17 +62,50 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     if (param.control.porosity_evolution_option)
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
-        var.plastic_porosity = new double_vec(e,0);
+        var.structural_porosity = new double_vec(e,0);
     if (param.control.porosity_evolution_option &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {
-        var.created_pores = new double_vec(e*NODES_PER_ELEM,0);
-        var.pore_fill = new double_vec(n,0);
+        var.new_porosity_at_vertex = new double_vec(e*NODES_PER_ELEM,0);
+        var.water_saturation_in_new_pores = new double_vec(n,0);
     }
     if (std::any_of(param.mat.pore_recovery_time.begin(), param.mat.pore_recovery_time.end(),
                     [](double t) { return t > 0; })) {
-        var.pore_dilation = new double_vec(e,0);
-        var.pore_recovery = new double_vec(e,0);
+        var.recoverable_dilation = new double_vec(e,0);
+        var.pore_closure_strain = new double_vec(e,0);
     }
+}
+
+static void allocate_plastic_content(const Param &param, Variables &var)
+{
+    const int e = var.nelem;
+    if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
+        (param.mat.rheol_type & MatProps::rh_plastic) &&
+        (!var.mat->has_partial_saturation || var.fixed_stress_buffer)) {
+        for (int m = 0; m < param.mat.nmat; ++m) {
+            if (param.ic.porosity[m] > 0 && (param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m] ||
+                (!param.mat.frames.empty() && param.mat.frames[m].porosity_at_zero_stiffness > 0))) {
+                var.plastic_pore_content = new double_vec(e, 0);
+                var.pending_plastic_pore_content = new double_vec(e, 0);
+                break;
+            }
+        }
+    }
+}
+
+void allocate_variables(const Param &param, Variables& var, bool saved_structure)
+{
+    const int n = var.nnode;
+    const int e = var.nelem;
+
+    var.volume = new double_vec(e);
+    var.volume_n = new double_vec(n);
+
+    var.mass = new double_vec(n);
+    var.tmass = new double_vec(n);
+    var.ymass = new double_vec(n);
+    var.edvoldt = new double_vec(e);
+
+    allocate_pore_fields(param, var, saved_structure);
 
     {
         // these fields are reallocated during remeshing interpolation
@@ -113,21 +138,10 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
 
     var.strain_rate = new tensor_t(e, 0);
 
-    if (var.pore_dilation || var.plastic_porosity || var.created_pores)
-        var.pore_plastic_increment = new double_vec(e,0);
+    if (var.recoverable_dilation || var.structural_porosity || var.new_porosity_at_vertex)
+        var.plastic_volume_strain_increment = new double_vec(e,0);
     var.mat = new MatProps(param, var);
-    if (param.control.has_hydraulic_diffusion && param.control.has_poroelastic_pressure_feedback &&
-        (param.mat.rheol_type & MatProps::rh_plastic) &&
-        (!var.mat->has_partial_saturation || var.fluid_split)) {
-        for (int m = 0; m < param.mat.nmat; ++m) {
-            if (param.ic.porosity[m] > 0 && (param.mat.biot_coeff[m] != param.mat.failure_pressure_coeff[m] ||
-                (!param.mat.frames.empty() && param.mat.frames[m].limit > 0))) {
-                var.plastic_pore_content = new double_vec(e, 0);
-                var.pending_plastic_pore_content = new double_vec(e, 0);
-                break;
-            }
-        }
-    }
+    allocate_plastic_content(param, var);
 
     var.tmp_result = new elem_cache(e);
     var.etmp = new double_vec(e);
@@ -153,8 +167,8 @@ void reallocate_variables(const Param& param, Variables& var)
     const int n = var.nnode;
     const int e = var.nelem;
 
-    if (var.fluid_split) {
-        var.fluid_split->resize(n);
+    if (var.fixed_stress_buffer) {
+        var.fixed_stress_buffer->resize(n);
         var.solid_mass->resize(n);
         var.solid_capacity->resize(n);
         var.pending_temperature->resize(n);
@@ -170,7 +184,7 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.ymass, n);
   
     renew(var.edvoldt, e);
-    if (var.pore_recovery) var.pore_recovery->assign(e, 0.0);
+    if (var.pore_closure_strain) var.pore_closure_strain->assign(e, 0.0);
 
 
     renew(var.dpressure, e, 0);
@@ -446,27 +460,33 @@ double nodal_step_limit(const Variables &var, const elem_cache &work, const doub
     return limit;
 }
 
-static void temperature_step(const Param &param, const Variables &var,
-                             double_vec &temperature, elem_cache &tmp_result,
-                             double dt, double time, const ThermalOperator *prepared)
+static double prepare_heat_sources(const Param &param, const Variables &var, double dt, double time)
 {
-    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
     if (param.heat_point_sources.enabled) {
         assemble_point_sources(param.heat_point_sources, var.heat_points, var, var.time,
                                time - dt, time, *var.heat_source);
         check_point_source_nodes(param, var, param.heat_point_sources, var.heat_points, *var.heat_source, true,
                                  "A heat point source reaches a fixed-temperature node or nonpositive heat capacity.");
     }
-    const double capacity = var.injected_volume_rate ? inflow_capacity(param) : 0.0;
+    const double inflow_heat_capacity = var.injected_volume_rate ? inflow_capacity(param) : 0.0;
     if (var.injected_volume_rate) {
         assemble_inflow(param, var, time-dt, time);
         check_point_source_nodes(param, var, param.fluid_point_sources, var.fluid_points, *var.injected_volume_rate, false,
                                  "Fluid injected at a temperature reaches a fixed-temperature node.");
     }
+    return inflow_heat_capacity;
+}
+
+static void temperature_step(const Param &param, const Variables &var,
+                             double_vec &temperature, elem_cache &tmp_result,
+                             double dt, double time, const ThermalOperator *prepared)
+{
+    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+    const double inflow_heat_capacity = prepare_heat_sources(param, var, dt, time);
     PROFILE_RANGE(__FUNCTION__);
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,capacity,prepared)
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,inflow_heat_capacity,prepared)
 #endif
     {
 #ifndef ACC
@@ -474,19 +494,19 @@ static void temperature_step(const Param &param, const Variables &var,
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
         for (int e=mpi_eb; e<mpi_ee;e++) {
-            // diffusion matrix
-
+            // Each element contributes heat leaving each node minus its sources.
             ConstConnAccessor conn = (*var.connectivity)[e];
-            ElemCacheAccessor tr = tmp_result[e];
+            ElemCacheAccessor heat_residual = tmp_result[e];
             const bool transport_heat = param.control.has_thermal_diffusion || param.control.has_darcy_heat_advection;
-            double rh = transport_heat ?
+            double source_power_per_node = transport_heat ?
                 (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM : 0;
-            if (var.mat->use_saturated_heat_capacity) rh *= 1-var.mat->phi(e);
+            if (var.mat->use_saturated_heat_capacity) source_power_per_node *= 1-var.mat->phi(e);
             // Integrate the previous accepted energy, not its old power times
             // this step's possibly different dt. Each substep consumes its share.
-            if (var.pending_shear_heat) rh += (*var.pending_shear_heat)[e] / (NODES_PER_ELEM * var.dt);
+            if (var.pending_shear_heat)
+                source_power_per_node += (*var.pending_shear_heat)[e] / (NODES_PER_ELEM * var.dt);
             if (!transport_heat) {
-                for (int i = 0; i < NODES_PER_ELEM; ++i) tr[i] = -rh;
+                for (int i = 0; i < NODES_PER_ELEM; ++i) heat_residual[i] = -source_power_per_node;
                 continue;
             }
             double transport[NODES_PER_ELEM][NODES_PER_ELEM];
@@ -508,7 +528,7 @@ static void temperature_step(const Param &param, const Variables &var,
                 for (int i = 0; i < NODES_PER_ELEM; ++i) {
                     double diffusion = 0;
                     for (int d = 0; d < NDIMS; ++d) diffusion += g[d][i]*flux[d];
-                    tr[i] = diffusion - rh;
+                    heat_residual[i] = diffusion - source_power_per_node;
                 }
                 continue;
             }
@@ -523,12 +543,12 @@ static void temperature_step(const Param &param, const Variables &var,
 #endif
             for (int i=0; i<NODES_PER_ELEM; ++i) {
                 if (param.control.has_darcy_heat_advection) {
-                    double value = -rh;
+                    double value = -source_power_per_node;
                     for (int j = 0; j < NODES_PER_ELEM; ++j) {
                         const double entry = prepared ? prepared[e].row[i][j] : transport[i][j];
                         value += entry*temperature[conn[j]];
                     }
-                    tr[i] = value;
+                    heat_residual[i] = value;
                     continue;
                 }
                 double diffusion = 0.;
@@ -542,10 +562,12 @@ static void temperature_step(const Param &param, const Variables &var,
                                 shpdz[i] * shpdz[j]) * temperature[conn[j]];
 #endif
                 }
-                tr[i] = diffusion * kv - rh;
+                heat_residual[i] = diffusion * kv - source_power_per_node;
             }
         }
 
+        // Update interior nodes while remote element contributions arrive.
+        // The second pass uses those contributions at partition boundaries.
 #if !defined(ACC) && defined(USEMPI)
         #pragma omp master
 #endif
@@ -570,26 +592,27 @@ static void temperature_step(const Param &param, const Variables &var,
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows, dt, capacity)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(rows, dt, inflow_heat_capacity)
             for(int row=0;row<rows.count;++row) {
                 const int n=rows.ids?rows.ids[row]:row;
                 double fixed_temperature = 0;
                 if (prescribed_temperature(param, var, n, fixed_temperature))
                     temperature[n] = fixed_temperature;
                 else {
-                    double tdot = 0;
+                    double net_heat_outflow = 0;
 
                     // Sum the element rows through the node's support patch (element, local index).
                     const int npatch = var.support.size(n);
                     const int* patch = var.support.patch(n);
-                    const int* lpatch = var.support.local(n);
+                    const int* local_nodes = var.support.local(n);
                     for (int k=0; k<npatch; ++k)
-                        tdot += tmp_result[patch[k]][lpatch[k]];
-                    if (param.heat_point_sources.enabled) tdot -= (*var.heat_source)[n];
+                        net_heat_outflow += tmp_result[patch[k]][local_nodes[k]];
+                    if (param.heat_point_sources.enabled) net_heat_outflow -= (*var.heat_source)[n];
                     // Injected enthalpy relative to the node: rho_f c_f (sum Q T_in - T sum Q).
                     if (var.injected_volume_rate)
-                        tdot -= capacity * ((*var.injected_heat_rate)[n] - temperature[n] * (*var.injected_volume_rate)[n]);
-                    temperature[n] -= dt * tdot / (*var.tmass)[n];
+                        net_heat_outflow -= inflow_heat_capacity *
+                            ((*var.injected_heat_rate)[n] - temperature[n] * (*var.injected_volume_rate)[n]);
+                    temperature[n] -= dt * net_heat_outflow / (*var.tmass)[n];
                 }
             }
         }
@@ -989,7 +1012,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation && !var.fluid_split;
+    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation && !var.fixed_stress_buffer;
 
     PROFILE_RANGE(__FUNCTION__);
 

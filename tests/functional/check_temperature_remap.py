@@ -113,74 +113,70 @@ def squeeze_vertex(x, cells, flags, center, threshold):
     raise AssertionError(f'Could not create a local defect near {center} with threshold {threshold}.')
 
 
-def check_case(reference, candidate, folder, dim, case):
-    # An 'expanding-' case repeats its base case with temperature-dependent density.
-    expanding = case.startswith('expanding-')
-    saturated = case.startswith('saturated-')
-    case = case.removeprefix('expanding-').removeprefix('saturated-')
-    legacy = case == 'legacy-insulated-expansion'
-    insulated = case == 'insulated-expansion' or legacy
-    adiabatic = case in ('adiabatic-bottom','tilted-adiabatic-bottom')
-    tilt = 2e-4 if case == 'tilted-adiabatic-bottom' else 0.
-    expanding = expanding or adiabatic
-    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
-    cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
-    cfg['mesh'].update(zlength='1', resolution='.33', smallest_size='.25', largest_size='1', min_quality='.99')
+def check_local_heat(x, cells, old, base, corrected, mapped, untouched):
+    quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
+    assert quiet.any() and untouched[quiet].all(), 'The quiet band must separate the repairs'
+    assert untouched.sum() > len(x)//2, (int(untouched.sum()), len(x))
+    old_changed, new_changed = changed_cells(old, corrected)
+    changed_nodes = np.zeros(len(x), dtype=bool)
+    changed_nodes[cells[new_changed]] = True
+    influenced = np.any(changed_nodes[cells], axis=1)
+    # Include the surviving cells incident to corrected nodes when checking each side.
+    vertices = x[cells[influenced], 0]
+    assert np.all((vertices.max(axis=1) < 4.) | (vertices.min(axis=1) > 4.))
+    assert np.any(influenced & ~new_changed), 'The fixture must exercise a surviving neighbor.'
+    old_x, old_cells = old[:2]
+    old_left = old_x[old_cells, 0].mean(axis=1) < 4.
+    new_left = x[cells, 0].mean(axis=1) < 4.
+    old_heat, base_heat, corrected_heat = map(cell_heat, (old, base, corrected))
+    before = np.array([old_heat[old_left].sum(), old_heat[~old_left].sum()])
+    default = np.array([base_heat[new_left].sum(), base_heat[~new_left].sum()])
+    after = np.array([corrected_heat[new_left].sum(), corrected_heat[~new_left].sum()])
+    assert new_left[new_changed].any() and (~new_left)[new_changed].any()
+    assert old_left[old_changed].any() and (~old_left)[old_changed].any()
+    assert np.all(np.abs(default / before - 1.) > 1e-7), default / before - 1.
+    np.testing.assert_allclose(after, before, rtol=1e-9)
+    np.testing.assert_allclose(corrected_heat.sum(), old_heat.sum(), rtol=1e-9)
+    return dict(untouched_nodes=int(untouched.sum()), nodes=len(x),
+                patch_relative_errors=(after / before - 1.).tolist(),
+                total_relative_error=float(corrected_heat.sum()/old_heat.sum() - 1.),
+                max_temperature_correction_k=float(np.max(np.abs(mapped - base[3]))))
+
+
+def check_localized_profile(case, x, cells, old, mapped):
     if case == 'localized':
-        cfg['mesh']['resolution'] = '.2'
-    if case == 'local-repair':
-        cfg['sim']['max_steps'] = '0'
-        cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
-                           resolution='.23' if dim == 2 else '.28', smallest_size='.12',
-                           min_quality='.1', remeshing_option='13', mmg_remesh_defensive_quality_ratio='1.1',
-                           mmg_remesh_size_recovery_ratio='0')
-        cfg['control']['has_moving_mesh'] = 'false'
-    cfg['control'].update(gravity='10' if adiabatic else '0', fixed_dt='.001', has_PT='false',
-                          has_hydraulic_diffusion='false', has_thermal_diffusion='true')
-    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
-    cfg['mat'].update(alpha=json.dumps(list(ALPHA[:1])) if expanding else '[0]', heat_capacity='[1000]')
-    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
-        cfg['bc'].update({f'vbc_{side}': '3', f'vbc_val_{side}': '0', f'hbc_{side}': '0',
-                          f'stress_bc_{side}': '0'})
-    if saturated:
-        cfg['control']['has_hydraulic_diffusion'] = 'true'
-        cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2', pore_pressure_value='0')
-        cfg['bc'].update(tbc_z0='1', tbc_val_z0='273')
-        cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='[1000]', fluid_heat_capacity='[4180]')
-    shift = {'expansion': 1e-4, 'contraction': -1e-4, 'bottom-material': 1e-4,
-             'legacy-insulated-expansion': 1e-4, 'insulated-expansion': 1e-4,
-             'adiabatic-bottom': 1e-4, 'tilted-adiabatic-bottom': 1e-4}.get(case, 0.)
-    side_shift = 1e-4 if case == 'side-heat' else 0.
-    inlet_temperature = 353.
-    bottom_material = case == 'bottom-material' or adiabatic
-    basal_temperature, reference_depth = 353., .6
-    if shift:
-        cfg['mesh'].update(remeshing_option='1', resolution='1', min_quality='.01',
-                           max_boundary_distortion='1e-9')
-        velocity = repr(shift/cfg.getfloat('control', 'fixed_dt'))
-        cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_z0=velocity, vbc_val_z1=velocity)
-        if not (insulated or adiabatic):
-            cfg['bc'].update(tbc_z0='1', tbc_val_z0='323', mantle_temperature='323')
-        for side in ('x0', 'x1', 'y0', 'y1'):
-            cfg['bc'][f'vbc_{side}'] = '1'
-    if case == 'layers':
-        cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0, 1]',
-                         mattype_layer_depths='[.47]')
-        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]')
-    if bottom_material:
-        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]')
-    if expanding and cfg['mat'].get('num_materials') == '2':
-        cfg['mat']['alpha'] = json.dumps(list(ALPHA))
-    if side_shift:
-        cfg['mesh'].update(remeshing_option='13', resolution='.25',
-                           smallest_size='.01', min_quality='.01', max_boundary_distortion='1e-9')
-        cfg['control'].update(fixed_dt='.0001', is_quasi_static='false',
-                              has_moving_mesh='false', has_thermal_diffusion='false')
-        for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
-            cfg['bc'][f'vbc_{side}'] = '1'
-        cfg['bc'].update(vbc_val_x0='1', vbc_val_x1='1')
-    surface = 303. if case == 'uniform' or insulated else 273.
-    cfg['bc']['surface_temperature'] = repr(surface)
+        # Exclude every target node whose support could touch a warm donor.
+        # Bounding boxes overestimate that support, so the remaining nodes are cold.
+        donor_x, donor_cells, _, donor_temperature = old
+        warm = donor_x[donor_cells[np.any(donor_temperature[donor_cells] > 273., axis=1)]]
+        lower, upper = warm.min(axis=1), warm.max(axis=1)
+        near_warm = [np.any(np.all((upper >= verts.min(axis=0)) & (lower <= verts.max(axis=0)), axis=1))
+                     for verts in x[cells]]
+        cold = np.ones(len(x), dtype=bool)
+        cold[cells[near_warm]] = False
+        assert np.any(cold & (x[:, -1] < -1e-10))
+        np.testing.assert_array_equal(mapped[cold], 273.)
+
+
+def read_temperature_pair(folder, dim, saturated, cfg, states, label, exe):
+    log = run_des(exe, folder, label, cfg).stdout
+    assert log.count('New mesh (MMG):') == 1, log
+    model = Dynearthsol(str(folder/label))
+    assert model.ndims == dim
+    _, before, after = (r for r in scan_frames(model.modelname) if r['steps'] == 1)
+    assert before['time'] == after['time']
+    states[label] = []
+    for row in (before, after):
+        frame = row['frame']
+        x, cells, density, temperature = (model.read_field(frame, field) for field in
+                                           ('coordinate', 'connectivity', 'density', 'temperature'))
+        if saturated:
+            pore = model.read_field(frame, 'porosity')
+            density = (1 - pore)*density + pore*4180.
+        states[label].append((x, cells, density, temperature))
+
+
+def seed_temperature_repair(reference, folder, dim, case, insulated, tilt, cfg, side_shift, inlet_temperature, surface):
     run_des(reference, folder, 'seed', cfg)
     seed = Dynearthsol(str(folder/'seed'))
     x = seed.read_field(0, 'coordinate')
@@ -224,6 +220,84 @@ def check_case(reference, candidate, folder, dim, case):
     edit_checkpoint(folder/'seed.save.000000', replace=checkpoint_fields)
     cfg['mat']['therm_cond'] = '[0]'
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+    return checkpoint_fields['bottom_temperature']
+
+
+def temperature_configuration(dim, case, expanding, saturated, adiabatic):
+    cfg = read_config(ROOT/'tests/functional/pt_remesh_restart.cfg')
+    cfg['sim'].update(modelname='seed', max_steps='1', max_time_in_yr='1')
+    cfg['mesh'].update(zlength='1', resolution='.33', smallest_size='.25', largest_size='1', min_quality='.99')
+    if case == 'localized':
+        cfg['mesh']['resolution'] = '.2'
+    if case == 'local-repair':
+        cfg['sim']['max_steps'] = '0'
+        cfg['mesh'].update(xlength='8', ylength='1.4', zlength='1.4',
+                           resolution='.23' if dim == 2 else '.28', smallest_size='.12',
+                           min_quality='.1', remeshing_option='13', mmg_remesh_defensive_quality_ratio='1.1',
+                           mmg_remesh_size_recovery_ratio='0')
+        cfg['control']['has_moving_mesh'] = 'false'
+    cfg['control'].update(gravity='10' if adiabatic else '0', fixed_dt='.001', has_PT='false',
+                          has_hydraulic_diffusion='false', has_thermal_diffusion='true')
+    cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
+    cfg['mat'].update(alpha=json.dumps(list(ALPHA[:1])) if expanding else '[0]', heat_capacity='[1000]')
+    for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+        cfg['bc'].update({f'vbc_{side}': '3', f'vbc_val_{side}': '0', f'hbc_{side}': '0',
+                          f'stress_bc_{side}': '0'})
+    if saturated:
+        cfg['control']['has_hydraulic_diffusion'] = 'true'
+        cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2', pore_pressure_value='0')
+        cfg['bc'].update(tbc_z0='1', tbc_val_z0='273')
+        cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='[1000]', fluid_heat_capacity='[4180]')
+    return cfg
+
+
+def check_case(reference, candidate, folder, dim, case):
+    # An 'expanding-' case repeats its base case with temperature-dependent density.
+    expanding = case.startswith('expanding-')
+    saturated = case.startswith('saturated-')
+    case = case.removeprefix('expanding-').removeprefix('saturated-')
+    legacy = case == 'legacy-insulated-expansion'
+    insulated = case == 'insulated-expansion' or legacy
+    adiabatic = case in ('adiabatic-bottom','tilted-adiabatic-bottom')
+    tilt = 2e-4 if case == 'tilted-adiabatic-bottom' else 0.
+    expanding = expanding or adiabatic
+    cfg = temperature_configuration(dim, case, expanding, saturated, adiabatic)
+    shift = {'expansion': 1e-4, 'contraction': -1e-4, 'bottom-material': 1e-4,
+             'legacy-insulated-expansion': 1e-4, 'insulated-expansion': 1e-4,
+             'adiabatic-bottom': 1e-4, 'tilted-adiabatic-bottom': 1e-4}.get(case, 0.)
+    side_shift = 1e-4 if case == 'side-heat' else 0.
+    inlet_temperature = 353.
+    bottom_material = case == 'bottom-material' or adiabatic
+    basal_temperature, reference_depth = 353., .6
+    if shift:
+        cfg['mesh'].update(remeshing_option='1', resolution='1', min_quality='.01',
+                           max_boundary_distortion='1e-9')
+        velocity = repr(shift/cfg.getfloat('control', 'fixed_dt'))
+        cfg['bc'].update(vbc_z0='1', vbc_z1='1', vbc_val_z0=velocity, vbc_val_z1=velocity)
+        if not (insulated or adiabatic):
+            cfg['bc'].update(tbc_z0='1', tbc_val_z0='323', mantle_temperature='323')
+        for side in ('x0', 'x1', 'y0', 'y1'):
+            cfg['bc'][f'vbc_{side}'] = '1'
+    if case == 'layers':
+        cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0, 1]',
+                         mattype_layer_depths='[.47]')
+        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]')
+    if bottom_material:
+        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]')
+    if expanding and cfg['mat'].get('num_materials') == '2':
+        cfg['mat']['alpha'] = json.dumps(list(ALPHA))
+    if side_shift:
+        cfg['mesh'].update(remeshing_option='13', resolution='.25',
+                           smallest_size='.01', min_quality='.01', max_boundary_distortion='1e-9')
+        cfg['control'].update(fixed_dt='.0001', is_quasi_static='false',
+                              has_moving_mesh='false', has_thermal_diffusion='false')
+        for side in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+            cfg['bc'][f'vbc_{side}'] = '1'
+        cfg['bc'].update(vbc_val_x0='1', vbc_val_x1='1')
+    surface = 303. if case == 'uniform' or insulated else 273.
+    cfg['bc']['surface_temperature'] = repr(surface)
+    bottom_temperature = seed_temperature_repair(reference, folder, dim, case, insulated, tilt, cfg,
+                                                 side_shift, inlet_temperature, surface)
 
     states = {}
     if legacy:
@@ -239,21 +313,7 @@ def check_case(reference, candidate, folder, dim, case):
             if adiabatic:
                 cfg['mesh'].update(remesh_bottom_temperature=repr(basal_temperature),
                                    remesh_bottom_reference_depth=repr(reference_depth))
-        log = run_des(exe, folder, label, cfg).stdout
-        assert log.count('New mesh (MMG):') == 1, log
-        model = Dynearthsol(str(folder/label))
-        assert model.ndims == dim
-        _, before, after = (r for r in scan_frames(model.modelname) if r['steps'] == 1)
-        assert before['time'] == after['time']
-        states[label] = []
-        for row in (before, after):
-            frame = row['frame']
-            x, cells, density, temperature = (model.read_field(frame, field) for field in
-                                               ('coordinate', 'connectivity', 'density', 'temperature'))
-            if saturated:
-                pore = model.read_field(frame, 'porosity')
-                density = (1 - pore)*density + pore*4180.
-            states[label].append((x, cells, density, temperature))
+        read_temperature_pair(folder, dim, saturated, cfg, states, label, exe)
     old, base = states['reference']
     for expected, got in zip(old, states['candidate'][0]):
         np.testing.assert_array_equal(got, expected)
@@ -266,38 +326,12 @@ def check_case(reference, candidate, folder, dim, case):
     if legacy:
         floor = np.abs(x[:, -1] + 1.) < 1e-10
         assert floor.any() and old[0][:, -1].min() > -1.
-        np.testing.assert_array_equal(base[3][floor], checkpoint_fields['bottom_temperature'])
-        np.testing.assert_array_equal(mapped[floor], checkpoint_fields['bottom_temperature'])
+        np.testing.assert_array_equal(base[3][floor], bottom_temperature)
+        np.testing.assert_array_equal(mapped[floor], bottom_temperature)
         return dict(floor_temperature_k=float(mapped[floor][0]))
     untouched = check_unchanged_support(old, base, corrected)
     if case == 'local-repair':
-        quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
-        assert quiet.any() and untouched[quiet].all(), 'The quiet band must separate the repairs'
-        assert untouched.sum() > len(x)//2, (int(untouched.sum()), len(x))
-        old_changed, new_changed = changed_cells(old, corrected)
-        changed_nodes = np.zeros(len(x), dtype=bool)
-        changed_nodes[cells[new_changed]] = True
-        influenced = np.any(changed_nodes[cells], axis=1)
-        # Include the surviving cells incident to corrected nodes when checking each side.
-        vertices = x[cells[influenced], 0]
-        assert np.all((vertices.max(axis=1) < 4.) | (vertices.min(axis=1) > 4.))
-        assert np.any(influenced & ~new_changed), 'The fixture must exercise a surviving neighbor.'
-        old_x, old_cells = old[:2]
-        old_left = old_x[old_cells, 0].mean(axis=1) < 4.
-        new_left = x[cells, 0].mean(axis=1) < 4.
-        old_heat, base_heat, corrected_heat = map(cell_heat, (old, base, corrected))
-        before = np.array([old_heat[old_left].sum(), old_heat[~old_left].sum()])
-        default = np.array([base_heat[new_left].sum(), base_heat[~new_left].sum()])
-        after = np.array([corrected_heat[new_left].sum(), corrected_heat[~new_left].sum()])
-        assert new_left[new_changed].any() and (~new_left)[new_changed].any()
-        assert old_left[old_changed].any() and (~old_left)[old_changed].any()
-        assert np.all(np.abs(default / before - 1.) > 1e-7), default / before - 1.
-        np.testing.assert_allclose(after, before, rtol=1e-9)
-        np.testing.assert_allclose(corrected_heat.sum(), old_heat.sum(), rtol=1e-9)
-        return dict(untouched_nodes=int(untouched.sum()), nodes=len(x),
-                    patch_relative_errors=(after / before - 1.).tolist(),
-                    total_relative_error=float(corrected_heat.sum()/old_heat.sum() - 1.),
-                    max_temperature_correction_k=float(np.max(np.abs(mapped - base[3]))))
+        return check_local_heat(x, cells, old, base, corrected, mapped, untouched)
 
     def heat(state):
         return cell_heat(state).sum()
@@ -339,18 +373,7 @@ def check_case(reference, candidate, folder, dim, case):
     if case in ('uniform', 'affine'):
         exact = surface if case == 'uniform' else 273. - 50.*x[:, -1]
         np.testing.assert_allclose(mapped, exact, rtol=0, atol=1e-10)
-    if case == 'localized':
-        # Exclude every target node whose support could touch a warm donor.
-        # Bounding boxes overestimate that support, so the remaining nodes are cold.
-        donor_x, donor_cells, _, donor_temperature = old
-        warm = donor_x[donor_cells[np.any(donor_temperature[donor_cells] > 273., axis=1)]]
-        lower, upper = warm.min(axis=1), warm.max(axis=1)
-        near_warm = [np.any(np.all((upper >= verts.min(axis=0)) & (lower <= verts.max(axis=0)), axis=1))
-                     for verts in x[cells]]
-        cold = np.ones(len(x), dtype=bool)
-        cold[cells[near_warm]] = False
-        assert np.any(cold & (x[:, -1] < -1e-10))
-        np.testing.assert_array_equal(mapped[cold], 273.)
+    check_localized_profile(case, x, cells, old, mapped)
     result = dict(relative_existing_error=float(heat(base)/expected - 1.),
                   relative_heat_error=float(heat(states['candidate'][1])/expected - 1.),
                   max_temperature_correction_k=float(np.max(np.abs(mapped - base[3]))))

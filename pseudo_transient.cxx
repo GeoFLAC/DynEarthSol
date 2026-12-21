@@ -71,7 +71,7 @@ void MechanicalState::capture(const Variables& var)
     connectivity = var.connectivity;
     if (var.shear_heating_rate) shear_heating_rate.resize(var.nelem);
     if (var.pending_plastic_pore_content) pending_plastic_pore_content.resize(var.nelem);
-    if (var.pore_plastic_increment) pore_plastic_increment.resize(var.nelem);
+    if (var.plastic_volume_strain_increment) plastic_volume_strain_increment.resize(var.nelem);
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) firstprivate(ee)
 #endif
@@ -91,7 +91,7 @@ void MechanicalState::capture(const Variables& var)
         if (var.shear_heating_rate) shear_heating_rate[e] = (*var.shear_heating_rate)[e];
         if (var.pending_plastic_pore_content)
             pending_plastic_pore_content[e] = (*var.pending_plastic_pore_content)[e];
-        if (var.pore_plastic_increment) pore_plastic_increment[e] = (*var.pore_plastic_increment)[e];
+        if (var.plastic_volume_strain_increment) plastic_volume_strain_increment[e] = (*var.plastic_volume_strain_increment)[e];
     }
 }
 
@@ -120,7 +120,7 @@ void MechanicalState::restore(Variables& var) const
         if (var.shear_heating_rate) (*var.shear_heating_rate)[e] = shear_heating_rate[e];
         if (var.pending_plastic_pore_content)
             (*var.pending_plastic_pore_content)[e] = pending_plastic_pore_content[e];
-        if (var.pore_plastic_increment) (*var.pore_plastic_increment)[e] = pore_plastic_increment[e];
+        if (var.plastic_volume_strain_increment) (*var.plastic_volume_strain_increment)[e] = plastic_volume_strain_increment[e];
     }
     #pragma acc wait
 }
@@ -247,7 +247,7 @@ bool is_finite_candidate(const Variables& var)
                !std::isfinite((*var.dpressure)[e]) ||
                !std::isfinite((*var.state_variable)[e]) || !std::isfinite((*var.dyn_fric_coeff)[e]);
         if (var.shear_heating_rate) bad |= !std::isfinite((*var.shear_heating_rate)[e]);
-        if (var.pore_plastic_increment) bad |= !std::isfinite((*var.pore_plastic_increment)[e]);
+        if (var.plastic_volume_strain_increment) bad |= !std::isfinite((*var.plastic_volume_strain_increment)[e]);
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) var.mpi->maximum(&bad, 1);
@@ -267,7 +267,7 @@ double evaluate_mechanical_trial(const Param& param, Variables& var,
     compute_edvoldt(var, *var.ntmp, *var.edvoldt);
     update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
                   *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
-                  *var.strain_rate, *var.ppressure, *var.dppressure, *var.vel,
+                  *var.strain_rate, *var.ppressure, *var.pending_pressure_drop, *var.vel,
                   *var.dyn_fric_coeff, *var.state_variable, true, initial_equilibrium);
     if (w.water) w.water->project_trial(param,var);
     if (param.control.is_using_mixed_stress)

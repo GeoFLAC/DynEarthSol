@@ -2091,7 +2091,7 @@ static double post_yield_time_fraction(const Variables& var, const StrengthLaw& 
         !hydraulic_element(*law.mat,e)) return 1;
     bool closed = false;
     for (int i = 0; i < NODES_PER_ELEM; ++i)
-        closed |= (*var.created_pores)[e*NODES_PER_ELEM+i] == 0;
+        closed |= (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] == 0;
     if (!closed) return 1;
 
     const auto& strength = law.strength;
@@ -2178,7 +2178,7 @@ static DilationResponse dilation_response(const Param& param, const Variables& v
     const bool no_host = mat.phi0(e) == 0;
     if (no_host) {
         bool wet = false;
-        for (int i = 0; i < NODES_PER_ELEM; ++i) wet |= (*var.pore_fill)[conn[i]] > 0;
+        for (int i = 0; i < NODES_PER_ELEM; ++i) wet |= (*var.water_saturation_in_new_pores)[conn[i]] > 0;
         if (!wet) return {};
     }
     const double host = mat.host_coupling(e);
@@ -2191,15 +2191,15 @@ static DilationResponse dilation_response(const Param& param, const Variables& v
         const int n = conn[i];
         const double S = predictor_storage(var,n);
         if (S == fixed_pressure_storage) continue;
-        const double phi = (*var.created_pores)[e*NODES_PER_ELEM+i];
+        const double phi = (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i];
         const double alpha = mat.opened_biot(e,phi);
         const double coupling = mat.failure_pressure_coeff(e)-host-alpha;
-        const double fill = (*var.pore_fill)[n];
+        const double fill = (*var.water_saturation_in_new_pores)[n];
         double rate = 0;
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             if (j == i) continue;
             const double flow = corner_inflow(g,q,rho,i,j);
-            if (no_host && (*var.pore_fill)[conn[flow > 0 ? j : i]] == 0) continue;
+            if (no_host && (*var.water_saturation_in_new_pores)[conn[flow > 0 ? j : i]] == 0) continue;
             rate += flow;
         }
         const double dt = no_host && phi == 0 ? var.dt*post_yield_fraction(var,e) : var.dt;
@@ -2697,30 +2697,25 @@ static StrengthLaw weakening_law(const MatProps* mat, int e, double pls, double 
             start_angles, q};
 }
 
-// The rate-and-state strength law of element e at its plastic strain pls,
-// shifted by the pore pressure q. plastic_props_rsf first advances
-// state_variable and dyn_fric_coeff for this step; frozen_history returns
-// with the stored friction coefficient instead.
+// The state evolves before the stress candidates are compared, even if
+// Maxwell wins. Initial equilibrium uses the stored friction without aging.
 #pragma acc routine seq
-static StrengthLaw rate_state_law(const MatProps* mat, int e, double pls, double slip_rate,
-                                  double& dyn_fric_coeff, double& state_variable, double dt,
-                                  int state_model, bool frozen_history, double q,
-                                  bool start_angles)
+static StrengthLaw update_rsf_state_and_strength(
+    const MatProps* mat, int e, double pls, double slip_rate,
+    double& dyn_fric_coeff, double& state_variable, double dt,
+    int state_model, bool frozen_history, double pore_pressure_contribution, bool start_angles)
 {
     const MatProps::PlasticProps props =
         mat->plastic_props_rsf(e, pls, slip_rate, dyn_fric_coeff, state_variable, dt,
                                state_model, frozen_history);
     Strength strength = props.strength;
-    pore_strength(q, strength.anphi, strength.amc, strength.ten_max);
+    pore_strength(pore_pressure_contribution, strength.anphi, strength.amc, strength.ten_max);
     return {mat, e, pls, strength, props.hardn, true, slip_rate, state_variable,
-            dyn_fric_coeff, state_model, frozen_history, nullptr, start_angles, q};
+            dyn_fric_coeff, state_model, frozen_history, nullptr, start_angles, pore_pressure_contribution};
 }
 
-// The iterative return uses the friction of the stored history pls; store
-// that coefficient after a plastic increment depls under the rate-and-state
-// law. The state is advanced earlier in this step, and frozen
-// initial-equilibrium friction stays as stored. Option 0 returns with the
-// stored coefficient.
+// An iterative return changes the accumulated plastic strain. Refresh
+// friction at that strain without advancing the state a second time.
 #pragma acc routine seq
 static void store_rsf_friction(const StrengthLaw& law, double pls, double depls,
                                double& dyn_fric_coeff)
@@ -2795,7 +2790,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                    double_vec& stressyy, double_vec& dpressure, double_vec& viscosity,
                    tensor_t& strain, double_vec& plstrain,
                    double_vec& delta_plstrain, tensor_t& strain_rate,
-                   double_vec& ppressure, double_vec& dppressure, array_t& vel,
+                   double_vec& ppressure, double_vec& pending_pressure_drop, array_t& vel,
                    double_vec& dyn_fric_coeff, double_vec& state_variable,
                    bool trial_reference_geometry, bool initial_equilibrium)
 {
@@ -2846,7 +2841,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     double first_rejection = std::numeric_limits<double>::max();
     int rejection_reasons = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, ppressure, dppressure, \
+    #pragma omp parallel for default(none) shared(param, var, ppressure, pending_pressure_drop, \
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, initial_equilibrium, \
@@ -2865,7 +2860,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // 2 + NDIMS nodal gathers per element per step in every run. Absolute pressure
         // is needed by Bishop increments and the effective-stress strength criterion.
         double dpp = 0.0;
-        double pore_pressure_shift = 0;
+        double pore_pressure_contribution = 0;
         double plastic_work_pressure = 0;
         double plastic_pore_coefficient = 0;
         const bool viscous_material = param.mat.rheol_type == MatProps::rh_viscous;
@@ -2875,17 +2870,17 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         const bool strength = porous && (var.mat->rheol_type & MatProps::rh_plastic);
         const bool mean = strength || (coupled && viscous_material);
         if (increment || mean) {
-            const auto pressure = element_pressure<false>(var,e,ppressure,dppressure,increment,mean);
+            const auto pressure = element_pressure<false>(var,e,ppressure,pending_pressure_drop,increment,mean);
             const double alpha = var.mat->alpha_biot(e);
             dpp = pressure.equivalent_increment * alpha;
             const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
-            pore_pressure_shift = pressure.equivalent * failure;
+            pore_pressure_contribution = pressure.equivalent * failure;
             if (strength && var.mat->can_open(e)) {
                 const double b = var.mat->pore_frame(e).plastic;
                 double filled_pressure = 0;
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
-                    filled_pressure += ppressure[conn[i]]*(*var.pore_fill)[conn[i]]/NODES_PER_ELEM;
-                pore_pressure_shift += b*(filled_pressure-pressure.equivalent);
+                    filled_pressure += ppressure[conn[i]]*(*var.water_saturation_in_new_pores)[conn[i]]/NODES_PER_ELEM;
+                pore_pressure_contribution += b*(filled_pressure-pressure.equivalent);
             }
             if (coupled && var.pending_plastic_pore_content) {
                 // The newly opened share already receives its own b*d(eps_p).
@@ -2896,7 +2891,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 // The pressure conjugate to plastic volume is the yield
                 // shift. A vented share does no work against host suction.
                 if (param.control.has_poroelastic_pressure_feedback && !var.mat->has_partial_saturation)
-                    plastic_work_pressure = pore_pressure_shift + 0.5*(failure*pressure.equivalent_increment);
+                    plastic_work_pressure = pore_pressure_contribution + 0.5*(failure*pressure.equivalent_increment);
                 else
                     plastic_work_pressure = alpha*pressure.equivalent + 0.5*dpp;
             }
@@ -2936,7 +2931,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (plane_strain) syy -= thermal;
         }
 
-        const double pore_start_trace = (plastic_pore_coefficient != 0 || var.pore_plastic_increment)
+        const double pore_start_trace = (plastic_pore_coefficient != 0 || var.plastic_volume_strain_increment)
             ? trace(s) + (plane_strain ? syy : 0) : 0;
 
         // anti-mesh locking correction on strain rate
@@ -2987,7 +2982,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // mesh by the nearest-neighbour remap at each remesh, growing a spurious nonzero halo
         // that diffuses out of the yielding zones. Resetting to 0 makes it a true per-step rate.
         delta_plstrain[e] = 0.;
-        if (var.pore_plastic_increment) (*var.pore_plastic_increment)[e] = 0;
+        if (var.plastic_volume_strain_increment) (*var.plastic_volume_strain_increment)[e] = 0;
         // Finite-density transport uses the strain increment, not the
         // smoothed divergence. Reuse this scratch after the correction
         // above until compute_edvoldt rebuilds it next mechanical step.
@@ -3035,7 +3030,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 viscosity[e] = var.mat->visc(e);
                 double total_dv = trace(es);
                 viscous(bulkm, viscosity[e], total_dv, edot, s,
-                        plane_strain ? &syy : nullptr, pore_pressure_shift);
+                        plane_strain ? &syy : nullptr, pore_pressure_contribution);
             }
             break;
         case MatProps::rh_maxwell:
@@ -3050,7 +3045,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 double depls = 0;
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
-                                                      pore_pressure_shift, start_angles,
+                                                      pore_pressure_contribution, start_angles,
                                                       piece);
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
@@ -3076,7 +3071,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 
                 MatProps::StrengthPiece piece;
                 const StrengthLaw law = weakening_law(var.mat, e, plstrain[e],
-                                                      pore_pressure_shift, start_angles,
+                                                      pore_pressure_contribution, start_angles,
                                                       piece);
                 // stress due to elasto-plastic rheology
                 double sp[NSTR], spyy = syy;
@@ -3108,13 +3103,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 }
             }
             break;
-        case MatProps::rh_ep_rsf: // rate-and-state frition model
+        case MatProps::rh_ep_rsf:
             {
                 double depls = 0;
 
-                // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
-                
 #ifdef THREED
                 select_slip_rate3(
                     param.control.rsf_slip_rate_projection_option,
@@ -3125,11 +3118,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     continuum_rate, s, vx, vy, slip_rate);
 #endif
 
-                const StrengthLaw law = rate_state_law(var.mat, e, plstrain[e], slip_rate,
-                                                       dyn_fric_coeff[e], state_variable[e],
-                                                       var.dt, param.mat.state_var_model,
-                                                       initial_equilibrium,
-                                                       pore_pressure_shift, start_angles);
+                const StrengthLaw law = update_rsf_state_and_strength(
+                    var.mat, e, plstrain[e], slip_rate, dyn_fric_coeff[e], state_variable[e],
+                    var.dt, param.mat.state_var_model, /*frozen_history=*/initial_equilibrium,
+                    pore_pressure_contribution, start_angles);
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
                 plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
@@ -3140,7 +3132,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
             }
             break;
-        case MatProps::rh_evp_rsf: // rate-and-state frition model
+        case MatProps::rh_evp_rsf:
             {
                 double depls = 0;
                 viscosity[e] = var.mat->visc(e);
@@ -3153,9 +3145,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                         plane_strain ? &svyy : nullptr, dpp);
                 double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
 
-                // slip rate of the friction law (rsf_slip_rate_projection_option)
                 double slip_rate;
-                
 #ifdef THREED
                 select_slip_rate3(
                     param.control.rsf_slip_rate_projection_option,
@@ -3166,11 +3156,10 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     continuum_rate, s, vx, vy, slip_rate);
 #endif
 
-                const StrengthLaw law = rate_state_law(var.mat, e, plstrain[e], slip_rate,
-                                                       dyn_fric_coeff[e], state_variable[e],
-                                                       var.dt, param.mat.state_var_model,
-                                                       initial_equilibrium,
-                                                       pore_pressure_shift, start_angles);
+                const StrengthLaw law = update_rsf_state_and_strength(
+                    var.mat, e, plstrain[e], slip_rate, dyn_fric_coeff[e], state_variable[e],
+                    var.dt, param.mat.state_var_model, /*frozen_history=*/initial_equilibrium,
+                    pore_pressure_contribution, start_angles);
                 // stress due to elasto-plastic rheology
                 double sp[NSTR], spyy = syy;
                 #pragma acc loop seq
@@ -3208,7 +3197,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             break;
         }
         const bool yielded = delta_plstrain[e] > 0;
-        if (yielded && (plastic_pore_coefficient != 0 || var.pore_plastic_increment)) {
+        if (yielded && (plastic_pore_coefficient != 0 || var.plastic_volume_strain_increment)) {
             const int dim = plane_strain ? 3 : NDIMS;
             const double bulk = dim * (bulkm - 2.0/3.0*shearm) + 2*shearm;
             const double final_trace = trace(s) + (plane_strain ? syy : 0);
@@ -3225,8 +3214,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             }
             if (plastic_pore_coefficient != 0)
                 (*var.pending_plastic_pore_content)[e] += plastic_pore_coefficient * plastic_volume;
-            if (var.pore_plastic_increment && !initial_equilibrium)
-                (*var.pore_plastic_increment)[e] = plastic_volume;
+            if (var.plastic_volume_strain_increment && !initial_equilibrium)
+                (*var.plastic_volume_strain_increment)[e] = plastic_volume;
         }
         if (shear_heating) {
             double heat = 0;

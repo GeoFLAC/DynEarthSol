@@ -223,7 +223,7 @@ double compute_dt(const Param& param, Variables& var);
 
 void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
-                  double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
+                  double_vec &mass, double_vec &tmass, double_vec &nodal_pressure_storage, double_vec &ymass,
                   elem_cache &tmp_result, bool rebuild_hydraulics = true);
 
 

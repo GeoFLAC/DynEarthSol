@@ -136,6 +136,14 @@ void init_var(const Param& param, Variables& var)
 }
 
 
+static void initialize_pore_structure(const Param &param, Variables &var)
+{
+    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (var.structural_porosity)
+        for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
+    validate_hydraulic_boundaries(param, var);
+}
+
 void init(const Param& param, Variables& var)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -175,10 +183,7 @@ void init(const Param& param, Variables& var)
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
-    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
-    if (var.plastic_porosity)
-        for (int e = 0; e < var.nelem; ++e) (*var.plastic_porosity)[e] = var.mat->phi0(e);
-    validate_hydraulic_boundaries(param, var);
+    initialize_pore_structure(param, var);
     {
         SurfaceReference surface;
         surface.build(param, var);
@@ -191,14 +196,14 @@ void init(const Param& param, Variables& var)
     initial_stress_state(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     // initial_stress_state_1d_load(param, var, *var.stress, *var.stressyy, *var.old_mean_stress, *var.strain, var.compensation_pressure);
     if (param.control.has_hydraulic_diffusion) {
-        initial_hydrostatic_state(param, var, *var.ppressure, *var.dppressure);
+        initial_hydrostatic_state(param, var, *var.ppressure, *var.pending_pressure_drop);
         if (param.mat.rheol_type == MatProps::rh_viscous) {
             // The viscous law reconstructs total mean stress as K*eps_v - alpha*p.
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int e = 0; e < var.nelem; ++e) {
                 if (!hydraulic_element(*var.mat, e)) continue;
                 const auto pressure = element_pressure<false>(var, e, *var.ppressure,
-                                                              *var.dppressure, false, true);
+                                                              *var.pending_pressure_drop, false, true);
                 const double effective = (*var.old_mean_stress)[e] + var.mat->alpha_biot(e)*pressure.equivalent;
                 const double normal_strain = effective / var.mat->bulkm(e) / NDIMS;
                 for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] = normal_strain;
@@ -231,7 +236,7 @@ void init(const Param& param, Variables& var)
     // Mass assembly uses the initialized density and the velocity scale from compute_dt.
     var.dt = compute_dt(param, var);
     var.last_step_dt = var.dt;
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
 
     // After compute_mass: it fills var.volume_n, which this divides by.
     initialize_elem_size_n(var, *var.init_elem_size_n);
@@ -437,7 +442,7 @@ static bool finite_pore_value(double value, int)
 
 static void read_transport_state(const Param &param, HDF5Input &bin, Variables &var)
 {
-    if (var.fluid_split) {
+    if (var.fixed_stress_buffer) {
         if (!(bin.has_array("hydraulic coupling version") &&
               bin.has_array("hydraulic pressure consumed")))
             die(EXIT_IO_RESTART,"Finite-density checkpoint lacks pressure ownership.");
@@ -462,7 +467,7 @@ static void read_transport_state(const Param &param, HDF5Input &bin, Variables &
             die(EXIT_IO_RESTART, mismatch);
         const char *incomplete = "Incomplete finite-density content checkpoint.";
         const char *invalid = "Invalid finite-density content checkpoint.";
-        read_required(bin, *var.fluid_split, "hydraulic split buffer", incomplete, invalid, finite_pore_value);
+        read_required(bin, *var.fixed_stress_buffer, "hydraulic split buffer", incomplete, invalid, finite_pore_value);
         read_required(bin, *var.solid_mass, "solid mass", incomplete, invalid,
                       [](double mass, int) { return mass > 0 && std::isfinite(mass); });
         read_required(bin, *var.solid_capacity, "solid heat capacity", incomplete, invalid,
@@ -516,31 +521,31 @@ static void read_pore_history(const Param &param, HDF5Input &bin, Variables &var
         // A separate storage field identifies frames with plastic history in "porosity".
         const char *structural_porosity_field = plastic_transport && bin.has_array("storage porosity") ?
             "porosity" : "structural porosity";
-        read_required(bin,*var.plastic_porosity,structural_porosity_field,
+        read_required(bin,*var.structural_porosity,structural_porosity_field,
                       "Missing plastic porosity.", "Invalid plastic porosity.",
                       [](double x,int) { return x >= 0 && x < 1; });
     }
-    if (var.created_pores) {
-        read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
+    if (var.new_porosity_at_vertex) {
+        read_required(bin,*var.new_porosity_at_vertex,"created pore volume fractions","Missing created pore volumes.",
                       "Invalid created pore volumes.",[&var](double x,int i) {
                           const double w = var.mat->pore_frame(i/NODES_PER_ELEM).weight;
                           return x == 0 || (x > 0 && x < w);
                       });
-        read_required(bin,*var.pore_fill,"created pore saturation","Missing created pore filling.",
+        read_required(bin,*var.water_saturation_in_new_pores,"created pore saturation","Missing created pore filling.",
                       "Invalid created pore filling.",[](double x,int) { return x >= 0 && x <= 1; });
     }
     if (var.pore_strain) read_pore_strain(bin, var);
-    if (var.plastic_porosity && !plastic_transport && !saved_structure) {
+    if (var.structural_porosity && !plastic_transport && !saved_structure) {
         std::cerr << "Warning: no saved structural porosity. Initializing it from storage porosity.\n";
         for (int e = 0; e < var.nelem; ++e)
-            (*var.plastic_porosity)[e] = var.mat->phi(e);
+            (*var.structural_porosity)[e] = var.mat->phi(e);
     }
-    if (var.pore_dilation) {
+    if (var.recoverable_dilation) {
         const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
-        read_required(bin, *var.pore_dilation, "pore dilation", missing,
+        read_required(bin, *var.recoverable_dilation, "pore dilation", missing,
                       "Invalid recoverable pore dilation checkpoint.",
                       [](double value, int) { return value >= 0 && std::isfinite(value); });
-        read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
+        read_required(bin, *var.plastic_volume_strain_increment, "plastic volume increment", missing,
                       "Invalid plastic pore volume checkpoint.", finite_pore_value);
     }
 }
@@ -568,8 +573,8 @@ static bool check_hydraulic_order(const Param &param, HDF5Input &bin, Variables 
             bin.read_scalar(marker, "physical hydraulic step");
             if (marker != 1) die(EXIT_IO_RESTART, "Invalid hydraulic step ordering in checkpoint.");
         }
-        const bool initial = var.steps == 0 && std::all_of(var.dppressure->begin(),
-            var.dppressure->end(), [](double dp) { return dp == 0; });
+        const bool initial = var.steps == 0 && std::all_of(var.pending_pressure_drop->begin(),
+            var.pending_pressure_drop->end(), [](double dp) { return dp == 0; });
         hydraulic_order_changed = saved_strain_form != hydraulic_strain_form(param);
         if (hydraulic_order_changed && !initial)
             die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
@@ -928,7 +933,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         if (param.control.has_hydraulic_diffusion) {
             if (!bin.has_array("pending pore pressure increment"))
                 die(EXIT_IO_RESTART, "Hydraulic checkpoint lacks the pending pressure increment; exact continuation is not recoverable.");
-            bin.read_array(*var.dppressure, "pending pore pressure increment");
+            bin.read_array(*var.pending_pressure_drop, "pending pore pressure increment");
             const auto finite = [](double value, int) { return std::isfinite(value); };
             if (var.matrix_pressure)
                 read_required(bin, *var.matrix_pressure, "matrix pressure",
@@ -1076,7 +1081,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     compute_volume(*var.coord, *var.connectivity, *var.volume);
     // Source placement and the legacy inventory check read volumes on the host.
-    const bool check_inventory = var.fluid_split && !bin.has_array("pore closure version") &&
+    const bool check_inventory = var.fixed_stress_buffer && !bin.has_array("pore closure version") &&
                                  bin.has_array("fluid mass");
 #ifdef ACC
     if (check_inventory || param.fluid_point_sources.enabled || param.heat_point_sources.enabled ||
@@ -1231,7 +1236,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
-                 *var.hmass, *var.ymass, *var.tmp_result);
+                 *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
     clear_inactive_pressure_nodes(var);
 
     if (param.monitor.enabled) {
@@ -1316,7 +1321,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     if (assemble_mass) {
         if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
-                     *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+                     *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
     }
 
     #pragma acc wait
@@ -1339,7 +1344,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
         update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
             *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
             *var.strain_rate,
-            *var.ppressure, *var.dppressure, *var.vel,
+            *var.ppressure, *var.pending_pressure_drop, *var.vel,
             *var.dyn_fric_coeff, *var.state_variable);
         var.last_step_dt = var.dt;
 
@@ -1401,6 +1406,48 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
         }
     }
     return min_quality;
+}
+
+static inline void update_explicit_motion(const Param &param, Variables &var, bool apply_velocity_bc)
+{
+    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+    update_velocity(var, *var.vel);
+    apply_platen_velocity(param, var, *var.vel);
+    if (apply_velocity_bc)
+        apply_vbcs(param, var, *var.vel);
+    var.l2_residual = calculate_residual_force(var, *var.force_residual);
+}
+
+static void run_physical_step_explicit(const Param &param, Variables &var,
+                                       bool correct_motion_after_flow)
+{
+    update_strain_rate(var, *var.strain_rate);
+    compute_dvoldt(var, *var.ntmp, *var.etmp);
+    compute_edvoldt(var, *var.ntmp, *var.edvoldt);
+    if (hydraulic_strain_form(param)) {
+        update_pore_pressure(param, var, *var.ppressure, *var.pending_pressure_drop,
+            *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
+        // The physical mass of partly saturated pores follows the
+        // pressure that update_force() weighs by gravity.
+        if (!param.control.is_quasi_static && var.mat->has_partial_saturation)
+            compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
+                         *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result, false);
+    }
+    update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
+        *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
+        *var.strain_rate,
+        *var.ppressure, *var.pending_pressure_drop, *var.vel,
+        *var.dyn_fric_coeff, *var.state_variable);
+
+    // With finite density, smooth the corrected stress after flow.
+    if (param.control.is_using_mixed_stress && !correct_motion_after_flow)
+        NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                   param.mat.is_plane_strain ? var.stressyy : nullptr);
+
+    // Finite-density flow corrects the motion after pressure recovery.
+    // A moving mesh still needs a velocity before that correction.
+    if (!correct_motion_after_flow || param.control.has_moving_mesh)
+        update_explicit_motion(param, var, /*apply_velocity_bc=*/false);
 }
 
 int main(int argc, const char* argv[])
@@ -1704,7 +1751,7 @@ int main(int argc, const char* argv[])
         if (has_temperature_transport(param) && !finite_density)
             update_temperature(param, var, *var.temperature, *var.tmp_result);
         hydraulic_step.begin(param,var);
-        const bool current_pressure = finite_density && !param.control.has_PT;
+        const bool correct_motion_after_flow = finite_density && !param.control.has_PT;
 
         if (!finite_density && param.control.has_hydraulic_diffusion && hydraulic_mean_stress_source(param))
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
@@ -1717,35 +1764,7 @@ int main(int argc, const char* argv[])
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var, &hydraulic_step));
         } else {
-            update_strain_rate(var, *var.strain_rate);
-            compute_dvoldt(var, *var.ntmp, *var.etmp);
-            compute_edvoldt(var, *var.ntmp, *var.edvoldt);
-            if (hydraulic_strain_form(param)) {
-                update_pore_pressure(param, var, *var.ppressure, *var.dppressure,
-                    *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
-                // The physical mass of partly saturated pores follows the
-                // pressure that update_force() weighs by gravity.
-                if (!param.control.is_quasi_static && var.mat->has_partial_saturation)
-                    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
-                                 *var.tmass, *var.hmass, *var.ymass, *var.tmp_result, false);
-            }
-            update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
-                *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
-                *var.strain_rate,
-                *var.ppressure, *var.dppressure, *var.vel,
-                *var.dyn_fric_coeff, *var.state_variable);
-
-            // Nodal Mixed Discretization For Stress
-            if (param.control.is_using_mixed_stress && !current_pressure)
-                NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
-                           param.mat.is_plane_strain ? var.stressyy : nullptr);
-
-            if (!current_pressure || param.control.has_moving_mesh) {
-                update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-                update_velocity(var, *var.vel);
-                apply_platen_velocity(param, var, *var.vel);
-                var.l2_residual = calculate_residual_force(var, *var.force_residual);
-            }
+            run_physical_step_explicit(param, var, correct_motion_after_flow);
         }
 
         // One physical commit, after acceptance; PT trials never deposit energy.
@@ -1753,7 +1772,7 @@ int main(int argc, const char* argv[])
         if (!heat_report.reported) heat_report.warn(var.steps);
 
         if (param.control.has_hydraulic_diffusion && !hydraulic_strain_form(param) && !finite_density)
-            update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
+            update_pore_pressure(param, var, *var.ppressure, *var.pending_pressure_drop, *var.ntmp, *var.tmp_result, *var.stress, *var.old_mean_stress);
 
         if (!finite_density)
             update_porosity(param,var);
@@ -1806,14 +1825,14 @@ int main(int argc, const char* argv[])
             // timestep together; changing only dt leaves stale inertia.
             var.dt = compute_dt(param, var);
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
-                         *var.mass, *var.tmass, *var.hmass, *var.ymass,
+                         *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
                          *var.tmp_result, phase_change_step || var.pore_strain);
             dt_chosen = true;
         }
         else if (!finite_density && (phase_change_step || var.pore_strain)) {
             // A fixed mesh has no update_mesh() to rebuild them.
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
-                         *var.mass, *var.tmass, *var.hmass, *var.ymass,
+                         *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
                          *var.tmp_result);
         }
         if (var.pore_strain && !finite_density && !dt_chosen) {
@@ -1822,19 +1841,15 @@ int main(int argc, const char* argv[])
         }
         if (finite_density) {
             hydraulic_step.advance(param,var);
-            if (current_pressure) {
+            if (correct_motion_after_flow) {
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr);
-                update_force(param,var,*var.force,*var.force_residual,*var.tmp_result);
-                update_velocity(var,*var.vel);
-                apply_platen_velocity(param,var,*var.vel);
-                apply_vbcs(param,var,*var.vel);
-                var.l2_residual = calculate_residual_force(var,*var.force_residual);
+                update_explicit_motion(param, var, /*apply_velocity_bc=*/true);
             }
             var.dt = compute_dt(param,var);
             compute_mass(param,var,var.max_vbc_val,*var.volume_n,*var.mass,*var.tmass,
-                         *var.hmass,*var.ymass,*var.tmp_result);
+                         *var.nodal_pressure_storage,*var.ymass,*var.tmp_result);
             dt_chosen = true;
         }
 

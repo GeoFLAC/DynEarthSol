@@ -33,7 +33,7 @@ int main()
     var.nnode=nodes; var.nelem=elements;
     var.coord=&coordinate; var.vel=&velocity; var.connectivity=&connectivity;
     var.stress=&stress; var.strain_rate=&strain_rate; var.temperature=&temperature;
-    var.ppressure=&pressure; var.dppressure=&pressure;
+    var.ppressure=&pressure; var.pending_pressure_drop=&pressure;
     var.log_table=var.tan_table=var.sin_table=&lookup;
     var.volume=&volume; var.delta_plstrain=&plastic_increment; var.elemmarkers=&markers;
     var.max_vbc_val=1e-9; var.steps=1; var.time=0;

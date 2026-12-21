@@ -426,12 +426,12 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
 #define SELECT_ELEMENTS(x) select(global.x, var.x, partition.elements);
     MPI_ELEMENT_VECTORS(SELECT_ELEMENTS)
     MPI_ELEMENT_ARRAYS(SELECT_ELEMENTS)
-    if (global.created_pores) {
-        if (!var.created_pores) var.created_pores = new double_vec;
-        var.created_pores->resize(std::size_t(var.nelem)*NODES_PER_ELEM);
+    if (global.new_porosity_at_vertex) {
+        if (!var.new_porosity_at_vertex) var.new_porosity_at_vertex = new double_vec;
+        var.new_porosity_at_vertex->resize(std::size_t(var.nelem)*NODES_PER_ELEM);
         for (int e = 0; e < var.nelem; ++e)
-            std::copy_n(global.created_pores->data() + partition.elements[e]*NODES_PER_ELEM,
-                        NODES_PER_ELEM, var.created_pores->data() + e*NODES_PER_ELEM);
+            std::copy_n(global.new_porosity_at_vertex->data() + partition.elements[e]*NODES_PER_ELEM,
+                        NODES_PER_ELEM, var.new_porosity_at_vertex->data() + e*NODES_PER_ELEM);
     }
     MPI_IMMUTABLE_ELEMENT_TABLES(SELECT_ELEMENTS)
     SELECT_ELEMENTS(connectivity)
@@ -1075,7 +1075,7 @@ struct MpiSimulation::Impl {
         if (var.material_fractions && param.control.surface_process_option == 1 &&
             param.control.has_hydraulic_diffusion) {
             fields.add(var.ppressure);
-            fields.add(var.dppressure);
+            fields.add(var.pending_pressure_drop);
         }
         return fields;
     }
@@ -1090,8 +1090,8 @@ struct MpiSimulation::Impl {
         if (var.material_fractions && param.control.surface_process_option == 1) {
             fields.add(var.porosity);
             fields.add(var.pore_strain);
-            fields.add(var.plastic_porosity);
-            fields.add(var.pore_dilation);
+            fields.add(var.structural_porosity);
+            fields.add(var.recoverable_dilation);
             fields.add(var.stressyy);
         }
         return fields;
@@ -1113,8 +1113,8 @@ struct MpiSimulation::Impl {
             {var.stress->data(), NSTR}, {var.stressyy->data(), 1}, {var.strain->data(), NSTR},
             {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0},
             {var.pore_strain ? var.pore_strain->data() : nullptr, var.pore_strain ? 1 : 0},
-            {var.plastic_porosity ? var.plastic_porosity->data() : nullptr, var.plastic_porosity ? 1 : 0},
-            {var.pore_dilation ? var.pore_dilation->data() : nullptr, var.pore_dilation ? 1 : 0}});
+            {var.structural_porosity ? var.structural_porosity->data() : nullptr, var.structural_porosity ? 1 : 0},
+            {var.recoverable_dilation ? var.recoverable_dilation->data() : nullptr, var.recoverable_dilation ? 1 : 0}});
     }
 
     void boundary() {
@@ -1330,9 +1330,9 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.temperature->data(), 1}});
             break;
         case MpiOp::PorePressure:
-            update_pore_pressure(param, var, *var.ppressure, *var.dppressure, *var.ntmp, *var.tmp_result,
+            update_pore_pressure(param, var, *var.ppressure, *var.pending_pressure_drop, *var.ntmp, *var.tmp_result,
                                  *var.stress, *var.old_mean_stress);
-            exchange(MpiEntity::Node, {{var.ppressure->data(), 1}, {var.dppressure->data(), 1}});
+            exchange(MpiEntity::Node, {{var.ppressure->data(), 1}, {var.pending_pressure_drop->data(), 1}});
             break;
         case MpiOp::StrainRate:
             update_strain_rate(var, *var.strain_rate);
@@ -1341,7 +1341,7 @@ struct MpiSimulation::Impl {
             compute_dvoldt(var, *var.ntmp, *var.etmp);
             // Carry the lumped dilation predictor with the strain halo.
             if (hydraulic_dilation_predictor(param,var))
-                exchange(MpiEntity::Node, {{var.ntmp->data(), 1}, {var.hmass->data(), 1}});
+                exchange(MpiEntity::Node, {{var.ntmp->data(), 1}, {var.nodal_pressure_storage->data(), 1}});
             else exchange(MpiEntity::Node, {{var.ntmp->data(), 1}});
             break;
         case MpiOp::Edvoldt:
@@ -1350,7 +1350,7 @@ struct MpiSimulation::Impl {
         case MpiOp::Stress:
             var.slip_step_increment = arg;
             update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure, *var.viscosity, *var.strain,
-                          *var.plstrain, *var.delta_plstrain, *var.strain_rate, *var.ppressure, *var.dppressure,
+                          *var.plstrain, *var.delta_plstrain, *var.strain_rate, *var.ppressure, *var.pending_pressure_drop,
                           *var.vel, *var.dyn_fric_coeff, *var.state_variable);
             break;
         case MpiOp::Nmd:
@@ -1381,10 +1381,10 @@ struct MpiSimulation::Impl {
         case MpiOp::Mass:
         case MpiOp::MassFixedHydraulics: {
             const bool hydraulic = op == MpiOp::Mass && param.control.has_hydraulic_diffusion;
-            compute_mass(param, var, arg, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass,
+            compute_mass(param, var, arg, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
                          *var.tmp_result, hydraulic);
             exchange(MpiEntity::Node, {{var.volume_n->data(), 1}, {var.mass->data(), 1}, {var.tmass->data(), 1},
-                                       {var.ymass->data(), 1}, {var.hmass->data(), hydraulic ? 1 : 0}});
+                                       {var.ymass->data(), 1}, {var.nodal_pressure_storage->data(), hydraulic ? 1 : 0}});
             break;
         }
         case MpiOp::OldMeanStress:
