@@ -187,13 +187,6 @@ double initial_porosity(const IC &ic, const double_vec &fractions)
 
 void initialize_porosity(const Param &param, Variables &var)
 {
-    if (!var.porosity) {
-        const auto &initial = param.ic.porosity;
-        if (!param.control.has_hydraulic_diffusion &&
-            std::none_of(initial.begin(), initial.end(), [](double phi) { return phi != 0; }))
-            return;
-        var.porosity = new double_vec;
-    }
     #pragma acc wait
     var.porosity->resize(var.nelem);
     for (int e = 0; e < var.nelem; ++e)
@@ -2084,7 +2077,7 @@ double MatProps::created_porosity(int e) const
 
 double MatProps::existing_porosity(int e) const
 {
-    if (!pore_strain) return porosity ? (*porosity)[e] : 0;
+    if (!pore_strain) return (*porosity)[e];
     if (!frames.empty()) return host_state(e,strain_at(e)).phi;
     const double ref = phi0(e);
     return advance_porosity(ref,existing_biot(e),ref,(*pore_strain)[e]);

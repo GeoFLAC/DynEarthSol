@@ -533,7 +533,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
-    if (!param.control.porosity_evolution_option && bin.has_array("porosity")) {
+    if (param.has_porosity() && !param.control.porosity_evolution_option && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),

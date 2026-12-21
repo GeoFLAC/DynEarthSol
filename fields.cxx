@@ -59,7 +59,11 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.fluid_balance->assign(6,0);
     }
     allocate_source_fields(param, var);
-    if (!var.porosity) initialize_porosity(param, var);
+    // A restart reads the porosity from its frame before this call.
+    if (!var.porosity) {
+        var.porosity = new double_vec(e, 0.0);
+        initialize_porosity(param, var);
+    }
     if (std::any_of(param.mat.dual_porosity_exchange.begin(), param.mat.dual_porosity_exchange.end(),
                     [](double h) { return h > 0; }))
         var.matrix_pressure = new double_vec(e, 0);
@@ -166,6 +170,9 @@ void reallocate_variables(const Param& param, Variables& var)
     }
 
     renew(var.volume_n, n);
+
+    // ContentRemap::transfer sizes and fills a porosity that is in use.
+    if (!param.has_porosity()) var.porosity->assign(e, 0.0);
 
     renew(var.coord_e, e, 0);
 

@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_PARAMETERS_HPP
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <map>
@@ -928,6 +929,14 @@ struct Param {
     Markers markers;
     Debug debug;
     Source source;
+
+    // var.porosity carries a pore fraction: hydraulics reads it, or a material starts with one.
+    // Otherwise it stays zero, and frames, the remesh projection and the MPI exchange skip it.
+    bool has_porosity() const
+    {
+        return control.has_hydraulic_diffusion ||
+               std::any_of(ic.porosity.begin(), ic.porosity.end(), [](double phi) { return phi != 0; });
+    }
 };
 
 // The averaged fields of one step, as a frame writes them (Output), which a remesh carries to
@@ -1306,7 +1315,7 @@ struct Variables {
     SurfaceReference *side_reference = nullptr;
 
     // For hydraulic processes
-    double_vec *porosity = nullptr; // pore volume fraction in each element
+    double_vec *porosity = nullptr; // pore volume fraction in each element; zero unless Param::has_porosity()
     double_vec *ppressure = nullptr; // pore pressure
     double_vec *dppressure = nullptr; // delta pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume

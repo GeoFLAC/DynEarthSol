@@ -2300,7 +2300,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
     const bool lagged = !hydraulic_strain_form(param);
-    const bool mix_porosity = var.porosity && param.control.surface_process_option != 0;
+    const bool mix_porosity = param.has_porosity() && param.control.surface_process_option != 0;
     const double sediment_phi = mix_porosity ? param.ic.porosity[param.mat.mattype_sediment] : 0;
     // Deposited solid is mattype_sediment; eroded volume leaves a cell's fractions unchanged.
     const bool mix_fractions = var.material_fractions && param.control.surface_process_option != 0;
@@ -2331,8 +2331,7 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
         volume[e] = new_volumes;
         // Only volume added by the surface process contributes new pores and sediment.
         const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
-        const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
-            (var.porosity ? (*var.porosity)[e] : 0.);
+        const double phi0 = pore_volume_fractions ? var.mat->phi(e) : (*var.porosity)[e];
         if (pore_volume_fractions) {
             pore_volume_fractions[2*i] = phi0 + (sediment_phi - phi0) * added;
             if (var.plastic_porosity && added > 0.) {

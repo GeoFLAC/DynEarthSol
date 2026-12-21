@@ -3118,12 +3118,12 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
     const bool transfer_heat = !heat_density.empty();
     const bool transfer_matrix = !old_matrix_content.empty();
     const bool transfer_plastic = var.plastic_pore_content != nullptr;
-    if (!hydraulic && !var.porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return;
+    if (!hydraulic && !param.has_porosity() && !transfer_heat && !transfer_plastic && !transfer_cells) return;
     #pragma acc wait
     double_vec old_porosity;
     if (var.pore_strain) {
         var.porosity->resize(var.nelem);
-    } else if (var.porosity) {
+    } else if (param.has_porosity()) {
         const double seed = param.ic.porosity.front();
         const auto matches_seed = [seed](double phi) { return phi == seed; };
         if (std::all_of(param.ic.porosity.begin(), param.ic.porosity.end(), matches_seed) &&

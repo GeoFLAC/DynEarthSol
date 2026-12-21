@@ -385,7 +385,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     
     bin.write_point_array(*var.temperature, "temperature");
     bin.write_point_array(*var.ppressure, "pore pressure");
-    if (var.porosity && !var.pore_strain)
+    if (param_.has_porosity() && !var.pore_strain)
         bin.write_cell_array(*var.porosity, "porosity");
     if (var.matrix_pressure)
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
