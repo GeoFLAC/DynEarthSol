@@ -2095,8 +2095,8 @@ void compute_mass(const Param &param, const Variables &var,
     const double pseudo_speed_ATP = var.max_global_vel_mag * param.control.inertial_scaling; // for ATP using global max velocity
 
     const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
-    if (hydraulic) var.mat->hydro_step_limit = 0;
-    var.mat->thermal_step_limit = 0;
+    if (hydraulic) var.hydro_step_limit = 0;
+    var.thermal_step_limit = 0;
     constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
 #ifndef ACC

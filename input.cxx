@@ -1940,24 +1940,8 @@ static void initialize_reference_material(Param &p, int m, double ref, bool has_
         die_error(EXIT_CONFIG_VALUE, "Material ", m, " needs positive isotropic K, G and "
                   "0 < mat.reference_porosity <= biot_coeff < 1 to change the initial porosity.");
     const double ks = grain_bulk.empty() ? kd/(1-a) : grain_bulk[m];
-    const double b = g/kd, B = .75;
-    // x = log(Gs/Gref). Kref/Ks decreases monotonically from 1 to
-    // at most 1-alpha on this interval. Use expm1 near the dense end.
-    double lo = 0, hi = -2.5*std::log1p(-a);
-    for (;;) {
-        const double x = (lo+hi)/2;
-        if (x == lo || x == hi) break;
-        const double change = (B/b)*std::expm1(-.6*x);
-        const double residual = a < .5 ? -std::expm1(-.4*x)-std::exp(-.4*x)*change-a :
-                                         (1-a)-std::exp(-.4*x)*(1+change);
-        if (residual < 0) lo = x;
-        else hi = x;
-    }
-    const double x = (lo+hi)/2;
-    const double gs = b == B ? B*ks : g*std::exp(x), bs = gs/ks;
-    const double t_ref = .5*x-std::log1p((b-B)*std::expm1(.6*x)/(b+B))/6;
-    double limit = ref/(-std::expm1(-t_ref));
-    if (std::fabs(limit-1) <= 32*std::numeric_limits<double>::epsilon()) limit = 1;
+    const auto curve = FrameCurve::calibrated(ref,kd,g,a,ks);
+    const double limit = curve.porosity_at_zero_stiffness, bs = curve.grain_shear_modulus/ks;
     if (phi == ref && limit > 1) {
         std::cerr << "Warning: material " << m << " has inferred DEM rigidity limit " << limit
                   << " > 1. Retaining the reference Biot law.\n";
@@ -1967,7 +1951,6 @@ static void initialize_reference_material(Param &p, int m, double ref, bool has_
         die_error(EXIT_CONFIG_VALUE, "Material ", m, " requires initial porosity below the "
                   "modified DEM rigidity limit and a limit at most one. Inferred limit: ", limit);
 
-    const FrameCurve curve{ks,gs,limit};
     if (p.control.fluid_mass_option == 1) {
         if (mat.frames.empty()) mat.frames.resize(mat.nmat);
         mat.frames[m] = curve;

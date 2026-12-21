@@ -63,6 +63,77 @@ contribution from an intact solid. For a calibrated frame, integrate
 $-\alpha\,dp$ along the pore-strain path. This avoids an extra
 $-p\,d\alpha$ when the stiffness evolves at fixed pressure.
 
+### Material mixtures
+
+DES treats a mixed isotropic cell as a random aggregate of bonded
+spherical inclusions. It uses the 3D material law even for plane strain.
+For normalized volume fractions $w_i$, find the drained reference
+moduli $K_*,G_*$ from the
+[spherical self-consistent equations](https://sep.stanford.edu/data/media/public/sep/berryman/RANDOM/random.pdf#page=39)
+
+$$
+\sum_i w_i\frac{K_i-K_*}{K_i+4G_*/3}=0,\qquad
+\sum_i w_i\frac{G_i-G_*}{G_i+z}=0,\qquad
+z=\frac{G_*(9K_*+8G_*)}{6(K_*+2G_*)}.
+$$
+
+DES eliminates $K_*$ and brackets the shear root between the constituent
+shear moduli. It updates the cache only when material weights change.
+The same bulk localization weights give the pressure response
+
+$$
+v_i=\frac{w_i/(K_i+4G_*/3)}{\sum_j w_j/(K_j+4G_*/3)},\qquad
+K_*=\sum_i v_i K_i,\qquad \alpha_*=\sum_i v_i\alpha_i.
+$$
+
+With two constituents, this gives the
+[linear relation between effective coupling and drained modulus](https://sepwww.stanford.edu/data/media/public/docs/sep120/jim2/paper_html/node6.html).
+A common grain modulus gives $\alpha_*=1-K_*/K_s$.
+Equal volumes of rocks with $(K_i,G_i)=(32,24),(16,12)$ GPa give
+$K_*=22.6274$ GPa and $G_*=16.9706$ GPa. Pure materials keep their
+input values. Layering or a prescribed transverse isotropy calls for
+a different geometry. The TI stiffness law is unchanged.
+
+DES keeps one pressure coordinate in the host. It represents different
+minerals by a single equivalent grain compressibility $\beta=(1-\alpha_*)/K_*$.
+For $\Phi_0=\sum_i w_i\phi_{i0}$, the reference saturated storage is
+
+$$
+M_*^{-1}=\sum_i w_i\phi_{i0}/K_{f,i}+(\alpha_*-\Phi_0)\beta.
+$$
+
+This is a reduced storage model. It does not resolve separate grain
+pressures or the full set of poroelastic localization coefficients.
+A finite-density calculation requires a common liquid.
+
+For an evolving frame, let $u_i$ denote each material's existing pore
+fraction along its own strain path. Use the same reduced strain $y$
+throughout the reversible calculation, with
+
+$$
+c=\frac{\alpha_*-\Phi_0}{\sum_i w_i\alpha_i-\Phi_0},\qquad
+U(y)=\sum_i w_i u_i(cy),\qquad
+\alpha_h=U+U',\qquad K_d=(1-\alpha_h)/\beta.
+$$
+
+This matches the reference tangent and keeps pore volume conjugate
+to pressure. For flat constituent curves DES uses the aggregate Biot
+law directly. A finite positive grain modulus, positive shear modulus
+and $\alpha_*\ge\Phi_0$ are required for this evolving solid.
+The incompressible-grain limit retains the reference moduli.
+For shear, fit the modified DEM curve at $(\Phi_0,K_*,G_*,\alpha_*)$
+and use its $G(\phi)$ and derivative in the potential below. The
+reference calculation is self-consistent. The finite-strain continuation
+is a constitutive approximation at fixed composition. It requires
+positive stiffness on the path. Newly opened pores retain separate
+corner inventories and contribute their own coupling to the total.
+
+For mass-specific solid heat capacities $c_i$, use
+$c_s=\sum_i w_i\rho_i(T)c_i/\sum_i w_i\rho_i(T)$.
+Thus the capacity per solid volume adds the constituent capacities.
+Common thermal expansion cancels from the specific heat. The
+adiabatic boundary evaluates the weights at its reference temperature.
+
 ### Counting compaction once
 
 Follow a volume of solid with constant grain density and no mass transfer
@@ -143,7 +214,11 @@ $$
 
 Evaluate $K_d$, $G$ and $\alpha$ at the **storage porosity** even when
 only plastic deformation changes the permeability. The output field
-`porosity` gives this storage porosity in both evolving models.
+`porosity` gives this storage porosity at the element mean equivalent
+pressure in both evolving models. For a nodal mass balance, integrate
+the occupied pore volume at the simplex corners. With compressible
+grains and a pressure gradient, the mean of the corner pore fractions
+can differ from the fraction at the mean pressure.
 
 For $G_s/K_s=3/4$, both moduli scale as $(1-\phi/\phi_r)^2$ and the
 pore-strain equation is logistic. Otherwise DES tabulates
@@ -210,14 +285,12 @@ new shear stiffness and four-point Gauss–Lobatto integration of the
 volumetric and pressure tangents. This splitting leaves a time-step error
 when pressure and shear change together.
 
-The potential applies to a single saturated elastic constituent at fixed
-plastic history. The same shear correction also applies once a first
-pore opens. For a mixture, DES differentiates the harmonic shear modulus
-with respect to the volume-mean storage porosity along a common elastic
-strain increment. Both pre-existing and created pores contribute to
-this derivative. The shear shift uses the volume-weighted grain
-compressibility. A common potential has not been established for mixtures
-or irreversible loading.
+For a calibrated mixed host, use $u=U$, $K_s=1/\beta$ and the fitted
+shear curve in the same potential. The stored elastic energy describes a
+reversible, isothermal path at fixed composition and plastic history.
+Changing composition, pore creation and dissipation require separate
+balances. A closed reversible path checks the continuous constitutive
+law. The split time update can still accumulate discretization error.
 
 ## Retention and pressure work
 
@@ -256,12 +329,12 @@ DES integrates the law at each corner before taking an element mean.
 Gardner and Brooks–Corey use elementary primitives, as does van Genuchten
 with $n=2$. For other van Genuchten exponents DES expands the
 [incomplete beta integral](https://dlmf.nist.gov/8.17) from either end,
-with coefficients computed once per material. In mixed elements one
-strain coordinate is anchored at the mean of the constituent pressures
-weighted by $w_m\alpha_{m,0}$. Fixed weights keep this coordinate
-independent of the pressure iteration. For an evolving frame, stress
-uses each constituent's own pressure increment and current Biot tangent,
-and water storage sums the individual liquid volumes.
+with coefficients computed once per material. For a mixed host use the
+reference pore fractions $r_i=w_i\phi_{i0}/\Phi_0$. The same weights
+give $\Pi=\sum_i r_i\Pi_i$ and $d\Pi/dp=\sum_i r_i S_i$.
+This assumes fixed shares of the host pore space for retention. It
+keeps the pressure work and water content consistent through a pressure
+iteration. Initially intact shares contribute through the filling rule.
 
 The unsaturated tests compare a free-top column with a quadrature-based
 reference and perturb pressure and strain independently in a two-material
@@ -312,17 +385,34 @@ unscaled. Estimating a lower rigidity endpoint requires a measurement
 at positive porosity. Both moduli evolve. At small pore fraction $u$,
 
 $$
-K_d/K_s=1-\left(1+\frac{3K_s}{4G_s}\right)u+O(u^2),\qquad
+K_d/K_s=1-\left(1+\frac{3K_s}{4G_s}\right)\frac{u}{\phi_r}+O(u^2),\qquad
 \alpha=1-K_d/K_s .
 $$
 
-The initial bulk slope agrees with the spherical Mori–Tanaka estimate.
+For $\phi_r=1$ the initial bulk slope agrees with the spherical Mori–Tanaka estimate.
 At $u=0$, $K_d=K_s$, $G=G_s$ and $\alpha=0$, so elastic strain alone
 cannot create the first pore. As $u$ approaches $\phi_r$ from below,
 both moduli approach zero and $\alpha$ approaches one.
 The spherical shape is a test assumption. Thin cracks can have a different
 compliance at the same porosity. See [Selvadurai and Suvorov
 (2020)](https://doi.org/10.1038/s41598-020-75979-6).
+
+In a fully intact mixture, the drained moduli alone cannot recover the
+rigidity scale of the measured phases. Fit the effective shear curve
+to the initial slope of the opening law already used for pressure work.
+For a common local opening $u$ and constituent volume shares $w_i$,
+
+$$
+P(K,G)=1+3K/(4G),\qquad
+\alpha'_{\rm open}(0)=\sum_i w_i P(K_i,G_i)/\phi_{r,i},\qquad
+\phi_{r,*}=P(K_*,G_*)/\alpha'_{\rm open}(0).
+$$
+
+This matches the initial tangent. It preserves a common measured curve
+when the same rock has several material labels. For distinct phases it
+is a reduced model. The bulk response still uses the actual constituent
+couplings. Each phase and the fitted curve must remain in range.
+DES evaluates the slope when material weights change.
 
 The following opening and venting rules apply to water in porosity
 models 1 and 2. The solver stores the created pore volume per bulk
@@ -608,6 +698,15 @@ The filling fraction follows from the transferred volumes. A pressure
 solve on each new patch closes its water balance. Unchanged cells retain
 their corner values. Plastic transport porosity uses cell overlap volumes.
 
+The geometric projection transfers the host pore fraction at the
+interpolated pressure. Recovering the water mass changes the host strain
+by $\Delta x = \overline{\Delta p_{\rm eq}}/K_s -
+\alpha_s\overline{\Delta T}$, where the bars denote the mean over the
+receiving simplex and $\alpha_s$ is solid volumetric thermal expansion.
+In a compressible mixed cell the final pore volume can therefore change
+even when remeshing takes no physical time. Check the geometric transfer
+at the interpolated state and the water balance at the recovered state.
+
 At a mixed wetting front, a small overlap with vented pores can bring
 a pressurized corner to atmospheric pressure. The local reconstruction
 `separate_front` can fill that overlap from vented parcels in the same
@@ -771,10 +870,27 @@ endpoint. A checkpoint from a different frame law cannot be continued.
 With a retention curve, the saved hydraulic law also identifies the
 pressure integral. Earlier finite-density retention checkpoints used a
 different strain anchor and must be regenerated.
-Checkpoints store a pore closure version with the strain. For a checkpoint
-without this version, DES converts the strain at fixed pore volume and
-checks saved nodal water masses when available. If the conversion would
-change them beyond a relative tolerance of $10^{-10}$, restart stops.
+
+Multi-material checkpoints record the mixture law and save the pore
+strain with pore closure version 2. For an older mixture, DES first
+converts the strain at fixed mean pore volume. The new pressure response
+can still change the water mass at individual nodes.
+
+When the checkpoint includes water mass, DES uses the same local storage
+inversion as conservative remapping to recover each affected node's
+pressure or filling fraction. This keeps temperature, geometry and the
+hydraulic split buffer fixed. No water moves between nodes. The element
+strain reference shifts by $\overline{\Delta\Pi}/K_s$, where $\Pi$ is
+the equivalent pore pressure. The pending pressure increment preserves
+the pressure already applied to the saved stress.
+
+At a prescribed-pressure boundary the first transport step restores
+the imposed pressure and records the reservoir exchange. DES checks the
+recovered masses before advancing. Invalid inventories or states that
+cannot reproduce the saved nodal masses within a relative tolerance of
+$10^{-10}$ still stop the restart. DES also checks the time step against
+the new stiffness. Checkpoints using the current mixture law skip this
+conversion.
 
 Run these checks on a compute host with an unused output directory for
 each executable.
@@ -800,6 +916,9 @@ quadrature. Under suction, `biot-limit` checks both coupling derivatives
 before and after pure shear and checks recovery of the initial state
 on unloading. The three `unsaturated` cases cover drained settlement,
 sealed compression, mixed constituents, flux and remeshing.
+`unsaturated-flux` also reconstructs a mixed checkpoint under suction
+using the earlier storage law. It checks nodal mass, the pressure applied
+to the saved stress, reservoir exchange and a second restart.
 
 The `pore-cycle` test uses a synthetic $K_f=1$ MPa. It checks both
 permeability laws, elastic compression and extension after filling, and

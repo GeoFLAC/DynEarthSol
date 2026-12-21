@@ -14,11 +14,11 @@ from Dynearthsol import Dynearthsol, scan_frames
 from check_fluid_remap import continuation
 from des_case import expect_exit, read_config, reset_boundaries, run_des, write_json
 from des_test_utils import simplex_volumes
+from mass_reference import spherical_mixture
 
 PHI, ALPHA = .3, .6
 BULK = SHEAR = 1e7
 WET_FLUID_BULK = 2e9
-STORAGE = PHI/WET_FLUID_BULK + (ALPHA-PHI)*(1-ALPHA)/BULK
 INFLOW, DT = 1e-5, .01
 
 
@@ -43,7 +43,7 @@ def configuration(remesh, dim):
     return cfg
 
 
-def wet_fraction(model, frame, nelem):
+def material_one_fraction(model, frame, nelem):
     e = model.read_field(frame, 'markerset.elem').astype(int)
     material = model.read_field(frame, 'markerset.mattype').astype(int)
     counts = np.bincount(e, minlength=nelem)
@@ -65,7 +65,7 @@ def check_case(exe, folder, dim, remesh):
     for row in rows:
         frame, step = row['frame'], row['steps']
         nodes, cells = (model.read_field(frame, field) for field in ('coordinate', 'connectivity'))
-        wet = wet_fraction(model, frame, len(cells))
+        wet = material_one_fraction(model, frame, len(cells))
         active = wet > 0
         assert np.any(active) and np.any(~active)
         mixed_cells = max(mixed_cells, int(np.count_nonzero((wet > 0) & (wet < 1))))
@@ -78,7 +78,13 @@ def check_case(exe, folder, dim, remesh):
         strain = model.read_field(frame, 'strain')
         dilation = strain[:, :dim].sum(axis=1)
         cell_pressure = pressure[cells].mean(axis=1)
-        fluid = volume @ (wet*(STORAGE*cell_pressure + ALPHA*dilation))
+        # Both materials have the same drained moduli. The common
+        # strain gives alpha = wet*ALPHA and phi = wet*PHI. Compute
+        # 1/Ks = (1-alpha)/K from this frame before forming 1/M.
+        phi = wet*PHI
+        alpha = wet*ALPHA
+        inverse_biot_modulus = phi/WET_FLUID_BULK + (alpha-phi)*(1-alpha)/BULK
+        fluid = volume @ (inverse_biot_modulus*cell_pressure + alpha*dilation)
         delivered = INFLOW*DT*step
         volume_error = max(volume_error, abs(fluid-delivered))
         if step:
@@ -138,6 +144,30 @@ def check_porous_boundary(exe, folder):
     assert np.count_nonzero(expected) == 2
     for frame in model.frames:
         np.testing.assert_array_equal(model.read_field(frame, 'pore pressure'), expected)
+
+
+def check_dry_mixture(exe, folder, dim):
+    """Recover the dry elastic stress from the marker fractions and measured strain."""
+    cfg = configuration(False, dim)
+    cfg['control'].update(has_hydraulic_diffusion='false', is_quasi_static='false', fixed_dt='1e-4')
+    cfg['ic'].update(porosity_by_mattype='[0,0]', mattype_layer_depths='[.21]')
+    cfg['mat'].update(bulk_modulus='[3.2e7,1.6e7]', shear_modulus='[2.4e7,1.2e7]')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
+    cfg['bc']['vbc_val_z1'] = '-.1'
+    run_des(exe, folder, 'input', cfg)
+    model = Dynearthsol(str(folder/'flow'))
+    frame = model.frames[-1]
+    strain = model.read_field(frame, 'strain')
+    stress = model.read_field(frame, 'stress')
+    fraction = material_one_fraction(model, frame, len(stress))
+    dilation = strain[:, :dim].sum(axis=1)
+    mixed = (fraction > 0) & (fraction < 1)
+    assert np.any(mixed & (dilation != 0))
+    weights = np.column_stack((1-fraction, fraction))
+    bulk, shear, _ = spherical_mixture(weights, [3.2e7,1.6e7], [2.4e7,1.2e7], [0])
+    expected = 2*shear[:, None]*strain
+    expected[:, :dim] += ((bulk-2*shear/3)*dilation)[:, None]
+    np.testing.assert_allclose(stress, expected, rtol=0, atol=1e-6)
 
 
 def check_nonporous_plane_strain(exe, folder):
@@ -220,6 +250,7 @@ def main():
     out.mkdir(parents=True)
     results = [check_case(exe, out/name, args.ndims, remesh)
                for remesh, name in ((False, 'fixed'), (True, 'remeshing'))]
+    check_dry_mixture(exe, out/'dry-mixture', args.ndims)
     cfg = configuration(False, args.ndims)
     cfg['fluid_source'] = dict(num_points='1', point_x='[0.31]', point_y='[0.31]',
                                point_z='[-0.84]', point_rate_model='constant_rate',

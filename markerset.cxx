@@ -61,6 +61,7 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
         if (num_markers_in_elem > 0) continue;
 
         ++nempty;
+        (*var.markers_in_elem)[e].reserve(nfill);
         for (int k = 0; k < nfill; ++k) {
             double eta[NODES_PER_ELEM];
             random_eta_seed(eta, e + k);
@@ -76,6 +77,32 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
                   << " marker(s) of its initial material.\n";
 }
 
+// Build lists in marker-index order, reserving each row from the material counts.
+// During remapping, markers without a new owner are removed after indexing.
+static void index_markers(const MarkerSet &ms, int_vec2D &counts, int_vec2D &lists,
+                          int_vec *removed = nullptr)
+{
+    for (int i=0; i<ms.get_nmarkers(); ++i) {
+        const int e = ms.get_elem(i);
+        if (e < 0 && removed) {
+            removed->push_back(i);
+            continue;
+        }
+        const int mt = ms.get_mattype(i);
+        if (e < 0 || e >= int(counts.size()) || mt < 0 || mt >= int(counts[e].size()))
+            die_error(removed ? EXIT_INTERNAL_ASSERT : EXIT_IO_RESTART,
+                      "Invalid element or material for marker ", i);
+        ++counts[e][mt];
+    }
+    for (std::size_t e=0; e<counts.size(); ++e)
+        lists[e].reserve(std::accumulate(counts[e].begin(), counts[e].end(), 0));
+    for (int i=0; i<ms.get_nmarkers(); ++i) {
+        const int e = ms.get_elem(i);
+        if (e >= 0) lists[e].push_back(i);
+    }
+}
+
+
 template
 MarkerSet::MarkerSet(const Param& param, Variables& var, HDF5Input& bin, const std::string& name);
 
@@ -85,13 +112,7 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, T& bin, const std::stri
 {
     // init from a frame file
     read_save_file(var, bin);
-
-    for( int i = 0; i < _nmarkers; i++ ) {
-        int e = (*_elem)[i];
-        int mt = (*_mattype)[i];
-        ++(*var.elemmarkers)[e][mt];
-        (*var.markers_in_elem)[e].push_back(i);
-    }
+    index_markers(*this, *var.elemmarkers, *var.markers_in_elem);
 }
 
 
@@ -494,7 +515,8 @@ void MarkerSet::random_markers( const Param& param, Variables &var, int genesis 
         srand(time(nullptr));
 
     // Generate particles in each element.
-    for( int e = 0; e < ne; e++ )
+    for( int e = 0; e < ne; e++ ) {
+        (*var.markers_in_elem)[e].reserve(mpe);
         for( int m = 0; m < mpe; m++ ) {
             // random barycentric coordinate
             double eta[NODES_PER_ELEM];
@@ -506,6 +528,7 @@ void MarkerSet::random_markers( const Param& param, Variables &var, int genesis 
             ++(*var.elemmarkers)[e][mt];
             (*var.markers_in_elem)[e].push_back(_nmarkers-1);
         }
+    }
 }
 
 
@@ -1042,35 +1065,9 @@ namespace {
 
         if (nblocks > 1) printf("\n");
 
+        #pragma acc wait
         int_vec removed_markers;
-
-        #pragma acc wait
-
-        for (int i = 0; i < nmarkers; i++) {
-            int e = ms.get_elem(i);
-            if (e >= 0)
-                markers_in_elem[e].push_back(i);
-            else
-                removed_markers.push_back(i);
-        }
-
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(var, ms, markers_in_elem, elemmarkers)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-        for (int e = 0; e < var.nelem; e++) {
-            int_vec &markers = markers_in_elem[e];
-            for (int i = 0; i < int(markers.size()); i++) {
-                int m = markers[i];
-                if (ms.get_elem(m) >= 0) {
-                    // This marker is not removed, so we need to update the element markers.
-                    elemmarkers[e][ms.get_mattype(m)]++;
-                }
-            }
-        }
-
-        #pragma acc wait
-
+        index_markers(ms, elemmarkers, markers_in_elem, &removed_markers);
         ms.remove_markers(param, var, removed_markers, markers_in_elem);
 
     }
@@ -1806,10 +1803,11 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
                    const conn_t &old_connectivity, const SplitParents &split)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Re-create elemmarkers
-    delete var.elemmarkers;
-    delete var.markers_in_elem;
-    create_elemmarkers( param, var );
+    var.elemmarkers->resize(var.nelem);
+    for (auto &row : *var.elemmarkers) row.assign(param.mat.nmat, 0);
+    // Capacity survives a mesh change. The old indices and counts do not.
+    var.markers_in_elem->resize(var.nelem);
+    for (auto &row : *var.markers_in_elem) row.clear();
 
     // Locating markers in new elements
     {
@@ -1849,52 +1847,16 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         #pragma acc wait
     }
 
-    // If any new element has too few markers, generate markers in them.
+    // Scan the host lists in element order for deterministic replenishment.
 #ifdef NPROF_DETAIL
     nvtxRangePush("find unplenished elements");
 #endif
-
-
-    int nunplenished = 0;
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var) reduction(+:nunplenished)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nunplenished)
-    for (int e = 0; e < var.nelem; e++) {
-        int num_marker_in_elem = (*var.markers_in_elem)[e].size();
-        if (num_marker_in_elem < param.markers.min_num_markers_in_element) {
-            (*var.etmp_int)[e] = num_marker_in_elem;
-            ++nunplenished;            
-        } else {
-            (*var.etmp_int)[e] = -1;
-        }
-    }
-
-    // unplenish markers
     int_pair_vec unplenished_elems;
-    unplenished_elems.reserve(nunplenished);
-
-    #pragma omp parallel default(none) shared(var, unplenished_elems)
-    {
-        int_pair_vec local_pairs;
-
-        #pragma omp for nowait
-        for (int e = 0; e < var.nelem; e++) {
-            if ((*var.etmp_int)[e] >= 0) {
-                local_pairs.emplace_back(e, (*var.etmp_int)[e]);
-            }
-        }
-        #pragma omp critical
-        unplenished_elems.insert(unplenished_elems.end(), 
-                                local_pairs.begin(),
-                                local_pairs.end());
+    for (int e=0; e<var.nelem; ++e) {
+        const int count = (*var.markers_in_elem)[e].size();
+        if (count < param.markers.min_num_markers_in_element)
+            unplenished_elems.emplace_back(e, count);
     }
-
-    std::sort(unplenished_elems.begin(), unplenished_elems.end(),
-        [](const int_pair &a, const int_pair &b) {
-            return a.first < b.first;
-        });
 
 #ifdef NPROF_DETAIL
     nvtxRangePop();

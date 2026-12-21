@@ -1407,12 +1407,12 @@ void update_pore_pressure(const Param &param, const Variables &var,
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PorePressure, var, 0.0)) return;
 #endif
-    if (var.mat->hydro_step_limit == 0)
-        var.mat->hydro_step_limit = pressure_step_limit(param, var, work);
+    if (var.hydro_step_limit == 0)
+        var.hydro_step_limit = pressure_step_limit(param, var, work);
     // Before the pending increment is cleared below.
     if (has_bishop_correction(param, var) || fixed_stress_strain_source(param))
         pressure_increments(var, p, dp, work);
-    const double limit = var.mat->hydro_step_limit;
+    const double limit = var.hydro_step_limit;
     #pragma acc wait
     std::fill(dp.begin(), dp.end(), 0.0);
     const int steps = explicit_substeps(var.dt, limit,
@@ -3111,33 +3111,7 @@ void HydraulicStep::correct_element(const Param &param, Variables &var, int e,
         const double alpha = (frame.start.coupling+5*(left.coupling+right.coupling)+end.coupling)/12;
         increment = alpha*dp + (k-frame.start.bulk)*dv +
             k*r[fluid_shear_motion];
-        // The common strain anchor uses fixed weights, but each constituent
-        // does work against its own retention pressure at its current Biot
-        // tangent. Integrate this difference on the same Lobatto path.
-        if (!trial && var.mat->active_retention && var.mat->mixed_frame(e)) {
-            const auto conn = (*var.connectivity)[e];
-            double total = 0, correction = 0;
-            for (int m = 0; m < var.mat->nmat; ++m) {
-                const double w = var.mat->material_weight(e,m);
-                total += w;
-                if (!w || !var.mat->porous_material(m)) continue;
-                double change = 0;
-                for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                    const int n = conn[j];
-                    const double p = (*var.ppressure)[n], d = (*var.pending_pressure_drop)[n];
-                    const double delta = std::min(p,p+d) >= 0 ? d :
-                        var.mat->retention_pressure(m,p+d)-var.mat->retention_pressure(m,p);
-                    change += delta/NODES_PER_ELEM;
-                }
-                if (change == dp) continue;
-                const double a = (var.mat->material_state(m,x0).coupling+
-                    5*(var.mat->material_state(m,x0+l*dx).coupling+
-                       var.mat->material_state(m,x0+h*dx).coupling)+
-                    var.mat->material_state(m,x1).coupling)/12;
-                correction += w*a*(change-dp);
-            }
-            increment += correction/total;
-        }
+        // The host pressure increment already includes the mixed retention law.
         // The intact share may still be vented at a pressurized host node.
         if (active && pw != dp) {
             const double opened = intact.weight == 1 ? alpha :
@@ -4057,6 +4031,100 @@ void ContentRemap::restore_pore_volume(const Variables &var) const
                     "absolute residual [m^%d] = %.17g\n",limited_cells,NDIMS,pore_volume_residual.sum);
 }
 
+// The nodal inversions hold the element means fixed. Move the strain
+// anchor by the mean equivalent pressure and temperature changes so the
+// same corner states are recovered with the new means.
+static void update_pore_strain_after_recovery(const Variables &var, const double_vec &pressure,
+                                              const double_vec *temperature_change)
+{
+    for (int e = 0; e < var.nelem; ++e) {
+        double dp = 0, dt = 0;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const int n = (*var.connectivity)[e][j];
+            dp += (storage_pressure(*var.mat,e,pressure[n])-
+                   storage_pressure(*var.mat,e,(*var.ppressure)[n]))/NODES_PER_ELEM;
+            if (temperature_change) dt += (*temperature_change)[n]/NODES_PER_ELEM;
+        }
+        (*var.pore_strain)[e] += var.mat->beta_mineral(e)*dp-var.mat->alpha_solid(e)*dt;
+    }
+}
+
+static inline void restore_pressure_reference(const Variables &var, int n, double pressure)
+{
+    // The last mechanical pressure is p + pending pressure drop.
+    const double change = pressure-(*var.ppressure)[n];
+    if (change != 0) (*var.pending_pressure_drop)[n] -= change;
+    (*var.ppressure)[n] = pressure;
+}
+
+static bool has_open_pore_at_node(const Variables &var, int n)
+{
+    if (!var.new_porosity_at_vertex) return false;
+    for (int k = 0; k < var.support.size(n); ++k) {
+        const int e = var.support.patch(n)[k];
+        const int j = var.support.local(n)[k];
+        if ((*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j] > 0) return true;
+    }
+    return false;
+}
+
+static int recover_checkpoint_pressure(const CurrentReference &reference, const double_vec &saved,
+                                       double_vec &pressure, double &max_change)
+{
+    // A change of storage law is instantaneous. Preserve each node's
+    // physical water, temperature and split buffer, including on faces
+    // where the next transport step will account for a reservoir reaction.
+    const Variables &var = reference.var;
+    const double roundoff = 512*std::numeric_limits<double>::epsilon();
+    int recovered = 0;
+    for (int n = 0; n < var.nnode; ++n) {
+        const double p = (*var.ppressure)[n], t = (*var.temperature)[n];
+        if (!(saved[n] >= 0 && std::isfinite(saved[n]) && std::isfinite(p) && t > 0 && std::isfinite(t)))
+            die_error(EXIT_IO_RESTART,"Invalid saved water state at node ",n,".");
+        const double mass = nodal_fluid_mass(reference,n);
+        if (std::fabs(saved[n]-mass) <= roundoff*std::max(saved[n],mass)) continue;
+        if (var.support.size(n) == 0)
+            die_error(EXIT_IO_RESTART,"No storage for saved water at node ",n,".");
+
+        if (pressure.empty()) pressure = *var.ppressure;
+        double fill = 1.;
+        pressure[n] = invert_patch_fluid_mass(var,reference,n,0.,saved[n],p,t,p,saved[n],0.,nullptr,fill);
+        if (!std::isfinite(pressure[n]))
+            die_error(EXIT_IO_RESTART,"Cannot recover the saved water mass at node ",n,".");
+        if (has_open_pore_at_node(var,n)) (*var.water_saturation_in_new_pores)[n] = fill;
+        max_change = std::max(max_change,std::fabs(pressure[n]-p));
+        ++recovered;
+    }
+    return recovered;
+}
+
+void restore_checkpoint_water_mass(const Param &param, Variables &var, const double_vec &saved)
+{
+    const CurrentReference reference{param,var};
+    double_vec pressure;
+    double max_change = 0;
+    const int recovered = recover_checkpoint_pressure(reference, saved, pressure, max_change);
+    if (!recovered) return;
+
+    if (max_change > 0.) {
+        update_pore_strain_after_recovery(var, pressure, nullptr);
+        // A consumed increment is already present in the saved stress.
+        if (var.fluid_pressure_consumed) {
+            std::fill(var.pending_pressure_drop->begin(),var.pending_pressure_drop->end(),0.);
+            var.fluid_pressure_consumed = false;
+        }
+        for (int n = 0; n < var.nnode; ++n)
+            restore_pressure_reference(var, n, pressure[n]);
+    }
+    for (int n = 0; n < var.nnode; ++n) {
+        const double mass = nodal_fluid_mass(reference,n);
+        if (std::fabs(saved[n]-mass) > 1e-10*std::max(saved[n],mass))
+            die_error(EXIT_IO_RESTART,"Restored water mass disagrees with the checkpoint at node ",n,".");
+    }
+    std::printf("    Restored water mass at %d nodes, maximum pressure change [Pa] = %.17g\n",
+                recovered,max_change);
+}
+
 // Unlike the linear pressure correction, each nodal inventory closes
 // independently. Hold the interpolated pressure until the balances pass.
 struct ContentRemap::InventoryRestore {
@@ -4259,22 +4327,9 @@ struct ContentRemap::InventoryRestore {
 
     void commit_inventory(double mass_tolerance)
     {
-        for (int e = 0; e < var.nelem; ++e) {
-            double pressure_change = 0, temperature_change = 0;
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const int n = (*var.connectivity)[e][j];
-                pressure_change += (storage_pressure(*var.mat,e,recovered_pressure[n])-
-                                    storage_pressure(*var.mat,e,(*var.ppressure)[n]))/NODES_PER_ELEM;
-                temperature_change += temperature_correction[n]/NODES_PER_ELEM;
-            }
-            (*var.pore_strain)[e] += var.mat->beta_mineral(e)*pressure_change-
-                                       var.mat->alpha_solid(e)*temperature_change;
-        }
+        update_pore_strain_after_recovery(var, recovered_pressure, &temperature_correction);
         for (int n = 0; n < var.nnode; ++n) {
-            const double pressure_change = recovered_pressure[n]-(*var.ppressure)[n];
-            // Keep the pending fixed-stress reference p + dp.
-            if (pressure_change != 0) (*var.pending_pressure_drop)[n] -= pressure_change;
-            (*var.ppressure)[n] = recovered_pressure[n];
+            restore_pressure_reference(var, n, recovered_pressure[n]);
             if (temperature_correction[n] != 0) (*var.temperature)[n] += temperature_correction[n];
             (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][previous_temperature_index]/volume[n];
             (*var.fixed_stress_buffer)[n] = pressure_is_unknown[n] ? target[n][buffer_mass_index] : 0;

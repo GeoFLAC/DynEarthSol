@@ -611,7 +611,14 @@ def check_fixed_temperature_profile(exe, folder, dim, corner=False):
         measure = (np.linalg.norm(edges[:,0],axis=1) if dim == 2 else
                    np.linalg.norm(np.cross(edges[:,0],edges[:,1]),axis=1)/2.)
         mixed_boundary_cells = max(mixed_boundary_cells, int(np.count_nonzero((weights[owners] > 0.).all(axis=1))))
-        gradient = 10. * (weights[owners] @ [0.,3e-4]) / (weights[owners] @ [1500.,1000.])
+        # The boundary uses material volumes for expansion and masses for
+        # specific heat, both evaluated at the prescribed reference temperature.
+        volumes = weights[owners]
+        fractions = volumes / volumes.sum(axis=1, keepdims=True)
+        expansion = np.array([0., 3e-4])
+        masses = fractions * (2650. * (1. - expansion * (300. - 273.)))
+        specific_heat = (masses @ [1500., 1000.]) / masses.sum(axis=1)
+        gradient = 10. * (fractions @ expansion) / specific_heat
         numerator, denominator = np.zeros(len(x)), np.zeros(len(x))
         for column in facets.T:
             np.add.at(numerator, column, measure*gradient)

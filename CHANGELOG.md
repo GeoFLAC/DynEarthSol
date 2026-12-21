@@ -423,6 +423,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- Restart and remeshing allocate fewer marker lists. Restart reports an
+  invalid element or material index before using it to index the mesh.
 - **Breaking** With `control.porosity_evolution_option = 2`, `porosity` now
   gives the physical pore fraction and `structural porosity` tracks the
   plastic history used for permeability. In older frames containing
@@ -744,6 +746,17 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Mixed isotropic cells now compute bulk and shear stiffness together
+  with a spherical self-consistent model. This changes dry and hydraulic
+  results. Pressure coupling and reversible pore volume use the same
+  effective grain stiffness. Mixed retention curves use fixed reference
+  pore shares.
+- Restarts from older mixed-material checkpoints now recover pressure
+  or filling fraction from the water mass saved at each node. This lets
+  compatible runs continue when the mixture law changes. Invalid or
+  physically inconsistent water masses still stop the restart.
+- Solid heat capacity in a mixed cell now sums the mass times the
+  specific heat of each constituent, including thermal expansion.
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only

@@ -601,6 +601,8 @@ struct FrameCurve {
     #pragma acc routine seq
     DrainedFrame at(double phi) const;
     #pragma acc routine seq
+    static FrameCurve calibrated(double phi, double kd, double g, double a, double ks);
+    #pragma acc routine seq
     bool quadratic() const { return grain_shear_modulus == .75*grain_bulk_modulus; }
 };
 
@@ -1113,6 +1115,8 @@ struct Variables {
     double time;
     double last_remesh_time; // Deborah-number timescale for the remesh stress blend
     double dt;
+    // Host limits for the current mesh and storage. Mass assembly invalidates them.
+    mutable double hydro_step_limit = 0, thermal_step_limit = 0;
     double motion_dt = 0.0;   // dt of the previous mesh move, or zero after a fixed step
     double last_step_dt;      // dt of the step that made delta_plstrain; dt is the next step's
     double l2_residual;

@@ -33,34 +33,37 @@ inline double pore_weighted(double phi, double alpha, double fluid, double solid
 
 // Effective saturation Se of an element's materials at pressure p; sat, if
 // given, receives their saturation S = Sr + (1-Sr)*Se. Each material weighs
-// its composition weight times its host porosity, its share of the pores, so
+// its composition weight times its initial porosity, its share of the pores, so
 // that phi(e)*S is the water volume fraction of the mixture. Linear storage
 // uses Bishop's chi = Se. Both saturations equal 1 on the saturated branch.
 #pragma acc routine seq
 inline double element_effective_saturation(const MatProps &mat, int e, double p,
-                                            double *sat = nullptr, double *dsat = nullptr)
+                                            double *sat = nullptr, double *dsat = nullptr,
+                                            double *load = nullptr)
 {
-    double se = 0, s = 0, ds = 0, pores = 0;
+    double se = 0, s = 0, ds = 0, pores = 0, integral = 0;
     for (int m = 0; m < mat.nmat; ++m) {
         const double w = mat.pore_weight(e,m);
         if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
         double derivative = 0.;
         const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
+        if (load) integral += w*mat.retention_pressure(m,p);
         se += w * se_m;
         s += w * saturation_of_effective(r, se_m);
         if (dsat) ds += w * (1 - r.sr) * derivative;
         pores += w;
     }
+    if (load) *load = pores > 0 ? integral/pores : p;
     if (sat) *sat = pores > 0 ? s / pores : 1;
     if (dsat) *dsat = pores > 0 ? ds / pores : 0;
     return pores > 0 ? se / pores : 1;
 }
 
 // The finite-density skeleton has one strain coordinate per element.
-// Weight the retention primitives by the reference Biot contributions,
-// so that the anchor does not depend on the intermediate Newton iterate
-// or the number of transport substeps. Created pores have a separate fill.
+// A single host pressure potential needs the same saturation weights
+// in its pressure derivative and water inventory. Hold the reference
+// pore shares fixed during a reversible path. Openings have separate fill.
 #pragma acc routine seq
 inline double storage_pressure(const MatProps &mat, int e, double p, double *slope = nullptr)
 {
@@ -74,7 +77,7 @@ inline double storage_pressure(const MatProps &mat, int e, double p, double *slo
     }
     double load = 0, tangent = 0, total = 0;
     for (int m = 0; m < mat.nmat; ++m) {
-        const double w = mat.material_weight(e,m)*mat.reference_biot(m);
+        const double w = mat.pore_weight(e,m);
         if (w == 0) continue;
         const auto &law = mat.saturation_law(m);
         total += w;
@@ -136,38 +139,14 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
             sat = dload = point.saturation;
             load_p = point.load;
         } else {
-            if (beta_s != 0) load_p = storage_pressure(mat,e,p,&dload);
-            if (!mat.mixed_frame(e))
-                effective = element_effective_saturation(mat,e,p,&sat,&derivative);
+            effective = element_effective_saturation(mat,e,p,&sat,&derivative,
+                                                     beta_s != 0 ? &load_p : nullptr);
+            dload = sat;
         }
     }
     const double increment = -volume_strain-beta_s*(load_p-reference_p)+
                              alpha_s*(t-reference_t)+recovery;
     const double density = fluid_density(mat,e,p,t,t0);
-    if (mat.active_retention && p < 0 && mat.mixed_frame(e)) {
-        // Different frames need not retain their initial shares of pore volume.
-        // Differentiate each phi_m*S_m at the trial pressure before averaging.
-        double total = 0, pore = 0, liquid = 0, mobile = 0, load = 0, capacity = 0;
-        for (int m = 0; m < mat.nmat; ++m) {
-            const double w = mat.material_weight(e,m);
-            total += w;
-            if (!w || !mat.porous_material(m)) continue;
-            const auto s = mat.material_state(m,reference_strain-increment);
-            const auto &law = mat.saturation_law(m);
-            double derivative;
-            const double se = effective_saturation(law,p,&derivative);
-            const double sat = saturation_of_effective(law,se);
-            pore += w*s.phi;
-            liquid += w*s.phi*sat;
-            mobile += w*s.phi*se;
-            load += w*s.coupling*sat;
-            capacity += w*s.phi*(1-law.sr)*derivative;
-        }
-        return {pore/total,density,liquid/total,
-                density*(pore_weighted(liquid,load,beta_f,beta_s*dload)+capacity)/total,
-                -density*pore_weighted(liquid,load,alpha_f,alpha_s)/total,
-                0,pore > 0 ? mobile/pore : 1};
-    }
     double next = 0, coupling = 0;
     if (alpha != 0) {
         if (mat.evolving_frame()) {
@@ -766,6 +745,7 @@ void update_porosity(const Param &param, const Variables &var);
 // Encode a transferred host pore fraction. Return any unrepresentable roundoff.
 double restore_host_porosity(const Variables &var, int e, double phi);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
+void restore_checkpoint_water_mass(const Param &param, Variables &var, const double_vec &saved);
 void initialize_fluid_content(const Param &param, Variables &var);
 double_vec hydraulic_reference(const Param &param);
 
