@@ -8,7 +8,10 @@ targets of `benchmarks-cores/Makefile` (cases run as `CASE=compaction-flow-tests
 `orig-compaction-flow-tests/<case>.cfg/`):
 
 - `cf-t0`: the pre-commit gate. It runs 2-D only. Run it before every commit that touches
-  `twophase`, rheology or fields (the Makefile rule).
+  `twophase`, rheology or fields (the Makefile rule). `make cf-t0-par` runs the same recipe in parallel
+  groups (`cf_t0_par.py`: lines that share a case, a model or a folder keep their order in one group;
+  `CF_T0_JOBS` groups at 1 thread, the `CF_T0_HEAVY` cases first at `CF_T0_HEAVY_OMP` threads); with
+  `--self-pin` it pins each case from the binary under test first.
 - `cf-t1`: the pair solitary-wave speed against the YPC15 finite-phi0 law (~10 min).
 - `cf-skem`: the Skempton undrained response of the pair. `cf-t0` calls it last.
 - `cf-facet-3d`: the facet gate in 3-D. It needs `dynearthsol3d`; `cf-t0` does not run it.
@@ -92,7 +95,7 @@ YES when the check holds from physics or an identity, independent of this branch
 | 9 | `test-cf-extrude-tiny.cfg` | `bc.surface_extrusion` on visco-tiny: node uplift, `edvacc_extr`, extrusive markers, the `dv surface extr` checkpoint | pin F4 +R | bit-exact vs pin and across restart | NO |
 | 10 | `test-cf-extrude-therm-tiny.cfg` | `mat.extrusion_latent_heat`, `mat.extrusion_temperature`, `mat.extrusion_spread` armed | pin F6 +R + `cf_extr_restart_check.py` | `.compaction` of the restart: `led_extruded`, `led_deposit`, `heat_extruded`, `heat_adv` nonzero in its first row (resumed) and equal to the fresh run's last row to 1e-8; derived identity `heat_melt_bnd = (heat_melt_debit/created)*bnd_vol` within a print-precision budget (RTOL 1e-8 on the input magnitudes) | YES |
 | 11 | `test-cf-extrude-2mat-tiny.cfg` | extrusion into a different material (`num_materials = 2`, deposit rho0 and heat_capacity differ by 50 %) | pin F6 | bit-exact vs pin | NO |
-| 21 | `test-cf-extrude-erode-tiny.cfg` | extrusion under 10x surface diffusion at one vent | pin F5 +R + `cf_extrude_erode_check.py` | `d led_extruded >= 5e3 m^2`; >= 30 deposited (genesis 2) markers; their count `<= 1.3x` the deposit at the initial marker density; densest top element `<= 1.3x` its frame-0 density; ledger residual `<= 1e-5` of led_total at every frame | YES |
+| 21 | `test-cf-extrude-erode-tiny.cfg` | extrusion under 10x surface diffusion at one vent; 4 kyr, 48 markers per element, restart at 3.5 kyr | pin F8 +R + `cf_extrude_erode_check.py` | `d led_extruded >= 5e3 m^2`; >= 30 deposited (genesis 2) markers; their count `<= 1.3x` the deposit at the initial marker density; densest top element `<= 1.3x` its frame-0 density; ledger residual `<= 1e-5` of led_total at every frame | YES |
 | 23 | `test-cf-extrude-rockmelt-tiny.cfg` | deposit markers under `fluid_source.melting_law` (conversion inert, tau 1e12 yr) | run to end + `cf_extr_fmelt_check.py` | last frame: every deposit marker has `fmelt == mat.rock_melt_solid_depletion` (-0.7) exactly; every host marker `|fmelt| <= 1e-6`; at least one deposit marker | YES |
 
 ### 3.6 Phase change

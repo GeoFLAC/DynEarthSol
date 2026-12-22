@@ -323,10 +323,11 @@ restart-cmp:
 #  21. Extrusion under erosion (test-cf-extrude-erode-tiny): a sustained source feeds one vent
 #      that 10x surface diffusion erodes ~as fast as lava lands (the c22pwsrc0r50v025 condition).
 #      compaction-flow-tests/cf_extrude_erode_check.py: deposited markers track the deposit (0.94 of its volume at the
-#      initial density; 1.82 when the extrusive balance booked the gross deposit), the vent does
-#      not densify (1.09x vs 1.84x) and the ledger closes at every frame (worst -5.9e-7; -1.46e-3
-#      with the per-deposit (V-dV)/V dilution). Erosion here takes melt with the solid (booked).
-#      Nodal-flux path, no facet gate; its restart check restarts at 4 kyr.
+#      initial density, 64 markers; 1.82 at 5 kyr when the extrusive balance booked the gross deposit), the
+#      vent does not densify (1.01x; 1.84x at 5 kyr in that defect) and the ledger closes at every frame
+#      (worst -2.7e-9; -1.46e-3 with the per-deposit (V-dV)/V dilution). Erosion here takes melt with the
+#      solid (booked). Nodal-flux path, no facet gate; 4 kyr, frames every 0.5 kyr; its restart check
+#      restarts at 3.5 kyr (frame 7).
 #  22. Top-row mean stress (test-top-mean-stress-tiny, no compaction flow): uniform elastic shortening of a
 #      free-topped box without gravity. Compaction-flow-tests/top_mean_stress_check.py: the top row carries the interior's
 #      sxx (ratio 0.9998); it froze at +0.008 vs -98.2 MPa while correct_surface_element zeroed dv.
@@ -394,6 +395,17 @@ restart-cmp:
 cf-t0:
 	${MAKE} cf-t0-run NDIMS=2
 
+# The same recipe in parallel groups (cf_t0_par.py): lines that share a case, a model or a folder stay
+# in order in one group; CF_T0_JOBS groups run at once, at 1 thread each, and the CF_T0_HEAVY cases
+# start first at CF_T0_HEAVY_OMP threads. 16 cores: 12 jobs. Add --self-pin on a host without pins.
+CF_T0_JOBS ?= 12
+CF_T0_HEAVY := compaction-flow-tests/test-cf-extrude-erode-tiny.cfg compaction-flow-tests/test-cf-phi-trigger-tiny.cfg \
+	compaction-flow-tests/test-cf-extrude-tiny.cfg
+CF_T0_HEAVY_OMP ?= 4
+cf-t0-par:
+	${PYTHON} cf_t0_par.py --jobs ${CF_T0_JOBS} --omp 1 --heavy "${CF_T0_HEAVY}" --omp-heavy ${CF_T0_HEAVY_OMP} \
+		--python ${PYTHON} --exe ../dynearthsol2d
+
 cf-t0-run:
 	${MAKE} cmp CASE=test-rect-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-linear-geotherm-tiny.cfg
@@ -453,10 +465,10 @@ cf-t0-run:
 		orig-compaction-flow-tests/test-cf-extrude-therm-tiny-frc.cfg/cf-extrude-therm-test.compaction \
 		cf-extrude-therm-test.compaction
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-2mat-tiny.cfg FRAME=6
-	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=8
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-extrude-erode-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_extrude_erode_check.py
-	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=5
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-extrude-erode-tiny.cfg FRAME=8
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-advonly-tiny.cfg
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-route-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-route-tiny-test DES_JSON=1 \
