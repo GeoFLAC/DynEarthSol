@@ -10,6 +10,7 @@
 #include "parameters.hpp"
 #include "matprops.hpp"
 #include "fields.hpp"
+#include "hydraulic_response.hpp"
 
 // Constant-compressibility fluid density; rho0 is referenced to p=0 and T0.
 #pragma acc routine seq
@@ -785,6 +786,7 @@ private:
         int_vec widths;
         double duration = 0;
         double_vec packed, response;
+        PressureMode mode;
     };
     std::unique_ptr<PressureCache> pressure_cache;
     struct Subcycle;

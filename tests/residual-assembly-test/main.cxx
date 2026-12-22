@@ -3365,6 +3365,46 @@ static void test_strain_pressure(bool scaled = false) {
     delete m->var.mat; delete m;
 }
 
+static void test_fast_pressure_mode() {
+    // Two sealed pairs. K has zero column sums. With F = h C^-1 the
+    // nonzero decay rates are k(F_1+F_2), independently of node order.
+    const int_vec nodes{1,3,4,6}, columns{1,3,1,3,4,6,4,6};
+    const std::vector<std::size_t> row{0,0,2,2,4,6,6,8};
+    double_vec weights{100,-100,-100,100,5,-5,-5,5}, scale{100,1,1,1};
+    const PressureStencil stencil{nodes,columns,row,weights,scale};
+    PressureMode mode;
+    double_vec current(7), older(7);
+    for (double storage_scale : {100.,80.}) {
+        scale[0] = storage_scale;
+        const double rate = 100*(storage_scale+1);
+        double bound = rate;
+        int degree = phi2_chebyshev_degree(bound);
+        const bool selected = separate_pressure_mode(stencil,2,false,degree,bound,mode,current,older);
+        check("isolated pressure mode selected",selected,1);
+        if (!selected) return;
+        check("pressure mode seed reuse",mode.reused,storage_scale != 100.);
+        check("fast mean pressure response",mode.response,(rate+std::expm1(-rate))/(rate*rate));
+        check("retained decay rate enclosed",bound >= 10 && bound < rate,1);
+        check("constant pressure preserved",mode.left[1]+mode.left[3],0);
+        check("sealed pair storage preserved",mode.right[1]/storage_scale+mode.right[3],0);
+        check("pressure mode normalization",mode.left[1]*mode.right[1]+mode.left[3]*mode.right[3],1);
+        for (int i : nodes) {
+            for (auto j = row[i]; j < row[i+1]; ++j) {
+                const double remaining = weights[j]-mode.correction[i]*mode.correction[columns[j]];
+                check("only fast block removed",remaining,i < 4 ? 0 : weights[j]);
+            }
+        }
+    }
+    // Equal largest rates leave no spectral saving, even with a cached seed.
+    scale = {1,1,1,1};
+    for (int j = 4; j < 8; ++j) weights[j] *= 20;
+    double bound = 200;
+    int degree = phi2_chebyshev_degree(bound);
+    check("repeated pressure rate rejected",separate_pressure_mode(stencil,2,false,degree,bound,mode,current,older),0);
+    check("original degree after rejection",degree,phi2_chebyshev_degree(200));
+    check("original bound after rejection",bound,200);
+}
+
 static void test_pressure_series() {
     // A two-row block needs six multiplies for one triangular product.
     check("no pressure doubling",pressure_doubling_work(2,.5),0);
@@ -4228,6 +4268,7 @@ int main(int argc, char** argv) {
     test_point_sources();
     test_well_screens();
     test_pressure_series();
+    test_fast_pressure_mode();
     test_fluid_heat_transport();
     test_strain_pressure();
     test_strain_pressure(true);

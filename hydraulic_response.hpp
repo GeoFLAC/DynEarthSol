@@ -15,7 +15,27 @@ void pressure_components(const Variables &var, const std::vector<std::array<int,
                          std::vector<int> &parent);
 bool mean_pressure_response(int n, double h, const double *capacity, double *response,
                             std::vector<double> &scratch);
-int phi2_chebyshev_degree(double bound);
+int phi2_chebyshev_degree(double bound, double error_share = 1);
+
+// A single pressure component in physical coordinates. Only the search
+// direction can survive a change of storage, time interval or stiffness.
+struct PressureMode {
+    int_vec support, previous_rows;
+    double_vec right, left, correction, seed, root_scale;
+    std::vector<long double> direction, image;
+    double response = 0, mean_increment = 0;
+    int iterations = 0;
+    bool reused = false;
+};
+
+struct PressureStencil {
+    const int_vec &nodes, &column;
+    const std::vector<std::size_t> &row;
+    const double_vec &weight, &scale;
+};
+
+bool separate_pressure_mode(const PressureStencil &stencil, int visits, bool device, int &degree, double &bound,
+                            PressureMode &mode, double_vec &current, double_vec &older);
 // A doubling uses three triangular products except for the last two.
 inline double pressure_doubling_work(double n, double bound)
 {

@@ -151,14 +151,14 @@ bool mean_pressure_response(int n, double h, const double *capacity, double *res
 // is at most twice the tail. Since T_k(cosh s) >= exp(ks)/2,
 // error <= 4 f(cosh s) exp(-(m+1)s) for degree m.
 // At a = B(cosh s-1)/2, f(cosh s) < exp(a)/a^2.
-int phi2_chebyshev_degree(double bound)
+int phi2_chebyshev_degree(double bound, double error_share)
 {
     const double eps = std::numeric_limits<double>::epsilon();
     if (!(bound > 0 && bound*std::sqrt(eps) <= 1)) return 0;
     const double log_inverse_epsilon = -std::log(eps);
     const double ellipse_log_radius = std::acosh(1+2*log_inverse_epsilon/bound);
     if (!std::isfinite(ellipse_log_radius)) return 0;
-    const double log_bound = 2*log_inverse_epsilon+std::log(4/(log_inverse_epsilon*log_inverse_epsilon));
+    const double log_bound = 2*log_inverse_epsilon+std::log(4/(error_share*log_inverse_epsilon*log_inverse_epsilon));
     return std::max(1,int(std::ceil(log_bound/ellipse_log_radius))-1);
 }
 
@@ -194,6 +194,17 @@ bool prefer_pressure_series(const std::vector<PressureLink> &coupling, const dou
     return pressure_series_work(degree,stages,active,links) < dense;
 }
 
+static double mean_pressure_factor(double x)
+{
+    if (x >= .5) return (x+std::expm1(-x))/(x*x);
+    double term = .5, sum = term;
+    for (int k = 3; ; ++k) {
+        term *= -x/k;
+        if (sum+term == sum) return sum;
+        sum += term;
+    }
+}
+
 void phi2_chebyshev_coefficients(double bound, int degree, double_vec &coef)
 {
     // DCT-I at the extrema. Reuse the cosine samples at all orders.
@@ -203,16 +214,7 @@ void phi2_chebyshev_coefficients(double bound, int degree, double_vec &coef)
     for (int j = 1; j < degree; ++j) cosine[2*degree-j] = cosine[j];
     for (int j = 0; j <= degree; ++j) {
         const double x = .5*bound*(1-cosine[j]);
-        if (x >= .5) value[j] = (x+std::expm1(-x))/(x*x);
-        else {
-            double term = .5, sum = term;
-            for (int k = 3; ; ++k) {
-                term *= -x/k;
-                if (sum+term == sum) break;
-                sum += term;
-            }
-            value[j] = sum;
-        }
+        value[j] = mean_pressure_factor(x);
     }
     // Pair the samples at z and -z. Even modes use the sum,
     // odd modes the difference. The midpoint occurs only once.
@@ -238,4 +240,200 @@ void phi2_chebyshev_coefficients(double bound, int degree, double_vec &coef)
         coef[k] = (k == degree ? 1. : 2.)*sum/degree;
         coef[0] -= coef[k];
     }
+}
+
+namespace {
+
+// S = sqrt(F) K sqrt(F), F = h C^-1. The largest diagonal supplies a
+// trial direction. Removing its row and column bounds lambda_2 from
+// above by interlacing. The remaining row sums need no extra search.
+int pressure_mode_budget(const PressureStencil &a, int visits, int degree, double_vec &root, int &peak)
+{
+    double diagonal = 0;
+    for (std::size_t i = 0; i < a.nodes.size(); ++i) {
+        const int n = a.nodes[i];
+        root[n] = std::sqrt(a.scale[i]);
+        for (auto j = a.row[n]; j < a.row[n+1]; ++j) {
+            if (a.column[j] != n) continue;
+            const double value = a.scale[i]*a.weight[j];
+            if (value > diagonal) {
+                diagonal = value;
+                peak = n;
+            }
+            break;
+        }
+    }
+    if (!(diagonal > 0 && std::isfinite(diagonal))) return 0;
+
+    double remaining = 0;
+    for (int n : a.nodes) {
+        if (n == peak) continue;
+        double sum = 0;
+        for (auto j = a.row[n]; j < a.row[n+1]; ++j) {
+            const int c = a.column[j];
+            if (c != peak) sum += std::fabs(a.weight[j])*root[c];
+        }
+        remaining = std::max(remaining,root[n]*sum);
+    }
+    if (!(remaining > 0 && remaining < diagonal)) return 0;
+    const int reduced = phi2_chebyshev_degree(remaining,.5);
+    if (!reduced || reduced >= degree) return 0;
+
+    // A normalized power sweep also scales, normalizes and compares
+    // vectors. Reserve two products for the residual and three for bounds.
+    const int budget = visits*(degree-reduced)/2-5;
+    const double estimate = std::log(std::numeric_limits<double>::epsilon())/std::log(remaining/diagonal);
+    return estimate < budget ? budget : 0;
+}
+
+template <class Real, class Vector>
+Real symmetric_product(const PressureStencil &a, const double_vec &root, const Vector &x, int n)
+{
+    Real sum = 0;
+    for (auto j = a.row[n]; j < a.row[n+1]; ++j) {
+        const int c = a.column[j];
+        sum += Real(a.weight[j])*root[c]*x[c];
+    }
+    return root[n]*sum;
+}
+
+// The seed may be sparse. Apply the complete operator twice before
+// accepting it, so neither sparsification nor reuse bypasses the residual.
+bool check_pressure_mode(const PressureStencil &a, PressureMode &mode)
+{
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const auto &root = mode.root_scale;
+    auto &x = mode.direction;
+    auto &product = mode.image;
+    x.resize(root.size());
+    product.resize(root.size());
+    long double norm = 0;
+    for (int n : a.nodes) {
+        x[n] = symmetric_product<long double>(a,root,mode.seed,n);
+        norm += x[n]*x[n];
+    }
+    if (!(norm > 0 && std::isfinite(norm))) return false;
+    norm = std::sqrt(norm);
+    for (int n : a.nodes) x[n] /= norm;
+    long double theta = 0;
+    for (int n : a.nodes) {
+        product[n] = symmetric_product<long double>(a,root,x,n);
+        theta += x[n]*product[n];
+    }
+    if (!(theta > 0 && std::isfinite(theta))) return false;
+    long double residual2 = 0;
+    for (int n : a.nodes) {
+        const long double r = product[n]-theta*x[n];
+        residual2 += r*r;
+    }
+    // Duhamel bounds the cross term, second-order remainder and the
+    // rank-one change of the orthogonal block of phi_2 respectively.
+    const auto error = std::sqrt(residual2)/(2*theta)+residual2/24+residual2/(6*theta);
+    if (!(error <= eps/2)) return false;
+
+    mode.support.clear();
+    mode.right.resize(x.size());
+    mode.left.resize(x.size());
+    mode.correction.resize(x.size());
+    const double rate = double(theta), divisor = std::sqrt(rate);
+    for (int n : a.nodes) {
+        mode.right[n] = root[n]*x[n];
+        mode.left[n] = x[n]/root[n];
+        mode.correction[n] = (product[n]/divisor)/root[n];
+        if (product[n] || x[n]) mode.support.push_back(n);
+        if (!std::isfinite(mode.left[n]) || !std::isfinite(mode.correction[n])) return false;
+    }
+    mode.response = mean_pressure_factor(rate);
+    return std::isfinite(mode.response);
+}
+
+bool find_pressure_mode(const PressureStencil &a, PressureMode &mode, int peak, int budget,
+                        double_vec &x, double_vec &product)
+{
+    const double eps = std::numeric_limits<double>::epsilon();
+    mode.reused = mode.seed.size() == x.size() && mode.previous_rows == a.nodes && mode.seed[peak] != 0;
+    mode.seed.resize(x.size());
+    for (int n : a.nodes) x[n] = mode.reused ? mode.seed[n] : double(n == peak);
+    mode.previous_rows.clear();
+    for (int i = 1; i <= budget; ++i) {
+        double norm = 0;
+        for (int n : a.nodes) {
+            product[n] = symmetric_product<double>(a,mode.root_scale,x,n);
+            norm += product[n]*product[n];
+        }
+        if (!(norm > 0 && std::isfinite(norm))) return false;
+        const double inverse = 1/std::sqrt(norm);
+        double change = 0;
+        for (int n : a.nodes) {
+            product[n] *= inverse;
+            change = std::max(change,std::fabs(product[n]-x[n]));
+        }
+        if (change <= eps) {
+            for (int n : a.nodes) mode.seed[n] = std::fabs(product[n]) < eps ? 0 : product[n];
+            mode.iterations = i;
+            if (!check_pressure_mode(a,mode)) return false;
+            mode.previous_rows = a.nodes;
+            return true;
+        }
+        x.swap(product);
+    }
+    return false;
+}
+
+// Bound F(K-cc^T) by weighted absolute row sums. Off-stencil entries
+// factor, so the bound costs one stencil traversal per scaling.
+double remaining_pressure_bound(const PressureStencil &a, const PressureMode &mode,
+                                double_vec &scale, double_vec &next)
+{
+    const auto &c = mode.correction;
+    for (int n : a.nodes) scale[n] = mode.root_scale[n];
+    double best = std::numeric_limits<double>::infinity();
+    for (int pass = 0; pass < 3; ++pass) {
+        long double total = 0;
+        for (int n : mode.support) total += std::fabs(c[n])*scale[n];
+        double upper = 0;
+        for (std::size_t i = 0; i < a.nodes.size(); ++i) {
+            const int n = a.nodes[i];
+            double sum = 0;
+            long double outside = total;
+            for (auto j = a.row[n]; j < a.row[n+1]; ++j) {
+                const int m = a.column[j];
+                sum += std::fabs(a.weight[j]-c[n]*c[m])*scale[m];
+                outside -= std::fabs(c[m])*scale[m];
+            }
+            next[n] = a.scale[i]*(sum+std::fabs(c[n])*std::max(0.L,outside));
+            if (!std::isfinite(next[n])) return std::numeric_limits<double>::infinity();
+            upper = std::max(upper,next[n]/scale[n]);
+            if (!next[n]) next[n] = scale[n];
+        }
+        best = std::min(best,upper);
+        scale.swap(next);
+    }
+    return best;
+}
+
+} // namespace
+
+bool separate_pressure_mode(const PressureStencil &a, int visits, bool device, int &degree, double &bound,
+                            PressureMode &mode, double_vec &current, double_vec &older)
+{
+    int peak = -1;
+    mode.root_scale.resize(current.size());
+    const int budget = pressure_mode_budget(a,visits,degree,mode.root_scale,peak);
+    if (!budget || !find_pressure_mode(a,mode,peak,budget,current,older)) return false;
+    const double margin = bound*(a.nodes.size()+1)*std::numeric_limits<double>::epsilon();
+    const double remaining = remaining_pressure_bound(a,mode,current,older)+margin;
+    const int reduced = phi2_chebyshev_degree(remaining,.5);
+    if (!reduced || reduced >= degree) return false;
+
+    const double rows = a.nodes.size(), links = a.weight.size(), support = mode.support.size();
+    const double setup = (2*mode.iterations+10)*(3*links+4*rows);
+    // The device evaluates a local dot only for rows touched by c.
+    const double products = device ? support : 1;
+    const double projection = visits*((3*support*products+2*rows)*reduced+6*support);
+    if (setup+projection+pressure_series_work(reduced,visits,rows,links) >=
+        pressure_series_work(degree,visits,rows,links)) return false;
+    bound = remaining;
+    degree = reduced;
+    return true;
 }

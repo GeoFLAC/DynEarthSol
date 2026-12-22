@@ -550,6 +550,49 @@ saved over the estimated RKL2 cycles. If neither exponential method
 fits, the stabilized or Euler path remains available. The cost estimates do
 not change stability or mass checks.
 
+**Separate an isolated fast pressure mode when it saves work.**
+One rapidly decaying mode can set the degree for every row. With
+$F=d C^{-1}$ and $S=F^{1/2}K_{FF}F^{1/2}$, deleting the row and column
+of the largest diagonal gives a principal submatrix. Its absolute row
+norm bounds the second eigenvalue from above by interlacing. The
+largest diagonal bounds the first eigenvalue from below. DES uses
+this gap estimate to budget power iterations against the sweeps they
+could save. A previous vector with the same rows can seed the search.
+The current operator always determines acceptance.
+
+For a unit direction $u$ in the range of $S$, set $\theta=u^TSu$,
+$z=Su/\sqrt{\theta}$ and $P=I-uu^T$. In storage-scaled coordinates,
+the mean pressure factor $g(s)=\varphi_2(-s)$ is evaluated as
+$$
+ g(S)b \simeq P g(S-zz^T)P b + g(\theta)u(u^Tb).
+$$
+This is exact for an eigenvector. The remaining operator is positive
+semidefinite since it factors as $S^{1/2}(I-ww^T)S^{1/2}$ with
+$w=S^{1/2}u/\sqrt{\theta}$. The original nullspace retains $g(0)=1/2$.
+Each sweep includes the rank-one correction, so roundoff in the fast
+direction cannot reintroduce its large eigenvalue. The final flux
+still uses the original $K_{:F}$, including reservoir and slow rows.
+
+With $\rho=\|Su-\theta u\|_2$, the mode error in exact arithmetic is
+bounded in operator norm by
+$$
+ \rho/(2\theta)+\rho^2/24+\rho^2/(6\theta).
+$$
+In the basis of $u$ and its orthogonal complement, dropping the off-diagonal
+blocks of $S$ gives the first two terms. In the integral for $g$, the
+first Duhamel term has norm at most $\rho(1-e^{-t\theta})/\theta$ and the
+remainder at most $t^2\rho^2/2$, each integrated with weight $1-t$ on
+$[0,1]$. The orthogonal block changes by at most $\rho^2/\theta$ under
+the rank-one correction, giving the last term. DES reserves half the
+interpolation tolerance for this test and half for the reduced series.
+
+DES recomputes the weighted row bound of the remaining operator and
+charges setup and projection work before accepting the lower degree.
+OpenMP threads repeat a short sparse dot product to avoid another
+barrier. Device rows compute it only where the correction is nonzero.
+When any response column needs a ghost, DES keeps the original series
+on all ranks to preserve the dependencies of the batched halo exchange.
+
 For a pressure region crossing MPI partitions, the first application
 measures the cost of exchanging a single layer relative to local work.
 When communication dominates, DES can advance several Chebyshev terms
