@@ -2551,9 +2551,17 @@ struct HydraulicStep::Subcycle {
     int column_end = 0, columns = 0, batch = 0;
     double interface_ratio = 0;
     void extend_stencil();
+    int smallest_partition = 0, busiest_partition = 0;
+    double largest_diagonal = 0, second_diagonal = 0;
+    PressureMatrix shared_matrix;
+    int_vec shared_rows;
+    double_vec shared_scale;
+    bool assemble_shared_pressure_rows(const double_vec &column_by_node, double_vec &index);
+    bool prepare_shared_modes(const double_vec &column_by_node, int visits, bool device,
+                              PressureModes &candidate, int &degree);
 #endif
     double_vec series, factor, current, older;
-    PressureMode *mode = nullptr;
+    PressureModes *modes = nullptr;
     template<bool split>
     void apply_pressure_series(const Variables &var, const double *flux);
     void build_pressure_rows(const Variables &var, const double_vec &column_by_node,
@@ -2561,7 +2569,7 @@ struct HydraulicStep::Subcycle {
                              const std::vector<PressureLink> &coupling);
     bool limit_rkl_cycle(double interval, double stage_limit);
     double pressure_spectral_bound();
-    bool prepare_chebyshev_response(PressureMode &candidate, const Variables &var, const double_vec &column_by_node, const double_vec &row_dt_limit,
+    bool prepare_chebyshev_response(PressureModes &candidate, const Variables &var, const double_vec &column_by_node, const double_vec &row_dt_limit,
                                     int_vec &node_by_column,
                                     const std::vector<PressureLink> &coupling, double saved);
     void compute_mean_pressure_increment(const Variables &var, const double *flux);
@@ -4373,7 +4381,7 @@ bool HydraulicStep::ResponsePlan::prepare_operator()
         run.column_end = offset+columns;
         run.columns = count;
 #endif
-        return run.prepare_chebyshev_response(step.pressure_cache->mode,var,column_by_node,bounds,position,coupling,saved);
+        return run.prepare_chebyshev_response(step.pressure_cache->modes,var,column_by_node,bounds,position,coupling,saved);
     }
 
     return prepare_dense(h);
@@ -4597,8 +4605,7 @@ void HydraulicStep::Subcycle::build_pressure_rows(const Variables &var, const do
                                                   const double_vec &row_dt_limit, int_vec &node_by_column,
                                                   const std::vector<PressureLink> &coupling)
 {
-    // Retain only the existing P1 links, with local (including ghost)
-    // column numbers. No global response matrix or per-stage gather.
+    // Retain the original P1 links for conservative fluxes, including ghosts.
     current.resize(var.nnode);
     auto &diagonal_scale = current;
     for (int n = 0; n < var.nnode; ++n) {
@@ -4638,6 +4645,13 @@ double HydraulicStep::Subcycle::pressure_spectral_bound()
             const double abs_weight = std::fabs(weights[j]);
             row_sum += abs_weight;
             scaled_sum += abs_weight*scale[response_column[j]];
+#ifdef USEMPI
+            if (mpi && response_column[j] == n) {
+                const double d = factor[i]*weights[j];
+                second_diagonal = std::max(second_diagonal,std::min(largest_diagonal,d));
+                largest_diagonal = std::max(largest_diagonal,d);
+            }
+#endif
         }
         const double next = factor[i]*scaled_sum;
         next_scale[n] = next > 0 && std::isfinite(next) ? next : scale[n];
@@ -4662,8 +4676,13 @@ double HydraulicStep::Subcycle::pressure_spectral_bound()
 #ifdef USEMPI
     if (mpi) {
         const double ghosts_per_owner = double(scale.size()-owned_nodes)/std::max(1,owned_nodes);
-        double info[] = {unscaled,double(response_uses_ghosts),ghosts_per_owner,scaled,refined};
-        mpi->maximum(info,5);
+        double info[] = {unscaled,double(response_uses_ghosts),ghosts_per_owner,scaled,refined,
+                         -double(owned_nodes),double(stiff.size()),largest_diagonal,second_diagonal};
+        mpi->maximum(info,9);
+        largest_diagonal = info[7];
+        second_diagonal = info[8];
+        smallest_partition = int(-info[5]);
+        busiest_partition = int(info[6]);
         scaled = info[3];
         refined = info[4];
         interface_ratio = info[2];
@@ -4676,7 +4695,85 @@ double HydraulicStep::Subcycle::pressure_spectral_bound()
     return best > 0 ? std::min(unscaled,best) : unscaled;
 }
 
-bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureMode &candidate, const Variables &var, const double_vec &column_by_node,
+#ifdef USEMPI
+// Each owner fills disjoint CSR slices, including its storage factors.
+bool HydraulicStep::Subcycle::assemble_shared_pressure_rows(const double_vec &column_by_node, double_vec &index)
+{
+    for (int n : stiff)
+        index[int(column_by_node[n])] = 1+response_index[n+1]-response_index[n];
+    mpi->sum(index.data(),columns);
+    auto &matrix = shared_matrix;
+    matrix.row.resize(response_rows+1);
+    // Reuse the row counts for the global-to-active permutation.
+    int active = 0;
+    for (int i = 0; i < columns; ++i) {
+        if (!index[i]) continue;
+        matrix.row[active+1] = matrix.row[active]+std::size_t(index[i]-1);
+        index[i] = active++;
+    }
+    const auto links = matrix.row.back();
+    if (links > std::size_t((std::numeric_limits<int>::max()-response_rows)/2)) return false;
+    const auto row_id = [&](int n) { return int(index[int(column_by_node[n])]); };
+    double_vec packed(response_rows+2*links);
+    for (std::size_t i = 0; i < stiff.size(); ++i) {
+        const int n = stiff[i], r = row_id(n);
+        packed[r] = factor[i];
+        auto pos = response_rows+2*matrix.row[r];
+        for (auto j = response_index[n]; j < response_index[n+1]; ++j) {
+            packed[pos++] = row_id(response_column[j]);
+            packed[pos++] = weights[j];
+        }
+    }
+    mpi->sum(packed.data(),int(packed.size()));
+    shared_scale.assign(packed.begin(),packed.begin()+response_rows);
+    shared_rows.resize(response_rows);
+    for (int i = 0; i < response_rows; ++i) shared_rows[i] = i;
+    matrix.column.resize(links);
+    matrix.weight.resize(links);
+    for (std::size_t j = 0; j < links; ++j) {
+        matrix.column[j] = int(packed[response_rows+2*j]);
+        matrix.weight[j] = packed[response_rows+2*j+1];
+    }
+    return true;
+}
+
+// A mode can cross many halo layers. When the entire active graph fits
+// on one partition, assemble its sparse rows once in owner order. This
+// trades the halo rounds of the recurrence for one sum per forcing.
+bool HydraulicStep::Subcycle::prepare_shared_modes(const double_vec &column_by_node, int visits, bool device,
+                                                   PressureModes &candidate, int &degree)
+{
+    if (response_rows > smallest_partition || columns > smallest_partition ||
+        double(degree)*busiest_partition <= response_rows) return false;
+
+    double_vec index(columns);
+    if (!assemble_shared_pressure_rows(column_by_node,index)) return false;
+    const auto &matrix = shared_matrix;
+    const PressureStencil op{shared_rows,matrix.column,matrix.row,matrix.weight,shared_scale};
+    int reduced = degree;
+    double bound = radius;
+    // Local seeds need not agree on different ranks. Restart the search
+    // when switching from partition-local to shared indexing.
+    if (!candidate.shared) candidate.previous_rows.clear();
+    candidate.shared = true;
+    const bool selected = separate_pressure_modes(op,visits,device,reduced,bound,candidate,current,older);
+    const bool cheaper = double(reduced)*response_rows < double(degree)*busiest_partition;
+    if (mpi->maximum(double(!selected || !cheaper))) {
+        candidate.previous_rows.clear();
+        shared_rows.clear();
+        return false;
+    }
+    const auto row_id = [&](int n) { return int(index[int(column_by_node[n])]); };
+    first_column = stiff.empty() ? 0 : row_id(stiff.front());
+    for (int &n : response_column) n = row_id(n);
+    response_uses_ghosts = false;
+    degree = reduced;
+    radius = bound;
+    return true;
+}
+#endif
+
+bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureModes &candidate, const Variables &var, const double_vec &column_by_node,
                                                          const double_vec &row_dt_limit, int_vec &node_by_column,
                                                          const std::vector<PressureLink> &coupling,
                                                          double saved)
@@ -4689,19 +4786,28 @@ bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureMode &candidate
     int degree = phi2_chebyshev_degree(radius);
     const double sweeps = double(intervals)*exponential_substeps_per_cycle*response_rows;
     if (!degree || degree*(degree+sweeps) > saved) return false;
-    // A rank-one correction connects its entire support. The distributed
-    // stencil exchange only covers the original P1 neighbors.
+    const int visits = intervals*exponential_substeps_per_cycle;
+#ifdef ACC
+    const bool device = des_acc_offload_enabled() && var.nnode >= 256;
+#else
+    const bool device = false;
+#endif
     if (!response_uses_ghosts && !stiff.empty()) {
         const PressureStencil stencil{stiff,response_column,response_index,weights,factor};
-        const int visits = intervals*exponential_substeps_per_cycle;
-#ifdef ACC
-        const bool device = true;
-#else
-        const bool device = false;
+#ifdef USEMPI
+        candidate.shared = false;
 #endif
-        if (separate_pressure_mode(stencil,visits,device,degree,radius,candidate,current,older))
-            mode = &candidate;
+        if (separate_pressure_modes(stencil,visits,device,degree,radius,candidate,current,older))
+            modes = &candidate;
     }
+#ifdef USEMPI
+    // Each local runner-up bounds the principal row norm from below.
+    // Skip the gather if even this optimistic gap cannot pay for a search.
+    else if (mpi && response_uses_ghosts &&
+             (!second_diagonal || pressure_iteration_budget(largest_diagonal,second_diagonal,degree,visits)) &&
+             prepare_shared_modes(column_by_node,visits,device,candidate,degree))
+        modes = &candidate;
+#endif
     phi2_chebyshev_coefficients(radius,degree,series);
 #ifdef USEMPI
     if (mpi && response_uses_ghosts) column_ids.assign(column_by_node.begin(),column_by_node.end());
@@ -5186,45 +5292,31 @@ void HydraulicStep::classify_transport(const Param &param, const Variables &var,
 
 // Project in the storage metric. Store the analytic response once and
 // remove leakage along this direction before restoring it at the end.
-static void project_pressure_mode(const Variables &var, PressureMode &mode,
-                                  double *current, double *result, double head)
+template<bool restore>
+static void project_pressure_modes(const Variables &var, PressureModes &modes,
+                                   double *current, double *result, double head)
 {
-    const int size = int(mode.support.size());
-    const int *nodes = mode.support.data();
-    const double *left = mode.left.data(), *right = mode.right.data();
-    const double response = mode.response;
-    double *mean = &mode.mean_increment;
-    #pragma acc serial async deviceptr(nodes,left,right,current,result,mean) if(des_acc_offload_enabled() && var.nnode >= 256)
+    const int count = int(modes.projections.size());
+    const int *nodes = modes.support.data();
+    const double *left = modes.left.data(), *right = modes.right.data();
+    auto *basis = modes.projections.data();
+    // Apply nested projections in reverse order on the way back.
+    #pragma acc serial async deviceptr(nodes,left,right,current,result,basis) if(des_acc_offload_enabled() && var.nnode >= 256)
     {
-        double projection = 0;
-        for (int j = 0; j < size; ++j) {
-            const int n = nodes[j];
-            projection += left[n]*current[n];
-        }
-        *mean = response*projection;
-        for (int j = 0; j < size; ++j) {
-            const int n = nodes[j];
-            current[n] -= projection*right[n];
-            result[n] = head*current[n];
-        }
-    }
-}
-
-static void restore_pressure_mode(const Variables &var, const PressureMode &mode, double *result)
-{
-    const int size = int(mode.support.size());
-    const int *nodes = mode.support.data();
-    const double *left = mode.left.data(), *right = mode.right.data(), *mean = &mode.mean_increment;
-    #pragma acc serial async deviceptr(nodes,left,right,result,mean) if(des_acc_offload_enabled() && var.nnode >= 256)
-    {
-        double projection = 0;
-        for (int j = 0; j < size; ++j) {
-            const int n = nodes[j];
-            projection += left[n]*result[n];
-        }
-        for (int j = 0; j < size; ++j) {
-            const int n = nodes[j];
-            result[n] += (*mean-projection)*right[n];
+        for (int k = 0; k < count; ++k) {
+            auto &mode = basis[restore ? count-1-k : k];
+            double projection = 0;
+            for (auto j = mode.begin; j < mode.end; ++j)
+                projection += left[j]*(restore ? result[nodes[j]] : current[nodes[j]]);
+            if constexpr (!restore) mode.mean_increment = mode.response*projection;
+            for (auto j = mode.begin; j < mode.end; ++j) {
+                const int n = nodes[j];
+                if constexpr (restore) result[n] += (mode.mean_increment-projection)*right[j];
+                else {
+                    current[n] -= projection*right[j];
+                    result[n] = head*current[n];
+                }
+            }
         }
     }
 }
@@ -5246,33 +5338,50 @@ static inline double pressure_mode_product(int size, const int *nodes, const dou
 // increments here and receive the same conservative K_:F correction below.
 void HydraulicStep::Subcycle::compute_mean_pressure_increment(const Variables &var, const double *flux)
 {
-    if (mode) apply_pressure_series<true>(var,flux);
+    if (modes && modes->implicit_tail) apply_pressure_series<true>(var,flux);
     else apply_pressure_series<false>(var,flux);
 }
 
 template<bool split>
 void HydraulicStep::Subcycle::apply_pressure_series(const Variables &var, const double *flux)
 {
-    const int size = split ? int(mode->support.size()) : 0;
-    const int *nodes = split ? mode->support.data() : nullptr;
-    const double *correction = split ? mode->correction.data() : nullptr;
+    const int size = split ? int(modes->projections.back().end-modes->projections.back().begin) : 0;
+    const int *nodes = split ? modes->support.data()+modes->projections.back().begin : nullptr;
+    const double *correction = split ? modes->correction.data() : nullptr;
 #ifdef USEMPI
     if (batch > 1 && layers.empty()) extend_stencil();
     const bool measure = mpi && response_uses_ghosts && batch == 0;
     std::pair<double,double> start;
     if (measure) start = mpi->clock_and_communication();
 #endif
-    const int count = int(drive.size()), degree = int(series.size())-1;
+    int count = int(drive.size());
+    const int degree = int(series.size())-1;
     const int *ids = stiff.data(), *col = response_column.data();
     const std::size_t *row = response_index.data();
     const double *link = weights.data(), *source = drive.data(), *scale = factor.data();
+    const PressureMatrix *matrix = nullptr;
+#ifdef USEMPI
+    if (!shared_rows.empty()) {
+        matrix = &shared_matrix;
+        count = response_rows;
+        ids = shared_rows.data();
+        source = nullptr; // The owner already added the storage source.
+        scale = shared_scale.data();
+    }
+#endif
+    if (modes && !modes->reduced.row.empty()) matrix = &modes->reduced;
+    if (matrix) {
+        col = matrix->column.data();
+        row = matrix->row.data();
+        link = matrix->weight.data();
+    }
     const double head = series[0], width = 2/radius;
     double *result = forcing.data(), *prev = older.data(), *curr = current.data();
 #if defined(_OPENMP) && !defined(ACC)
     // Each row reads the scale, both iterates and the accumulated
     // response in addition to one vector gather per stencil entry.
     const int team = omp_get_max_threads();
-    const auto reads = weights.size()+4*std::size_t(count);
+    const auto reads = (matrix ? matrix->weight.size() : weights.size())+4*std::size_t(count);
     const bool parallel_rows = count >= team && reads/team >= 128;
     #pragma omp parallel default(none) shared(var) firstprivate(ids,col,row,link,source,scale,flux) \
         firstprivate(result,prev,curr,head,width,count,degree,size,nodes,correction) if(parallel_rows)
@@ -5282,14 +5391,14 @@ void HydraulicStep::Subcycle::apply_pressure_series(const Variables &var, const 
     #pragma acc parallel loop gang vector async deviceptr(ids,source,scale,flux,result,curr) if(des_acc_offload_enabled() && var.nnode >= 256)
     for (int i = 0; i < count; ++i) {
         const int n = ids[i];
-        curr[n] = scale[i]*(flux[n]+source[i]);
+        curr[n] = scale[i]*(source ? flux[n]+source[i] : flux[n]);
         result[n] = head*curr[n];
     }
-    if constexpr (split) {
+    if (modes) {
 #if defined(_OPENMP) && !defined(ACC)
         #pragma omp single
 #endif
-        project_pressure_mode(var,*mode,curr,result,head);
+        project_pressure_modes<false>(var,*modes,curr,result,head);
     }
     for (int k = 1; k <= degree; ++k) {
 #ifdef USEMPI
@@ -5347,7 +5456,7 @@ void HydraulicStep::Subcycle::apply_pressure_series(const Variables &var, const 
 #if defined(_OPENMP) && !defined(ACC)
     }
 #endif
-    if constexpr (split) restore_pressure_mode(var,*mode,result);
+    if (modes) project_pressure_modes<true>(var,*modes,curr,result,head);
     #pragma acc wait
 #ifdef USEMPI
     if (mpi && response_uses_ghosts) {
@@ -5371,7 +5480,12 @@ void HydraulicStep::Subcycle::apply_pressure_series(const Variables &var, const 
 
 void HydraulicStep::prepare_forcing(const Variables &var, Subcycle &run)
 {
-    if (!run.series.empty()) {
+#ifdef USEMPI
+    const bool shared = !run.shared_rows.empty();
+#else
+    constexpr bool shared = false;
+#endif
+    if (!shared && !run.series.empty()) {
         run.compute_mean_pressure_increment(var,rate.data());
         return;
     }
@@ -5382,13 +5496,14 @@ void HydraulicStep::prepare_forcing(const Variables &var, Subcycle &run)
     const int *ids = run.stiff.data();
     const double *source = run.drive.data();
 #ifdef USEMPI
-    if (run.mpi) std::fill(run.forcing.begin(),run.forcing.end(),0.);
+    if (run.mpi) std::fill_n(rhs,shared ? run.response_rows : int(run.forcing.size()),0.);
 #endif
     #pragma acc parallel loop deviceptr(ids,source,rhs) copyin(step[0:1]) if(des_acc_offload_enabled() && var.nnode >= 256)
     for (int i = 0; i < columns; ++i)
         rhs[offset+i] = step->rate[ids[i]]+source[i];
 #ifdef USEMPI
-    if (run.mpi) run.mpi->sum(rhs,int(run.forcing.size()));
+    if (run.mpi) run.mpi->sum(rhs,shared ? run.response_rows : int(run.forcing.size()));
+    if (shared) run.compute_mean_pressure_increment(var,rhs);
 #endif
 }
 
@@ -5998,9 +6113,10 @@ void HydraulicStep::report_transport(const Param &param, const Variables &var, c
                     static_cast<unsigned long long>(run.hydraulic_substeps),std::size_t(run.response_rows),run.blocks);
         if (!run.series.empty())
             std::printf("  Hydraulic matrix-free degree %zu, scaled bound %.8g\n",run.series.size()-1,run.radius);
-        if (run.mode)
-            std::printf("  Hydraulic fast pressure mode %zu nodes, %d iterations, reused %d\n",
-                        run.mode->support.size(),run.mode->iterations,int(run.mode->reused));
+        if (run.modes)
+            std::printf("  Hydraulic fast pressure mode %zu nodes, %d iterations, reused %d, rank %zu\n",
+                        run.modes->support.size(),run.modes->iterations,int(run.modes->reused),
+                        run.modes->projections.size());
 #ifdef USEMPI
         if (!run.layers.empty())
             std::printf("  Hydraulic stencil depth %zu\n",run.layers.size());

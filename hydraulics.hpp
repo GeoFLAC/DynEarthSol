@@ -786,7 +786,7 @@ private:
         int_vec widths;
         double duration = 0;
         double_vec packed, response;
-        PressureMode mode;
+        PressureModes modes;
     };
     std::unique_ptr<PressureCache> pressure_cache;
     struct Subcycle;

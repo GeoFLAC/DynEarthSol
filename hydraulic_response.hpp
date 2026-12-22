@@ -17,15 +17,31 @@ bool mean_pressure_response(int n, double h, const double *capacity, double *res
                             std::vector<double> &scratch);
 int phi2_chebyshev_degree(double bound, double error_share = 1);
 
-// A single pressure component in physical coordinates. Only the search
-// direction can survive a change of storage, time interval or stiffness.
-struct PressureMode {
+struct PressureMatrix {
+    int_vec column;
+    std::vector<std::size_t> row;
+    double_vec weight;
+};
+
+// Compact left and right vectors for the two projections. Their
+// supports can overlap. Only the starting directions survive a step.
+struct PressureModes {
+    struct Projection {
+        std::size_t begin, end;
+        double response, mean_increment;
+    };
+    std::vector<Projection> projections;
     int_vec support, previous_rows;
-    double_vec right, left, correction, seed, root_scale;
+    struct Seed { int_vec nodes; double_vec values; };
+    std::vector<Seed> seeds;
+    double_vec left, right, root_scale, correction;
     std::vector<long double> direction, image;
-    double response = 0, mean_increment = 0;
+    PressureMatrix reduced, scratch;
+#ifdef USEMPI
+    bool shared = false;
+#endif
+    bool implicit_tail = false, reused = false;
     int iterations = 0;
-    bool reused = false;
 };
 
 struct PressureStencil {
@@ -34,8 +50,9 @@ struct PressureStencil {
     const double_vec &weight, &scale;
 };
 
-bool separate_pressure_mode(const PressureStencil &stencil, int visits, bool device, int &degree, double &bound,
-                            PressureMode &mode, double_vec &current, double_vec &older);
+int pressure_iteration_budget(double diagonal, double remaining, int degree, int visits);
+bool separate_pressure_modes(const PressureStencil &stencil, int visits, bool device, int &degree, double &bound,
+                            PressureModes &modes, double_vec &current, double_vec &older);
 // A doubling uses three triangular products except for the last two.
 inline double pressure_doubling_work(double n, double bound)
 {

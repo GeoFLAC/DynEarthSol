@@ -550,7 +550,7 @@ saved over the estimated RKL2 cycles. If neither exponential method
 fits, the stabilized or Euler path remains available. The cost estimates do
 not change stability or mass checks.
 
-**Separate an isolated fast pressure mode when it saves work.**
+**Separate fast pressure modes while they save work.**
 One rapidly decaying mode can set the degree for every row. With
 $F=d C^{-1}$ and $S=F^{1/2}K_{FF}F^{1/2}$, deleting the row and column
 of the largest diagonal gives a principal submatrix. Its absolute row
@@ -586,14 +586,33 @@ $[0,1]$. The orthogonal block changes by at most $\rho^2/\theta$ under
 the rank-one correction, giving the last term. DES reserves half the
 interpolation tolerance for this test and half for the reduced series.
 
-DES recomputes the weighted row bound of the remaining operator and
-charges setup and projection work before accepting the lower degree.
-OpenMP threads repeat a short sparse dot product to avoid another
-barrier. Device rows compute it only where the correction is nonzero.
-When any response column needs a ghost, DES keeps the original series
-on all ranks to preserve the dependencies of the batched halo exchange.
+DES applies the same test to the remaining operator. A new direction
+can overlap earlier ones. Apply the input projections in search order
+and restore the responses in reverse order. In the storage norm every
+projection is contractive, so the error bounds add. All modes share
+one half of the error budget. The polynomial gets the other half.
 
-For a pressure region crossing MPI partitions, the first application
+For a short correction, DES inserts every entry of the outer product
+into the sparse recurrence, including new links. The work estimate
+charges the extra links on every sweep and limits the resulting
+stencil to twice the original link count. A larger correction can
+instead be the last term, applied by one sparse dot product per
+OpenMP thread or per affected device row. The search stops when
+setup and the lower-degree recurrence would cost more than the
+current plan. A repeated largest rate gives no gap for this search.
+
+For a graph spanning MPI partitions, the candidate rows must fit
+within the smallest owned node count. A bound from each rank's
+second-largest diagonal can rule out a search before any rows move.
+Each owner then contributes its part of the sparse active matrix
+and storage factors once per setup. Every rank must accept the split,
+and the new degree times the global active row count must be smaller
+than the old degree times the largest local active count. Each forcing
+then needs one sum of disjoint owner contributions. All ranks evaluate
+the same reduced series without exchanging iterates. The full flux
+correction remains on the owners.
+
+For a distributed region that keeps the halo path, the first application
 measures the cost of exchanging a single layer relative to local work.
 When communication dominates, DES can advance several Chebyshev terms
 per exchange using a [matrix powers kernel](https://bebop.cs.berkeley.edu/pubs/mohiyuddin2008-ipdps-akx.pdf).
