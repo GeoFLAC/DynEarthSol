@@ -123,10 +123,9 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
     phi, alpha = mat['porosity'], mat['biot']
     rho = (1-phi)*rho_s + phi*rho_f
     inverse_biot = phi/mat['fluid_bulk'] + (alpha-phi)/mat['grain_bulk']
-    modulus = mat['bulk'] + 4*mat['shear']/3
-    if feedback or rheology == 'viscous':
-        modulus += alpha**2/inverse_biot
-    expected = .5*h/(5*math.sqrt(modulus/rho))
+    feedback_bulk = alpha**2/inverse_biot if feedback or rheology == 'viscous' else 0.
+    stiffness = 4*mat['bulk'] + .25*(dim+1)**2*feedback_bulk
+    expected = .5*h*math.sqrt(rho/stiffness)
     if permeability:
         storage = inverse_biot
         if not feedback:
@@ -146,6 +145,52 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
         p += alpha*speed*dt/inverse_biot
     np.testing.assert_allclose(model.read_field(after, 'pore pressure'), p, rtol=2e-13, atol=0)
     return model, dict(dimension=dim, expected_dt_s=expected, accepted_dt_s=dt)
+
+
+def dry_wave_limit(exe, folder, dim):
+    """Compare a sealed block to the identical dry mesh as phi and alpha vanish."""
+    report = {}
+    for mode in ('physical', 'scaled', 'gvs', 'gvs-floor'):
+        cfg = saturated_block(dim)
+        cfg['control'].update(fixed_dt='0', dt_fraction='1', damping_option='0',
+                              is_quasi_static=str(mode != 'physical').lower(),
+                              use_global_velocity_scaling=str(mode.startswith('gvs')).lower(),
+                              characteristic_speed='1e-5', inertial_scaling='1e5')
+        # Cross the shear-speed ceiling, where the mass and dry step
+        # use the same speed but the dry Courant factor becomes 1/5.
+        if mode == 'gvs-floor':
+            cfg['control']['inertial_scaling'] = '1e8'
+        courant = .2 if mode == 'gvs-floor' else .5
+        rho_s, rho_f = 2650., 1000.
+        cfg['mat'].update(alpha='[0]', fluid_alpha='[0]', shear_modulus='[6e6]', biot_coeff='[0]',
+                          rho0=f'[{rho_s}]', fluid_rho0=f'[{rho_f}]')
+        cfg['ic']['porosity_by_mattype'] = '[0]'
+        cfg['control']['has_hydraulic_diffusion'] = 'false'
+        dry = run_model(exe, folder/mode, cfg, 'dry')
+        reference = dry.time[1]
+        cfg['control']['has_hydraulic_diffusion'] = 'true'
+        if mode != 'physical':
+            cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2')
+        ratios = []
+        for phi in (.1, 1.e-3, 1.e-7, 0.):
+            alpha = 2*phi
+            cfg['ic']['porosity_by_mattype'] = f'[{phi}]'
+            cfg['mat']['biot_coeff'] = f'[{alpha}]'
+            wet = run_model(exe, folder/mode, cfg, f'phi-{phi:g}')
+            ratio = wet.time[1]/reference
+            if phi:
+                mat = material_properties(cfg)
+                storage = phi/mat['fluid_bulk'] + (alpha-phi)/mat['grain_bulk']
+                mass = 1-phi*(1-rho_f/rho_s) if mode == 'physical' else 1.
+                increment = (.5*(dim+1)*courant*alpha)**2/(mat['bulk']*storage)
+                expected = math.sqrt(mass/(1+increment))
+                np.testing.assert_allclose(ratio, expected, rtol=1.e-11)
+            else:
+                assert ratio == 1.
+            ratios.append(ratio)
+        assert np.all(np.diff(ratios) > 0)
+        report[mode] = ratios
+    return report
 
 
 def wave_limits(exe, output, dim):
@@ -252,8 +297,8 @@ def main():
             np.testing.assert_array_equal(p0, initial)
             eps0 = model.read_field(0, 'strain')[:, :dim].sum(axis=1)
             storage = .3/2.17e9
-            modulus = 2e7 + 4e7/3 + 1/storage
-            expected_dt = .5*height*math.sqrt(2e7/modulus)/5
+            stiffness = 4*2e7 + .25*(dim+1)**2/storage
+            expected_dt = .5*height*math.sqrt(2e7/stiffness)
             np.testing.assert_allclose(rows[1]['time'], expected_dt, atol=0, rtol=2e-14)
             previous_p, previous_eps = p0, np.zeros(len(conn))
             mechanical_content = np.zeros(len(x))
@@ -333,6 +378,7 @@ def main():
     error = mixed_pressure_stress(executable, output/'mixed-pressure', dim)
     summary['mixed-pressure'] = dict(dimension=dim, max_stress_error_pa=error)
     print('mixed-pressure', 'PASS', flush=True)
+    summary['dry-wave'] = dry_wave_limit(executable, output/'dry-wave', dim)
     summary['physical-wave'] = wave_limits(executable, output/'physical-wave', dim)
     print('physical-wave', 'PASS', flush=True)
     assert digest(executable) == executable_hash

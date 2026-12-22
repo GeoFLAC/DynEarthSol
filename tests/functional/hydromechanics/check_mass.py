@@ -223,9 +223,9 @@ def layered_timestep(exe, out, timeout):
 
     # With no prescribed multiplier, the same rock and mesh should reach
     # the undrained wave limit even when diffusion would stop much sooner.
-    modulus = 2e7 + 4*1e7/3 + .98**2/storage
+    stiffness = 4*2e7 + .25*(model.ndims+1)**2*.98**2/storage
     speed = 1.e-6
-    wave = h.min()*math.sqrt(2e7/modulus)/(5*1e5*speed)
+    wave = h.min()*math.sqrt(2e7/stiffness)/(1e5*speed)
     assert wave > expected
     cfg['control'].update(characteristic_speed=repr(speed), hydraulic_dt_multiplier='0')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
@@ -3129,10 +3129,18 @@ def check_stiff_inlet(model, folder, connectivity, tip, pressure, slower):
 
 
 def check_opening_clock(exe, folder, cfg, c, tip, contact, timeout):
-    # The imposed extension reaches the cutoff in the second nominal
-    # step. The first cut must precede wetting, not follow a pressure spike.
+    # The full step crosses yield before the next forecast.
     cfg['control'].update(fixed_dt='0', dt_fraction='1', characteristic_speed='.1',
                           inertial_scaling='2000', hydraulic_dt_multiplier='128')
+    cfg['mat']['hydraulic_perm'] = '[1e-4]'
+    first = run_model(exe, folder, cfg, 'first-step', timeout=timeout)
+    assert np.all(contact < first.time[1])
+    assert first.read_field(1, 'fluid mass')[tip] > 0
+    assert abs(first.read_field(1, 'fluid mass balance')[-1]) < 1.e-10
+
+    # Increase the pseudo-wave speed to place contact in the second
+    # nominal step in both dimensions. The first cut must precede wetting.
+    cfg['control']['inertial_scaling'] = '6500'
     cfg['sim']['max_steps'] = '5'
     for name, perm in [('vented', '1e-4'), ('filled', '2e-4')]:
         cfg['mat']['hydraulic_perm'] = '['+perm+']'

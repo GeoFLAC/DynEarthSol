@@ -442,6 +442,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- Automatic explicit mechanics now uses the dry elastic timestep with a
+  correction for pore pressure stiffness and inertia. As porosity and Biot
+  coupling vanish, the wave limit approaches the dry value. Coupled runs
+  can take larger steps and remesh at different times. Prescribed timesteps
+  are unchanged.
 - Restart and remeshing allocate fewer marker lists. Restart reports an
   invalid element or material index before using it to index the mesh.
 - **Breaking** With `control.porosity_evolution_option = 2`, `porosity` now

@@ -53,6 +53,47 @@ analyze saved runs:
 python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechanics/results/baseline --analyze-only
 ```
 
+### Mechanical wave limit with pore pressure
+
+An intact solid takes the same mechanical step with hydraulics on or off.
+For a porous solid, start with the existing dry elastic step $t_d$ before
+`dt_fraction`. Account for the change in inertia and add the stiffness
+from pressure feedback once. Let $B_e$ be the local undrained increment
+($\alpha^2 M$ for a uniform saturated material). For evolving pores DES
+uses the largest corner response in `hydraulic_wave_increment`.
+
+For a linear simplex with $N=d+1$ nodes, minimum altitude $h_e$ and
+shape functions $L_i$, each $|\nabla L_i|\leq 1/h_e$. Therefore
+$|\nabla\cdot u|^2\leq (N/h_e^2)\sum_i |u_i|^2$. Dividing the added
+stiffness energy by the lumped mass form with nodal shares $\rho_e V_e/N$
+bounds the added squared frequency by $N^2 B_e/(\rho_e h_e^2)$.
+For linear Biot storage the volume-weighted nodal projection also
+satisfies this bound by Cauchy–Schwarz. Using the
+[central difference limit and element bound, Eqs. 12.15–16](https://www.sandia.gov/files/sierra/SM_Theory_5_18/main/dynamics.html)
+gives the estimate
+
+$$
+\frac{1}{t_{\rm wave}^2}
+= \frac{1}{r\,t_d^2}
++ \frac{N^2}{4}\max_e\frac{B_e}{\rho_e h_e^2}.
+$$
+
+* With physical inertia, use the density at residual saturation (full
+  saturation for single-phase flow) as a lower bound for $\rho_e$.
+  Set $r=\min(1,\min_e\rho_e/\rho_{s,e})$ to account for lighter pores.
+* With scaled inertia, $r=1$ and $\rho_e=K_{d,e}/v^2$ for the scaled
+  speed $v$. Global velocity scaling also imposes a density floor.
+  DES takes the larger of the two separately reduced minima of
+  $\rho_e h_e^2/B_e$. This conservatively bounds the minimum of
+  the elementwise maxima and needs no second mesh pass.
+
+At zero coupling the pressure term vanishes. For finite positive fluid
+and grain moduli, $0\leq\phi\leq\alpha\to0$ gives $B_e\to0$ and
+$r\to1$. The estimate inherits the dry CFL assumptions on mesh quality,
+elastic contrasts and time integration. Nonlinear opening and Darcy
+transport still have their own step controls. A prescribed `fixed_dt`
+bypasses the automatic wave estimate.
+
 ### Separate mechanics and Darcy time steps
 
 With explicit finite-density flow and an automatic mechanics step, DES
