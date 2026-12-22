@@ -69,7 +69,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     }
     if (param.control.porosity_evolution_option)
         var.pore_strain = new double_vec(e, 0);
-    if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_porosity.empty())
+    if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
         var.plastic_porosity = new double_vec(e,0);
     if (param.control.porosity_evolution_option &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {

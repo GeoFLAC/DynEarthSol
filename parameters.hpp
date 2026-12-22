@@ -674,7 +674,7 @@ struct Mat {
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1;
-    double_vec critical_porosity; // end of shear dilation, resolved per material
+    double_vec critical_state_porosity; // end of shear dilation, resolved per material
     // Duvaut-Lions regularization of the plastic return: set by the *-duvautlions
     // rheology types, with the per-material relaxation time in seconds.
     bool duvaut_lions = false;

@@ -17,6 +17,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- An optional agent skill, `skills/des-guided-setup`, for students and new
+  users: the user builds a case in stages and predicts what each cfg value
+  does, and the agent questions and checks the predictions against the run.
+  It builds on Jane Street's `socratic-tutor` skill and comes with a reading
+  list by stage and a walkthrough of `examples/core-complex.cfg` ([#208]).
 - Experimental Duvaut-Lions rheology types `elasto-duvautlions`,
   `elasto-visco-duvautlions` and their `-rate-state-friction` variants relax
   the plastic return over the per-material `mat.duvaut_lions_time` tau, a
@@ -221,7 +226,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   to let only plastic deformation change transport porosity while preserving
   elastic water storage. As pores close, compaction and negative dilation
   angles now tend to zero. With evolving porosity, positive shear dilation
-  is bounded by friction and fades at `mat.critical_porosity`, estimated
+  is bounded by friction and fades at `mat.critical_state_porosity`, estimated
   from the dilation curve by default. After compaction, nonnegative
   weakening laws can dilate again past `pls1` without restoring strength.
   Restart converts stored strains at fixed pore
@@ -416,6 +421,13 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking** With `control.porosity_evolution_option = 2`, `porosity` now
+  gives the physical pore fraction and `structural porosity` tracks the
+  plastic history used for permeability. In older frames containing
+  `storage porosity`, that field gives the physical fraction and `porosity`
+  holds the plastic history. Restarts accept either layout ([#219]).
+- The shear dilation limit is now `mat.critical_state_porosity`.
+  Existing inputs can still use `mat.critical_porosity` ([#219]).
 - **Breaking.** Frames hold the support of the free-normal side walls of a
   run with gravity, and their revision is 5.2. A frame of revision 5.1
   restarts directly while no side wall has a free normal, or without
@@ -1450,9 +1462,11 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
 [#204]: https://github.com/GeoFLAC/DynEarthSol/pull/204
+[#208]: https://github.com/GeoFLAC/DynEarthSol/pull/208
 [#209]: https://github.com/GeoFLAC/DynEarthSol/pull/209
 [#210]: https://github.com/GeoFLAC/DynEarthSol/pull/210
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
+[#219]: https://github.com/GeoFLAC/DynEarthSol/pull/219
 [#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
