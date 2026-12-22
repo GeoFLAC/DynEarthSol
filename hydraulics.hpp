@@ -874,7 +874,7 @@ private:
     struct TransportGeometry {
         double grad[NDIMS][NODES_PER_ELEM];
         double row[NODES_PER_ELEM];
-        double mobility, drift, mean_density;
+        double mobility, drift, exponential_drift, frozen_pressure_weight;
     };
     std::vector<TransportGeometry> geometry;
     std::vector<std::array<double,NODES_PER_ELEM*(NODES_PER_ELEM-1)/2>> conduction, edge_flux;

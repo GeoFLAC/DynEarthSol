@@ -385,10 +385,12 @@ mechanical step. The exponential already damps the fast linear modes.
 DES prices two through seven equal updates, keeping at least one
 interior evaluation of the nonlinear flux. For shorter steps it also
 prices seven intervals with two through eight local subdivisions.
+Here $L$ is the smaller of the motion limit and the drift limit
+for the exponential response described below.
 When $h/56>L$, the schedule uses $\lceil h/(8\times0.95L)\rceil$
 intervals and tests the same local subdivision counts. This keeps
 the number of candidate schedules fixed even for very fast drift.
-All choices must satisfy the explicit drift and inventory bounds and
+All choices must satisfy the drift and inventory bounds below and
 at least halve the estimated RKL2 stage count for the same limits.
 For longer steps DES also checks estimated changes in log density
 and log volume against the squared motion allowance. An initially
@@ -401,6 +403,44 @@ row bound checked at setup and during transport. This keeps both ends
 of every pair together and preserves symmetry of the frozen operator.
 A dry endpoint or a new opening on that stencil still excludes the
 affected column. No water or permeability threshold is needed.
+
+**Gravity near hydrostatic balance.** A small net inflow can coexist
+with large pressure and gravity contributions. The exponential update
+already damps pressure differences. On a fully wet simplex, split the
+donor density into the common minimum $\rho_*$ and the remaining
+difference. Only the common part of the gravity derivative has the
+same gradient as the frozen P1 operator. Keep the actual mass flux,
+the donor density variation and the gravity remainder in the explicit
+estimate $D'_e=\sum\beta(|F|+(\rho_{max}-\rho_*)|Q_g|)$.
+
+Let $N$ be the number of simplex vertices, $V$ the volume, $m$ the
+scalar mobility, $S$ the permeability shape and $g_z$ gravity. The frozen
+element weight is $w_e=(Vm\bar\rho)_0$. With exterior pressures fixed,
+the common gravity load $B_e$ on a pressure perturbation $u$ satisfies
+
+$$
+ |v^T B_e u|^2 \le (v^T K_e v) E_e \|u_e\|^2, \qquad
+ E_e = \frac{(Vm\rho_*\beta\rho_{max}g_z)^2 S_{zz}}{Nw_e}.
+$$
+
+This follows by applying Cauchy–Schwarz to the gradient in the $S$
+metric and to $\delta\bar\rho=\beta\sum_i\rho_i u_i/N$. Sum over
+elements and set $A=C^{-1/2}K_{FF}C^{-1/2}$. For the
+[exponential Euler response](https://na.math.kit.edu/download/papers/acta-final.pdf),
+$\varphi_1(-x)=(1-e^{-x})/x$ and $x\varphi_1(-x)^2\le1$ for $x\ge0$.
+Hence the common load changes the endpoint in the frozen storage
+norm by at most $\sqrt{d\max_i\sum_{e\ni i}E_e/C_i}$ times the
+initial perturbation. The gradient load vanishes on the nullspace.
+
+For a stage of length $d$, use the smaller of the full explicit
+element estimate and $2D'_e+8E_e$ in the half-row-time check. For
+elements using the latter estimate, this budgets at most $1/4$ each
+for the explicit row fraction and the square-root response. RKL2
+retains the full drift check. Explicit exterior rows still satisfy
+their incident pair limits. Incomplete elements retain the full
+residual and donor depletion remains a separate constraint. The norm
+bound concerns the frozen common load only. The stage checks use
+current storage tangents and do not certify the full nonlinear step.
 
 An explicit exterior row with pressure rate $v_i$ and row time
 $\tau_i$ contributes a rectangle-rule estimate
@@ -445,16 +485,11 @@ $B(v)=\max_i (|A|v)_i/v_i$, by diagonal scaling and the row norm.
 Compare unit weights, $v_i=1/\sqrt{\tau_i}$ from the row times, and one
 additional scaling by $|A|v$. Keep a positive weight on a zero row.
 
-To evaluate this last bound across MPI ranks, use a block diagonal
-upper bound on the quadratic form of $K_{FF}$. A cross-rank entry
-obeys
-$$
- 2 K_{ij} u_i u_j \le |K_{ij}|\left((v_j/v_i)u_i^2+(v_i/v_j)u_j^2\right).
-$$
-Moving these terms to the two local diagonals leaves the first absolute
-row product unchanged. Each rank can now test both scalings on its own
-block. The maximum of their local bounds covers the full operator.
-The actual recurrence still uses every cross-rank link.
+For the last scaling, MPI exchanges $|A|v$ at shared nodes once during
+matrix-free setup. Each rank then evaluates the same two products as
+in serial, including entries across partition boundaries. Reduce each
+maximum globally before choosing the smallest bound. This avoids
+extra polynomial stages from a partition-dependent diagonal estimate.
 
 **Choose the degree.** With spectral bound $B$, apply the interpolant
 of $f(z)=\varphi_2(B(z-1)/2)$ at $I-2A/B$ by the three-term recurrence
@@ -578,7 +613,9 @@ column checks the explicit drift limit against the full density-dependent
 flux. Its hydrostatic pressure scale equals one fluid bulk modulus.
 The test requires more than seven RKL2 cycles. A second test with
 zero gravity and a long step checks more than 56 exponential updates
-against Radau. Both tests check water mass balance. A traction
+against Radau. A near-hydrostatic column with a 100 Pa perturbation
+at its base checks the gravity response against Radau, including
+the number of updates and water mass balance. A traction
 test checks both coupling indicators and restarts while the step is
 restricted. It compares pressure, stress, strain and velocity against
 two finer fixed-step runs at the same physical time.

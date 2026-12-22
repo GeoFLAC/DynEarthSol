@@ -58,7 +58,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   Disconnected saturated regions can use separate exponential responses
   within the same mechanical step. Large connected regions can use
   Chebyshev sweeps over neighboring nodes to avoid storing a dense
-  pressure response.
+  pressure response. Near hydrostatic balance, saturated regions can
+  take fewer pressure updates without changing the Darcy flux law.
 - Increasing `control.hydraulic_dt_multiplier` above 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic

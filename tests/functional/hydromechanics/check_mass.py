@@ -63,7 +63,8 @@ def local_steps_check(exe, out, timeout=600):
     """Check both explicit integrators against independent P1 mass transport."""
     out.mkdir()
     results = {'automatic': layered_timestep(exe, out, timeout)}
-    for name in ('fast-block', 'isolated', 'separated', 'connected', 'small-gradient', 'drift'):
+    for name in ('fast-block', 'isolated', 'separated', 'connected', 'small-gradient', 'drift',
+                 'hydrostatic-drift'):
         results[name] = fast_pressure_check(exe, out, timeout, name)
     results['coupled'] = coupled_timestep(exe, out/'coupled', timeout)
     for name, dt in [('local', '.0015'), ('stabilized', '.005')]:
@@ -95,6 +96,17 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='50000')
     cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='30000', hbc_x1='2', hbc_val_x1='60000')
+    gravity = 0.
+    if name == 'hydrostatic-drift':
+        # Perturb a one-metre hydrostatic column by 100 Pa at its base.
+        gravity = 1000.
+        bulk = literal_eval(cfg['mat']['fluid_bulk_modulus'])[0]
+        density = literal_eval(cfg['mat']['fluid_rho0'])[0]
+        bottom = -bulk*math.log1p(-density*gravity/bulk)
+        cfg['control'].update(gravity=str(gravity), fixed_dt='.2', characteristic_speed='1e-12')
+        cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='0')
+        cfg['bc'].update(hbc_x0='0', hbc_x1='0', hbc_val_x0='0', hbc_val_x1='0',
+                         hbc_z0='2', hbc_val_z0=str(bottom+100), hbc_z1='2', hbc_val_z1='0')
     if name == 'drift':
         # Density upwinding restricts the explicit residual even without
         # gravity. A long interval requires repeated local windows.
@@ -133,6 +145,11 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
         # Include a nonlinear flux refresh, without paying for seven RKL cycles.
         assert 1 < updates < 7, updates
     ref = Transport(model, model.read_field(0,'permeability')[:,None])
+    if name == 'hydrostatic-drift':
+        z = ref.x[:,-1]
+        ref.fixed = np.isclose(z,-1) | np.isclose(z,0)
+        # The common gravity load must not dictate many local windows.
+        assert updates <= 7*8 and 'retry at step' not in log, updates
     if name == 'connected':
         assert 'Hydraulic matrix-free degree' in log, log[-1600:]
     if name in ('separated', 'connected'):
@@ -149,7 +166,7 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
     assert np.count_nonzero(~ref.fixed) >= 2
     def rhs(t, p):
         _, slope, _, motion = ref.state(p, ref.t0, t/ref.duration)
-        _, flux = ref.darcy_fluxes(p, ref.t0)
+        _, flux = ref.darcy_fluxes(p, ref.t0, gravity=gravity)
         rate = (ref.scatter(-flux.sum(axis=2))-motion)/slope
         rate[ref.fixed] = 0
         return rate
@@ -164,7 +181,10 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
     assert solution.success
     pressure = model.read_field(1,'pore pressure')
     error = float(np.max(abs(pressure-solution.y[:,-1])))
-    assert error < 1.e-4*np.ptp(ref.p0[active] if name == 'isolated' else ref.p0), error
+    if name == 'hydrostatic-drift':
+        assert error < 1.e-4*100, error
+    else:
+        assert error < 1.e-4*np.ptp(ref.p0[active] if name == 'isolated' else ref.p0), error
     defect = float(abs(model.read_field(1,'fluid mass balance')[-1]))
     assert defect < 1e-10*model.read_field(0,'fluid mass').sum()
     if name == 'separated':
