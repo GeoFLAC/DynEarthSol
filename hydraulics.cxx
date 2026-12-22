@@ -3912,6 +3912,7 @@ struct HydraulicStep::ResponsePlan {
     static int subdivisions(int plan) { return std::max(1,plan-rkl2_damping_cycles+1); }
     int first_clock = 2, columns = 0, offset = 0, count = 0, selected = 0;
     double global_nodes = 0, global_elements = 0, rkl_stages_total = 0, sweep = 0;
+    double mesh_row_work = 0;
     std::size_t entries = 0;
     int_vec nodes, excluded, parent, width, position;
     double_vec bounds, capacity;
@@ -4058,10 +4059,17 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
 #endif
     auto &column_by_node = step.trial_pressure;
     std::fill(column_by_node.begin(),column_by_node.end(),-1.);
-    bounds.resize(count);
+    // Append one link count per clock to the existing MPI row-time sum.
+    bounds.resize(count+last_plan+1);
+    // Column positions are only needed for the winning plan.
+    auto &last_clock = position;
+    last_clock.resize(count);
     for (int i = 0; i < columns; ++i) {
         column_by_node[nodes[i]] = offset+i;
         bounds[offset+i] = step.local_limit[nodes[i]];
+        int last = first_clock;
+        while (last < last_plan && bounds[offset+i] < step_size[last+1]/(1-relative_change_limit)) ++last;
+        last_clock[offset+i] = last;
     }
     mpi_sync(var,column_by_node,MpiEntity::Node);
     excluded.resize(count+1+last_plan);
@@ -4152,10 +4160,15 @@ void HydraulicStep::ResponsePlan::update_graph()
     // Compact endpoints suffice even after renumbering. A change on
     // any owner invalidates all partitions before collective labelling.
     auto &edges = cache.edges;
+    const auto &last_clock = position;
+    double *links = bounds.data()+count;
     std::size_t used = 0;
     for (const auto &a : coupling) {
         const int r = int(column_by_node[a.rank_local_node]);
         if (r < 0 || r == a.global_column || a.value == 0) continue;
+        // Charge each off-diagonal to the last clock using its row.
+        // The other endpoint may become explicit sooner.
+        ++links[last_clock[r]];
         const std::array<int,2> edge = {r,a.global_column};
         if (used == edges.size()) {
             edges.push_back(edge);
@@ -4170,10 +4183,12 @@ void HydraulicStep::ResponsePlan::update_graph()
     edges.resize(used);
 #ifdef USEMPI
     if (run.mpi) {
-        run.mpi->sum(bounds.data(),count);
+        run.mpi->sum(bounds.data(),int(bounds.size()));
         run.mpi->maximum(excluded.data(),int(excluded.size()));
     }
 #endif
+    for (int clock = last_plan; clock > first_clock; --clock)
+        links[clock-1] += links[clock];
     if (excluded[count]) cache.partitions.clear();
 }
 
@@ -4207,27 +4222,40 @@ void HydraulicStep::ResponsePlan::label_pressure_components(std::size_t partitio
         labels = parent;
     }
     std::fill(width.begin(),width.end(),0);
-    for (int i = 0; i < count; ++i)
-        if (parent[i] >= 0) ++width[parent[i]];
+    auto &fastest = position;
+    for (int i = 0; i < count; ++i) {
+        const int root = parent[i];
+        if (root < 0) continue;
+        if (!width[root] || bounds[i] < bounds[fastest[root]]) fastest[root] = i;
+        ++width[root];
+    }
 }
 
 double HydraulicStep::ResponsePlan::estimate_response_work(int clock, int active, double visits,
                                                             double best, std::size_t &dense_entries) const
 {
-    double storage = 0, products = 0;
-    for (double n : width) {
+    const auto &fastest = position;
+    double storage = 0, products = 0, doubling = 0;
+    const double h = step_size[clock];
+    for (int i = 0; i < count; ++i) {
+        const double n = width[i];
+        if (!n) continue;
         storage += n*n;
         products += n*n*n;
+        doubling += pressure_doubling_work(n,h/bounds[fastest[i]]);
     }
     const bool fits = storage <= global_elements*NODES_PER_ELEM*NODES_PER_ELEM &&
         storage <= std::numeric_limits<int>::max()-active &&
         products <= (rkl_stages_total-visits)*(global_nodes+global_elements);
-    // Estimate the polynomial degree with the current row time.
-    // prepare_chebyshev_response recomputes it from the assembled operator.
-    const double degree = phi2_chebyshev_degree(step_size[clock]/limit);
-    const double sparse = degree ? degree*(degree+visits*active) : best;
     dense_entries = fits ? static_cast<std::size_t>(storage) : 0;
-    return visits*sweep+std::min(fits ? products+visits*storage : best,sparse);
+
+    // The row time only prices the action. The assembled operator
+    // determines the actual polynomial degree and safety checks.
+    const int degree = phi2_chebyshev_degree(h/limit);
+    const double links = active+bounds[count+clock];
+    const double sparse = degree ? pressure_series_work(degree,visits,active,links)/mesh_row_work : best;
+    const double dense = fits ? (doubling+3*visits*storage)/mesh_row_work : best;
+    return std::min(dense,sparse);
 }
 
 bool HydraulicStep::ResponsePlan::select_hydraulic_substep_count()
@@ -4235,19 +4263,21 @@ bool HydraulicStep::ResponsePlan::select_hydraulic_substep_count()
     auto &cache = *step.pressure_cache;
     parent.resize(count+1);
     width.resize(count);
-    position.resize(count);
     // Price dense and matrix-free actions on each admissible clock.
-    // A sweep visits the nodes, the element pairs and the incident
-    // corners for the mass inverse. Stop when just those visits would
-    // exceed the best complete plan.
+    // One nodal update visits the element corners in the density
+    // evaluation, the flux gather and the mass inverse. Express the
+    // separate matrix work in equivalent mesh-row visits.
     sweep = global_nodes+(edges_per_element+NODES_PER_ELEM)*global_elements;
-    double best = rkl_stages_total*sweep;
+    const double update_work = sweep+2*NODES_PER_ELEM*global_elements;
+    const double mean_links = 1+edges_per_element*global_elements/global_nodes;
+    mesh_row_work = 4+3*mean_links;
+    double best = rkl_stages_total*update_work;
     std::size_t partition = 0, chosen = 0;
     for (int clock = first_clock; clock <= last_plan; ++clock) {
         const int cycles = windows(clock);
         const double visits = cycles*subdivisions(clock);
         if (2*visits > rkl_stages_total) break;
-        if (visits*sweep >= best) break;
+        if (visits*update_work >= best) break;
         if (excluded[count+clock]) continue;
         int active;
         const bool admissible = mark_stiff_rows(clock,active);
@@ -4257,7 +4287,7 @@ bool HydraulicStep::ResponsePlan::select_hydraulic_substep_count()
         const std::size_t candidate = partition++;
         label_pressure_components(candidate);
         std::size_t dense_entries;
-        const double cost = estimate_response_work(clock,active,visits,best,dense_entries);
+        const double cost = visits*update_work+estimate_response_work(clock,active,visits,best,dense_entries);
         if (cost >= best) continue;
         best = cost;
         selected = active;
@@ -5156,10 +5186,11 @@ void HydraulicStep::Subcycle::compute_mean_pressure_increment(const Variables &v
     const double head = series[0], width = 2/radius;
     double *result = forcing.data(), *prev = older.data(), *curr = current.data();
 #if defined(_OPENMP) && !defined(ACC)
-    // Each row gathers one vector entry per link. Charge the stage
-    // barrier against those gathers, including the extended MPI stencil.
+    // Each row reads the scale, both iterates and the accumulated
+    // response in addition to one vector gather per stencil entry.
     const int team = omp_get_max_threads();
-    const bool parallel_rows = count >= team && weights.size()/team >= 128;
+    const auto reads = weights.size()+4*std::size_t(count);
+    const bool parallel_rows = count >= team && reads/team >= 128;
     #pragma omp parallel default(none) shared(var) firstprivate(ids,col,row,link,source,scale,flux) \
         firstprivate(result,prev,curr,head,width,count,degree) if(parallel_rows)
     {

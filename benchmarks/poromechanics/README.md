@@ -450,11 +450,43 @@ Reject the clock if this estimate exceeds the squared motion allowance.
 This screen estimates a local error in freezing the exterior pressure.
 It cannot bound the temporal error of the coupled model.
 
-For each remaining clock, compare the cost of visiting all nodes, pairs
-and storage corners with the estimated cost of each pressure response.
-Include setup and repeated applications. Stop searching once the visits
-alone would cost as much as the best complete plan. The selected clock
-still has to pass the stability tests at each stage.
+**Compare work at admissible step sizes.** Fewer updates may put more
+nodes in a fast block and increase the polynomial degree. As in
+[work estimates for the action of a matrix exponential](https://eprints.maths.manchester.ac.uk/1591/1/alhi11.pdf),
+compare setup and repeated products together. The estimates below
+describe the DES kernels. They do not change the stability or accuracy
+checks.
+
+For $P$ nodes, $E$ elements, $N$ corners and $q=N(N-1)/2$ pairs per
+element, count $U=P+(q+3N)E$ visits per full update. Density evaluation,
+flux gathering and mass inversion each visit the corners. This charges
+a full sweep even if local stepping later skips slow rows. Express
+matrix work in mesh-row units with $R=4+3(1+qE/P)$, counting four
+row terms and three reads per link with a diagonal and the mean
+element-pair count. For $s$ updates compare
+
+$$
+ sU + \frac{1}{R}\min\left(
+ \sum_b \big[D_b+3s b^2\big],\quad
+ m\big[m/2+s(3L+4a)\big]\right).
+$$
+
+For a dense block of order $b$, estimate the number of doublings from
+the fastest row time in that block. At $j=0,1,2,3,\ldots$ doublings
+the triangular product counts are $0,1,3,6,\ldots$. Multiply by
+$b^2(b+1)/2$ to obtain $D_b$. For the matrix-free alternative, $m$
+is the estimated Chebyshev degree, $a$ the active row count and $L$
+the number of links charged to these rows. The paired cosine transform
+costs about $m^2/2$ products once. Count each off-diagonal in the
+existing graph pass and bin it by the last clock that uses its row.
+This can overcount links to columns that become explicit earlier.
+MPI sums the bins with the row times. No per-clock exchange is needed
+to count links.
+
+Stop searching when the update visits alone reach the best complete
+cost. The assembled operator determines the final degree. The scores
+are deterministic work estimates and exclude hardware timings,
+communication latency and cache hits.
 
 For each candidate clock, join two free pressure nodes when either
 off-diagonal entry of the assembled $K_{FF}$ is nonzero. The resulting

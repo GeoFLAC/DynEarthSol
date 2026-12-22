@@ -60,6 +60,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   Chebyshev sweeps over neighboring nodes to avoid storing a dense
   pressure response. Near hydrostatic balance, saturated regions can
   take fewer pressure updates without changing the Darcy flux law.
+  Automatic stepping weighs the work of each pressure solve against
+  the cost of repeating the flow update.
 - Increasing `control.hydraulic_dt_multiplier` above 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic

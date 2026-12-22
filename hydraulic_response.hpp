@@ -2,6 +2,7 @@
 #define DES_HYDRAULIC_RESPONSE_HPP
 
 #include <array>
+#include <cmath>
 #include <vector>
 
 #include "parameters.hpp"
@@ -15,6 +16,21 @@ void pressure_components(const Variables &var, const std::vector<std::array<int,
 bool mean_pressure_response(int n, double h, const double *capacity, double *response,
                             std::vector<double> &scratch);
 int phi2_chebyshev_degree(double bound);
+// A doubling uses three triangular products except for the last two.
+inline double pressure_doubling_work(double n, double bound)
+{
+    if (!(bound > .5)) return 0;
+    const double folds = std::ceil(std::log2(2*bound));
+    return .5*n*n*(n+1)*(folds == 1 ? 1 : 3*(folds-1));
+}
+
+// The cosine transform pairs opposite samples. Each recurrence
+// reads a weight, index and unknown per link and updates four row terms.
+inline double pressure_series_work(int degree, double stages, double rows, double links)
+{
+    return degree*(.5*degree+stages*(3*links+4*rows));
+}
+
 bool prefer_pressure_series(const std::vector<PressureLink> &coupling, const double_vec &column_by_node,
                             const int_vec &parent, const int_vec &width, double_vec &rows,
                             const double_vec &capacity, double h, int stages, double saved);

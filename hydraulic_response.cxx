@@ -163,9 +163,6 @@ int phi2_chebyshev_degree(double bound)
 }
 
 // Price both evaluations of phi_2 on the same principal submatrix.
-// Each doubling uses three triangular products except the last two.
-// Sparse cost includes the DCT, loads of the coefficient, column and
-// vector entry, and four row operations per polynomial recurrence.
 bool prefer_pressure_series(const std::vector<PressureLink> &coupling, const double_vec &column_by_node,
                             const int_vec &parent, const int_vec &width, double_vec &rows,
                             const double_vec &capacity, double h, int stages, double saved)
@@ -190,12 +187,11 @@ bool prefer_pressure_series(const std::vector<PressureLink> &coupling, const dou
         bound = std::max(bound,rows[i]);
         if (!width[i] || !(bound > .5)) continue;
         norm = std::max(norm,bound);
-        const double n = width[i], folds = std::ceil(std::log2(2*bound));
-        dense += .5*n*n*(n+1)*(folds == 1 ? 1 : 3*(folds-1));
+        dense += pressure_doubling_work(width[i],bound);
     }
     const int degree = phi2_chebyshev_degree(norm);
     if (!degree || degree*(degree+double(stages)*active) > saved) return false;
-    return degree*(degree+stages*(3*links+4.*active)) < dense;
+    return pressure_series_work(degree,stages,active,links) < dense;
 }
 
 void phi2_chebyshev_coefficients(double bound, int degree, double_vec &coef)

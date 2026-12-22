@@ -3366,6 +3366,16 @@ static void test_strain_pressure(bool scaled = false) {
 }
 
 static void test_pressure_series() {
+    // A two-row block needs six multiplies for one triangular product.
+    check("no pressure doubling",pressure_doubling_work(2,.5),0);
+    check("one pressure doubling",pressure_doubling_work(2,1.),6);
+    check("two pressure doublings",pressure_doubling_work(2,2.),18);
+    check("three pressure doublings",pressure_doubling_work(2,4.),36);
+    // A longer series pays the transform once. Adding a link only
+    // changes the three loads in each repeated row product.
+    const double work = pressure_series_work(4,2,3,5);
+    check("pressure link traffic",pressure_series_work(4,2,3,6)-work,24);
+    check("once per series",2*work-pressure_series_work(4,4,3,5),8);
     // Sample between interpolation nodes, including the conserved mode
     // and both parities of the cosine transform.
     const double eps = std::numeric_limits<double>::epsilon();
