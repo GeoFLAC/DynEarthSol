@@ -2519,6 +2519,8 @@ struct HydraulicStep::Subcycle {
     // The stage clock and the cost estimates survive until the next
     // common time. A rejected polynomial restores the entire interval.
     bool stabilized_integration_allowed, stabilized, short_start = false;
+    bool uses_split_rkl_cycles = false;
+    double retry_cycle_limit = std::numeric_limits<double>::max();
     int integration_cycle_index = 0, integration_stage_index = 0, integration_stages_per_cycle = 0;
     int intervals = rkl2_damping_cycles, suffix = 0;
     double span, integration_cycle_end = 0, growth = 0;
@@ -2554,6 +2556,7 @@ struct HydraulicStep::Subcycle {
     void build_pressure_rows(const Variables &var, const double_vec &column_by_node,
                              const double_vec &row_dt_limit, int_vec &node_by_column,
                              const std::vector<PressureLink> &coupling);
+    bool limit_rkl_cycle(double interval, double stage_limit);
     double pressure_spectral_bound();
     bool prepare_chebyshev_response(const Variables &var, const double_vec &column_by_node, const double_vec &row_dt_limit,
                                     int_vec &node_by_column,
@@ -2640,8 +2643,12 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if (select_transport_method(param,var,run,pass) == FluxAssembly::recompute) continue;
 
         const bool stable = compute_integration_stage_dt(run,pass);
-        select_active_nodes_and_elements(param,var,run,pass);
+        if (stable) select_active_nodes_and_elements(param,var,run,pass);
         if (!stable || !advance_stage(param,var,run,pass)) {
+            if (param.debug.dt && mpi_reports(var))
+                std::printf("  Hydraulic %s retry at step %d: elapsed=%g span=%g dt=%g diffusion=%g drift=%g motion=%g (%s)\n",
+                            run.use_exponential_integration ? "exponential" : "RKL2", var.steps,run.elapsed,run.span,
+                            pass.dt,pass.explicit_dt_limit,pass.drift_limit,pass.motion_limit,stable ? "state" : "clock");
             restore_initial_fluid_state(var,run,pass);
             continue;
         }
@@ -3274,7 +3281,7 @@ void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subc
     const double *initial_slope = check_front ?
         saved_slope.data() : nullptr;
     const bool adapt = stabilized && !run.use_exponential_integration && !run.euler_steps &&
-        run.integration_cycle_index == 1 && !integration_stage;
+        !run.uses_split_rkl_cycles && run.integration_cycle_index == 1 && !integration_stage;
     const double horizon = adapt && short_start ? (interval-span)/span : rkl2_damping_cycles-1;
     const bool start_cycle = stabilized && initial;
     const bool quiescent = start_cycle && run.deformation == 0 && !var.mat->has_opening_material;
@@ -3859,10 +3866,11 @@ struct HydraulicStep::ResponsePlan {
     // shorter steps the original LTS subdivisions remain available.
     static constexpr int last_plan = rkl2_damping_cycles + max_lts_ratio - 1;
     double step_size[last_plan+1] = {};
-    int response_intervals = 0;
+    int response_intervals = 0, sync_intervals = rkl2_damping_cycles;
+    int windows(int plan) const { return plan < rkl2_damping_cycles ? plan : sync_intervals; }
     static int subdivisions(int plan) { return std::max(1,plan-rkl2_damping_cycles+1); }
     int first_clock = 2, columns = 0, offset = 0, count = 0, selected = 0;
-    double global_nodes = 0, global_elements = 0, stages = 0, sweep = 0;
+    double global_nodes = 0, global_elements = 0, rkl_stages_total = 0, sweep = 0;
     std::size_t entries = 0;
     int_vec nodes, excluded, parent, width, position;
     double_vec bounds, capacity;
@@ -3872,6 +3880,7 @@ struct HydraulicStep::ResponsePlan {
         : step(step), var(var), run(run), span(run.span), limit(limit), owned_nodes(run.owned_nodes) {}
 
     bool has_saturated_storage(int n) const;
+    bool plan_pressure_intervals();
     bool find_stiff_nodes();
     void assemble_columns();
     void update_graph();
@@ -3893,7 +3902,7 @@ struct HydraulicStep::ResponsePlan {
 bool HydraulicStep::prepare_pressure_response(const Variables &var, Subcycle &run, double limit)
 {
     ResponsePlan plan(*this,var,run,limit);
-    if (!plan.find_stiff_nodes()) return false;
+    if (!plan.plan_pressure_intervals() || !plan.find_stiff_nodes()) return false;
     plan.assemble_columns();
     plan.update_graph();
     if (!plan.select_hydraulic_substep_count() || !plan.sample_storage()) return false;
@@ -3921,15 +3930,32 @@ bool HydraulicStep::ResponsePlan::has_saturated_storage(int n) const
     return true;
 }
 
+bool HydraulicStep::ResponsePlan::plan_pressure_intervals()
+{
+    // The explicit remainder sets the minimum number of updates.
+    // Bound the local work between synchronizations, not the number
+    // of synchronizations within a mechanical interval.
+    if (!(run.explicit_limit > 0)) return false;
+    const double required = step.interval/run.explicit_limit;
+    if (required > rkl2_damping_cycles*max_lts_ratio) {
+        const double groups = std::ceil(required/((1-relative_change_limit)*max_lts_ratio));
+        if (groups > std::numeric_limits<int>::max()/max_lts_ratio) return false;
+        sync_intervals = int(groups);
+    }
+    for (int plan = first_clock; plan <= last_plan; ++plan)
+        step_size[plan] = step.interval/windows(plan)/subdivisions(plan);
+    while (first_clock <= last_plan && step_size[first_clock] > run.explicit_limit) ++first_clock;
+    if (first_clock > last_plan) return false;
+
+    const double damping_cycles = span > run.explicit_limit ?
+        std::ceil(step.interval/((1-relative_change_limit)*run.explicit_limit)) : rkl2_damping_cycles;
+    rkl_stages_total = damping_cycles*std::max(3.,odd_rkl_stages(step.interval/damping_cycles,limit));
+    return true;
+}
+
 bool HydraulicStep::ResponsePlan::find_stiff_nodes()
 {
     const auto &pressure_rate = step.source_rate;
-    // Every integer subdivision of the synchronization interval
-    // shares the same endpoints. Keep the drift and inventory limits.
-    for (int plan = first_clock; plan <= last_plan; ++plan)
-        step_size[plan] = step.interval/std::min(plan,rkl2_damping_cycles)/subdivisions(plan);
-    while (first_clock <= last_plan && step_size[first_clock] > run.explicit_limit) ++first_clock;
-    if (first_clock > last_plan) return false;
     // Collect the union of the candidate clocks once. Only saturated
     // pressure unknowns participate in the frozen diffusion operator.
     bool valid = true;
@@ -4156,7 +4182,7 @@ double HydraulicStep::ResponsePlan::estimate_response_work(int clock, int active
     }
     const bool fits = storage <= global_elements*NODES_PER_ELEM*NODES_PER_ELEM &&
         storage <= std::numeric_limits<int>::max()-active &&
-        products <= (rkl2_damping_cycles*stages-visits)*(global_nodes+global_elements);
+        products <= (rkl_stages_total-visits)*(global_nodes+global_elements);
     // Estimate the polynomial degree with the current row time.
     // prepare_chebyshev_response recomputes it from the assembled operator.
     const double degree = phi2_chebyshev_degree(step_size[clock]/limit);
@@ -4171,18 +4197,17 @@ bool HydraulicStep::ResponsePlan::select_hydraulic_substep_count()
     parent.resize(count+1);
     width.resize(count);
     position.resize(count);
-    stages = odd_rkl_stages(span,limit);
     // Price dense and matrix-free actions on each admissible clock.
     // A sweep visits the nodes, the element pairs and the incident
     // corners for the mass inverse. Stop when just those visits would
     // exceed the best complete plan.
     sweep = global_nodes+(edges_per_element+NODES_PER_ELEM)*global_elements;
-    double best = rkl2_damping_cycles*stages*sweep;
+    double best = rkl_stages_total*sweep;
     std::size_t partition = 0, chosen = 0;
     for (int clock = first_clock; clock <= last_plan; ++clock) {
-        const int cycles = std::min(clock,rkl2_damping_cycles);
+        const int cycles = windows(clock);
         const double visits = cycles*subdivisions(clock);
-        if (2*visits > rkl2_damping_cycles*stages) break;
+        if (2*visits > rkl_stages_total) break;
         if (visits*sweep >= best) break;
         if (excluded[count+clock]) continue;
         int active;
@@ -4254,7 +4279,7 @@ bool HydraulicStep::ResponsePlan::prepare_operator()
     // systems outside the dense budget always use the distributed series.
     const double h = run.span/run.exponential_substeps_per_cycle;
     const int visits = run.intervals*run.exponential_substeps_per_cycle;
-    const double saved = (rkl2_damping_cycles*stages-visits)*sweep;
+    const double saved = (rkl_stages_total-visits)*sweep;
     bool local = entries != 0;
 #ifdef USEMPI
     local &= !run.mpi;
@@ -4707,6 +4732,25 @@ void HydraulicStep::plan_cycle(Subcycle &run, const Substep &pass) const
     if (run.euler_steps || run.intervals < rkl2_damping_cycles) run.span = run.integration_cycle_end-run.elapsed;
 }
 
+// More Legendre stages extend the diffusion bound only. Fit entire
+// cycles under the explicit limits, repricing the time still to advance
+// at each common endpoint. A growing front already has its own clock.
+bool HydraulicStep::Subcycle::limit_rkl_cycle(double interval, double stage_limit)
+{
+    const double limit = std::min(stage_limit,retry_cycle_limit);
+    if (euler_steps || (!uses_split_rkl_cycles && span <= limit)) return true;
+    const double left = interval-elapsed;
+    const double cap = std::min(interval/rkl2_damping_cycles,(1-relative_change_limit)*limit);
+    if (!(cap > 0)) return false;
+    const double cycles = std::ceil(left/cap);
+    if (cycles > std::numeric_limits<int>::max()-integration_cycle_index) return false;
+    uses_split_rkl_cycles = true;
+    intervals = integration_cycle_index+int(cycles);
+    span = left/cycles;
+    integration_cycle_end = cycles == 1 ? interval : elapsed+span;
+    return integration_cycle_end > elapsed;
+}
+
 bool HydraulicStep::compute_integration_stage_dt(Subcycle &run, Substep &pass) const
 {
     bool retry = false;
@@ -4721,7 +4765,8 @@ bool HydraulicStep::compute_integration_stage_dt(Subcycle &run, Substep &pass) c
                 pass.dt > std::min(pass.motion_limit,pass.drift_limit);
     } else if (run.stabilized) {
         if (!run.integration_stage_index) {
-            plan_cycle(run,pass);
+            if (!run.uses_split_rkl_cycles) plan_cycle(run,pass);
+            if (!run.limit_rkl_cycle(interval,std::min(pass.drift_limit,pass.motion_limit))) return false;
             const double count = odd_rkl_stages(run.span,pass.explicit_dt_limit);
             retry = !(count <= std::numeric_limits<int>::max()-2);
             run.integration_stages_per_cycle = retry ? 3 : std::max(3,static_cast<int>(count));
@@ -4832,7 +4877,11 @@ void HydraulicStep::classify_elements(const Param &param, const Variables &var, 
     const auto *element_geometry = geometry.data();
     const double half = .5*run.lts_sync_interval;
     double required = run.stabilized ? interval : run.lts_sync_interval;
-    if (run.stabilized && !run.euler_steps) required = std::max(required,rkl2_damping_cycles*run.lts_sync_interval);
+    if (run.stabilized && !run.euler_steps) {
+        const double threshold = rkl2_damping_cycles*run.lts_sync_interval;
+        required = run.uses_split_rkl_cycles || (run.use_exponential_integration && run.intervals > rkl2_damping_cycles) ?
+            threshold : std::max(required,threshold);
+    }
     const double longer = (run.short_start ? rkl2_damping_cycles-1 : rkl2_damping_cycles-2)*interval;
     const double longest = run.short_start ? rkl2_damping_cycles*(interval-run.span) : (rkl2_damping_cycles-1)*interval;
     int active = 0, added = 0, extra = 0;
@@ -5024,7 +5073,8 @@ void HydraulicStep::classify_transport(const Param &param, const Variables &var,
 #endif
     // Bit zero runs on the fine clock. The other bits count
     // extra visits for the two longer candidate windows.
-    const bool predict = !run.windows && run.stabilized && !run.use_exponential_integration && !run.euler_steps;
+    const bool predict = !run.windows && run.stabilized && !run.use_exponential_integration &&
+        !run.euler_steps && !run.uses_split_rkl_cycles;
     LevelCounts counts;
     classify_elements(param, var, run, midpoint, predict, counts);
     const int slow = classify_nodes(var, run, midpoint, counts);
@@ -5480,16 +5530,23 @@ void HydraulicStep::restore_initial_fluid_state(Variables &var, Subcycle &run, c
 {
     // Changing nonlinear limits or an inadmissible inverse invalidate
     // the whole polynomial. No corner history has been committed yet.
-    // Only a tighter diffusion bound can trigger one restart. Depletion
-    // limits each trial stage, not the sum of the whole cycle. Recheck
-    // the bound on every new stage, including after Euler startup.
+    // A new diffusion mode needs Euler startup until the front settles.
+    // Recheck donor depletion on each stage, including after startup.
     if (var.mat->has_opening_material && !run.euler_steps && run.hydraulic_substeps &&
         run.span*run.rkl2_w1 > pass.explicit_dt_limit && pass.dt <= pass.motion_limit)
         run.startup_limit = run.span*run.rkl2_w1;
+    // A tightened explicit limit detected inside a polynomial belongs
+    // to the whole cycle. Replay once with that bound before using Euler.
+    const double limit = std::min(pass.drift_limit,pass.motion_limit);
+    const bool retry_cycle = !run.use_exponential_integration && !run.euler_steps && run.integration_stage_index &&
+        run.retry_cycle_limit == std::numeric_limits<double>::max() && limit > 0 &&
+        (run.span > pass.drift_limit || pass.dt > pass.motion_limit) &&
+        run.span*run.rkl2_w1 <= pass.explicit_dt_limit;
+    if (retry_cycle) run.retry_cycle_limit = limit;
     run.euler_steps = 0;
-    run.stabilized_integration_allowed = run.stabilized = run.use_exponential_integration;
+    run.stabilized_integration_allowed = run.stabilized = run.use_exponential_integration || retry_cycle;
     run.use_exponential_integration = false;
-    run.short_start = false;
+    run.short_start = run.uses_split_rkl_cycles = false;
     run.integration_cycle_index = run.integration_stage_index = 0;
     run.intervals = rkl2_damping_cycles;
     run.span = interval/rkl2_damping_cycles;

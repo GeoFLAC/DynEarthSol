@@ -277,6 +277,15 @@ before choosing the remaining cycles.
   and retains the final $u$. The second combines the entire remaining
   $6u$. Each merge must reduce both stage count and predicted work.
 
+A longer polynomial only extends the diffusion limit. Let $L$ be the
+smaller of the current drift and motion limits. If a proposed cycle
+exceeds $L$, DES divides the remaining time $r$ into
+$\lceil r/\min(h/7,0.95L)\rceil$ equal cycles. It recomputes the
+partition at each common endpoint and chooses the odd stage count
+for the new cycle duration. The 5% margin allows for changing fluxes.
+The stage checks still use the measured limits. First inflow after
+Euler startup retains its storage-growth schedule.
+
 A cycle costs $W+(s-1)A$ visits, counting one per element and per
 pressure row. $W$ counts the full mesh and $A$ counts the fine set.
 The first partition estimates three fine sets using local row limits
@@ -291,19 +300,26 @@ and donor inventory. In a mesh without initial host pores, the intrinsic
 mobility is fixed during transport. A cell with exactly zero mobility
 then contributes neither a flux nor a diffusion row and cannot promote
 a neighbor to the fine time grid. For other cells the flux may be frozen
-only if every corner permits both the physical step and seven times the
-proposed interval. Nodes touching a fast element update pressure at every
-stage. Other nodes accumulate the constant transfer once at the
-common time, including any donor corrections incurred along the way.
+only if every corner permits seven times the synchronization interval.
+The usual schedule also requires the full mechanical step to fit. When
+the explicit limit forces extra synchronization, each new window
+refreshes the slow flux and its midpoint prediction. Nodes touching a
+fast element update pressure at every stage. Other nodes accumulate
+the constant transfer once at the common time, including any donor
+corrections incurred along the way.
 The signed transfers at the two ends of each edge remain opposite.
 At a depleted donor the pair history records the accepted transfer.
 With `debug.dt`, the donor-limited RKL2 count includes each accepted
 stage that rewrites the history for a later stage, once across all ranks.
 A rejected cycle clears its count. If a limiter is active, the nominal
 RKL2 order can drop.
-A tighter stability limit, a
-partly saturated retention law, or a failed inverse restarts the
-mechanical step with Euler transport. A vented opening can still fill
+A rejected exponential update returns to the stabilized selection.
+If only drift or motion tightens inside an RKL2 polynomial, DES can
+replay the mechanical interval once with that smaller limit. A further
+rejection, an inadmissible inverse or an incompatible retention law
+can require Euler transport. With `debug.dt`, a rejected integration
+reports its proposed time and the limiting scales.
+A vented opening can still fill
 or drain. Limiting transfers at that front can reduce the time order.
 
 When a new pore tightens the diffusion bound, Euler resolves the first
@@ -369,11 +385,14 @@ mechanical step. The exponential already damps the fast linear modes.
 DES prices two through seven equal updates, keeping at least one
 interior evaluation of the nonlinear flux. For shorter steps it also
 prices seven intervals with two through eight local subdivisions.
+When $h/56>L$, the schedule uses $\lceil h/(8\times0.95L)\rceil$
+intervals and tests the same local subdivision counts. This keeps
+the number of candidate schedules fixed even for very fast drift.
 All choices must satisfy the explicit drift and inventory bounds and
-at least halve the nominal RKL2 stage count. For longer steps DES also
-checks estimated changes in log density and log volume against the
-squared motion allowance. An initially empty node gaining water rules
-out these longer steps.
+at least halve the estimated RKL2 stage count for the same limits.
+For longer steps DES also checks estimated changes in log density
+and log volume against the squared motion allowance. An initially
+empty node gaining water rules out these longer steps.
 
 A stationary element with a closed vertex can share saturated nodes
 with fully open elements. Only complete elements enter $K$. The whole
@@ -460,8 +479,8 @@ Setup uses $O(m^2)$ scalar work for the cosine transform. Each application
 takes $m$ sweeps over the selected rows and their links. An increasing
 diffusion rate or a larger time step can increase $m$. The scheduler
 compares setup and row visits with the flux pairs and nodal inversions
-saved over seven nominal RKL2 cycles. If neither exponential method fits,
-the stabilized or Euler path remains available. The cost estimates do
+saved over the estimated RKL2 cycles. If neither exponential method
+fits, the stabilized or Euler path remains available. The cost estimates do
 not change stability or mass checks.
 
 For a pressure region crossing MPI partitions, the first application
@@ -556,7 +575,10 @@ layer and compares both pressure fields to a single Radau solve. It checks
 that one cycle preserves uniform pressure and that a boundary jump
 gets more cycles than the subsequent smoother flow. A gravity-driven
 column checks the explicit drift limit against the full density-dependent
-flux. Its hydrostatic pressure scale equals one fluid bulk modulus. A traction
+flux. Its hydrostatic pressure scale equals one fluid bulk modulus.
+The test requires more than seven RKL2 cycles. A second test with
+zero gravity and a long step checks more than 56 exponential updates
+against Radau. Both tests check water mass balance. A traction
 test checks both coupling indicators and restarts while the step is
 restricted. It compares pressure, stress, strain and velocity against
 two finer fixed-step runs at the same physical time.

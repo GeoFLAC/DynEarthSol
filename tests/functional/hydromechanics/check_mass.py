@@ -63,7 +63,7 @@ def local_steps_check(exe, out, timeout=600):
     """Check both explicit integrators against independent P1 mass transport."""
     out.mkdir()
     results = {'automatic': layered_timestep(exe, out, timeout)}
-    for name in ('fast-block', 'isolated', 'separated', 'connected', 'small-gradient'):
+    for name in ('fast-block', 'isolated', 'separated', 'connected', 'small-gradient', 'drift'):
         results[name] = fast_pressure_check(exe, out, timeout, name)
     results['coupled'] = coupled_timestep(exe, out/'coupled', timeout)
     for name, dt in [('local', '.0015'), ('stabilized', '.005')]:
@@ -95,6 +95,10 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='50000')
     cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='30000', hbc_x1='2', hbc_val_x1='60000')
+    if name == 'drift':
+        # Density upwinding restricts the explicit residual even without
+        # gravity. A long interval requires repeated local windows.
+        cfg['control']['fixed_dt'] = '5'
     if name == 'small-gradient':
         # Keep the same fast diffusion with a nearly linear density response.
         cfg['bc'].update(hbc_val_x0='49990', hbc_val_x1='50020')
@@ -122,6 +126,9 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
     report = re.search(r'Hydraulic exponential stages at step 1: (\d+)', log)
     assert report, log[-1600:]
     updates = int(report[1])
+    if name == 'drift':
+        # This interval exceeded the former seven windows of eight stages.
+        assert updates > 7*8, updates
     if name == 'small-gradient':
         # Include a nonlinear flux refresh, without paying for seven RKL cycles.
         assert 1 < updates < 7, updates
@@ -289,8 +296,11 @@ def layered_transport(exe, out, name, dt, timeout, jump=30000, gravity=0.):
     intervals = int(re.search(r'Hydraulic local intervals at step 1: (\d+)', log)[1])
     assert intervals > 0, name
     stabilized = re.search(r'Hydraulic RKL2 stages at step 1: [1-9]', log)
-    assert bool(stabilized) == (name not in ('local', 'gravity')), name
+    assert bool(stabilized) == (name != 'local'), name
     cycles = [int(x) for x in re.findall(r'Hydraulic RKL2 cycles at step \d+: (\d+)', log)]
+    if gravity:
+        # The drift limit applies to each complete Legendre polynomial.
+        assert len(cycles) == 1 and cycles[0] > 7, cycles
     if steps == 2:
         # Clock grouping depends on the observed flux curvature and cost.
         # Reject missing cycles or a return to Euler throughout the step.
