@@ -2740,6 +2740,90 @@ def check_connected_corners(exe, folder, timeout):
                 np.testing.assert_allclose(delta, expected, rtol=0, atol=3.e-4*peak)
 
 
+def partial_pressure_reference(model, x, cells, corners, pressure, viscosity, bulk):
+    """Freeze the geometry. Open pairs exchange mass using the full P1 gradient."""
+    volumes = simplex_volumes(x, cells)
+    gradients = simplex_gradients(x, cells)
+    mobility = model.read_field(0, 'permeability')/viscosity
+    share = volumes[:, None]*corners/cells.shape[1]
+    pore_volume = np.bincount(cells.ravel(), weights=share.ravel(), minlength=len(x))
+    wet = pore_volume > 0
+    i, j = np.triu_indices(cells.shape[1], 1)
+    opened = (corners[:, i] > 0) & (corners[:, j] > 0)
+    left, right = cells[:, i][opened], cells[:, j][opened]
+    faces = (gradients[:, i]-gradients[:, j])*(volumes*mobility/cells.shape[1])[:, None, None]
+
+    def rate(time, p):
+        gradient = np.einsum('ei,eid->ed', p[cells], gradients)
+        flow = np.einsum('eid,ed->ei', faces, gradient)[opened]
+        # The reference density cancels between flux and storage.
+        rho = np.exp(p/bulk)
+        mass = flow*np.where(flow >= 0, rho[left], rho[right])
+        net = np.bincount(right, weights=mass, minlength=len(x))
+        net -= np.bincount(left, weights=mass, minlength=len(x))
+        net[wet] *= bulk/(rho[wet]*pore_volume[wet])
+        return net
+
+    sol = solve_ivp(rate, (0., model.time[1]-model.time[0]), pressure, method='Radau',
+                    rtol=1.e-9, atol=1.e-7)
+    assert sol.success
+    return sol.y[:, -1]
+
+
+def check_partial_pressure_rows(exe, folder, timeout):
+    """A blocked corner must not impose the clock of another pair on a small pore."""
+    folder.mkdir()
+    cfg = corner_configuration()
+    cfg['mesh']['resolution'] = '.4'
+    cfg['debug'] = {'dt': 'true'}
+    cfg['control']['has_moving_mesh'] = 'false'
+    # Approach the rigid-frame limit so that the independent mass
+    # law depends on liquid compressibility alone.
+    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]',
+                      bulk_modulus='[2e13]', shear_modulus='[1e13]')
+    seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    x, cells = (seed.read_field(0, k) for k in ('coordinate', 'connectivity'))
+    tip = max(cells[0], key=lambda n: (cells == n).sum())
+    other = next(n for n in cells[0] if n != tip)
+    for case in ('dry-neighbor', 'blocked-tip', 'single-corner', 'rapid-pressure'):
+        pressure = 10.*(1+x[:, 0])
+        fill = np.ones(len(x))
+        corners = np.full(cells.shape, .01)
+        corners[cells == tip] = 1.e-9
+        if case == 'dry-neighbor':
+            # A weak explicit connection next to a fast, intact element.
+            corners[(cells == other).any(axis=1)] = 1.e-4
+            corners[cells == tip] = 1.e-9
+            corners[cells == other] = 0.
+            pressure[other] = fill[other] = 0.
+        elif case == 'blocked-tip':
+            corners[0, cells[0] == tip] = 0.
+        elif case == 'single-corner':
+            corners[0, cells[0] != other] = 0.
+        else:
+            # A separate row is stable at the proposed step but the
+            # density excursion makes a frozen exterior flux inaccurate.
+            slow = np.linalg.norm(x-x[tip], axis=1).argmax()
+            corners[cells == slow] = 1.5e-4
+            pressure.fill(0.)
+            pressure[slow] = -.15*cell_tests.FLUID
+        edit_checkpoint(folder/'seed.save.000000', replace={
+            'created pore volume fractions': corners.ravel(),
+            'structural porosity': corners.mean(axis=1),
+            'created pore saturation': fill, 'pore pressure': pressure})
+        model = run_model(exe, folder, cfg, case, timeout=timeout)
+        log = (folder/(case+'.log')).read_text()
+        if case != 'rapid-pressure':
+            assert 'Hydraulic exponential stages at step 1:' in log and 'retry at step' not in log
+        expected = partial_pressure_reference(model, x, cells, corners, pressure, .001, cell_tests.FLUID)
+        change = np.max(abs(expected-pressure))
+        assert change > 0
+        np.testing.assert_allclose(model.read_field(1, 'pore pressure'), expected, rtol=0, atol=.01*change)
+        mass = model.read_field(1, 'fluid mass')
+        assert np.all(mass >= 0) and abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-12*mass.sum()
+
+
 def check_closure_strength(exe, folder, timeout):
     """Uniaxial strain in an initially intact cell, at rest before loading."""
     folder.mkdir()
@@ -3198,6 +3282,7 @@ def opening_checks(exe, out, timeout=600):
     check_pressure_faces(exe, out/'pressure-faces', timeout)
     check_relaxed_corner(exe, out/'relaxation', timeout)
     check_connected_corners(exe, out/'connected-corners', timeout)
+    check_partial_pressure_rows(exe, out/'partial-rows', timeout)
     check_opening_tip(exe, out/'opening-tip', timeout)
     for loading in ('tension', 'shear', 'reverse'):
         check_opening_tip(exe, out/('delayed-'+loading), timeout, loading=loading)

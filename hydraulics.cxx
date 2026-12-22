@@ -2960,6 +2960,10 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
     if (exposure < 1)
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             if ((*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] == 0) closed |= 1u << i;
+    // A stationary partial simplex contributes only to the explicit flux.
+    // An open corner needs an exposed partner even if its own storage is positive.
+    const bool partial = closed && !growing;
+    const unsigned exposed = ((1u << NODES_PER_ELEM)-1u) & ~closed;
     // Material mixing is element-local, pressure and temperature are nodal.
     const double rho0 = var.mat->rho_fluid_reference(e), beta = var.mat->beta_fluid(e);
     const double alpha = var.mat->alpha_fluid(e);
@@ -2971,7 +2975,7 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
         mean_rho += rho[i]/NODES_PER_ELEM;
     }
     const double volume = (*var.volume)[e];
-    if (initial && history) cell.frozen_pressure_weight = volume*mobility*mean_rho;
+    if (initial && history) cell.frozen_pressure_weight = partial ? 0 : volume*mobility*mean_rho;
     // For an intact stencil the common part of the upwind
     // densities multiplies the assembled P1 row, since sum grad N=0.
     // Only the density differences need the additional pair bound.
@@ -2996,7 +3000,8 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
         const bool delayed = closed & (1u << i);
         const double bound = common > 0 && (!closed || delayed) ?
             (max_rho*row-common)*mobility*volume*(.5/1.6) : max_rho*mobility*volume*row;
-        work[NODES_PER_ELEM+i] += delayed ? exposure*bound : bound;
+        if (!partial || (exposed & ~(1u << i)))
+            work[NODES_PER_ELEM+i] += delayed ? exposure*bound : bound;
         for (int j = i+1; j < NODES_PER_ELEM; ++j) {
             double flux = 0, gravity_flux = 0;
             for (int d = 0; d < NDIMS; ++d) {
@@ -3048,11 +3053,6 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
             }
         }
     }
-    // A simplex missing a vertex is outside the frozen P1 operator.
-    // Its whole flux stays in the explicit residual at every update.
-    if (exponential && closed && !growing)
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            drift = std::max(drift,work[NODES_PER_ELEM+i]);
     if (history) {
         double response_drift = drift;
         if (filter_gravity) {
@@ -3082,7 +3082,7 @@ struct HydraulicStep::RowClock {
     PressureFaces faces;
     double cf, well_peak, startup_limit, elapsed, span, horizon;
     bool thermal, wells, points, host_pores, stabilized, short_start;
-    bool classify, internal_flow, adapt, quiescent;
+    bool classify, internal_flow, adapt, quiescent, exponential;
 
     struct Row { double rate, outgoing, bound, drift, exponential_drift, source, energy_rate, heat_row; };
     Row gather(const HydraulicStep *step, const Variables &var, int n,
@@ -3100,6 +3100,7 @@ inline HydraulicStep::RowClock::Row HydraulicStep::RowClock::gather(
     double &motion_limit) const
 {
     Row sum{};
+    bool has_explicit_row = false;
     const int *patch = var.support.patch(n), *local = var.support.local(n);
     for (int k = 0; k < var.support.size(n); ++k) {
         // Only an active retention slope invalidates the frozen
@@ -3108,13 +3109,20 @@ inline HydraulicStep::RowClock::Row HydraulicStep::RowClock::gather(
             element_effective_saturation(*var.mat,patch[k],(*var.ppressure)[n]) < 1)
             motion_limit = 0;
         const auto work = step->transport[patch[k]];
-        if (stabilized) {
+        const double row = work[NODES_PER_ELEM+local[k]];
+        if (stabilized && row > 0) {
             const auto &cell = element_geometry[patch[k]];
-            sum.drift += cell.drift;
-            if (elapsed == 0) sum.exponential_drift += cell.exponential_drift;
+            // A flux outside the frozen operator keeps its own full row
+            // limit at setup and at every subsequent exponential stage.
+            const bool explicit_flux = cell.frozen_pressure_weight == 0;
+            sum.drift += exponential && explicit_flux ? row : cell.drift;
+            if (elapsed == 0) {
+                sum.exponential_drift += explicit_flux ? row : cell.exponential_drift;
+                has_explicit_row |= explicit_flux;
+            }
         }
         sum.rate -= work[local[k]];
-        sum.bound += work[NODES_PER_ELEM+local[k]];
+        sum.bound += row;
         sum.outgoing += work[2*NODES_PER_ELEM+local[k]];
         if (thermal) {
             sum.energy_rate -= step->aux_transport[patch[k]][local[k]];
@@ -3126,6 +3134,7 @@ inline HydraulicStep::RowClock::Row HydraulicStep::RowClock::gather(
         (std::fabs((*var.fluid_source)[n])*well_peak) : 0) + (points ? step->source_rate[n] : 0);
     sum.outgoing += sum.source;
     sum.bound += var.mat->beta_fluid(e)*sum.source;
+    if (has_explicit_row) sum.exponential_drift /= 1-relative_change_limit;
     return sum;
 }
 
@@ -3195,8 +3204,8 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
                           draining_only(step,var,n,outgoing);
     // RKL2 keeps the full drift limit. The exponential estimate
     // applies only when the selected pressure rows absorb diffusion.
-    if (stabilized && free && !inactive && slope+lag > 0 && drift > 0) {
-        drift_limit = std::min(drift_limit,.5*(slope+lag)/drift);
+    if (stabilized && free && !inactive && slope+lag > 0) {
+        if (drift > 0) drift_limit = std::min(drift_limit,.5*(slope+lag)/drift);
         if (elapsed == 0 && sum.exponential_drift > 0)
             exponential_limit = std::min(exponential_limit,.5*(slope+lag)/sum.exponential_drift);
     }
@@ -3334,7 +3343,7 @@ void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subc
     int transport_flags = 0;
     const StageFluxAssembler flux{cf,mu,nu,dc,thermal,initial,host_pores,run.use_exponential_integration,integration_stage};
     const RowClock clock{faces,cf,well_peak,startup_limit,elapsed,span,horizon,thermal,wells,points,
-                         host_pores,stabilized,short_start,classify,internal_flow,adapt,quiescent};
+                         host_pores,stabilized,short_start,classify,internal_flow,adapt,quiescent,run.use_exponential_integration};
     // Assemble face pairs before reducing their nodal rates and limits.
     // The implicit barrier between the two loops is required.
 #if defined(_OPENMP) && !defined(ACC)
@@ -4013,6 +4022,7 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
     // pressure unknowns participate in the frozen diffusion operator.
     bool valid = true;
     std::array<int,last_plan+1> inaccurate{};
+    const double sync_span = step.interval/sync_intervals;
     double max_log_rate = run.deformation/step.interval;
     for (int n = 0; n < owned_nodes; ++n) {
         const double bound = step.local_limit[n];
@@ -4020,17 +4030,22 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
         if (step.mass[n] == 0 && step.rate[n] != 0)
             max_log_rate = std::numeric_limits<double>::infinity();
         if (!(bound > 0)) continue;
-        // Rectangle-rule estimate for a frozen exterior pressure.
-        // With C/(2 L) the row time, beta h^2 L |dp/dt| / (2 C)
-        // estimates the local log-density defect. A shorter donor
-        // time tightens this screen. It is not a global error bound.
+        // An exterior row uses a frozen flux. Over T/h rectangles its
+        // estimated log-density defect is beta T h L |dp/dt| / (2 C),
+        // with row time C/(2 L). Use the full synchronization span
+        // for rows that can sleep between local updates.
         if (pressure_rate[n] != 0 && bound < std::numeric_limits<double>::max()) {
             const double speed = std::fabs(pressure_rate[n])*var.mat->beta_fluid(var.support.patch(n)[0]);
             const double budget = 4*relative_change_limit*relative_change_limit*bound;
+            const double excursion = step.interval*speed;
+            const double frozen = bound >= rkl2_damping_cycles*sync_span ? sync_span : 0;
             max_log_rate = std::max(max_log_rate,speed);
             for (int clock = first_clock; clock <= last_plan; ++clock) {
                 const double h = step_size[clock];
-                if (h*h*speed <= budget) break;
+                // Keep the same density range as the fast-row check.
+                // A large initial derivative inside the exponential
+                // block need not imply a large pressure excursion.
+                if (excursion <= relative_change_limit && std::max(h,frozen)*excursion <= budget) break;
                 if (h <= (1-relative_change_limit)*bound) inaccurate[clock] = 1;
             }
         }
@@ -4103,8 +4118,7 @@ void HydraulicStep::ResponsePlan::assemble_columns()
         const int n = id < columns ? nodes[id] : owned_nodes+(id-columns);
         if (column_by_node[n] < 0) continue;
         const int col = int(column_by_node[n]);
-        bool full = true, partial = false;
-        double explicit_row = 0;
+        bool full = true;
         const auto begin = coupling.size();
         for (int k = 0; k < var.support.size(n); ++k) {
             const int e = var.support.patch(n)[k], i = var.support.local(n)[k];
@@ -4114,8 +4128,16 @@ void HydraulicStep::ResponsePlan::assemble_columns()
             // Keep a complete simplex in the symmetric operator or
             // leave all its pairs in the physical, explicit residual.
             // A moving front still requires the original fallback.
-            double residual = element_geometry[e].exponential_drift;
             if (var.mat->has_opening_material) {
+                // Incomplete stationary elements stay entirely explicit.
+                // A blocked endpoint cannot donate or receive mass, but
+                // its pressure still enters the physical P1 gradient.
+                if (element_geometry[e].frozen_pressure_weight == 0) {
+                    for (int j = 0; j < NODES_PER_ELEM; ++j)
+                        if ((*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j] > 0)
+                            full &= has_saturated_storage(conn[j]);
+                    continue;
+                }
                 bool intact = true;
                 for (int j = 0; j < NODES_PER_ELEM; ++j) {
                     full &= step.mass[conn[j]] > 0;
@@ -4123,17 +4145,10 @@ void HydraulicStep::ResponsePlan::assemble_columns()
                               (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+j] > 0;
                 }
                 if (!intact) {
-                    full &= (*var.plastic_volume_strain_increment)[e] <= 0;
-                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                        full &= has_saturated_storage(conn[j]);
-                        residual = std::max(residual,step.transport[e][NODES_PER_ELEM+j]);
-                    }
-                    partial = true;
-                    explicit_row += residual;
+                    full = false;
                     continue;
                 }
             }
-            explicit_row += residual;
             double gradient[NDIMS], projected[NDIMS];
             for (int d = 0; d < NDIMS; ++d) gradient[d] = g[d][i];
             var.mat->permeability_shape_at(e).apply(gradient,element_geometry[e].frozen_pressure_weight,projected);
@@ -4154,12 +4169,6 @@ void HydraulicStep::ResponsePlan::assemble_columns()
             }
         }
         if (!full || (n < owned_nodes && begin == coupling.size())) excluded[col] = 1;
-        if (partial && n < owned_nodes) {
-            const double storage = step.storage_slope[n]+step.fixed_stress_mass_per_pressure[n];
-            for (int clock = first_clock; clock <= last_plan; ++clock)
-                if (2*step_size[clock]*explicit_row > (1-relative_change_limit)*storage)
-                    excluded[count+clock] = 1;
-        }
     }
 }
 

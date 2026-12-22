@@ -399,10 +399,13 @@ empty node gaining water rules out these longer steps.
 A stationary element with a closed vertex can share saturated nodes
 with fully open elements. Only complete elements enter $K$. The whole
 flux of the incomplete element stays in $r$, with its full explicit
-row bound checked at setup and during transport. This keeps both ends
-of every pair together and preserves symmetry of the frozen operator.
-A dry endpoint or a new opening on that stencil still excludes the
-affected column. No water or permeability threshold is needed.
+row bound checked at setup and during transport. Each corner uses
+its own row bound. A closed corner or an open corner with no open
+partner has no mass exchange on this element. Its pressure still
+contributes to the P1 gradient driving other pairs. Zero flow at
+equilibrium does not remove a row. A dry endpoint on an open pair or
+a moving front still excludes the affected column. No water or
+permeability threshold is needed.
 
 **Gravity near hydrostatic balance.** A small net inflow can coexist
 with large pressure and gravity contributions. The exponential update
@@ -444,11 +447,16 @@ current storage tangents and do not certify the full nonlinear step.
 
 An explicit exterior row with pressure rate $v_i$ and row time
 $\tau_i$ contributes a rectangle-rule estimate
-$\beta_i d^2 |v_i|/(4\tau_i)$ for the change in log density.
-It uses the local rate as a proxy for the rate across the stencil.
-Reject the clock if this estimate exceeds the squared motion allowance.
-This screen estimates a local error in freezing the exterior pressure.
-It cannot bound the temporal error of the coupled model.
+$\beta_i d^2 |v_i|/(4\tau_i)$ for the log-density error per update.
+Over a mechanical interval $h$, summing $h/d$ such estimates gives
+$\beta_i h d |v_i|/(4\tau_i)$. Use the synchronization interval for
+$d$ when the row can skip local updates. Reject the schedule if the
+accumulated estimate exceeds the squared motion allowance or if
+$\beta_i h |v_i|$ exceeds the motion allowance. Rows inside the
+exponential block can relax quickly, so DES checks their actual
+pressure changes instead of extrapolating their initial rates.
+The exterior estimate uses the local rate as a proxy for rates
+across the stencil. It cannot bound the error of the coupled model.
 
 **Compare work at admissible step sizes.** Fewer updates may put more
 nodes in a fast block and increase the polynomial degree. As in
@@ -686,6 +694,9 @@ exchange trial values only for shared patches and reuse the active halo.
 
 Use `debug.dt` to inspect Euler startup steps, local intervals, RKL2
 cycles and stages, and exponential steps with their selected row and block counts.
+The `opening` case in `check_mass.py` checks partial elements against
+a separate Radau integration in the rigid-frame limit. It covers a dry
+neighbor, a blocked tip, an isolated corner and a rapid pressure change.
 The `local-steps` case in `check_mass.py` compares a saturated block between
 two reservoirs with an independent Radau integration, including a
 case with an isolated intact layer. The `surface` case checks initially
