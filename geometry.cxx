@@ -1810,10 +1810,11 @@ static inline double darcy_heat_advection_dt(const Param &param, const Variables
 // |div u|^2 <= N sum |u_i|^2 / h^2. The added squared frequency
 // is bounded by N^2 B/(rho h^2) for undrained stiffening B.
 // Add it to the dry CFL estimate using the central difference limit 2/omega.
-static double coupled_wave_step(double dry_step, double wet_mass_ratio, double pressure_time2)
+static double coupled_wave_step(double dry_step, double min_bulk_to_dry_density_ratio,
+                                double pressure_wave_time_squared)
 {
-    const double half = 0.5*NODES_PER_ELEM*dry_step;
-    return dry_step / std::sqrt(1/wet_mass_ratio + half*half/pressure_time2);
+    const double scaled_step = 0.5*NODES_PER_ELEM*dry_step;
+    return dry_step / std::sqrt(1/min_bulk_to_dry_density_ratio + scaled_step*scaled_step/pressure_wave_time_squared);
 }
 
 double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled)
@@ -1857,9 +1858,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double rate_change = 0, rate_scale = 0;
     var.opening_rate = var.max_relative_water_mass_rate = 0;
     double hydro_bound = 0;
-    double pressure_time2 = std::numeric_limits<double>::max();
-    double pressure_floor2 = std::numeric_limits<double>::max();
-    double wet_mass_ratio = 1;
+    // Scaled inertia needs the global speed to turn a squared length into time squared.
+    double pressure_wave_length_squared = std::numeric_limits<double>::max();
+    double pressure_wave_time_squared = std::numeric_limits<double>::max();
+    double min_bulk_to_dry_density_ratio = 1;
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double minl = std::numeric_limits<double>::max();
@@ -1882,12 +1884,14 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, pressure_time2, pressure_floor2, wet_mass_ratio, dt_thermal_advection, global_dt_min) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min) \
+        reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
         reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) \
         default(none) shared(param, var, start) firstprivate(estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, pressure_time2, pressure_floor2, wet_mass_ratio, dt_thermal_advection, global_dt_min) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min) \
+        reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
         reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -2016,18 +2020,19 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             // as momentum. For GVS the mass is the larger of two floors.
             if (param.control.is_quasi_static) {
                 if (feedback > 0) {
-                    const double length2 = minh*minh*(bulk/feedback);
-                    pressure_time2 = std::min(pressure_time2, length2);
+                    const double length_squared = minh*minh*(bulk/feedback);
+                    pressure_wave_length_squared = std::min(pressure_wave_length_squared, length_squared);
                     if (param.control.use_global_velocity_scaling)
-                        pressure_floor2 = std::min(pressure_floor2, length2*(dry_density/inertial_modulus));
+                        pressure_wave_time_squared = std::min(pressure_wave_time_squared,
+                            length_squared*(dry_density/inertial_modulus));
                 }
             } else {
                 const double sat = var.mat->has_partial_saturation
                     ? element_residual_saturation(*var.mat, e) : 1;
                 const double rho = hydraulic_bulk_density(*var.mat, e, sat);
-                wet_mass_ratio = std::min(wet_mass_ratio, rho/dry_density);
+                min_bulk_to_dry_density_ratio = std::min(min_bulk_to_dry_density_ratio, rho/dry_density);
                 if (feedback > 0)
-                    pressure_time2 = std::min(pressure_time2, minh*minh*(rho/feedback));
+                    pressure_wave_time_squared = std::min(pressure_wave_time_squared, minh*minh*(rho/feedback));
             }
         }
 
@@ -2053,11 +2058,12 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     if (var.mpi && var.mpi->in_kernel()) {
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
-                               pressure_time2, pressure_floor2, wet_mass_ratio, dt_thermal_advection};
+                               pressure_wave_length_squared, pressure_wave_time_squared,
+                               min_bulk_to_dry_density_ratio, dt_thermal_advection};
             var.mpi->minimum(limits, std::size(limits));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
-            global_dt_min=limits[4]; pressure_time2=limits[5];
-            pressure_floor2=limits[6]; wet_mass_ratio=limits[7]; dt_thermal_advection=limits[8];
+            global_dt_min=limits[4]; pressure_wave_length_squared=limits[5];
+            pressure_wave_time_squared=limits[6]; min_bulk_to_dry_density_ratio=limits[7]; dt_thermal_advection=limits[8];
         }
         double maxima[] = {global_max_vem, hydro_bound, opening_rate, relative_mass_rate,
                            correction, normal, rate_change, rate_scale};
@@ -2123,15 +2129,20 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         dt_elastic = std::min(dt_elastic, global_dt_min);
 #endif
     double dt_hydro_wave = std::numeric_limits<double>::max();
-    if (pressure_time2 < std::numeric_limits<double>::max() || wet_mass_ratio < 1) {
+    const bool has_pressure_stiffness = param.control.is_quasi_static ?
+        pressure_wave_length_squared < std::numeric_limits<double>::max() :
+        pressure_wave_time_squared < std::numeric_limits<double>::max();
+    if (has_pressure_stiffness || min_bulk_to_dry_density_ratio < 1) {
         if (param.control.is_quasi_static) {
-            const double scale = param.control.inertial_scaling *
+            // Scaled mass is K/v^2. GVS also supplies a lower bound on mass.
+            // The larger global minimum bounds the minimum of the local maxima from below.
+            const double speed = param.control.inertial_scaling *
                 (param.control.use_global_velocity_scaling ? global_max_vem : max_vbc_val);
-            pressure_time2 /= scale*scale;
-            if (param.control.use_global_velocity_scaling)
-                pressure_time2 = std::max(pressure_time2, pressure_floor2);
+            const double scaled_time_squared = pressure_wave_length_squared/(speed*speed);
+            pressure_wave_time_squared = param.control.use_global_velocity_scaling ?
+                std::max(scaled_time_squared, pressure_wave_time_squared) : scaled_time_squared;
         }
-        dt_hydro_wave = coupled_wave_step(dt_elastic, wet_mass_ratio, pressure_time2);
+        dt_hydro_wave = coupled_wave_step(dt_elastic, min_bulk_to_dry_density_ratio, pressure_wave_time_squared);
     }
 
     // The step is the smallest of the limits, times dt_fraction.

@@ -3382,7 +3382,7 @@ static void test_fast_pressure_mode() {
         const bool selected = separate_pressure_modes(stencil,2,false,degree,bound,mode,current,older);
         check("isolated pressure mode selected",selected,1);
         if (!selected) return;
-        check("pressure mode seed reuse",mode.reused,storage_scale != 100.);
+        check("pressure mode seed reuse",mode.reused_seed,storage_scale != 100.);
         check("fast mean pressure response",mode.projections.front().response,(rate+std::expm1(-rate))/(rate*rate));
         check("retained decay rate enclosed",bound >= 10 && bound < rate,1);
         check("constant pressure preserved",mode.left[0]+mode.left[1],0);
@@ -3442,13 +3442,13 @@ static void test_overlapping_pressure_modes() {
             check("path modes orthogonal",dot,0);
             check("path mode unit norm",norm,1);
         }
-        const int initial_iterations = modes.iterations;
+        const int initial_iterations = modes.power_iterations;
         const int reduced = degree;
         bound = sum;
         degree = phi2_chebyshev_degree(bound);
         check("repeat path split",separate_pressure_modes(op,2,device,degree,bound,modes,current,older),1);
-        check("both mode seeds retained",modes.reused && modes.seeds.size() == 2,1);
-        check("fewer power iterations",modes.iterations < initial_iterations,1);
+        check("both mode seeds retained",modes.reused_seed && modes.seeds.size() == 2,1);
+        check("fewer power iterations",modes.power_iterations < initial_iterations,1);
         check("same repeated path degree",degree,reduced);
         check("original conductance unchanged",weights[1],-a);
     }

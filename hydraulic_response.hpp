@@ -38,10 +38,13 @@ struct PressureModes {
     std::vector<long double> direction, image;
     PressureMatrix reduced, scratch;
 #ifdef USEMPI
-    bool shared = false;
+    bool uses_shared_rows = false;
 #endif
-    bool implicit_tail = false, reused = false;
-    int iterations = 0;
+    // If the last cc^T would add too many entries to the sparse matrix,
+    // subtract c(c^T x) in each product instead.
+    bool has_separate_rank_one_term = false;
+    bool reused_seed = false;
+    int power_iterations = 0;
 };
 
 struct PressureStencil {
@@ -50,7 +53,7 @@ struct PressureStencil {
     const double_vec &weight, &scale;
 };
 
-int pressure_iteration_budget(double diagonal, double remaining, int degree, int visits);
+int max_pressure_power_iterations(double diagonal, double remaining, int degree, int visits);
 bool separate_pressure_modes(const PressureStencil &stencil, int visits, bool device, int &degree, double &bound,
                             PressureModes &modes, double_vec &current, double_vec &older);
 // A doubling uses three triangular products except for the last two.

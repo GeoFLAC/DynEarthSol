@@ -2548,9 +2548,12 @@ struct HydraulicStep::Subcycle {
     bool response_uses_ghosts = false;
 #ifdef USEMPI
     int_vec layers, column_ids;
-    int column_end = 0, columns = 0, batch = 0;
+    int column_end = 0, columns = 0;
+    int halo_depth = 0; // Select the overlap after timing the first pressure response.
     double interface_ratio = 0;
-    void extend_stencil();
+    void extend_pressure_stencil();
+    int exchange_pressure_layers(int degree, int order, int owned, double *iterate, double *previous);
+    void select_halo_depth(const std::pair<double,double> &start, int degree);
     int smallest_partition = 0, busiest_partition = 0;
     double largest_diagonal = 0, second_diagonal = 0;
     PressureMatrix shared_matrix;
@@ -2562,7 +2565,8 @@ struct HydraulicStep::Subcycle {
 #endif
     double_vec series, factor, current, older;
     PressureModes *modes = nullptr;
-    template<bool split>
+    PressureStencil pressure_series_stencil() const;
+    template<bool separate_correction>
     void apply_pressure_series(const Variables &var, const double *flux);
     void build_pressure_rows(const Variables &var, const double_vec &column_by_node,
                              const double_vec &row_dt_limit, int_vec &node_by_column,
@@ -2660,7 +2664,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 std::printf("  Hydraulic %s retry at step %d: elapsed=%g span=%g dt=%g diffusion=%g drift=%g motion=%g (%s)\n",
                             run.use_exponential_integration ? "exponential" : "RKL2", var.steps,run.elapsed,run.span,
                             pass.dt,pass.explicit_dt_limit,pass.drift_limit,pass.motion_limit,stable ? "state" : "clock");
-            restore_initial_fluid_state(var,run,pass);
+            set_hydraulic_retry_limits(var,run,pass);
+            restore_initial_fluid_state(var,run);
             continue;
         }
         if (!run.stabilized) commit_euler(param,var,run,pass);
@@ -2849,6 +2854,14 @@ struct HydraulicStep::StageFluxAssembler {
     bool thermal, initial, host_pores, exponential;
     int integration_stage;
 
+    double open_time_fraction(const HydraulicStep *step, const Param &param, const Variables &var,
+                              int e, bool &growing, unsigned &closed) const;
+    double compute_corner_densities(const Variables &var, int e, double beta,
+                                    double *rho, double &max_rho) const;
+    void add_pair_heat_flux(HydraulicStep *step, const Variables &var, int e, int i, int j,
+                            double flux, const double *conductance) const;
+    double gravity_drift_bound(const TransportGeometry &cell, double volume, double mean_rho,
+                                  double density_scale, double gravity_dot_velocity, double explicit_drift) const;
     double common_density(const HydraulicStep *step, const Variables &var, int e,
                           const TransportGeometry &cell, const double *rho, double &minimum) const;
     double integrate(FluxHistory &h, double flux) const;
@@ -2924,12 +2937,84 @@ inline double HydraulicStep::StageFluxAssembler::common_density(const HydraulicS
 }
 
 #pragma acc routine seq
+inline double HydraulicStep::StageFluxAssembler::open_time_fraction(
+    const HydraulicStep *step, const Param &param, const Variables &var,
+    int e, bool &growing, unsigned &closed) const
+{
+    // Average each pair over the time BOTH endpoints are open.
+    // The mechanics scratch holds the post-yield time fraction.
+    const bool created_only = var.new_porosity_at_vertex && step->reference[e][fluid_phi] == 0;
+    growing = created_only && (*var.plastic_volume_strain_increment)[e] > 0;
+    const double exposure = !created_only ? 1 : !growing ? 0 :
+        hydraulic_dilation_predictor(param,var) ? post_yield_fraction(var,e) : 1;
+    closed = 0;
+    if (exposure < 1)
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            if ((*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] == 0) closed |= 1u << i;
+    return exposure;
+}
+
+#pragma acc routine seq
+inline double HydraulicStep::StageFluxAssembler::compute_corner_densities(
+    const Variables &var, int e, double beta,
+    double *rho, double &max_rho) const
+{
+    // Material mixing is element-local, pressure and temperature are nodal.
+    const auto conn = (*var.connectivity)[e];
+    const double rho0 = var.mat->rho_fluid_reference(e);
+    double mean_rho = 0;
+    max_rho = 0;
+    const double alpha = var.mat->alpha_fluid(e);
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = conn[i];
+        rho[i] = fluid_density(rho0,beta,alpha,(*var.ppressure)[n],(*var.temperature)[n],
+                               var.fluid_reference_temperature);
+        max_rho = std::max(max_rho,rho[i]);
+        mean_rho += rho[i]/NODES_PER_ELEM;
+    }
+    return mean_rho;
+}
+
+#pragma acc routine seq
+inline void HydraulicStep::StageFluxAssembler::add_pair_heat_flux(
+    HydraulicStep *step, const Variables &var, int e, int i, int j,
+    double flux, const double *conductance) const
+{
+    const auto conn = (*var.connectivity)[e];
+    const double ti = (*var.temperature)[conn[i]], tj = (*var.temperature)[conn[j]];
+    const double advected = cf*flux*(flux >= 0 ? ti : tj);
+    const double coefficient = conductance ? conductance[pair_index(i,j)] : 0.;
+    const double heat_flux = advected+coefficient*(ti-tj);
+    auto heat = step->aux_transport[e];
+    heat[i] += heat_flux; heat[j] -= heat_flux;
+    const double heat_bound = cf*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
+                              2*std::fabs(coefficient);
+    heat[NODES_PER_ELEM+i] += heat_bound;
+    heat[NODES_PER_ELEM+j] += heat_bound;
+}
+
+#pragma acc routine seq
+inline double HydraulicStep::StageFluxAssembler::gravity_drift_bound(
+    const TransportGeometry &cell, double volume, double mean_rho,
+    double density_scale, double gravity_dot_velocity, double explicit_drift) const
+{
+    // Bound the common P1 gravity load in the storage norm. Split the
+    // half-step budget between the remainder and the filtered response.
+    // For the gravity-driven Darcy velocity q_g, (g dot q_g)/rho = g^T (k/mu) g.
+    const double gravity_quadratic_form = gravity_dot_velocity/mean_rho;
+    const double energy = volume*gravity_quadratic_form
+        *(volume*cell.mobility/cell.frozen_pressure_weight)
+        *density_scale*density_scale/NODES_PER_ELEM;
+    return 2*explicit_drift+8*energy;
+}
+
+#pragma acc routine seq
 inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, const Param &param, const Variables &var,
                                                         int e, TransportGeometry &cell, const double *conductance,
                                                         FluxHistory *history) const
 {
     const auto &g = cell.grad;
-    double q[NDIMS], rho[NODES_PER_ELEM], max_rho = 0, mean_rho = 0;
+    double q[NDIMS], rho[NODES_PER_ELEM], max_rho;
     const auto conn = (*var.connectivity)[e];
     // Created corners are frozen until commit. Only host pores
     // can change the intrinsic permeability during transport.
@@ -2950,32 +3035,17 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
     double work[3*NODES_PER_ELEM] = {};
     double drift = 0;
     if (thermal) step->aux_transport[e] = 0.;
-    // Average each pair over the time BOTH endpoints are open.
-    // The mechanics scratch holds the post-yield time fraction.
-    const bool created_only = var.new_porosity_at_vertex && step->reference[e][fluid_phi] == 0;
-    const bool growing = created_only && (*var.plastic_volume_strain_increment)[e] > 0;
-    const double exposure = !created_only ? 1 : !growing ? 0 :
-        hydraulic_dilation_predictor(param,var) ? post_yield_fraction(var,e) : 1;
-    unsigned closed = 0;
-    if (exposure < 1)
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            if ((*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] == 0) closed |= 1u << i;
+    bool growing;
+    unsigned closed;
+    const double exposure = open_time_fraction(step,param,var,e,growing,closed);
     // A stationary partial simplex contributes only to the explicit flux.
     // An open corner needs an exposed partner even if its own storage is positive.
-    const bool partial = closed && !growing;
-    const unsigned exposed = ((1u << NODES_PER_ELEM)-1u) & ~closed;
-    // Material mixing is element-local, pressure and temperature are nodal.
-    const double rho0 = var.mat->rho_fluid_reference(e), beta = var.mat->beta_fluid(e);
-    const double alpha = var.mat->alpha_fluid(e);
-    for (int i = 0; i < NODES_PER_ELEM; ++i) {
-        const int n = conn[i];
-        rho[i] = fluid_density(rho0,beta,alpha,(*var.ppressure)[n],(*var.temperature)[n],
-                               var.fluid_reference_temperature);
-        max_rho = std::max(max_rho,rho[i]);
-        mean_rho += rho[i]/NODES_PER_ELEM;
-    }
+    const bool fixed_partial_opening = closed && !growing;
+    const unsigned open_corners = ((1u << NODES_PER_ELEM)-1u) & ~closed;
+    const double beta = var.mat->beta_fluid(e);
+    const double mean_rho = compute_corner_densities(var,e,beta,rho,max_rho);
     const double volume = (*var.volume)[e];
-    if (initial && history) cell.frozen_pressure_weight = partial ? 0 : volume*mobility*mean_rho;
+    if (initial && history) cell.frozen_pressure_weight = fixed_partial_opening ? 0 : volume*mobility*mean_rho;
     // For an intact stencil the common part of the upwind
     // densities multiplies the assembled P1 row, since sum grad N=0.
     // Only the density differences need the additional pair bound.
@@ -2997,11 +3067,11 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
         // Retain the full safety margin on density and blocked edges.
         // The common P1 cancellation requires equal weights on
         // all incident pairs. Preserve density terms from j < i.
-        const bool delayed = closed & (1u << i);
-        const double bound = common > 0 && (!closed || delayed) ?
+        const bool initially_closed = closed & (1u << i);
+        const double bound = common > 0 && (!closed || initially_closed) ?
             (max_rho*row-common)*mobility*volume*(.5/1.6) : max_rho*mobility*volume*row;
-        if (!partial || (exposed & ~(1u << i)))
-            work[NODES_PER_ELEM+i] += delayed ? exposure*bound : bound;
+        if (!fixed_partial_opening || (open_corners & ~(1u << i)))
+            work[NODES_PER_ELEM+i] += initially_closed ? exposure*bound : bound;
         for (int j = i+1; j < NODES_PER_ELEM; ++j) {
             double flux = 0, gravity_flux = 0;
             for (int d = 0; d < NDIMS; ++d) {
@@ -3010,7 +3080,7 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
                 gravity_flux += face*gravity_velocity[d];
             }
             if (var.mat->has_opening_material) {
-                if (delayed || (closed & (1u << j))) {
+                if (initially_closed || (closed & (1u << j))) {
                     flux *= exposure;
                     gravity_flux *= exposure;
                 }
@@ -3039,35 +3109,16 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
             work[2*NODES_PER_ELEM+j] += std::max(0.0,-flux);
             work[NODES_PER_ELEM+i] += density_row;
             work[NODES_PER_ELEM+j] += density_row;
-            if (thermal) {
-                const double ti = (*var.temperature)[conn[i]], tj = (*var.temperature)[conn[j]];
-                const double advected = cf*flux*(flux >= 0 ? ti : tj);
-                const double coefficient = conductance ? conductance[pair_index(i,j)] : 0.;
-                const double heat_flux = advected+coefficient*(ti-tj);
-                auto heat = step->aux_transport[e];
-                heat[i] += heat_flux; heat[j] -= heat_flux;
-                const double heat_bound = cf*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
-                                          2*std::fabs(coefficient);
-                heat[NODES_PER_ELEM+i] += heat_bound;
-                heat[NODES_PER_ELEM+j] += heat_bound;
-            }
+            if (thermal) add_pair_heat_flux(step,var,e,i,j,flux,conductance);
         }
     }
     if (history) {
         double response_drift = drift;
         if (filter_gravity) {
-            // Only the common donor density gives a P1 gravity load.
-            // Bound its exponential response in the storage norm.
-            const double scale = min_rho*beta*max_rho;
-            const double vertical = -gravity_velocity[NDIMS-1]*param.control.gravity/mean_rho;
-            const double energy = volume*vertical*(volume*mobility/cell.frozen_pressure_weight)
-                *scale*scale/NODES_PER_ELEM;
-            // Split the half-step budget between the explicit remainder
-            // and the square-root bound for the filtered gravity load.
-            response_drift = std::min(drift,2*explicit_drift+8*energy);
+            const double gravity_dot_velocity = -gravity_velocity[NDIMS-1]*param.control.gravity;
+            response_drift = std::min(drift,gravity_drift_bound(cell,volume,mean_rho,
+                min_rho*beta*max_rho,gravity_dot_velocity,explicit_drift));
         }
-        // Compare both clocks at startup. Only the selected one is
-        // needed for the remaining stages.
         cell.drift = exponential ? response_drift : drift;
         if (initial) cell.exponential_drift = response_drift;
     }
@@ -3924,17 +3975,21 @@ struct HydraulicStep::ResponsePlan {
     const int owned_nodes;
     // Exponential damping needs no repeated Legendre cycles. Allow
     // fewer full updates, retaining an interior flux evaluation. For
-    // shorter steps the original LTS subdivisions remain available.
+    // shorter steps LTS can use more substeps per synchronization window.
     static constexpr int last_plan = rkl2_damping_cycles + max_lts_ratio - 1;
-    double step_size[last_plan+1] = {};
-    int response_intervals = 0, sync_intervals = rkl2_damping_cycles;
-    int windows(int plan) const { return plan < rkl2_damping_cycles ? plan : sync_intervals; }
-    static int subdivisions(int plan) { return std::max(1,plan-rkl2_damping_cycles+1); }
-    int first_clock = 2, columns = 0, offset = 0, count = 0, selected = 0;
-    double global_nodes = 0, global_elements = 0, rkl_stages_total = 0, sweep = 0;
-    double mesh_row_work = 0;
+    double substep_dt[last_plan+1] = {};
+    int response_intervals = 0, sync_windows = rkl2_damping_cycles;
+    int sync_window_count(int plan) const { return plan < rkl2_damping_cycles ? plan : sync_windows; }
+    static int substeps_per_window(int plan) { return std::max(1,plan-rkl2_damping_cycles+1); }
+    int first_plan_within_dt_limit = 2;
+    int columns = 0, offset = 0, count = 0, selected = 0;
+    double global_nodes = 0, global_elements = 0, estimated_rkl_stages = 0, flux_sweep_work = 0;
+    double work_per_row = 0;
     std::size_t entries = 0;
     int_vec nodes, excluded, parent, width, position;
+    // The extra entries after the pressure rows share the MPI reductions.
+    // bounds holds row time limits then link counts for each plan.
+    // excluded holds blocked rows, a graph-change flag, then rejected plans.
     double_vec bounds, capacity;
     std::vector<PressureLink> coupling;
 
@@ -3943,12 +3998,16 @@ struct HydraulicStep::ResponsePlan {
 
     bool has_saturated_storage(int n) const;
     bool plan_pressure_intervals();
+    using PlanFlags = std::array<int,last_plan+1>;
+    void exclude_inaccurate_pressure_steps(double row_limit, double log_density_rate, double sync_span,
+                                           PlanFlags &excluded_plans) const;
     bool find_stiff_nodes();
+    bool index_stiff_nodes(bool valid, const PlanFlags &excluded_plans);
     void assemble_columns();
     void update_graph();
-    bool mark_stiff_rows(int clock, int &active);
+    bool mark_stiff_rows(int plan, int &active);
     void label_pressure_components(std::size_t partition);
-    double estimate_response_work(int clock, int active, double visits, double best,
+    double estimate_response_work(int plan, int active, double visits, double best,
                                   std::size_t &dense_entries) const;
     bool select_hydraulic_substep_count();
     bool sample_storage();
@@ -4002,17 +4061,39 @@ bool HydraulicStep::ResponsePlan::plan_pressure_intervals()
     if (required > rkl2_damping_cycles*max_lts_ratio) {
         const double groups = std::ceil(required/((1-relative_change_limit)*max_lts_ratio));
         if (groups > std::numeric_limits<int>::max()/max_lts_ratio) return false;
-        sync_intervals = int(groups);
+        sync_windows = int(groups);
     }
-    for (int plan = first_clock; plan <= last_plan; ++plan)
-        step_size[plan] = step.interval/windows(plan)/subdivisions(plan);
-    while (first_clock <= last_plan && step_size[first_clock] > run.exponential_limit) ++first_clock;
-    if (first_clock > last_plan) return false;
+    for (int plan = first_plan_within_dt_limit; plan <= last_plan; ++plan)
+        substep_dt[plan] = step.interval/sync_window_count(plan)/substeps_per_window(plan);
+    while (first_plan_within_dt_limit <= last_plan &&
+           substep_dt[first_plan_within_dt_limit] > run.exponential_limit)
+        ++first_plan_within_dt_limit;
+    if (first_plan_within_dt_limit > last_plan) return false;
 
     const double damping_cycles = span > run.rkl_cycle_limit ?
         std::ceil(step.interval/((1-relative_change_limit)*run.rkl_cycle_limit)) : rkl2_damping_cycles;
-    rkl_stages_total = damping_cycles*std::max(3.,odd_rkl_stages(step.interval/damping_cycles,limit));
+    estimated_rkl_stages = damping_cycles*std::max(3.,odd_rkl_stages(step.interval/damping_cycles,limit));
     return true;
+}
+
+void HydraulicStep::ResponsePlan::exclude_inaccurate_pressure_steps(
+    double row_limit, double log_density_rate, double sync_span, PlanFlags &excluded_plans) const
+{
+    // An exterior row uses a frozen flux. Over T/h rectangles its
+    // estimated log-density defect is beta T h L |dp/dt| / (2 C),
+    // with row time C/(2 L). Use the full synchronization span
+    // for rows that can sleep between local updates.
+    const double error_limit = 4*relative_change_limit*relative_change_limit*row_limit;
+    const double excursion = step.interval*log_density_rate;
+    const double frozen_interval = row_limit >= rkl2_damping_cycles*sync_span ? sync_span : 0;
+    for (int plan = first_plan_within_dt_limit; plan <= last_plan; ++plan) {
+        const double h = substep_dt[plan];
+        // Keep the same density range as the fast-row check.
+        // A large initial derivative inside the exponential
+        // block need not imply a large pressure excursion.
+        if (excursion <= relative_change_limit && std::max(h,frozen_interval)*excursion <= error_limit) break;
+        if (h <= (1-relative_change_limit)*row_limit) excluded_plans[plan] = 1;
+    }
 }
 
 bool HydraulicStep::ResponsePlan::find_stiff_nodes()
@@ -4021,8 +4102,9 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
     // Collect the union of the candidate clocks once. Only saturated
     // pressure unknowns participate in the frozen diffusion operator.
     bool valid = true;
-    std::array<int,last_plan+1> inaccurate{};
-    const double sync_span = step.interval/sync_intervals;
+    PlanFlags inaccurate{};
+    const double sync_span = step.interval/sync_windows;
+    const double longest_substep = substep_dt[first_plan_within_dt_limit];
     double max_log_rate = run.deformation/step.interval;
     for (int n = 0; n < owned_nodes; ++n) {
         const double bound = step.local_limit[n];
@@ -4030,33 +4112,19 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
         if (step.mass[n] == 0 && step.rate[n] != 0)
             max_log_rate = std::numeric_limits<double>::infinity();
         if (!(bound > 0)) continue;
-        // An exterior row uses a frozen flux. Over T/h rectangles its
-        // estimated log-density defect is beta T h L |dp/dt| / (2 C),
-        // with row time C/(2 L). Use the full synchronization span
-        // for rows that can sleep between local updates.
         if (pressure_rate[n] != 0 && bound < std::numeric_limits<double>::max()) {
-            const double speed = std::fabs(pressure_rate[n])*var.mat->beta_fluid(var.support.patch(n)[0]);
-            const double budget = 4*relative_change_limit*relative_change_limit*bound;
-            const double excursion = step.interval*speed;
-            const double frozen = bound >= rkl2_damping_cycles*sync_span ? sync_span : 0;
-            max_log_rate = std::max(max_log_rate,speed);
-            for (int clock = first_clock; clock <= last_plan; ++clock) {
-                const double h = step_size[clock];
-                // Keep the same density range as the fast-row check.
-                // A large initial derivative inside the exponential
-                // block need not imply a large pressure excursion.
-                if (excursion <= relative_change_limit && std::max(h,frozen)*excursion <= budget) break;
-                if (h <= (1-relative_change_limit)*bound) inaccurate[clock] = 1;
-            }
+            const double log_density_rate = std::fabs(pressure_rate[n])*var.mat->beta_fluid(var.support.patch(n)[0]);
+            max_log_rate = std::max(max_log_rate,log_density_rate);
+            exclude_inaccurate_pressure_steps(bound,log_density_rate,sync_span,inaccurate);
         }
-        if (bound >= step_size[first_clock]/(1-relative_change_limit)) continue;
+        if (bound >= longest_substep/(1-relative_change_limit)) continue;
         if (!has_saturated_storage(n)) {
             // Vented films keep the explicit donor limiter. They
             // impose no pressure mode on the saturated block.
             if ((*var.ppressure)[n] > 0) {
-                if (bound < std::min(span,step_size[first_clock])/(1-relative_change_limit)) valid = false;
-                for (int clock = first_clock; clock < rkl2_damping_cycles; ++clock)
-                    if (step_size[clock] > (1-relative_change_limit)*bound) inaccurate[clock] = 1;
+                if (bound < std::min(span,longest_substep)/(1-relative_change_limit)) valid = false;
+                for (int plan = first_plan_within_dt_limit; plan < rkl2_damping_cycles; ++plan)
+                    if (substep_dt[plan] > (1-relative_change_limit)*bound) inaccurate[plan] = 1;
             }
             continue;
         }
@@ -4064,9 +4132,14 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
     }
     // For a longer frozen solve keep the estimated log-density and
     // log-volume changes within the local truncation-error budget.
-    for (int clock = first_clock; clock < rkl2_damping_cycles; ++clock)
-        if (max_log_rate*step_size[clock] > relative_change_limit*relative_change_limit)
-            inaccurate[clock] = 1;
+    for (int plan = first_plan_within_dt_limit; plan < rkl2_damping_cycles; ++plan)
+        if (max_log_rate*substep_dt[plan] > relative_change_limit*relative_change_limit)
+            inaccurate[plan] = 1;
+    return index_stiff_nodes(valid,inaccurate);
+}
+
+bool HydraulicStep::ResponsePlan::index_stiff_nodes(bool valid, const PlanFlags &excluded_plans)
+{
     columns = static_cast<int>(nodes.size());
     double sizes[4];
     sizes[0] = columns;
@@ -4085,21 +4158,21 @@ bool HydraulicStep::ResponsePlan::find_stiff_nodes()
 #endif
     auto &column_by_node = step.trial_pressure;
     std::fill(column_by_node.begin(),column_by_node.end(),-1.);
-    // Append one link count per clock to the existing MPI row-time sum.
+    // Append one link count per plan to the existing MPI row-time sum.
     bounds.resize(count+last_plan+1);
     // Column positions are only needed for the winning plan.
-    auto &last_clock = position;
-    last_clock.resize(count);
+    auto &last_stiff_plan = position;
+    last_stiff_plan.resize(count);
     for (int i = 0; i < columns; ++i) {
         column_by_node[nodes[i]] = offset+i;
         bounds[offset+i] = step.local_limit[nodes[i]];
-        int last = first_clock;
-        while (last < last_plan && bounds[offset+i] < step_size[last+1]/(1-relative_change_limit)) ++last;
-        last_clock[offset+i] = last;
+        int last = first_plan_within_dt_limit;
+        while (last < last_plan && bounds[offset+i] < substep_dt[last+1]/(1-relative_change_limit)) ++last;
+        last_stiff_plan[offset+i] = last;
     }
     mpi_sync(var,column_by_node,MpiEntity::Node);
     excluded.resize(count+1+last_plan);
-    std::copy(inaccurate.begin()+1,inaccurate.end(),excluded.begin()+count+1);
+    std::copy(excluded_plans.begin()+1,excluded_plans.end(),excluded.begin()+count+1);
     return true;
 }
 
@@ -4180,15 +4253,15 @@ void HydraulicStep::ResponsePlan::update_graph()
     // Compact endpoints suffice even after renumbering. A change on
     // any owner invalidates all partitions before collective labelling.
     auto &edges = cache.edges;
-    const auto &last_clock = position;
+    const auto &last_stiff_plan = position;
     double *links = bounds.data()+count;
     std::size_t used = 0;
     for (const auto &a : coupling) {
         const int r = int(column_by_node[a.rank_local_node]);
         if (r < 0 || r == a.global_column || a.value == 0) continue;
-        // Charge each off-diagonal to the last clock using its row.
+        // Charge each off-diagonal to the last plan using its row.
         // The other endpoint may become explicit sooner.
-        ++links[last_clock[r]];
+        ++links[last_stiff_plan[r]];
         const std::array<int,2> edge = {r,a.global_column};
         if (used == edges.size()) {
             edges.push_back(edge);
@@ -4207,14 +4280,14 @@ void HydraulicStep::ResponsePlan::update_graph()
         run.mpi->maximum(excluded.data(),int(excluded.size()));
     }
 #endif
-    for (int clock = last_plan; clock > first_clock; --clock)
-        links[clock-1] += links[clock];
+    for (int plan = last_plan; plan > first_plan_within_dt_limit; --plan)
+        links[plan-1] += links[plan];
     if (excluded[count]) cache.partitions.clear();
 }
 
-bool HydraulicStep::ResponsePlan::mark_stiff_rows(int clock, int &active)
+bool HydraulicStep::ResponsePlan::mark_stiff_rows(int plan, int &active)
 {
-    const double threshold = step_size[clock]/(1-relative_change_limit);
+    const double threshold = substep_dt[plan]/(1-relative_change_limit);
     active = 0;
     bool admissible = true;
     for (int i = 0; i < count; ++i) {
@@ -4251,12 +4324,12 @@ void HydraulicStep::ResponsePlan::label_pressure_components(std::size_t partitio
     }
 }
 
-double HydraulicStep::ResponsePlan::estimate_response_work(int clock, int active, double visits,
+double HydraulicStep::ResponsePlan::estimate_response_work(int plan, int active, double visits,
                                                             double best, std::size_t &dense_entries) const
 {
     const auto &fastest = position;
     double storage = 0, products = 0, doubling = 0;
-    const double h = step_size[clock];
+    const double h = substep_dt[plan];
     for (int i = 0; i < count; ++i) {
         const double n = width[i];
         if (!n) continue;
@@ -4266,15 +4339,16 @@ double HydraulicStep::ResponsePlan::estimate_response_work(int clock, int active
     }
     const bool fits = storage <= global_elements*NODES_PER_ELEM*NODES_PER_ELEM &&
         storage <= std::numeric_limits<int>::max()-active &&
-        products <= (rkl_stages_total-visits)*(global_nodes+global_elements);
+        products <= (estimated_rkl_stages-visits)*(global_nodes+global_elements);
     dense_entries = fits ? static_cast<std::size_t>(storage) : 0;
 
     // The row time only prices the action. The assembled operator
     // determines the actual polynomial degree and safety checks.
     const int degree = phi2_chebyshev_degree(h/limit);
-    const double links = active+bounds[count+clock];
-    const double sparse = degree ? pressure_series_work(degree,visits,active,links)/mesh_row_work : best;
-    const double dense = fits ? (doubling+3*visits*storage)/mesh_row_work : best;
+    const double off_diagonal_links = bounds[count+plan];
+    const double links = active+off_diagonal_links;
+    const double sparse = degree ? pressure_series_work(degree,visits,active,links)/work_per_row : best;
+    const double dense = fits ? (doubling+3*visits*storage)/work_per_row : best;
     return std::min(dense,sparse);
 }
 
@@ -4283,38 +4357,38 @@ bool HydraulicStep::ResponsePlan::select_hydraulic_substep_count()
     auto &cache = *step.pressure_cache;
     parent.resize(count+1);
     width.resize(count);
-    // Price dense and matrix-free actions on each admissible clock.
+    // Price dense and matrix-free actions on each admissible plan.
     // One nodal update visits the element corners in the density
     // evaluation, the flux gather and the mass inverse. Express the
     // separate matrix work in equivalent mesh-row visits.
-    sweep = global_nodes+(edges_per_element+NODES_PER_ELEM)*global_elements;
-    const double update_work = sweep+2*NODES_PER_ELEM*global_elements;
+    flux_sweep_work = global_nodes+(edges_per_element+NODES_PER_ELEM)*global_elements;
+    const double update_work = flux_sweep_work+2*NODES_PER_ELEM*global_elements;
     const double mean_links = 1+edges_per_element*global_elements/global_nodes;
-    mesh_row_work = 4+3*mean_links;
-    double best = rkl_stages_total*update_work;
+    work_per_row = 4+3*mean_links;
+    double best = estimated_rkl_stages*update_work;
     std::size_t partition = 0, chosen = 0;
-    for (int clock = first_clock; clock <= last_plan; ++clock) {
-        const int cycles = windows(clock);
-        const double visits = cycles*subdivisions(clock);
-        if (2*visits > rkl_stages_total) break;
+    for (int plan = first_plan_within_dt_limit; plan <= last_plan; ++plan) {
+        const int cycles = sync_window_count(plan);
+        const double visits = cycles*substeps_per_window(plan);
+        if (2*visits > estimated_rkl_stages) break;
         if (visits*update_work >= best) break;
-        if (excluded[count+clock]) continue;
+        if (excluded[count+plan]) continue;
         int active;
-        const bool admissible = mark_stiff_rows(clock,active);
+        const bool admissible = mark_stiff_rows(plan,active);
         if (!active) break;
         if (!admissible) continue;
 
         const std::size_t candidate = partition++;
         label_pressure_components(candidate);
         std::size_t dense_entries;
-        const double cost = visits*update_work+estimate_response_work(clock,active,visits,best,dense_entries);
+        const double cost = visits*update_work+estimate_response_work(plan,active,visits,best,dense_entries);
         if (cost >= best) continue;
         best = cost;
         selected = active;
         entries = dense_entries;
         chosen = candidate;
         response_intervals = cycles;
-        run.exponential_substeps_per_cycle = subdivisions(clock);
+        run.exponential_substeps_per_cycle = substeps_per_window(plan);
     }
     if (!selected) return false;
     parent = cache.partitions[chosen];
@@ -4368,7 +4442,7 @@ bool HydraulicStep::ResponsePlan::prepare_operator()
     // systems outside the dense budget always use the distributed series.
     const double h = run.span/run.exponential_substeps_per_cycle;
     const int visits = run.intervals*run.exponential_substeps_per_cycle;
-    const double saved = (rkl_stages_total-visits)*sweep;
+    const double saved = (estimated_rkl_stages-visits)*flux_sweep_work;
     bool local = entries != 0;
 #ifdef USEMPI
     local &= !run.mpi;
@@ -4528,7 +4602,7 @@ void HydraulicStep::ResponsePlan::store_weights(const int_vec &start, const int_
 // A product at graph distance d needs only the previous two polynomials
 // within distance d+1. Import each remote row once, in breadth-first order.
 // Physical fluxes, forcing and the final correction stay on the owner.
-void HydraulicStep::Subcycle::extend_stencil()
+void HydraulicStep::Subcycle::extend_pressure_stencil()
 {
     int_vec local(columns,-1);
     const auto ends = mpi->column_ends(column_end);
@@ -4552,7 +4626,7 @@ void HydraulicStep::Subcycle::extend_stencil()
     std::vector<std::size_t> next(ends.size());
     double_vec reply;
     int begin = 0;
-    for (int d = 0; d < batch; ++d) {
+    for (int d = 0; d < halo_depth; ++d) {
         const int stop = int(ghosts.size());
         for (auto& m : messages) m.clear();
         for (int i = begin; i < stop; ++i) {
@@ -4566,7 +4640,7 @@ void HydraulicStep::Subcycle::extend_stencil()
             for (double id : messages[r]) {
                 const int n = local[int(id)];
                 send[r].ids.push_back(n);
-                if (d+1 == batch) continue;
+                if (d+1 == halo_depth) continue;
                 reply.push_back(factor[scale_at[n]]);
                 reply.push_back(double(response_index[n+1]-response_index[n]));
                 for (auto j = response_index[n]; j < response_index[n+1]; ++j) {
@@ -4580,7 +4654,7 @@ void HydraulicStep::Subcycle::extend_stencil()
             messages[r].swap(reply);
         }
         layers.push_back(int(stiff.size())+begin);
-        if (d+1 == batch) break;
+        if (d+1 == halo_depth) break;
         mpi->route(messages);
         std::fill(next.begin(),next.end(),0);
         for (int i = begin; i < stop; ++i) {
@@ -4763,8 +4837,8 @@ bool HydraulicStep::Subcycle::prepare_shared_modes(const double_vec &column_by_n
     double bound = radius;
     // Local seeds need not agree on different ranks. Restart the search
     // when switching from partition-local to shared indexing.
-    if (!candidate.shared) candidate.previous_rows.clear();
-    candidate.shared = true;
+    if (!candidate.uses_shared_rows) candidate.previous_rows.clear();
+    candidate.uses_shared_rows = true;
     const bool selected = separate_pressure_modes(op,visits,device,reduced,bound,candidate,current,older);
     const bool cheaper = double(reduced)*response_rows < double(degree)*busiest_partition;
     if (mpi->maximum(double(!selected || !cheaper))) {
@@ -4804,7 +4878,7 @@ bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureModes &candidat
     if (!response_uses_ghosts && !stiff.empty()) {
         const PressureStencil stencil{stiff,response_column,response_index,weights,factor};
 #ifdef USEMPI
-        candidate.shared = false;
+        candidate.uses_shared_rows = false;
 #endif
         if (separate_pressure_modes(stencil,visits,device,degree,radius,candidate,current,older))
             modes = &candidate;
@@ -4813,7 +4887,7 @@ bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureModes &candidat
     // Each local runner-up bounds the principal row norm from below.
     // Skip the gather if even this optimistic gap cannot pay for a search.
     else if (mpi && response_uses_ghosts &&
-             (!second_diagonal || pressure_iteration_budget(largest_diagonal,second_diagonal,degree,visits)) &&
+             (!second_diagonal || max_pressure_power_iterations(largest_diagonal,second_diagonal,degree,visits)) &&
              prepare_shared_modes(column_by_node,visits,device,candidate,degree))
         modes = &candidate;
 #endif
@@ -5303,7 +5377,7 @@ void HydraulicStep::classify_transport(const Param &param, const Variables &var,
 // remove leakage along this direction before restoring it at the end.
 template<bool restore>
 static void project_pressure_modes(const Variables &var, PressureModes &modes,
-                                   double *current, double *result, double head)
+                                   double *current, double *result, double constant_term)
 {
     const int count = int(modes.projections.size());
     const int *nodes = modes.support.data();
@@ -5323,7 +5397,7 @@ static void project_pressure_modes(const Variables &var, PressureModes &modes,
                 if constexpr (restore) result[n] += (mode.mean_increment-projection)*right[j];
                 else {
                     current[n] -= projection*right[j];
-                    result[n] = head*current[n];
+                    result[n] = constant_term*current[n];
                 }
             }
         }
@@ -5342,149 +5416,169 @@ static inline double pressure_mode_product(int size, const int *nodes, const dou
     return sum;
 }
 
+#ifdef USEMPI
+// All threads use the same halo depth. The master receives both iterates
+// before the team advances the prefix needed for this Chebyshev order.
+inline int HydraulicStep::Subcycle::exchange_pressure_layers(
+    int degree, int order, int owned, double *iterate, double *previous)
+{
+    const int depth = layers.empty() ? 1 : int(layers.size());
+    const int level = layers.empty() ? 0 : (order-1)%depth;
+    // The final block can be shorter than the planned overlap.
+    const int remaining = std::min(depth-level,degree-order+1);
+    const int rows = layers.empty() ? owned : layers[remaining-1];
+    if (mpi && response_uses_ghosts && !level) {
+#if defined(_OPENMP) && !defined(ACC)
+        #pragma omp master
+#endif
+        {
+            if (layers.empty()) mpi->exchange(MpiEntity::Node,{{iterate,1}});
+            else mpi->exchange_stencil(remaining,iterate,order == 1 ? nullptr : previous);
+        }
+#if defined(_OPENMP) && !defined(ACC)
+        #pragma omp barrier
+#endif
+    }
+    return rows;
+}
+
+void HydraulicStep::Subcycle::select_halo_depth(const std::pair<double,double> &start, int degree)
+{
+    // Price the first real product, including host staging. For
+    // depth s, balance communication/s against extra boundary
+    // sweeps and s setup rounds. Timing changes placement only.
+    const auto end = mpi->clock_and_communication();
+    const double communication_time = end.second-start.second;
+    const double compute_time = end.first-start.first-communication_time;
+    const double communication_ratio = compute_time > 0 ? std::min(1.,communication_time/compute_time) : 1.;
+    const double max_communication_ratio = mpi->maximum(communication_ratio);
+    halo_depth = std::max(1,int(std::sqrt(max_communication_ratio/(interface_ratio+1./degree))));
+    if (halo_depth == 1) column_ids.clear();
+}
+#endif
+
+PressureStencil HydraulicStep::Subcycle::pressure_series_stencil() const
+{
+    const auto *reduced = modes && !modes->reduced.row.empty() ? &modes->reduced : nullptr;
+#ifdef USEMPI
+    if (!shared_rows.empty()) {
+        const auto &matrix = reduced ? *reduced : shared_matrix;
+        return {shared_rows,matrix.column,matrix.row,matrix.weight,shared_scale};
+    }
+#endif
+    if (reduced) return {stiff,reduced->column,reduced->row,reduced->weight,factor};
+    return {stiff,response_column,response_index,weights,factor};
+}
+
 // Apply the mean response to this stage's forcing. T_k(I-2h C^-1 K/B)
 // needs only two local vectors. Slow and fixed nodes contribute zero
 // increments here and receive the same conservative K_:F correction below.
 void HydraulicStep::Subcycle::compute_mean_pressure_increment(const Variables &var, const double *flux)
 {
-    if (modes && modes->implicit_tail) apply_pressure_series<true>(var,flux);
-    else apply_pressure_series<false>(var,flux);
-}
-
-template<bool split>
-void HydraulicStep::Subcycle::apply_pressure_series(const Variables &var, const double *flux)
-{
-    const int size = split ? int(modes->projections.back().end-modes->projections.back().begin) : 0;
-    const int *nodes = split ? modes->support.data()+modes->projections.back().begin : nullptr;
-    const double *correction = split ? modes->correction.data() : nullptr;
 #ifdef USEMPI
-    if (batch > 1 && layers.empty()) extend_stencil();
-    const bool measure = mpi && response_uses_ghosts && batch == 0;
+    if (halo_depth > 1 && layers.empty()) extend_pressure_stencil();
+    const bool measure = mpi && response_uses_ghosts && halo_depth == 0;
     std::pair<double,double> start;
     if (measure) start = mpi->clock_and_communication();
 #endif
-    int count = int(drive.size());
-    const int degree = int(series.size())-1;
-    const int *ids = stiff.data(), *col = response_column.data();
-    const std::size_t *row = response_index.data();
-    const double *link = weights.data(), *source = drive.data(), *scale = factor.data();
-    const PressureMatrix *matrix = nullptr;
+    if (modes && modes->has_separate_rank_one_term) apply_pressure_series<true>(var,flux);
+    else apply_pressure_series<false>(var,flux);
 #ifdef USEMPI
-    if (!shared_rows.empty()) {
-        matrix = &shared_matrix;
-        count = response_rows;
-        ids = shared_rows.data();
-        source = nullptr; // The owner already added the storage source.
-        scale = shared_scale.data();
+    if (mpi && response_uses_ghosts) {
+        if (layers.empty()) mpi->exchange(MpiEntity::Node,{{forcing.data(),1}});
+        else mpi->exchange_stencil(1,forcing.data());
+        if (measure) select_halo_depth(start,int(series.size())-1);
     }
 #endif
-    if (modes && !modes->reduced.row.empty()) matrix = &modes->reduced;
-    if (matrix) {
-        col = matrix->column.data();
-        row = matrix->row.data();
-        link = matrix->weight.data();
+}
+
+template<bool separate_correction>
+void HydraulicStep::Subcycle::apply_pressure_series(const Variables &var, const double *flux)
+{
+    const auto *last = separate_correction ? &modes->projections.back() : nullptr;
+    const int size = last ? int(last->end-last->begin) : 0;
+    const int *nodes = last ? modes->support.data()+last->begin : nullptr;
+    const double *correction = separate_correction ? modes->correction.data() : nullptr;
+    const auto stencil = pressure_series_stencil();
+    const int *ids = stencil.nodes.data(), *col = stencil.column.data();
+    const std::size_t *row = stencil.row.data();
+    const double *link = stencil.weight.data(), *scale = stencil.scale.data();
+    const double *source = drive.data();
+    int count = int(drive.size()); // Overlap rows have no local forcing.
+#ifdef USEMPI
+    if (!shared_rows.empty()) {
+        count = response_rows;
+        source = nullptr; // The owner already included the storage source.
     }
-    const double head = series[0], width = 2/radius;
-    double *result = forcing.data(), *prev = older.data(), *curr = current.data();
+#endif
+    const int degree = int(series.size())-1;
+    const double constant_term = series[0], spectral_scale = 2/radius;
+    double *result = forcing.data(), *previous = older.data(), *iterate = current.data();
 #if defined(_OPENMP) && !defined(ACC)
     // Each row reads the scale, both iterates and the accumulated
     // response in addition to one vector gather per stencil entry.
     const int team = omp_get_max_threads();
-    const auto reads = (matrix ? matrix->weight.size() : weights.size())+4*std::size_t(count);
+    const auto reads = stencil.weight.size()+4*std::size_t(count);
     const bool parallel_rows = count >= team && reads/team >= 128;
     #pragma omp parallel default(none) shared(var) firstprivate(ids,col,row,link,source,scale,flux) \
-        firstprivate(result,prev,curr,head,width,count,degree,size,nodes,correction) if(parallel_rows)
+        firstprivate(result,previous,iterate,constant_term,spectral_scale,count,degree,size,nodes,correction) if(parallel_rows)
     {
     #pragma omp for schedule(static)
 #endif
-    #pragma acc parallel loop gang vector async deviceptr(ids,source,scale,flux,result,curr) if(des_acc_offload_enabled() && var.nnode >= 256)
+    #pragma acc parallel loop gang vector async deviceptr(ids,source,scale,flux,result,iterate) if(des_acc_offload_enabled() && var.nnode >= 256)
     for (int i = 0; i < count; ++i) {
         const int n = ids[i];
-        curr[n] = scale[i]*(source ? flux[n]+source[i] : flux[n]);
-        result[n] = head*curr[n];
+        iterate[n] = scale[i]*(source ? flux[n]+source[i] : flux[n]);
+        result[n] = constant_term*iterate[n];
     }
     if (modes) {
 #if defined(_OPENMP) && !defined(ACC)
         #pragma omp single
 #endif
-        project_pressure_modes<false>(var,*modes,curr,result,head);
+        project_pressure_modes</*restore=*/false>(var,*modes,iterate,result,constant_term);
     }
     for (int k = 1; k <= degree; ++k) {
 #ifdef USEMPI
-        const int depth = layers.empty() ? 1 : int(layers.size());
-        const int level = layers.empty() ? 0 : (k-1)%depth;
-        // The final block can be shorter than the planned overlap.
-        const int remaining = std::min(depth-level,degree-k+1);
-        const int rows = layers.empty() ? count : layers[remaining-1];
-        if (mpi && response_uses_ghosts && !level) {
-#if defined(_OPENMP) && !defined(ACC)
-            #pragma omp master
-#endif
-            {
-                if (layers.empty()) mpi->exchange(MpiEntity::Node,{{curr,1}});
-                else mpi->exchange_stencil(remaining,curr,k == 1 ? nullptr : prev);
-            }
-#if defined(_OPENMP) && !defined(ACC)
-            #pragma omp barrier
-#endif
-        }
+        const int rows = exchange_pressure_layers(degree,k,count,iterate,previous);
 #else
         const int rows = count;
 #endif
-        const double c = series[k];
+        const double coefficient = series[k];
         // A short dot per thread avoids a second team barrier. On the
         // device keep the dot in the row kernel to avoid host reductions.
         double projection = 0;
 #ifndef ACC
-        if constexpr (split) projection = pressure_mode_product(size,nodes,correction,curr);
+        if constexpr (separate_correction) projection = pressure_mode_product(size,nodes,correction,iterate);
 #endif
 #if defined(_OPENMP) && !defined(ACC)
         #pragma omp for schedule(static)
 #endif
-        #pragma acc parallel loop gang vector async deviceptr(ids,col,row,link,scale,result,prev,curr,nodes,correction) if(des_acc_offload_enabled() && var.nnode >= 256)
+        #pragma acc parallel loop gang vector async deviceptr(ids,col,row,link,scale,result,previous,iterate,nodes,correction) if(des_acc_offload_enabled() && var.nnode >= 256)
         for (int i = 0; i < rows; ++i) {
             const int n = ids[i];
             double v = 0;
             #pragma acc loop seq
-            for (std::size_t j = row[n]; j < row[n+1]; ++j) v += link[j]*curr[col[j]];
-            if constexpr (split) {
+            for (std::size_t j = row[n]; j < row[n+1]; ++j) v += link[j]*iterate[col[j]];
+            if constexpr (separate_correction) {
 #ifdef ACC
                 if (correction[n] != 0)
-                    v -= correction[n]*pressure_mode_product(size,nodes,correction,curr);
+                    v -= correction[n]*pressure_mode_product(size,nodes,correction,iterate);
 #else
                 v -= correction[n]*projection;
 #endif
             }
-            const double z = curr[n]-width*scale[i]*v;
-            prev[n] = k == 1 ? z : 2*z-prev[n];
+            const double z = iterate[n]-spectral_scale*scale[i]*v;
+            previous[n] = k == 1 ? z : 2*z-previous[n];
             // Only owners need the sum. Flux correction uses one halo exchange.
-            if (i < count) result[n] += c*prev[n];
+            if (i < count) result[n] += coefficient*previous[n];
         }
-        std::swap(curr,prev);
+        std::swap(iterate,previous);
     }
 #if defined(_OPENMP) && !defined(ACC)
     }
 #endif
-    if (modes) project_pressure_modes<true>(var,*modes,curr,result,head);
+    if (modes) project_pressure_modes</*restore=*/true>(var,*modes,iterate,result,constant_term);
     #pragma acc wait
-#ifdef USEMPI
-    if (mpi && response_uses_ghosts) {
-        if (layers.empty()) mpi->exchange(MpiEntity::Node,{{result,1}});
-        else mpi->exchange_stencil(1,result);
-        if (measure) {
-            // Price the first real product, including host staging. For
-            // depth s, balance communication/s against extra boundary
-            // sweeps and s setup rounds. Timing changes placement only.
-            const auto end = mpi->clock_and_communication();
-            const double comm = end.second-start.second;
-            const double work = end.first-start.first-comm;
-            const double share = work > 0 ? std::min(1.,comm/work) : 1.;
-            const double cost = mpi->maximum(share);
-            batch = std::max(1,int(std::sqrt(cost/(interface_ratio+1./degree))));
-            if (batch == 1) column_ids.clear();
-        }
-    }
-#endif
 }
 
 void HydraulicStep::prepare_forcing(const Variables &var, Subcycle &run)
@@ -5823,7 +5917,7 @@ bool HydraulicStep::advance_stage(const Param &param, Variables &var, Subcycle &
     die(EXIT_RUNTIME_NAN,"Finite-density transport leaves its physical state; reduce loading or the physical timestep.");
 }
 
-void HydraulicStep::restore_initial_fluid_state(Variables &var, Subcycle &run, const Substep &pass)
+void HydraulicStep::set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const
 {
     // Changing nonlinear limits or an inadmissible inverse invalidate
     // the whole polynomial. No corner history has been committed yet.
@@ -5840,9 +5934,13 @@ void HydraulicStep::restore_initial_fluid_state(Variables &var, Subcycle &run, c
         (run.span > pass.drift_limit || pass.dt > pass.motion_limit) &&
         run.span*run.rkl2_w1 <= pass.explicit_dt_limit;
     if (retry_cycle) run.retry_cycle_limit = limit;
-    run.euler_steps = 0;
     run.stabilized_integration_allowed = run.stabilized = run.use_exponential_integration || retry_cycle;
     run.use_exponential_integration = false;
+}
+
+void HydraulicStep::restore_initial_fluid_state(Variables &var, Subcycle &run)
+{
+    run.euler_steps = 0;
     run.short_start = run.uses_split_rkl_cycles = false;
     run.integration_cycle_index = run.integration_stage_index = 0;
     run.intervals = rkl2_damping_cycles;
@@ -6124,7 +6222,7 @@ void HydraulicStep::report_transport(const Param &param, const Variables &var, c
             std::printf("  Hydraulic matrix-free degree %zu, scaled bound %.8g\n",run.series.size()-1,run.radius);
         if (run.modes)
             std::printf("  Hydraulic fast pressure mode %zu nodes, %d iterations, reused %d, rank %zu\n",
-                        run.modes->support.size(),run.modes->iterations,int(run.modes->reused),
+                        run.modes->support.size(),run.modes->power_iterations,int(run.modes->reused_seed),
                         run.modes->projections.size());
 #ifdef USEMPI
         if (!run.layers.empty())

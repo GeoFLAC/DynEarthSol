@@ -194,6 +194,7 @@ bool prefer_pressure_series(const std::vector<PressureLink> &coupling, const dou
     return pressure_series_work(degree,stages,active,links) < dense;
 }
 
+// Time-averaged response phi_2(-x) for a nonnegative decay rate times the interval.
 static double mean_pressure_factor(double x)
 {
     if (x >= .5) return (x+std::expm1(-x))/(x*x);
@@ -242,7 +243,7 @@ void phi2_chebyshev_coefficients(double bound, int degree, double_vec &coef)
     }
 }
 
-int pressure_iteration_budget(double diagonal, double remaining, int degree, int visits)
+int max_pressure_power_iterations(double diagonal, double remaining, int degree, int visits)
 {
     if (!(remaining > 0 && remaining < diagonal)) return 0;
     const int reduced = phi2_chebyshev_degree(remaining,.5);
@@ -260,7 +261,7 @@ namespace {
 // S = sqrt(F) K sqrt(F), F = h C^-1. The largest diagonal supplies a
 // trial direction. Removing its row and column bounds lambda_2 from
 // above by interlacing. The remaining row sums need no extra search.
-int pressure_mode_budget(const PressureStencil &a, int visits, int degree, double_vec &root, int &peak)
+int pressure_mode_search_budget(const PressureStencil &a, int visits, int degree, double_vec &root, int &peak)
 {
     double diagonal = 0;
     for (std::size_t i = 0; i < a.nodes.size(); ++i) {
@@ -288,7 +289,7 @@ int pressure_mode_budget(const PressureStencil &a, int visits, int degree, doubl
         }
         remaining = std::max(remaining,root[n]*sum);
     }
-    return pressure_iteration_budget(diagonal,remaining,degree,visits);
+    return max_pressure_power_iterations(diagonal,remaining,degree,visits);
 }
 
 template <class Real, class Vector>
@@ -304,7 +305,8 @@ Real symmetric_product(const PressureStencil &a, const double_vec &root, const V
 
 // The seed may be sparse. Apply the complete operator twice before
 // accepting it, so neither sparsification nor reuse bypasses the residual.
-bool check_pressure_mode(const PressureStencil &a, PressureModes &mode, const double_vec &seed, double &error_left)
+bool append_pressure_mode(const PressureStencil &a, PressureModes &mode, const double_vec &seed,
+                          double &remaining_error_budget)
 {
     const auto &root = mode.root_scale;
     auto &x = mode.direction;
@@ -333,8 +335,8 @@ bool check_pressure_mode(const PressureStencil &a, PressureModes &mode, const do
     // Duhamel bounds the cross term, second-order remainder and the
     // rank-one change of the orthogonal block of phi_2 respectively.
     const auto error = std::sqrt(residual2)/(2*theta)+residual2/24+residual2/(6*theta);
-    if (!(error <= error_left)) return false;
-    error_left -= double(error);
+    if (!(error <= remaining_error_budget)) return false;
+    remaining_error_budget -= double(error);
 
     const double rate = double(theta), divisor = std::sqrt(rate);
     const auto begin = mode.support.size();
@@ -354,8 +356,8 @@ bool check_pressure_mode(const PressureStencil &a, PressureModes &mode, const do
     return true;
 }
 
-bool find_pressure_mode(const PressureStencil &a, PressureModes &mode, int peak, int budget, double &error_left,
-                        double_vec &x, double_vec &product)
+bool find_pressure_mode(const PressureStencil &a, PressureModes &mode, int peak, int budget,
+                        double &remaining_error_budget, double_vec &x, double_vec &product)
 {
     const double eps = std::numeric_limits<double>::epsilon();
     const auto index = mode.projections.size();
@@ -367,7 +369,7 @@ bool find_pressure_mode(const PressureStencil &a, PressureModes &mode, int peak,
     auto &seed = mode.seeds[index];
     for (int n : a.nodes) x[n] = 0;
     for (std::size_t j = 0; j < seed.nodes.size(); ++j) x[seed.nodes[j]] = seed.values[j];
-    if (x[peak] != 0) mode.reused = true;
+    if (x[peak] != 0) mode.reused_seed = true;
     else {
         for (int n : seed.nodes) x[n] = 0;
         x[peak] = 1;
@@ -388,8 +390,8 @@ bool find_pressure_mode(const PressureStencil &a, PressureModes &mode, int peak,
         if (change <= eps) {
             for (int n : a.nodes)
                 if (std::fabs(product[n]) < eps) product[n] = 0;
-            mode.iterations += i+1;
-            if (!check_pressure_mode(a,mode,product,error_left)) return false;
+            mode.power_iterations += i+1;
+            if (!append_pressure_mode(a,mode,product,remaining_error_budget)) return false;
             seed.nodes.clear();
             seed.values.clear();
             for (int n : a.nodes) {
@@ -496,69 +498,95 @@ bool fold_pressure_mode(const PressureStencil &a, PressureModes &modes, std::siz
     return true;
 }
 
-} // namespace
+// Compare a shorter series with its setup cost. A dense rank-one
+// correction may still pay off as a separate dot product if it cannot
+// be stored in the sparse matrix. A zero budget forbids adding entries.
+std::size_t pressure_mode_link_budget(const PressureStencil &stencil, int visits, bool device,
+                                      int degree, int reduced_degree, int iterations,
+                                      std::size_t support_size, std::size_t original_links,
+                                      bool &separate_term_saves_work)
+{
+    separate_term_saves_work = false;
+    if (!reduced_degree || reduced_degree >= degree) return 0;
+    const double rows = stencil.nodes.size(), links = stencil.weight.size();
+    const double setup = (2*iterations+10)*(3*links+4*rows);
+    const double support = support_size;
+    const double saved = pressure_series_work(degree,visits,rows,links)-
+                         pressure_series_work(reduced_degree,visits,rows,links)-setup-6*visits*support;
+    if (!(saved > 0)) return 0;
 
-bool separate_pressure_modes(const PressureStencil &a, int visits, bool device, int &degree, double &bound,
-                             PressureModes &modes, double_vec &current, double_vec &older)
+    const double sweeps = double(visits)*reduced_degree;
+    const double products = device ? support : 1;
+    const double separate_term_work = sweeps*(3*support*products+2*rows);
+    separate_term_saves_work = separate_term_work < saved;
+    const double extra_links = (std::min(saved,separate_term_work)-(3*links+4*rows))/(3*sweeps);
+    if (!(extra_links >= 0)) return 0;
+    // Allow at most one extra link per original link across all modes.
+    return std::size_t(std::min(2.*original_links,links+extra_links));
+}
+
+void reset_pressure_projections(PressureModes &modes, std::size_t nodes)
 {
     modes.projections.clear();
     modes.left.clear();
     modes.right.clear();
     modes.support.clear();
     modes.reduced.row.clear();
-    modes.iterations = 0;
-    modes.reused = false;
-    modes.implicit_tail = false;
-    modes.root_scale.resize(current.size());
-    const double eps = std::numeric_limits<double>::epsilon();
-    double error_left = eps/2;
-    const double margin = bound*(a.nodes.size()+1)*eps;
-    const double rows = a.nodes.size();
-    const auto &r = modes.reduced;
-    // Reserve half the error for the final polynomial. Each accepted
-    // projection is contractive in storage coordinates, so errors add.
-    while (degree > 1) {
-        const PressureStencil residual{a.nodes,r.column,r.row,r.weight,a.scale};
-        const auto &op = r.row.empty() ? a : residual;
-        int peak = -1;
-        const int budget = pressure_mode_budget(op,visits,degree,modes.root_scale,peak);
-        if (!budget) break;
-        const int before = modes.iterations;
-        const auto accepted = modes.projections.size();
-        const auto start = modes.support.size();
-        if (!find_pressure_mode(op,modes,peak,budget,error_left,current,older)) break;
-        const double remaining = remaining_pressure_bound(op,modes,current,older)+(accepted+1)*margin;
-        const int reduced = phi2_chebyshev_degree(remaining,.5);
-        const double links = op.weight.size(), support = modes.support.size()-start;
-        const double setup = (2*(modes.iterations-before)+10)*(3*links+4*rows);
-        const double products = device ? support : 1;
-        const double per_sweep = 3*support*products+2*rows;
-        const double saved = pressure_series_work(degree,visits,rows,links)-
-                             pressure_series_work(reduced,visits,rows,links)-setup-6*visits*support;
-        if (!reduced || reduced >= degree || !(saved > 0)) {
-            modes.projections.resize(accepted);
-            break;
-        }
-        // Price the extra links against both the short dot product and
-        // the savings. Bound scratch space by the original sparse storage.
-        const double sweeps = double(visits)*reduced;
-        const double fill = (std::min(saved,sweeps*per_sweep)-(3*links+4*rows))/(3*sweeps);
-        const auto limit = std::size_t(std::min(2.*a.weight.size(),links+std::max(0.,fill)));
-        if (!(fill >= 0 && fold_pressure_mode(op,modes,limit,current))) {
-            if (sweeps*per_sweep >= saved) {
-                modes.projections.resize(accepted);
-                break;
-            }
-            modes.implicit_tail = true;
-        }
-        bound = remaining;
-        degree = reduced;
-        if (modes.implicit_tail) break;
-    }
+    modes.power_iterations = 0;
+    modes.reused_seed = false;
+    modes.has_separate_rank_one_term = false;
+    modes.root_scale.resize(nodes);
+}
+
+// Keep seeds for the accepted modes. A rejected trial may have appended
+// part of a projection before its residual or cost was known.
+void discard_unused_pressure_modes(PressureModes &modes)
+{
     modes.seeds.resize(modes.projections.size());
     const auto kept = modes.projections.empty() ? 0 : modes.projections.back().end;
     modes.support.resize(kept);
     modes.right.resize(kept);
     modes.left.resize(kept);
+}
+
+} // namespace
+
+bool separate_pressure_modes(const PressureStencil &a, int visits, bool device, int &degree, double &bound,
+                             PressureModes &modes, double_vec &current, double_vec &older)
+{
+    reset_pressure_projections(modes,current.size());
+    const double eps = std::numeric_limits<double>::epsilon();
+    double remaining_error_budget = eps/2;
+    const double margin = bound*(a.nodes.size()+1)*eps;
+    const auto &matrix = modes.reduced;
+    // Reserve half the error for the final polynomial. Each accepted
+    // projection is contractive in storage coordinates, so errors add.
+    while (degree > 1) {
+        const PressureStencil residual{a.nodes,matrix.column,matrix.row,matrix.weight,a.scale};
+        const auto &op = matrix.row.empty() ? a : residual;
+        int peak = -1;
+        const int budget = pressure_mode_search_budget(op,visits,degree,modes.root_scale,peak);
+        if (!budget) break;
+        const int before = modes.power_iterations;
+        const auto accepted = modes.projections.size();
+        const auto start = modes.support.size();
+        if (!find_pressure_mode(op,modes,peak,budget,remaining_error_budget,current,older)) break;
+        const double remaining = remaining_pressure_bound(op,modes,current,older)+(accepted+1)*margin;
+        const int reduced = phi2_chebyshev_degree(remaining,.5);
+        bool separate_term_saves_work;
+        const auto link_budget = pressure_mode_link_budget(op,visits,device,degree,reduced,
+            modes.power_iterations-before,modes.support.size()-start,a.weight.size(),separate_term_saves_work);
+        if (!link_budget || !fold_pressure_mode(op,modes,link_budget,current)) {
+            if (!separate_term_saves_work) {
+                modes.projections.resize(accepted);
+                break;
+            }
+            modes.has_separate_rank_one_term = true;
+        }
+        bound = remaining;
+        degree = reduced;
+        if (modes.has_separate_rank_one_term) break;
+    }
+    discard_unused_pressure_modes(modes);
     return !modes.projections.empty();
 }

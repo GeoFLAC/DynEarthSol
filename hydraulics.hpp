@@ -848,7 +848,8 @@ private:
     int advance_nodes(const Param &param, Variables &var, const Subcycle &run, const Substep &pass,
                       StageTrial trial, double &boundary);
     bool advance_stage(const Param &param, Variables &var, Subcycle &run, Substep &pass);
-    void restore_initial_fluid_state(Variables &var, Subcycle &run, const Substep &pass);
+    void set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const;
+    void restore_initial_fluid_state(Variables &var, Subcycle &run);
     void commit_euler(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
     static void advance_hydraulic_time(Subcycle &run, const Substep &pass);
     void synchronize_transport(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
