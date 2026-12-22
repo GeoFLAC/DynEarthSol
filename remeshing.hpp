@@ -62,7 +62,7 @@ void presubdivide_interface_edges(std::vector<double> &coord, std::vector<int> &
 // residual before it is interpolated.
 void constrained_dof_mask(const Param &param, const Variables &var, std::vector<char> &fixed);
 
-// Stress projection (always on): after the stress remap, add the elastic increment C:eps(u)
+// Stress projection (compaction flow only): after the stress remap, add the elastic increment C:eps(u)
 // (projection_bulkm) that returns the nodal force to r_target, the pre-remesh residual carried to
 // the new mesh. Both residuals are the UNDAMPED force (FLAC damping is nonlinear in the force);
 // var.force holds the force of the remapped stress on entry. See remesh_projection_supported.

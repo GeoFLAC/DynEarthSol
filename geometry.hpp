@@ -219,7 +219,7 @@ void smooth_elem_field(const Variables &var, double_vec &efield,
 void update_nmd_drift(const Variables &var, double_vec &vol_drift);
 
 // Smooth a tensor strain-rate field with the same NMD operator as smooth_elem_field,
-// applied per component. Used on the step right after a remesh (var.just_remeshed).
+// applied per component. Used on the step right after a remesh (var.just_remeshed), under compaction flow only.
 void smooth_strain_rate(const Variables &var, tensor_t &strain_rate,
                         double_vec &ntmp, double_vec &etmp);
 

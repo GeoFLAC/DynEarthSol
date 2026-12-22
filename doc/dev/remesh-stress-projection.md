@@ -1,6 +1,12 @@
 # Stress-equilibrium projection after a remesh
 
-The projection is always on.
+The projection is always on under compaction flow (`control.porosity_evolution_option = 3`).
+A run without compaction flow keeps master's remap: no projection, no yield return before it
+(`return_remapped_stress_to_yield`) and no contact rule in the stress remap (`geometry.cxx`);
+master's `mesh.force_balanced_stress_remap` is its correction. Compaction flow refuses that
+remap (exit 11): it clips to the total-stress yield surface and is untested there. Before
+2026-12-22 all three ran
+in every run; the yield return then erased the Duvaut-Lions overstress at each remesh.
 
 Code (`remeshing.cxx`): `project_stress_to_equilibrium`, `constrained_dof_mask`,
 `remesh_projection_supported`, the helpers `apply_stiffness`, `stiffness_diagonal`,
@@ -95,8 +101,7 @@ Rejected variants:
 
 | condition | reason |
 |---|---|
-| `mesh.force_balanced_stress_remap` | that remap corrects the stress itself (`correct_remapped_stress`); the projection breaks its yield bound and kept cells |
-| `control.has_hydraulic_diffusion` | the hydraulic remap (`ContentRemap`) owns the run; the projection breaks its uniform effective stress |
+| no compaction flow | master's remap owns the run (checked in `remesh()`, before this function; no log line) |
 | slanted boundaries (`iboundn0`–`iboundn3` facets present) | the constant-vector probe of `constrained_dof_mask` cannot see a constrained linear combination |
 | `bc.bottom_shear_zone_thickness > 0` | the shear zone scales a component; the probe cannot see it |
 

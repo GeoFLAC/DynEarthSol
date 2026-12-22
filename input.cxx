@@ -477,7 +477,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Rate-and-state strength uses the transferred friction coefficient. Volume outside the "
          "old mesh starts with the default stress remap. The correction starts on patches of "
          "rebuilt cells. A patch that misses its force target can add up to three layers of cells "
-         "sharing patch nodes. The log reports any remaining mismatch and the rigid-mode residual.\n")
+         "sharing patch nodes. The log reports any remaining mismatch and the rigid-mode residual. "
+         "Not with compaction flow (control.porosity_evolution_option = 3).\n")
 
         ("mesh.remesh_bottom_temperature", opt::value<double>(&p.mesh.remesh_bottom_temperature)->default_value(std::numeric_limits<double>::quiet_NaN()),
          "Temperature in K of material added beneath the old bottom. Requires conservative_temperature_remap "
@@ -766,7 +767,8 @@ static void declare_parameters(opt::Registry &cfg,
          "penalty, so resolved volumetric transients (compaction waves ~1e-2 strain) "
          "never feel it; only secular drift beyond it is priced.")
         ("control.remesh_projection_tol", opt::value<double>(&p.control.remesh_projection_tol)->default_value(1e-4),
-         "Relative residual reduction the projection solve stops at: 1e-4 leaves the remap's "
+         "Relative residual reduction the post-remesh stress projection (compaction flow only) stops "
+         "at: 1e-4 leaves the remap's "
          "force shock four decades below its size, under the damper's per-step change.")
         ("control.remesh_projection_max_iter", opt::value<int>(&p.control.remesh_projection_max_iter)->default_value(5000),
          "Iteration cap of the projection solve, ~15-35x the 150-360 Jacobi-PCG iterations of "
@@ -3895,6 +3897,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
         if (p.mesh.force_balanced_stress_remap && (p.control.has_PT || p.control.has_hydraulic_diffusion))
             die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap requires a dry run without PT.");
+        // Compaction flow has its own post-remesh treatment (remesh()), and the force-balanced solve
+        // clips to the total-stress yield surface, not to compaction flow's effective one. Untested.
+        if (p.mesh.force_balanced_stress_remap && p.control.is_compaction_flow())
+            die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap is not tested with compaction flow "
+                "(control.porosity_evolution_option = 3), which projects the remeshed stress itself.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);

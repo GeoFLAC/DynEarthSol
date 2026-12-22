@@ -1839,9 +1839,11 @@ int main(int argc, const char* argv[])
         } else {
             update_strain_rate(param, var, *var.strain_rate);
             // On the first step after a remesh, the strain rate from the freshly
-            // interpolated velocity can be noisy; smooth it once before it feeds the stress.
+            // interpolated velocity can be noisy; under compaction flow, smooth it once before it
+            // feeds the stress (a run without compaction flow keeps master's step).
             if (var.just_remeshed) {
-                smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
+                if (param.control.is_compaction_flow())
+                    smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
                 var.just_remeshed = false;
             }
             compute_dvoldt(var, *var.ntmp, *var.etmp);

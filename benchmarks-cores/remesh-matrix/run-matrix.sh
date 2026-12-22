@@ -1,8 +1,11 @@
 #!/bin/bash
-# Systematic remesh matrix for the always-on stress projection: every case forces remeshes
+# Systematic remesh matrix for the stress projection: every case forces remeshes
 # (min_quality 0.9 at each quality check) and writes same-step pre/post frames; per case we
 # record the PCG log, then write a second run and a restart from the first checkpoint after the first
 # remesh; analysis/examples/211_remesh_projection_matrix.py does the h5-level identity checks and the plots.
+# DEV(open, 2026-12-22): the projection runs under compaction flow only now; the cases here without it
+# test nothing, and the matrix has no compaction-flow or 3D case (feat(remesh): post-remesh stress
+# treatment only under compaction flow).
 BC=$(cd "$(dirname "$0")/.." && pwd); W=$BC/remesh-matrix; cd $W
 ln -sf $BC/*.cfg $BC/*.poly $BC/*.py $W/ 2>/dev/null
 EXE2=$BC/../dynearthsol2d; EXE3=$BC/../dynearthsol3d

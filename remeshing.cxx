@@ -7001,7 +7001,7 @@ static void center_averaged_stress(const Variables &var, const RemeshScratch &rs
 }
 
 // ---------------------------------------------------------------------------------------
-// Stress projection (always on): after the stress remap, add the linear-elastic
+// Stress projection (compaction flow only): after the stress remap, add the linear-elastic
 // stress increment that returns the new mesh's nodal force above its reference state to the
 // pre-remesh one, so the remap injects no force shock and a stress at its reference stays
 // there. Design and measurements: doc/dev/remesh-stress-projection.md.
@@ -7166,18 +7166,6 @@ double dot(const array_t &a, const array_t &b, int nn)
 
 bool remesh_projection_supported(const Param &param, const Variables &var, std::string &why)
 {
-    // Master's force-balanced remap corrects the remapped stress itself (correct_remapped_stress);
-    // the projection on top of it breaks that remap's yield bound and its kept cells.
-    if (param.mesh.force_balanced_stress_remap) {
-        why = "mesh.force_balanced_stress_remap corrects the stress";
-        return false;
-    }
-    // Master owns the remap of a hydraulic run (fluid_remap). The projection breaks its uniform
-    // effective stress (check_fluid_remap.py, explicit-effective-stress: 3e-11 Pa off, 2.8e4 Pa on).
-    if (param.control.has_hydraulic_diffusion) {
-        why = "control.has_hydraulic_diffusion keeps master's remap";
-        return false;
-    }
     // The constrained-DOF probe below is exact for the axis-aligned boundaries; a slanted
     // boundary (iboundn*) constrains a linear combination and the bottom shear zone scales a
     // component -- neither is a constant the probe can see, so the remesh skips the projection
@@ -7205,12 +7193,9 @@ bool remesh_projection_supported(const Param &param, const Variables &var, std::
 // shear; with rs (new mesh) an untouched element keeps the old reference, as restore_stress_from_ref
 // does. The projection removes this force on the old mesh and adds it on the new one: it projects
 // only the stress above the reference, and a stress at its reference stays there
-// (check_topo_ref_pressure.py, remesh cases).
+// (doc/dev/remesh-stress-projection.md section 6).
 void reference_force(const Param &param, Variables &var, const RemeshScratch *rs, array_t &out)
 {
-    // The remap also centres on the excess pore load, but only under hydraulic diffusion, where
-    // the projection does not run (remesh_projection_supported).
-    assert(!param.control.has_hydraulic_diffusion);
     assert(!rs || (rs->remesh_is_changed && rs->spr_p_ref_old));
     SurfaceReference surface;
     surface.build(param, var);
@@ -7377,9 +7362,14 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     // barycentric_node_interpolation in var.force. A nodal force is extensive (a patch
     // integral), so what is interpolated is the density force/volume_n; the hook below
     // multiplies by the new volume_n.
+    // Compaction flow only, with the yield return below and the contact rule of the stress remap
+    // (geometry.cxx): a run without it keeps master's remap, and mesh.force_balanced_stress_remap
+    // is master's correction of it. Elsewhere the yield return would also erase the Duvaut-Lions
+    // overstress at each remesh.
     std::string projection_skip_reason;
-    const bool project = remesh_projection_supported(param, var, projection_skip_reason);
-    if (!project)
+    const bool project = param.control.is_compaction_flow() &&
+                         remesh_projection_supported(param, var, projection_skip_reason);
+    if (param.control.is_compaction_flow() && !project)
         std::cout << "    Stress projection skipped: " << projection_skip_reason << "\n";
     if (project) {
         // Only the part above the reference state is carried (reference_force).
@@ -7901,8 +7891,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // The remapped stress must be admissible for the remapped plastic strain before the
     // projection equilibrates it (see return_remapped_stress_to_yield). After restore_side_fields
-    // (the incoming band's plastic strain is zeroed there).
-    {
+    // (the incoming band's plastic strain is zeroed there). Compaction flow only, like the projection.
+    if (param.control.is_compaction_flow()) {
         const int n_yield = return_remapped_stress_to_yield(param, var, *var.stress, *var.stressyy, *var.plstrain);
         if (n_yield > 0)
             std::cout << "    Yield return after remap: " << n_yield << " of " << var.nelem

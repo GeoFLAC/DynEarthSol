@@ -1818,8 +1818,9 @@ static void spr_node_to_elem(const Param &param, const Variables &var,
     // continuous there, so P_e is the casualty). An element node-adjacent to another dominant
     // material keeps its NN stress and pf. Needs the NEW mesh's elemmarkers and support:
     // remap_markers and create_support precede this call. Single-material meshes: no contact.
+    // Compaction flow only (the P_e step is its); a run without it keeps master's blend.
     std::vector<char> contact(var.nelem, 0);
-    {
+    if (param.control.is_compaction_flow()) {
         std::vector<int> dom(var.nelem, 0);
         for (int e = 0; e < var.nelem; ++e)
             for (int m = 1; m < param.mat.nmat; ++m)
