@@ -28,32 +28,33 @@
      "coordinates":[[-50e3,-50e3],[-50e3,150e3],[250e3,150e3],[250e3,-50e3]],
      "temperature models":[{"model":"uniform", "temperature":1573}],
      "composition models":[{"model":"uniform", "compositions":[2]}]},
-    // Overriding plate, x < 80 km: an 80 km lithosphere with a linear
+    // Overriding plate, x < 150 km: an 80 km lithosphere with a linear
     // geotherm, 30 km of continental crust over mantle.
     {"model":"continental plate", "name":"overriding", "max depth":80e3,
-     "coordinates":[[-50e3,-50e3],[-50e3,150e3],[80e3,150e3],[80e3,-50e3]],
+     "coordinates":[[-50e3,-50e3],[-50e3,150e3],[150e3,150e3],[150e3,-50e3]],
      "temperature models":[{"model":"linear", "max depth":80e3, "top temperature":273, "bottom temperature":1573}],
      "composition models":[{"model":"uniform", "compositions":[1], "max depth":30e3},
                            {"model":"uniform", "compositions":[2], "min depth":30e3, "max depth":80e3}]},
-    // Subducting plate, x > 80 km: a cooling plate from a ridge at x = 1000 km
-    // (about 18 Myr old at the trench at 5 cm/yr), 7 km of oceanic crust over
+    // Subducting plate, x > 150 km: a cooling plate from a ridge at x = 1000 km
+    // (17 Myr old at the trench at 5 cm/yr), 7 km of oceanic crust over
     // mantle.
     {"model":"oceanic plate", "name":"ocean", "max depth":80e3,
-     "coordinates":[[80e3,-50e3],[80e3,150e3],[250e3,150e3],[250e3,-50e3]],
+     "coordinates":[[150e3,-50e3],[150e3,150e3],[250e3,150e3],[250e3,-50e3]],
      "temperature models":[{"model":"plate model", "max depth":80e3, "top temperature":273,
         "bottom temperature":1573, "spreading velocity":0.05,
         "ridge coordinates":[[[1000e3,-50e3],[1000e3,150e3]]]}],
      "composition models":[{"model":"uniform", "compositions":[0], "max depth":7e3},
                            {"model":"uniform", "compositions":[2], "min depth":7e3, "max depth":80e3}]},
-    // The slab: from the trench at x = 80 km it dips toward the dip point
+    // The slab: from the trench at x = 150 km it dips toward the dip point
     // (-x, under the overriding plate), steepening from 0 to 30 degrees over
-    // the first 60 km and to 45 over the next 80 km. Like the plate, it has
+    // the first 60 km and to 45 over the next 80 km, so its top ends 121 km
+    // from the trench, at x = 29 km and 64 km depth. Like the plate, it has
     // 7 km of oceanic crust on top. Its temperature is GWB's mass-conserving
     // slab model, referenced to the same plate model and ridge as the oceanic
     // plate; it also applies 20 km above the slab top, cooling the mantle
     // wedge next to the slab.
     {"model":"subducting plate", "name":"slab",
-     "coordinates":[[80e3,-50e3],[80e3,150e3]], "dip point":[0,50e3], "max depth":200e3,
+     "coordinates":[[150e3,-50e3],[150e3,150e3]], "dip point":[0,50e3], "max depth":200e3,
      "segments":[{"length":60e3, "thickness":[80e3], "angle":[0,30]},
                  {"length":80e3, "thickness":[80e3], "angle":[30,45]}],
      "composition models":[{"model":"uniform", "compositions":[0], "max distance slab top":7e3},
@@ -71,7 +72,7 @@
     // models it keeps those of the features above, and only marks the
     // elements that get weakzone_plstrain.
     {"model":"fault", "name":"plate interface", "max depth":60e3,
-     "coordinates":[[80e3,-50e3],[80e3,150e3]], "dip point":[0,50e3],
+     "coordinates":[[150e3,-50e3],[150e3,150e3]], "dip point":[0,50e3],
      "segments":[{"length":60e3, "thickness":[10e3], "angle":[0,30]},
                  {"length":80e3, "thickness":[10e3], "angle":[30,45]}]}
   ]

@@ -1664,9 +1664,11 @@ static void declare_parameters(opt::Registry &cfg,
          "from t = 0, plus MMG plastic-strain refinement (mesh.mmg_metric_refine_coeff, e.g. 100) "
          "to follow faults as they grow; refinement alone acts too late, since it needs plastic "
          "strain first. (3) Stop the refinement at about W/5: its floor is sqrt(mesh.smallest_size) * "
-         "mesh.mmg_remesh_defensive_tiny_ratio * mesh.resolution. On that example W/5 and W/7 "
-         "floors, and fixed 250 m and 167 m meshes, gave main-fault widths within 2-5 %; on finer "
-         "fixed meshes the band was still narrowing slowly. A larger tau costs overstress "
+         "mesh.mmg_remesh_defensive_tiny_ratio * mesh.resolution. On that example, fixed 250 m and "
+         "167 m meshes give main-fault widths within 3 % (1.38 and 1.35 km at 40-50 kyr), and the "
+         "example, with its W/5 floor, a band 10 % wider (1.48 km); on finer fixed meshes "
+         "(measured before the port onto master) the band was still narrowing slowly. A larger "
+         "tau costs overstress "
          "(12-19 MPa on that example).")
 
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),

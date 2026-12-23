@@ -752,6 +752,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   remeshing between scheduled element-quality checks. Before rebuilding the
   mesh, DES applies any pending erosion or deposition correction to surface
   markers on the old mesh ([#220]).
+- `examples/gwb-slab-3d.cfg`: the slab's trench is at x = 150 km instead of
+  80 km, so the slab and its fault end inside the box instead of at the
+  x = 0 wall ([#224]).
 - Where a slant boundary that holds its normal velocity meets another side
   that holds its normal, the corner or edge now keeps both values. Before,
   a nonzero value of either side was lost there, and in 2D such a corner
@@ -1473,3 +1476,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#219]: https://github.com/GeoFLAC/DynEarthSol/pull/219
 [#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
+[#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
