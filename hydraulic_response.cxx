@@ -445,8 +445,8 @@ double remaining_pressure_bound(const PressureStencil &a, const PressureModes &m
 // A short outer product can be merged into the sparse operator once.
 // Include all new links, even across disconnected stencil neighborhoods.
 // The full conductance used for the flux balance is never overwritten.
-bool fold_pressure_mode(const PressureStencil &a, PressureModes &modes, std::size_t link_limit,
-                        double_vec &seen)
+bool merge_pressure_mode_into_stencil(const PressureStencil &a, PressureModes &modes, std::size_t link_limit,
+                                      double_vec &seen)
 {
     const auto &last = modes.projections.back();
     const auto size = last.end-last.begin;
@@ -576,7 +576,7 @@ bool separate_pressure_modes(const PressureStencil &a, int visits, bool device, 
         bool separate_term_saves_work;
         const auto link_budget = pressure_mode_link_budget(op,visits,device,degree,reduced,
             modes.power_iterations-before,modes.support.size()-start,a.weight.size(),separate_term_saves_work);
-        if (!link_budget || !fold_pressure_mode(op,modes,link_budget,current)) {
+        if (!link_budget || !merge_pressure_mode_into_stencil(op,modes,link_budget,current)) {
             if (!separate_term_saves_work) {
                 modes.projections.resize(accepted);
                 break;

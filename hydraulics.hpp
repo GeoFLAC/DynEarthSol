@@ -803,7 +803,10 @@ private:
     void compute_transport_geometry(const Param &param, const Variables &var);
 
     struct StageFluxAssembler;
-    struct RowClock;
+    struct HydraulicNodeLimits;
+    StageFluxAssembler prepare_stage_fluxes(const Subcycle &run, Substep &pass) const;
+    HydraulicNodeLimits prepare_node_limits(const Param &param, const Variables &var,
+                                            const Subcycle &run, bool refresh) const;
     void assemble_flux_rates(const Param &param, Variables &var, Subcycle &run, Substep &pass);
     double boundary_flux_limit(const Param &param, const Variables &var, int owned_nodes,
                                double time, double limit) const;
@@ -828,7 +831,10 @@ private:
     FluxAssembly select_transport_method(const Param &param, const Variables &var, Subcycle &run, const Substep &pass);
     struct ResponsePlan;
     bool prepare_pressure_response(const Variables &var, Subcycle &run, double limit);
-    void plan_cycle(Subcycle &run, const Substep &pass) const;
+    void select_cycles_after_short_start(Subcycle &run, const Substep &pass) const;
+    void group_smooth_rkl_cycles(Subcycle &run, const Substep &pass) const;
+    void set_rkl_cycle_end(Subcycle &run, double drift_limit) const;
+    void plan_rkl_cycle(Subcycle &run, const Substep &pass) const;
     bool compute_integration_stage_dt(Subcycle &run, Substep &pass) const;
     void select_active_nodes_and_elements(const Param &param, const Variables &var, Subcycle &run, Substep &pass);
     #pragma acc routine seq

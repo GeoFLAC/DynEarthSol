@@ -2292,7 +2292,7 @@ static int rkl_stages(double span, double limit)
 // shorter final interval. Balance a suffix in proportion to its odd
 // stage capacities, only if it saves at least two stages. Its longest
 // interval cannot grow. Each cycle still checks its current row bound.
-static double grouped_rkl_span(double unit, double limit, int middle, int groups, int &suffix)
+static double grouped_rkl_span(double unit, double limit, int middle, int groups, int &balanced_cycle_count)
 {
     const double interior = middle*unit/groups;
     const auto count = [limit](double h) {
@@ -2314,7 +2314,7 @@ static double grouped_rkl_span(double unit, double limit, int middle, int groups
             const double ratio = (tail-1)*(tail+2)/capacity;
             const double h = (n*interior+unit)/(n+ratio);
             if (h < interior && 4*h < capacity*limit) {
-                suffix = n;
+                balanced_cycle_count = n;
                 span = h;
                 saved = n-extra;
                 break;
@@ -2522,9 +2522,9 @@ struct HydraulicStep::Subcycle {
     bool uses_split_rkl_cycles = false;
     double retry_cycle_limit = std::numeric_limits<double>::max();
     int integration_cycle_index = 0, integration_stage_index = 0, integration_stages_per_cycle = 0;
-    int intervals = rkl2_damping_cycles, suffix = 0;
+    int intervals = rkl2_damping_cycles, balanced_cycle_count = 0;
     double span, integration_cycle_end = 0, growth = 0;
-    double initial_dt_limit = 0, balanced = 0, rkl2_w1 = 0;
+    double initial_dt_limit = 0, balanced_cycle_span = 0, rkl2_w1 = 0;
     double startup_limit = 0;
     std::uint64_t euler_steps = 0, limited_stages = 0;
     double total_work = 0, fine_work = 0, added_work = 0, tail_work = 0;
@@ -2559,8 +2559,8 @@ struct HydraulicStep::Subcycle {
     PressureMatrix shared_matrix;
     int_vec shared_rows;
     double_vec shared_scale;
-    bool assemble_shared_pressure_rows(const double_vec &column_by_node, double_vec &index);
-    bool prepare_shared_modes(const double_vec &column_by_node, int visits, bool device,
+    bool assemble_mpi_pressure_rows(const double_vec &column_by_node, double_vec &index);
+    bool prepare_mpi_pressure_modes(const double_vec &column_by_node, int visits, bool device,
                               PressureModes &candidate, int &degree);
 #endif
     double_vec series, factor, current, older;
@@ -2850,9 +2850,9 @@ inline void HydraulicStep::FluxHistory::constrain(double flux, double dc, bool f
 }
 
 struct HydraulicStep::StageFluxAssembler {
-    double cf, mu, nu, dc;
+    double fluid_specific_heat, mu, nu, stage_weight;
     bool thermal, initial, host_pores, exponential;
-    int integration_stage;
+    int integration_stage_index;
 
     double open_time_fraction(const HydraulicStep *step, const Param &param, const Variables &var,
                               int e, bool &growing, unsigned &closed) const;
@@ -2876,10 +2876,10 @@ struct HydraulicStep::StageFluxAssembler {
 inline double HydraulicStep::StageFluxAssembler::integrate(FluxHistory &h, double flux) const
 {
     // Deviations from the initial flux preserve steady flow exactly.
-    if (!integration_stage) h = {flux,0,0};
+    if (!integration_stage_index) h = {flux,0,0};
     else {
         const double y = mu*(h.last+(flux-h.initial))+nu*h.older;
-        flux = h.initial+(y-h.last)/dc;
+        flux = h.initial+(y-h.last)/stage_weight;
         h.older = h.last;
         h.last = y;
     }
@@ -2982,12 +2982,12 @@ inline void HydraulicStep::StageFluxAssembler::add_pair_heat_flux(
 {
     const auto conn = (*var.connectivity)[e];
     const double ti = (*var.temperature)[conn[i]], tj = (*var.temperature)[conn[j]];
-    const double advected = cf*flux*(flux >= 0 ? ti : tj);
+    const double advected = fluid_specific_heat*flux*(flux >= 0 ? ti : tj);
     const double coefficient = conductance ? conductance[pair_index(i,j)] : 0.;
     const double heat_flux = advected+coefficient*(ti-tj);
     auto heat = step->aux_transport[e];
     heat[i] += heat_flux; heat[j] -= heat_flux;
-    const double heat_bound = cf*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
+    const double heat_bound = fluid_specific_heat*std::fabs(flux)*(1+std::fabs(var.mat->alpha_fluid(e))*std::max(ti,tj))+
                               2*std::fabs(coefficient);
     heat[NODES_PER_ELEM+i] += heat_bound;
     heat[NODES_PER_ELEM+j] += heat_bound;
@@ -3098,9 +3098,10 @@ inline void HydraulicStep::StageFluxAssembler::assemble(HydraulicStep *step, con
                 auto &h = history[e*edges_per_element+pair_index(i,j)];
                 flux = integrate(h,flux);
                 // The integrated transfer can reverse direction.
-                if (integration_stage && var.mat->has_opening_material && step->mass[conn[flux >= 0 ? i : j]] == 0) {
+                if (integration_stage_index && var.mat->has_opening_material &&
+                    step->mass[conn[flux >= 0 ? i : j]] == 0) {
                     flux = 0;
-                    h.constrain(0,dc,false);
+                    h.constrain(0,stage_weight,false);
                 }
             }
             if (var.mat->has_opening_material) step->edge_flux[e][pair_index(i,j)] = flux;
@@ -3129,24 +3130,24 @@ namespace {
 constexpr int invalid_row = 1, invalid_heat = 2, settled_front = 4, transient_flow = 8, curved = 16, changing = 32;
 }
 
-struct HydraulicStep::RowClock {
+struct HydraulicStep::HydraulicNodeLimits {
     PressureFaces faces;
-    double cf, well_peak, startup_limit, elapsed, span, horizon;
+    double fluid_specific_heat, well_peak, startup_limit, elapsed, span, remaining_spans;
     bool thermal, wells, points, host_pores, stabilized, short_start;
-    bool classify, internal_flow, adapt, quiescent, exponential;
+    bool classify, internal_flow_only, adapt, check_equilibrium, exponential;
 
     struct Row { double rate, outgoing, bound, drift, exponential_drift, source, energy_rate, heat_row; };
-    Row gather(const HydraulicStep *step, const Variables &var, int n,
-               const TransportGeometry *element_geometry, double &motion_limit) const;
+    Row sum_flux_rates(const HydraulicStep *step, const Variables &var, int n,
+                       const TransportGeometry *element_geometry, double &motion_limit) const;
     bool draining_only(const HydraulicStep *step, const Variables &var, int n, double outgoing) const;
-    void bound(HydraulicStep *step, const Variables &var, int n, const TransportGeometry *element_geometry,
-               const uint *porous_tags, const double *initial_slope, const double *fast,
-               double &limit, double &drain, double &motion_limit, double &drift_limit,
-               double &exponential_limit, double &defect, double &exchange, int &transport_flags) const;
+    void accumulate(HydraulicStep *step, const Variables &var, int n, const TransportGeometry *element_geometry,
+                    const uint *porous_tags, const double *initial_slope, const double *fast_node_dt_limit,
+                    double &limit, double &drain, double &motion_limit, double &drift_limit,
+                    double &exponential_limit, double &defect, double &exchange, int &transport_flags) const;
 };
 
 #pragma acc routine seq
-inline HydraulicStep::RowClock::Row HydraulicStep::RowClock::gather(
+inline HydraulicStep::HydraulicNodeLimits::Row HydraulicStep::HydraulicNodeLimits::sum_flux_rates(
     const HydraulicStep *step, const Variables &var, int n, const TransportGeometry *element_geometry,
     double &motion_limit) const
 {
@@ -3190,8 +3191,8 @@ inline HydraulicStep::RowClock::Row HydraulicStep::RowClock::gather(
 }
 
 #pragma acc routine seq
-inline bool HydraulicStep::RowClock::draining_only(const HydraulicStep *step, const Variables &var,
-                                                  int n, double outgoing) const
+inline bool HydraulicStep::HydraulicNodeLimits::draining_only(
+    const HydraulicStep *step, const Variables &var, int n, double outgoing) const
 {
     if (!host_pores && outgoing == 0) return true;
     const int *patch = var.support.patch(n), *local = var.support.local(n);
@@ -3211,18 +3212,17 @@ inline bool HydraulicStep::RowClock::draining_only(const HydraulicStep *step, co
 }
 
 #pragma acc routine seq
-inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables &var, int n,
-                                           const TransportGeometry *element_geometry, const uint *porous_tags,
-                                           const double *initial_slope, const double *fast,
-                                           double &limit, double &drain, double &motion_limit, double &drift_limit,
-                                           double &exponential_limit, double &defect, double &exchange,
-                                           int &transport_flags) const
+inline void HydraulicStep::HydraulicNodeLimits::accumulate(
+    HydraulicStep *step, const Variables &var, int n, const TransportGeometry *element_geometry,
+    const uint *porous_tags, const double *initial_slope, const double *fast_node_dt_limit,
+    double &limit, double &drain, double &motion_limit, double &drift_limit, double &exponential_limit,
+    double &defect, double &exchange, int &transport_flags) const
 {
     const double interval = step->interval;
     // Publish only complete sums. During RKL2 each donor must read the
     // same starting inventory, including across the ownership boundary.
     if (stabilized && var.mat->has_opening_material) step->candidate_mass[n] = step->mass[n];
-    const auto sum = gather(step,var,n,element_geometry,motion_limit);
+    const auto sum = sum_flux_rates(step,var,n,element_geometry,motion_limit);
     const double rate = sum.rate, outgoing = sum.outgoing;
     step->rate[n] = rate;
     step->outgoing[n] = outgoing;
@@ -3251,7 +3251,7 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
     // At vent pressure an isolated or draining opening changes fill,
     // not pressure. Keep its local clock and donor limit. Any incoming
     // flux restores the saturated bound before advancing the front.
-    const bool inactive = internal_flow && vented && rate == -outgoing &&
+    const bool inactive = internal_flow_only && vented && rate == -outgoing &&
                           draining_only(step,var,n,outgoing);
     // RKL2 keeps the full drift limit. The exponential estimate
     // applies only when the selected pressure rows absorb diffusion.
@@ -3268,7 +3268,7 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
             if (stabilized) motion_limit = std::min(motion_limit,depletion);
         }
     }
-    if (quiescent) {
+    if (check_equilibrium) {
         // Check both directions. Cancellation in the net flow
         // alone does not imply equilibrium.
         if (step->initial_split[n] != 0 || interval*std::max(outgoing,outgoing+rate) >
@@ -3294,7 +3294,7 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
         const double gross = span*(2*outgoing+rate);
         const double net = std::max(std::fabs(moved),span*std::fabs(rate));
         exchange = std::max(exchange,std::max(net,min_gross_exchange_fraction*gross));
-        if (horizon*std::fabs((*var.ppressure)[n]-step->initial_pressure[n]) >
+        if (remaining_spans*std::fabs((*var.ppressure)[n]-step->initial_pressure[n]) >
             relative_change_limit*std::fabs(step->initial_pressure[n]))
             transport_flags |= curved;
     }
@@ -3308,9 +3308,9 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
             std::fabs(rate*elapsed-mass)*span <= (slope+lag)*p*elapsed;
         transport_flags |= settled ? settled_front : transient_flow;
     }
-    if (!fast || fast[n] == 0) {
+    if (!fast_node_dt_limit || fast_node_dt_limit[n] == 0) {
         if (!inactive) limit = std::min(limit,bound);
-    } else if (bound < (1-relative_change_limit)*fast[n] ||
+    } else if (bound < (1-relative_change_limit)*fast_node_dt_limit[n] ||
              std::fabs((*var.ppressure)[n]-step->initial_pressure[n])*var.mat->beta_fluid(e) > relative_change_limit)
         limit = 0;
     if (classify) {
@@ -3326,10 +3326,10 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
     }
     if (thermal) {
         const double split = free ? lag*((*var.ppressure)[n]-step->initial_pressure[n]) : 0.;
-        const double capacity = (*var.solid_capacity)[n]+cf*(mass+split);
+        const double capacity = (*var.solid_capacity)[n]+fluid_specific_heat*(mass+split);
         step->energy_rate[n] = sum.energy_rate;
         double heat_row = sum.heat_row;
-        heat_row += cf*source + (points ? std::fabs(var.mat->alpha_fluid(e))*step->source_heat[n] : 0);
+        heat_row += fluid_specific_heat*source + (points ? std::fabs(var.mat->alpha_fluid(e))*step->source_heat[n] : 0);
         if (!(capacity > 0 && std::isfinite(capacity))) {
             transport_flags |= invalid_heat;
             return;
@@ -3338,70 +3338,92 @@ inline void HydraulicStep::RowClock::bound(HydraulicStep *step, const Variables 
     }
 }
 
+HydraulicStep::StageFluxAssembler HydraulicStep::prepare_stage_fluxes(const Subcycle &run, Substep &pass) const
+{
+    StageFluxAssembler flux;
+    flux.fluid_specific_heat = run.fluid_specific_heat;
+    flux.thermal = run.thermal;
+    flux.initial = run.elapsed == 0;
+    flux.host_pores = run.host_pores;
+    flux.exponential = run.use_exponential_integration;
+    flux.integration_stage_index = run.integration_stage_index;
+
+    const int k = flux.exponential ?
+        int(run.hydraulic_substeps%run.exponential_substeps_per_cycle)+1 : run.integration_stage_index+1;
+    flux.mu = run.integration_stage_index ? (2.-1./k)*legendre_weight(k)/legendre_weight(k-1) : 0;
+    flux.nu = run.integration_stage_index ? (1./k-1.)*legendre_weight(k)/legendre_weight(k-2) : 0;
+    // Differences of the RKL2 stage times in units of w times span.
+    flux.stage_weight = k == 1 ? 1./3 : k == 2 ? 2./3 : .5*k;
+    pass.integration_stage_number = k;
+    pass.integration_stage_weight = flux.stage_weight;
+    return flux;
+}
+
+HydraulicStep::HydraulicNodeLimits HydraulicStep::prepare_node_limits(
+    const Param &param, const Variables &var, const Subcycle &run, bool refresh) const
+{
+    HydraulicNodeLimits limits;
+    limits.faces = run.faces;
+    limits.fluid_specific_heat = run.fluid_specific_heat;
+    limits.thermal = run.thermal;
+    limits.wells = run.wells;
+    limits.points = run.points;
+    limits.host_pores = run.host_pores;
+    limits.well_peak = run.wells ? period_peak(param.bc.well_period_time,param.bc.well_period_ratio,
+                                              var.time,run.elapsed-interval,0) : 0;
+    limits.internal_flow_only = !run.has_flux && !run.has_source && !run.thermal;
+
+    limits.elapsed = run.elapsed;
+    limits.span = run.span;
+    limits.startup_limit = run.startup_limit;
+    limits.stabilized = run.stabilized;
+    limits.short_start = run.short_start;
+    limits.exponential = run.use_exponential_integration;
+    limits.classify = run.multirate && refresh && !(limits.exponential && run.exponential_substeps_per_cycle == 1);
+    limits.check_equilibrium = run.stabilized && run.elapsed == 0 && run.deformation == 0 &&
+        !var.mat->has_opening_material;
+    limits.adapt = run.stabilized && !limits.exponential && !run.euler_steps && !run.uses_split_rkl_cycles &&
+        run.integration_cycle_index == 1 && !run.integration_stage_index;
+    limits.remaining_spans = limits.adapt && run.short_start ? (interval-run.span)/run.span : rkl2_damping_cycles-1;
+    return limits;
+}
+
 void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subcycle &run, Substep &pass)
 {
-    auto *const step = this;
+    const bool refresh = run.time_since_lts_sync == 0;
+    // GCC 8 requires non-const objects in shared(). Both kernels use only const methods.
+    auto flux = prepare_stage_fluxes(run,pass);
+    auto node_limits = prepare_node_limits(param,var,run,refresh);
+
     const int owned_nodes = run.owned_nodes;
-    const auto faces = run.faces;
-    const uint *porous_tags = run.porous_tags;
-    const bool thermal = run.thermal;
-    const double cf = run.fluid_specific_heat;
-    const bool wells = run.wells, points = run.points, host_pores = run.host_pores;
-    const bool stabilized = run.stabilized, short_start = run.short_start;
-    const int integration_stage = run.integration_stage_index;
-    const double elapsed = run.elapsed, span = run.span, startup_limit = run.startup_limit;
+    const int elements = run.reuse_flux ? 0 : refresh ? var.nelem : run.fine_elements;
+    const int nodes = refresh ? owned_nodes : run.fine_nodes;
+    run.reuse_flux = false;
+    auto *const step = this;
     auto *element_geometry = geometry.data();
     const auto *conductance_rows = conduction.empty() ? nullptr : conduction.data();
-#if defined(_OPENMP) && !defined(ACC)
-    auto &partial = run.partial;
-    int workers = 1;
-#endif
-    const double time = elapsed-interval;
+    auto *history = run.stabilized ? flux_history.data() : nullptr;
     const auto *omitted = run.deferred.empty() ? nullptr : run.deferred.data();
-    const bool refresh = run.time_since_lts_sync == 0;
-    const bool initial = elapsed == 0;
-    const int elements = run.reuse_flux ? 0 : refresh ? var.nelem : run.fine_elements;
-    run.reuse_flux = false;
-    const int nodes = refresh ? owned_nodes : run.fine_nodes;
-    const auto *fast = run.use_exponential_integration ? run.fast_node_dt_limit.data() : nullptr;
-    const int k = run.use_exponential_integration ?
-        int(run.hydraulic_substeps%run.exponential_substeps_per_cycle)+1 : integration_stage+1;
-    const double mu = integration_stage ? (2.-1./k)*legendre_weight(k)/legendre_weight(k-1) : 0;
-    const double nu = integration_stage ? (1./k-1.)*legendre_weight(k)/legendre_weight(k-2) : 0;
-    // Differences of the RKL2 stage times in units of w times span.
-    const double dc = k == 1 ? 1./3 : k == 2 ? 2./3 : .5*k;
-    auto *history = stabilized ? flux_history.data() : nullptr;
-    const double well_peak = wells ?
-        period_peak(param.bc.well_period_time,param.bc.well_period_ratio,var.time,time,0) : 0;
-    // Cap the log-volume change per inverse at 0.05 (about 5%
-    // volume change). This is a heuristic, not a diffusion CFL.
+    const uint *porous_tags = run.porous_tags;
+    const auto *fast_node_dt_limit = run.use_exponential_integration ? run.fast_node_dt_limit.data() : nullptr;
+    // First wetting can expose a fast unknown even on an Euler start.
+    const bool check_front = run.startup_limit > 0 && refresh && !flux.initial;
+    const double *initial_slope = check_front ? saved_slope.data() : nullptr;
+
+    // This relative log-volume allowance is a heuristic, independent of the diffusion bound.
     double motion_limit = run.deformation > relative_change_limit ? interval*relative_change_limit/run.deformation : interval;
     double limit = motion_limit;
-    const bool classify = run.multirate && refresh &&
-        !(run.use_exponential_integration && run.exponential_substeps_per_cycle == 1);
-    const bool internal_flow = !run.has_flux && !run.has_source && !thermal;
-    // First wetting can expose a fast unknown even on an Euler start.
-    const bool check_front = startup_limit > 0 && refresh && !initial;
-    const double *initial_slope = check_front ?
-        saved_slope.data() : nullptr;
-    const bool adapt = stabilized && !run.use_exponential_integration && !run.euler_steps &&
-        !run.uses_split_rkl_cycles && run.integration_cycle_index == 1 && !integration_stage;
-    const double horizon = adapt && short_start ? (interval-span)/span : rkl2_damping_cycles-1;
-    const bool start_cycle = stabilized && initial;
-    const bool quiescent = start_cycle && run.deformation == 0 && !var.mat->has_opening_material;
     double drain = std::numeric_limits<double>::max(), drift_limit = drain, exponential_limit = drain;
     double defect = 0, exchange = 0;
     int transport_flags = 0;
-    // GCC 8 treats const objects as implicitly shared and rejects them in shared().
-    // Both helpers use only const methods in the parallel region.
-    StageFluxAssembler flux{cf,mu,nu,dc,thermal,initial,host_pores,run.use_exponential_integration,integration_stage};
-    RowClock clock{faces,cf,well_peak,startup_limit,elapsed,span,horizon,thermal,wells,points,
-                   host_pores,stabilized,short_start,classify,internal_flow,adapt,quiescent,run.use_exponential_integration};
     // Assemble face pairs before reducing their nodal rates and limits.
     // The implicit barrier between the two loops is required.
 #if defined(_OPENMP) && !defined(ACC)
-    #pragma omp parallel default(none) shared(param,var,partial,workers,flux,clock) \
-        firstprivate(owned_nodes,step,porous_tags,refresh,nodes,short_start,fast,initial_slope) \
+    const bool short_start = run.short_start;
+    auto &partial = run.partial;
+    int workers = 1;
+    #pragma omp parallel default(none) shared(param,var,partial,workers,flux,node_limits) \
+        firstprivate(owned_nodes,step,porous_tags,refresh,nodes,short_start,fast_node_dt_limit,initial_slope) \
         firstprivate(limit,drain,motion_limit,defect,exchange,drift_limit,exponential_limit,transport_flags) \
         firstprivate(omitted,element_geometry,conductance_rows,history,elements) if(elements >= 128 || nodes >= 128)
     {
@@ -3419,14 +3441,15 @@ void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subc
 #if defined(_OPENMP) && !defined(ACC)
     #pragma omp for schedule(static,short_start ? 1+(nodes-1)/omp_get_num_threads() : 8) nowait
 #endif
-    #pragma acc parallel loop gang vector firstprivate(owned_nodes,refresh,clock) \
-        deviceptr(element_geometry,porous_tags,initial_slope,fast) copyin(step[0:1]) reduction(min:limit,drain,motion_limit,drift_limit,exponential_limit) \
+    #pragma acc parallel loop gang vector firstprivate(owned_nodes,refresh,node_limits) \
+        deviceptr(element_geometry,porous_tags,initial_slope,fast_node_dt_limit) copyin(step[0:1]) \
+        reduction(min:limit,drain,motion_limit,drift_limit,exponential_limit) \
         reduction(max:defect,exchange) reduction(|:transport_flags) if(des_acc_offload_enabled() && var.nnode >= 256)
     for (int j = 0; j < nodes; ++j) {
         const int n = nodes == owned_nodes ? j : step->fine_node[std::size_t(owned_nodes)+j];
         if (!refresh && nodes == owned_nodes && !(step->fine_node[n] & 1)) continue;
-        clock.bound(step,var,n,element_geometry,porous_tags,initial_slope,fast,
-                    limit,drain,motion_limit,drift_limit,exponential_limit,defect,exchange,transport_flags);
+        node_limits.accumulate(step,var,n,element_geometry,porous_tags,initial_slope,fast_node_dt_limit,
+                               limit,drain,motion_limit,drift_limit,exponential_limit,defect,exchange,transport_flags);
     }
 #if defined(_OPENMP) && !defined(ACC)
         const int t = omp_get_thread_num();
@@ -3449,8 +3472,6 @@ void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subc
         die(EXIT_RUNTIME_NAN,"Invalid finite-density transport coefficients.");
     if (transport_flags & invalid_heat)
         die(EXIT_RUNTIME_NAN,"Finite-density sensible heat has nonpositive constrained capacity.");
-    pass.integration_stage_number = k;
-    pass.integration_stage_weight = dc;
     pass.explicit_dt_limit = limit;
     pass.donor_emptying_time = drain;
     pass.drift_limit = drift_limit;
@@ -3459,12 +3480,12 @@ void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subc
     pass.defect = defect;
     pass.exchange = exchange;
     // No active flux, storage motion or carried split needs damping.
-    pass.steady = quiescent && !(transport_flags & changing);
+    pass.steady = node_limits.check_equilibrium && !(transport_flags & changing);
     pass.smooth = !(transport_flags & curved);
     pass.transient = transport_flags & transient_flow;
     pass.stabilized_restart_allowed = (transport_flags & (settled_front | transient_flow)) == settled_front;
-    pass.adapt = adapt;
-    pass.classify = classify;
+    pass.adapt = node_limits.adapt;
+    pass.classify = node_limits.classify;
 #ifdef USEMPI
     pass.check_front = check_front;
 #endif
@@ -3999,7 +4020,7 @@ struct HydraulicStep::ResponsePlan {
         : step(step), var(var), run(run), span(run.span), limit(limit), owned_nodes(run.owned_nodes) {}
 
     bool has_saturated_storage(int n) const;
-    bool plan_pressure_intervals();
+    bool build_pressure_step_candidates();
     using PlanFlags = std::array<int,last_plan+1>;
     void exclude_inaccurate_pressure_steps(double row_limit, double log_density_rate, double sync_span,
                                            PlanFlags &excluded_plans) const;
@@ -4025,7 +4046,7 @@ struct HydraulicStep::ResponsePlan {
 bool HydraulicStep::prepare_pressure_response(const Variables &var, Subcycle &run, double limit)
 {
     ResponsePlan plan(*this,var,run,limit);
-    if (!plan.plan_pressure_intervals() || !plan.find_stiff_nodes()) return false;
+    if (!plan.build_pressure_step_candidates() || !plan.find_stiff_nodes()) return false;
     plan.assemble_columns();
     plan.update_graph();
     if (!plan.select_hydraulic_substep_count() || !plan.sample_storage()) return false;
@@ -4053,7 +4074,7 @@ bool HydraulicStep::ResponsePlan::has_saturated_storage(int n) const
     return true;
 }
 
-bool HydraulicStep::ResponsePlan::plan_pressure_intervals()
+bool HydraulicStep::ResponsePlan::build_pressure_step_candidates()
 {
     // The explicit remainder sets the minimum number of updates.
     // Bound the local work between synchronizations, not the number
@@ -4782,7 +4803,7 @@ double HydraulicStep::Subcycle::pressure_spectral_bound()
 
 #ifdef USEMPI
 // Each owner fills disjoint CSR slices, including its storage factors.
-bool HydraulicStep::Subcycle::assemble_shared_pressure_rows(const double_vec &column_by_node, double_vec &index)
+bool HydraulicStep::Subcycle::assemble_mpi_pressure_rows(const double_vec &column_by_node, double_vec &index)
 {
     for (int n : stiff)
         index[int(column_by_node[n])] = 1+response_index[n+1]-response_index[n];
@@ -4825,14 +4846,14 @@ bool HydraulicStep::Subcycle::assemble_shared_pressure_rows(const double_vec &co
 // A mode can cross many halo layers. When the entire active graph fits
 // on one partition, assemble its sparse rows once in owner order. This
 // trades the halo rounds of the recurrence for one sum per forcing.
-bool HydraulicStep::Subcycle::prepare_shared_modes(const double_vec &column_by_node, int visits, bool device,
+bool HydraulicStep::Subcycle::prepare_mpi_pressure_modes(const double_vec &column_by_node, int visits, bool device,
                                                    PressureModes &candidate, int &degree)
 {
     if (response_rows > smallest_partition || columns > smallest_partition ||
         double(degree)*busiest_partition <= response_rows) return false;
 
     double_vec index(columns);
-    if (!assemble_shared_pressure_rows(column_by_node,index)) return false;
+    if (!assemble_mpi_pressure_rows(column_by_node,index)) return false;
     const auto &matrix = shared_matrix;
     const PressureStencil op{shared_rows,matrix.column,matrix.row,matrix.weight,shared_scale};
     int reduced = degree;
@@ -4890,7 +4911,7 @@ bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureModes &candidat
     // Skip the gather if even this optimistic gap cannot pay for a search.
     else if (mpi && response_uses_ghosts &&
              (!second_diagonal || max_pressure_power_iterations(largest_diagonal,second_diagonal,degree,visits)) &&
-             prepare_shared_modes(column_by_node,visits,device,candidate,degree))
+             prepare_mpi_pressure_modes(column_by_node,visits,device,candidate,degree))
         modes = &candidate;
 #endif
     phi2_chebyshev_coefficients(radius,degree,series);
@@ -4901,95 +4922,82 @@ bool HydraulicStep::Subcycle::prepare_chebyshev_response(PressureModes &candidat
     return true;
 }
 
-void HydraulicStep::plan_cycle(Subcycle &run, const Substep &pass) const
+void HydraulicStep::select_cycles_after_short_start(Subcycle &run, const Substep &pass) const
 {
     const double limit = pass.explicit_dt_limit;
-    if (!run.integration_cycle_index) {
-        run.initial_dt_limit = limit;
-        if (pass.steady) run.intervals = 1;
-        // Once the RKL row bound is known, a three-stage cycle
-        // can measure the initial transfer in two row times.
-        // Try it only in the range eligible for a long second cycle.
-        else if (!run.euler_steps && interval >= stabilization_step_ratio*limit &&
-                 interval <= 2*stabilization_step_ratio*(rkl2_damping_cycles-2)*limit) {
-            run.short_start = true;
-            run.span = 2*limit;
+    // Extending the fine set adds fluxes for all adjacent nodes.
+    const bool limit_relaxed = limit >= max_lts_ratio*run.initial_dt_limit;
+    bool merge_remaining_cycles = false;
+    const double remaining_spans = (interval-run.elapsed)/run.span;
+    if (!limit_relaxed && pass.smooth && !pass.transient &&
+        remaining_spans*pass.defect <= relative_change_limit*pass.exchange &&
+        interval <= 2*stabilization_step_ratio*(rkl2_damping_cycles-2)*limit) {
+        const double unit = interval/rkl2_damping_cycles;
+        const int first_stages = rkl_stages(unit,run.initial_dt_limit);
+        const int tail_stages = rkl_stages(interval-unit,limit);
+        const int remaining_stages = rkl_stages(interval-run.elapsed,limit);
+        const int saved_stages = first_stages+tail_stages-run.integration_stages_per_cycle-remaining_stages;
+        merge_remaining_cycles = saved_stages > 0 && (!pass.classify || saved_stages*run.fine_work >
+            (remaining_stages-tail_stages)*run.added_work+(remaining_stages-1)*run.tail_work);
+    }
+    if (merge_remaining_cycles) {
+        run.intervals = 2;
+        return;
+    }
+    // Count the short probe separately from the remaining damping cycles.
+    run.intervals = limit_relaxed ? 3*rkl2_damping_cycles : rkl2_damping_cycles;
+    if (!limit_relaxed && pass.exchange > 0 && pass.defect > relative_change_limit*pass.exchange) {
+        // Budget one extra damping cycle for each factor of two
+        // above the quadratic scale of a resolved transient.
+        const double ratio = std::min(pass.defect,pass.exchange)/pass.exchange/
+            (relative_change_limit*relative_change_limit);
+        run.intervals += int(std::ceil(std::log2(ratio)));
+    }
+    run.span = (interval-run.elapsed)/run.intervals;
+    ++run.intervals;
+}
+
+void HydraulicStep::group_smooth_rkl_cycles(Subcycle &run, const Substep &pass) const
+{
+    const double limit = pass.explicit_dt_limit;
+    const double count = std::ceil((rkl2_damping_cycles-2)*run.span/(2*stabilization_step_ratio*limit));
+    run.intervals = 2 + static_cast<int>(std::clamp(count,2.,double(rkl2_damping_cycles-2)));
+    if (run.intervals < rkl2_damping_cycles)
+        run.balanced_cycle_span = grouped_rkl_span(run.span,limit,rkl2_damping_cycles-2,
+                                                  run.intervals-2,run.balanced_cycle_count);
+    // Compare the remaining work at the first common time.
+    // A longer cycle promotes elements and all their nodes.
+    if (run.intervals == 4 && pass.smooth) {
+        const double interior_span = (rkl2_damping_cycles-2)*run.span;
+        const double last_span = run.span+run.balanced_cycle_count*(interior_span/2-run.balanced_cycle_span);
+        const int split_stages = (2-run.balanced_cycle_count)*rkl_stages(interior_span/2,limit)
+            + run.balanced_cycle_count*rkl_stages(run.balanced_cycle_span,limit) + rkl_stages(last_span,limit);
+        const int merged_interior_stages = rkl_stages(interior_span,limit);
+        const int merged_stages = merged_interior_stages+rkl_stages(run.span,limit);
+        const int single_stages = rkl_stages(interval-run.elapsed,limit);
+        const double split_cost = 3*run.total_work + (split_stages-3)*run.fine_work;
+        const double merged_cost = 2*run.total_work + (merged_stages-2)*run.fine_work
+            + (merged_interior_stages-1)*run.added_work;
+        const double single_cost = run.total_work + (single_stages-1)*(run.fine_work+run.added_work+run.tail_work);
+        const bool merge_interior = merged_stages < split_stages && (!pass.classify || merged_cost < split_cost);
+        if (single_stages < std::min(split_stages,merged_stages) &&
+            (!pass.classify || single_cost < std::min(split_cost,merged_cost))) {
+            run.intervals = 2;
+            run.balanced_cycle_count = 0;
+        } else if (merge_interior) {
+            run.intervals = 3;
+            run.balanced_cycle_count = 0;
         }
     }
-    // When storage growth relaxes the row limit by a full
-    // time level, triple the remaining damping cycles.
-    if (pass.adapt && run.short_start) {
-        // Price the longer fine set, including all adjacent nodes.
-        // Keep the same defect and extrapolated pressure tests.
-        const bool rapid = limit >= max_lts_ratio*run.initial_dt_limit;
-        bool join = false;
-        const double horizon = (interval-run.elapsed)/run.span;
-        if (!rapid && pass.smooth && !pass.transient && horizon*pass.defect <= relative_change_limit*pass.exchange &&
-            interval <= 2*stabilization_step_ratio*(rkl2_damping_cycles-2)*limit) {
-            const double unit = interval/rkl2_damping_cycles;
-            const int head = rkl_stages(unit,run.initial_dt_limit);
-            const int tail = rkl_stages(interval-unit,limit);
-            const int rest = rkl_stages(interval-run.elapsed,limit);
-            const int saved = head+tail-run.integration_stages_per_cycle-rest;
-            join = saved > 0 && (!pass.classify || saved*run.fine_work >
-                (rest-tail)*run.added_work+(rest-1)*run.tail_work);
-        }
-        if (join) run.intervals = 2;
-        else {
-            // Resolve the remaining transient with at least the
-            // original number of damping cycles.
-            run.intervals = rapid ? 3*rkl2_damping_cycles : rkl2_damping_cycles;
-            if (!rapid && pass.exchange > 0 && pass.defect > relative_change_limit*pass.exchange) {
-                // Budget one extra damping cycle for each factor of two
-                // above the quadratic scale of a resolved transient.
-                const double ratio = std::min(pass.defect,pass.exchange)/pass.exchange/
-                    (relative_change_limit*relative_change_limit);
-                run.intervals += int(std::ceil(std::log2(ratio)));
-            }
-            run.span = (interval-run.elapsed)/run.intervals;
-            ++run.intervals;
-        }
-    } else if (pass.adapt && limit >= max_lts_ratio*run.initial_dt_limit) {
-        constexpr int parts = 3;
-        run.intervals = parts*rkl2_damping_cycles;
-        run.integration_cycle_index *= parts;
-        run.span /= parts;
-    } else if (pass.adapt && !pass.transient &&
-               (rkl2_damping_cycles-1)*pass.defect <= relative_change_limit*pass.exchange) {
-        // Limit grouping using the current row time.
-        const double count = std::ceil((rkl2_damping_cycles-2)*run.span/(2*stabilization_step_ratio*limit));
-        run.intervals = 2 + static_cast<int>(std::clamp(count,2.,double(rkl2_damping_cycles-2)));
-        if (run.intervals < rkl2_damping_cycles)
-            run.balanced = grouped_rkl_span(run.span,limit,rkl2_damping_cycles-2,run.intervals-2,run.suffix);
-        // Compare the remaining work at the first common time.
-        // A longer cycle promotes elements and all their nodes.
-        if (run.intervals == 4 && pass.smooth) {
-            const double middle = (rkl2_damping_cycles-2)*run.span;
-            const double tail = run.span+run.suffix*(middle/2-run.balanced);
-            const int split = (2-run.suffix)*rkl_stages(middle/2,limit)
-                              + run.suffix*rkl_stages(run.balanced,limit) + rkl_stages(tail,limit);
-            const int large = rkl_stages(middle,limit);
-            const int merged = large+rkl_stages(run.span,limit);
-            const int single = rkl_stages(interval-run.elapsed,limit);
-            const double split_cost = 3*run.total_work + (split-3)*run.fine_work;
-            const double merged_cost = 2*run.total_work + (merged-2)*run.fine_work + (large-1)*run.added_work;
-            const double single_cost = run.total_work + (single-1)*(run.fine_work+run.added_work+run.tail_work);
-            const bool merge = merged < split && (!pass.classify || merged_cost < split_cost);
-            if (single < std::min(split,merged) &&
-                (!pass.classify || single_cost < std::min(split_cost,merged_cost))) {
-                run.intervals = 2;
-                run.suffix = 0;
-            } else if (merge) {
-                run.intervals = 3;
-                run.suffix = 0;
-            }
-        }
-    }
-    if (run.euler_steps && pass.drift_limit < (run.growth-1)*run.elapsed) {
+}
+
+void HydraulicStep::set_rkl_cycle_end(Subcycle &run, double drift_limit) const
+{
+    if (run.euler_steps && drift_limit < (run.growth-1)*run.elapsed) {
         // A newly wetted volume grows like t. Split the remaining
         // geometric intervals to keep density transport on its own clock.
         const double left = std::log(interval/run.elapsed);
-        const double count = std::ceil(left/std::log1p(pass.drift_limit/run.elapsed));
+        const double count = std::ceil(left/std::log1p(drift_limit/run.elapsed));
         if (count < std::numeric_limits<int>::max()-run.integration_cycle_index) {
             run.intervals = run.integration_cycle_index+int(count);
             run.growth = std::exp(left/count);
@@ -4998,13 +5006,45 @@ void HydraulicStep::plan_cycle(Subcycle &run, const Substep &pass) const
     if (run.integration_cycle_index+1 == run.intervals) run.integration_cycle_end = interval;
     else if (run.euler_steps) run.integration_cycle_end = run.elapsed*run.growth;
     else if (run.short_start) run.integration_cycle_end = run.elapsed+run.span;
-    else if (run.intervals < rkl2_damping_cycles && run.integration_cycle_index >= run.intervals-1-run.suffix)
-        run.integration_cycle_end = run.elapsed+run.balanced;
+    else if (run.intervals < rkl2_damping_cycles &&
+             run.integration_cycle_index >= run.intervals-1-run.balanced_cycle_count)
+        run.integration_cycle_end = run.elapsed+run.balanced_cycle_span;
     else if (run.intervals < rkl2_damping_cycles)
         run.integration_cycle_end = interval/rkl2_damping_cycles
             *(1.+double(rkl2_damping_cycles-2)*run.integration_cycle_index/(run.intervals-2));
     else run.integration_cycle_end = run.span*(run.integration_cycle_index+1);
     if (run.euler_steps || run.intervals < rkl2_damping_cycles) run.span = run.integration_cycle_end-run.elapsed;
+}
+
+void HydraulicStep::plan_rkl_cycle(Subcycle &run, const Substep &pass) const
+{
+    const double limit = pass.explicit_dt_limit;
+    if (!run.integration_cycle_index) {
+        run.initial_dt_limit = limit;
+        if (pass.steady) run.intervals = 1;
+        // A three-stage probe spans two row times. Use it only when
+        // a single longer cycle could cover the remaining interval.
+        else if (!run.euler_steps && interval >= stabilization_step_ratio*limit &&
+                 interval <= 2*stabilization_step_ratio*(rkl2_damping_cycles-2)*limit) {
+            run.short_start = true;
+            run.span = 2*limit;
+        }
+    }
+
+    if (pass.adapt) {
+        if (run.short_start) {
+            select_cycles_after_short_start(run,pass);
+        } else if (limit >= max_lts_ratio*run.initial_dt_limit) {
+            // The row limit relaxed by a full LTS level as storage grew.
+            constexpr int parts = 3;
+            run.intervals = parts*rkl2_damping_cycles;
+            run.integration_cycle_index *= parts;
+            run.span /= parts;
+        } else if (!pass.transient && (rkl2_damping_cycles-1)*pass.defect <= relative_change_limit*pass.exchange) {
+            group_smooth_rkl_cycles(run,pass);
+        }
+    }
+    set_rkl_cycle_end(run,pass.drift_limit);
 }
 
 // More Legendre stages extend the diffusion bound only. Fit entire
@@ -5040,7 +5080,7 @@ bool HydraulicStep::compute_integration_stage_dt(Subcycle &run, Substep &pass) c
                 pass.dt > (run.elapsed == 0 ? run.exponential_limit : std::min(pass.motion_limit,pass.drift_limit));
     } else if (run.stabilized) {
         if (!run.integration_stage_index) {
-            if (!run.uses_split_rkl_cycles) plan_cycle(run,pass);
+            if (!run.uses_split_rkl_cycles) plan_rkl_cycle(run,pass);
             if (!run.limit_rkl_cycle(interval,std::min(pass.drift_limit,pass.motion_limit))) return false;
             const double count = odd_rkl_stages(run.span,pass.explicit_dt_limit);
             retry = !(count <= std::numeric_limits<int>::max()-2);
