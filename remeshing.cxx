@@ -6869,6 +6869,18 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
+    // A wall remesh between mesh checks: the surface change since the last
+    // check still waits for the marker correction, which the new mesh would drop.
+    {
+        #pragma acc wait
+        const double_vec &dhacc = *var.surfinfo.dhacc;
+        const int_vec &top = *var.surfinfo.top_nodes;
+        if (std::any_of(top.begin(), top.end(), [&dhacc](int n) { return dhacc[n] != 0.; })) {
+            var.markersets[0]->correct_surface_marker(param, var, *var.volume, dhacc,
+                                                      *var.elemmarkers, *var.markers_in_elem);
+            for (int n : top) (*var.surfinfo.dhacc)[n] = 0.;
+        }
+    }
 
     SideInflowState side_inflow;
     // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
