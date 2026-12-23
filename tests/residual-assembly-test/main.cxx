@@ -22,6 +22,7 @@
 #include "bc.hpp"
 #include "rheology.hpp"
 #include "pseudo_transient.hpp"
+#include "utils.hpp"
 #include <limits>
 #include "matprops.hpp"
 #include "geometry.hpp"
@@ -185,10 +186,9 @@ static void bind_fields(Fixture& m, double temperature, double pressure = 0,
 
 // Rebuild the fixture's material and seed its element pore fractions.
 static void reset_material(Fixture& m) {
-    delete m.var.mat;
     m.var.porosity = &m.porosity;
     initialize_porosity(m.param, m.var);
-    m.var.mat = new MatProps(m.param, m.var);
+    renew(m.var.mat, m.param, m.var);
 }
 
 static void run_update_force(Fixture& m) {
