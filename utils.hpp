@@ -31,7 +31,7 @@
 [[noreturn]] void die(ExitCode code);
 [[noreturn]] void die(ExitCode code, const char* msg);
 
-// Print "Error: " and args to std::cerr as one line, then die(code). For example:
+// Print "Error: ", args and a newline to std::cerr, then die(code). For example:
 //   die_error(EXIT_CONFIG_VALUE, "mesh.resolution = ", d, " is not positive.");
 // A template, so nvc++ builds it only where host code calls it (see die() above).
 template <typename... Args>
