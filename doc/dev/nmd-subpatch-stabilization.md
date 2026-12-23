@@ -1,6 +1,6 @@
 # NMD sub-patch volumetric stabilization
 
-Options: `control.nmd_stab_modulus` (default 0.01) and `control.nmd_stab_deadband` (default 0.01).
+Options: `control.nmd_stab_modulus` (default 0, off) and `control.nmd_stab_deadband` (default 0.01).
 The feature adds an elastic penalty on a kinematic null space that the NMD anti-locking
 correction creates. `nmd_stab_modulus = 0` turns it off and gives the pre-penalty physics.
 
@@ -143,10 +143,10 @@ The 0.5 factor is `DEV(provisional)`: it rests on one case.
 
 | option | default | meaning | input check |
 |---|---|---|---|
-| `control.nmd_stab_modulus` | 0.01 | < 1 ratio, >= 1 Pa, 0 off | < 0 stops; ratio > 0.1 warns; absolute > 0.1·min K or < 1e-4·min K warns |
+| `control.nmd_stab_modulus` | 0 | < 1 ratio, >= 1 Pa, 0 off | < 0 stops; ratio > 0.1 warns; absolute > 0.1·min K or < 1e-4·min K warns |
 | `control.nmd_stab_deadband` | 0.01 | `|d|` below it is not priced | < 0 stops |
 
-Ratio mode has no lower-bound warning. On low-K benchmarks (K = 1e7–2e8) the default is an
+Ratio mode has no lower-bound warning. On low-K benchmarks (K = 1e7–2e8) a 0.01 ratio is an
 effective no-op.
 
 Why these values:
@@ -166,7 +166,7 @@ Calibration for a new regime:
    across OMP thread counts.
 4. Check that dt is unchanged and that drift p5 stays inside the ~2 % compaction budget.
 
-Gates: `make cf-t0` runs `test-rect-tiny.cfg` with the penalty off (`nmd_stab_modulus = 0`)
+Gates: `make cf-t0` runs `test-rect-tiny.cfg`, a master cfg, at the default (penalty off)
 and `tests/functional/2d-cf-tiny-nmd.cfg` as a fresh-restart compare with a live penalty.
 The modeldb records `nmdp-eq-abs` and `nmdp-eq-ratio` hold a manual ratio-vs-absolute tripwire:
 bit-exact while `bulkm(e)` has no state dependence. No make target runs it.
@@ -222,10 +222,9 @@ penalty.
 
 - K = 1e13: the ratio gives `K_hg = 1e11`, about 200x above any measured rung. The
   validated absolute ladder (1e7–5e8 Pa on K = 1e13, ratios 1e-6 to 5e-5) bounds the
-  default only from below. Some in-tree cfgs set `bulk_modulus = [ 1e13 ]` and no `nmd_stab`
-  line (for example `test-cf-visco-{1d,2d,3d}.cfg`).
+  0.01 ratio only from below.
   K = 1e12 is covered by the `cf-t0` cases.
-- The default combination (ratio penalty with the pair taking the NMD write) has no long run.
+- The ratio penalty with the pair taking the NMD write has no long run.
 - PT-iteration mesh moves (`has_PT` + `has_moving_mesh`) are priced and untested
   (`DEV(open)` in the drift block of `dynearthsol.cxx`).
 - The 0.5 core factor of the arrest guard (`DEV(provisional)`, one case).

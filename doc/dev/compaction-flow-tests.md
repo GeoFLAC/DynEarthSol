@@ -52,7 +52,7 @@ YES when the check holds from physics or an identity, independent of this branch
 
 | # | Case cfg | Covers | Check | Assertion and tolerance | Up |
 |---|---|---|---|---|---|
-| 1 | `test-rect-tiny.cfg` | flag-off bit identity: compaction flow-gated code leaves a non-compaction-flow run untouched; `control.nmd_stab_modulus = 0` explicit | pin F4 | bit-exact vs pin | NO |
+| 1 | `test-rect-tiny.cfg` | flag-off bit identity: compaction flow-gated code leaves a non-compaction-flow run untouched; at the default `control.nmd_stab_modulus = 0` | pin F4 | bit-exact vs pin | NO |
 | 13 | `test-linear-geotherm-tiny.cfg` | `ic.temperature_option = 104` (linear 273 -> 1573 K over 50 km, `bc.has_bottom_temperature_bc = yes`) | pin F4 + `linear_geotherm_check.py` | frame 0: `max|T - T_lin(z)|/(T_bot-T_top) <= 1e-13`; top and bottom anchors exact to 1e-13; last frame: node-wise `max|T_last - T_0|/(T_bot-T_top) <= 1e-10` (measured 5.5e-12); node count unchanged. Compare node-wise, never at current positions (node motion reads 7e-6). | YES |
 | 34 | `test-viscous-limit-tiny.cfg`, `test-viscous-limit-capped-tiny.cfg` | `rheology_type = viscous` without compaction flow, the explicit `2*eta*edot` update, at `eta*dt/(rho*h^2)` ~15, held by `dt_viscous`; uncapped and xReyn-capped pseudo-mass | run to end | exit 0 at `max_steps` (without `dt_viscous` the update goes NaN within tens of steps) | YES |
 | 22 | `test-top-mean-stress-tiny.cfg` | top-row mean stress under uniform elastic shortening, no gravity (`correct_surface_element`, `volume_old`) | pin F4 + `top_mean_stress_check.py` | last frame: interior `sxx <= -10 MPa` (teeth); `|sxx_top/sxx_int - 1| <= 0.01` (measured 2e-4); side-wall elements out | YES |

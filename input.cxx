@@ -931,14 +931,13 @@ static void declare_parameters(opt::Registry &cfg,
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
 
-        ("control.nmd_stab_modulus", opt::value<double>(&p.control.nmd_stab_modulus)->default_value(0.01),
+        ("control.nmd_stab_modulus", opt::value<double>(&p.control.nmd_stab_modulus)->default_value(0),
          "Elastic penalty on the NMD sub-patch volumetric null space "
          "(doc/dev/nmd-subpatch-stabilization.md): adds sigma = K_hg * vol_drift to the "
          "element normal stress in update_force only (not stored, so the yield mapping and the "
          "compaction-flow pair do not see it), against the stress-free drift of div v - edvoldt where "
          "strength ~ 0. < 1: a ratio, K_hg = value * bulkm(e) (recommended 0.01); >= 1: an "
-         "absolute modulus [Pa]; 0 = off. Default 0.01. Migration (DEV, 2026-08-21): the "
-         "default was 0; set 0 to reproduce earlier runs.")
+         "absolute modulus [Pa]; 0 = off. Default 0.")
         ("control.nmd_stab_deadband", opt::value<double>(&p.control.nmd_stab_deadband)->default_value(0.01),
          "Dead band for the nmd_stab_modulus penalty: |vol_drift| below this carries no "
          "penalty, so resolved volumetric transients (compaction waves ~1e-2 strain) "

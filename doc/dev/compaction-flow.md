@@ -210,7 +210,6 @@ Default flips and renames (the `Migration (DEV, ...)` lines; each becomes a CHAN
 | `control.has_rock_melting` | removed: `fluid_source.melting_law = katz`; `mattype_partial_melting_mantle` -> `mattype_meltable` | `--help` `fluid_source.melting_law` |
 | `control.compaction_substep_max` | default 0 -> 2000 | `--help` |
 | `control.compaction_pt_relax` | default 0.7 -> 1 | `--help` |
-| `control.nmd_stab_modulus` | default 0 -> 0.01; 0 reproduces earlier runs | `--help` |
 | `control.dt_collapse_factor` | default 1e10 -> 1e25 | `--help`, defaults.cfg |
 | `control.compaction_cavitation_nmd_exclude` | dry tension-cutoff elements now leave the NMD average too | defaults.cfg |
 | `mat.rheology_type = viscous` | under compaction flow the Maxwell update from 2026-12-05; the explicit `2*eta*edot` update again from 2026-12-22, Maxwell with `control.compaction_viscous_as_maxwell = yes` | `--help`, defaults.cfg |
