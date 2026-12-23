@@ -700,8 +700,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   default to -1 (unset), so `ic.temperature_option = 1` and an active
   `phase_change_option = 3` rule stop at startup until the material they read
   is set ([#110]).
-- In 2D, the surface plastic strain decays in every top element, oceanic crust
-  included, so 2D runs with oceanic crust at the surface change ([#110]).
+- **2D results change.** On moving meshes, surface elements now keep their
+  accumulated plastic strain between deformation and deposition events.
+  Previously, each mesh quality check reduced this strain, so the rate of
+  weakening depended on the check interval. Fresh sediment still dilutes
+  plastic strain in both 2D and 3D ([#110], [#220]).
 - An MMG remesh prints only its trigger, "Remeshing starts", "New mesh" and
   "Remeshing finished" at the default `meshing_verbosity = -1`; `0` restores
   the stage log. Each MMG quality retry prints one line naming the bad elements
@@ -739,19 +742,6 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- **2D results change.** On moving meshes, surface plastic strain no longer
-  decays with time by default. Set `control.surface_plstrain_half_life_in_yr`
-  to a positive number of years to apply decay every step. Previously only
-  the time step at a mesh check counted, giving an effective half-life of
-  about 10,000 years for checks every 100 equal small steps. This affects
-  surface weakening, including in the core-complex example. Deposition still
-  dilutes plastic strain in 2D and 3D. The half-life does not affect plastic
-  pore volume or recoverable dilation ([#220]).
-- Moving meshes now check `mesh.max_boundary_distortion` after every move.
-  A bottom boundary (options 1 and 13) or side wall (option 13) can trigger
-  remeshing between scheduled element-quality checks. Before rebuilding the
-  mesh, DES applies any pending erosion or deposition correction to surface
-  markers on the old mesh ([#220]).
 - `examples/gwb-slab-3d.cfg`: the slab's trench is at x = 150 km instead of
   80 km, so the slab and its fault end inside the box instead of at the
   x = 0 wall ([#224]).

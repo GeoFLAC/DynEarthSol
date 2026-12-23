@@ -44,6 +44,35 @@ def diffusing_surface(poly):
     return cfg
 
 
+def check_surface_plastic_strain(exe, out):
+    # Diffuse a peak with fixed walls. Only added sediment dilutes the
+    # initial strain. Erosion removes material with the same strain.
+    out.mkdir()
+    cfg = diffusing_surface(out/'peak.poly')
+    cfg['mesh'].update(resolution='.2', min_quality='.01')
+    cfg['control'].update(fixed_dt='1', surface_diffusivity='.001', characteristic_speed='1e-9')
+    cfg['bc'].update(vbc_z1='1', vbc_val_x0='0', vbc_val_x1='0')
+    run_des(exe, out/'seed', 'input', cfg)
+    with h5py.File(out/'seed/reset.save.000000.vtkhdf', 'r+') as f:
+        f['plastic strain'][...] = .5
+        conn = f['connectivity'][()]
+        initial = simplex_volumes(f['coordinate'][()], conn)
+
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out/'seed/reset'),
+                      restarting_from_frame='0')
+    for interval in (1, 100):
+        cfg['mesh']['quality_check_step_interval'] = str(interval)
+        run = out/str(interval)
+        run_des(exe, run, 'input', cfg)
+        with h5py.File(run/'reset.save.000001.vtkhdf') as f:
+            np.testing.assert_array_equal(f['connectivity'][()], conn)
+            volume = simplex_volumes(f['coordinate'][()], conn)
+            assert np.any(volume > 1.0001*initial) and np.any(volume < .9999*initial)
+            expected = .5 * np.minimum(initial/volume, 1.)
+            np.testing.assert_allclose(f['plastic strain'][()].ravel(), expected,
+                                       rtol=0, atol=5e-14)
+
+
 def check_surface_displacement(before, after):
     with h5py.File(before, 'r') as old, h5py.File(after, 'r') as new:
         np.testing.assert_array_equal(old['steps'][()], new['steps'][()])
@@ -143,10 +172,8 @@ def check_curved_surface(exe, out, ndims):
     cfg['sim'].update(modelname='surface', max_steps='196', max_time_in_yr='1e20',
                       output_step_interval='10', output_time_interval_in_yr='1e20',
                       has_output_during_remeshing='yes', has_marker_output='yes')
-    # Keep the example's wall tolerance so element quality controls the cadence.
-    # Off-cycle wall crossings are exercised separately by check_wall_crossing.
     cfg['mesh'].update(resolution='1000', quality_check_step_interval='10', min_quality='.95',
-                       mmg_verbose='-1')
+                       max_boundary_distortion='1e-6', mmg_verbose='-1')
     cfg['control']['has_moving_mesh'] = 'yes'
     if ndims == 3:
         cfg['mesh'].update(xlength='10000', ylength='4000', zlength='4000')
@@ -321,100 +348,6 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
-def check_wall_crossing(exe, out):
-    # A wall moves by 1e-4 m in one step, crossing the 5e-5 m limit
-    # before the first scheduled element-quality check.
-    count = 0
-    for wall, option in [('z0', '1'), ('x1', '13')]:
-        cfg = configuration()
-        cfg['mesh'].update(resolution='.2', remeshing_option=option, min_quality='.01',
-                           max_boundary_distortion='.00025', quality_check_step_interval='500')
-        cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='0', vbc_val_z1='0')
-        cfg['bc']['vbc_val_' + wall] = '.1'
-        count += check_continuation(exe, out/wall, cfg)
-        rows = scan_frames(str(out/wall/'fresh/reset'))
-        assert sum(r['steps'] == 1 for r in rows) >= 2
-    return count
-
-
-def check_surface_markers_at_wall_remesh(exe, out):
-    # Diffuse a peak while the bottom wall triggers a remesh on step one.
-    # Markers should follow the material motion alone, even though the
-    # regular marker correction is not due until step 500.
-    cfg = diffusing_surface(out/'wall.poly')
-    cfg['mesh'].update(resolution='.2', remeshing_option='1', min_quality='.01',
-                       max_boundary_distortion='.00025', quality_check_step_interval='500')
-    cfg['control'].update(fixed_dt='.001', surface_diffusivity='.001')
-    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='.1')
-    run_des(exe, out/'markers', 'input', cfg)
-    model = out/'markers/reset'
-    frames = [checkpoint_file(f"{model}.save.{r['frame']:06d}") for r in scan_frames(str(model))
-              if r['steps'] == 1]
-    with h5py.File(frames[-2]) as old, h5py.File(frames[-1]) as new:
-        assert new['nremesh'][0] == old['nremesh'][0] + 1
-        _, before, after = np.intersect1d(old['markerset.id'][()], new['markerset.id'][()],
-                                          return_indices=True)
-        nodes = old['connectivity'][()][old['markerset.elem'][()][before]]
-        shift = (old['markerset.eta'][()][before] * old['dhacc'][()][nodes]).sum(axis=1)
-        assert np.max(np.abs(shift)) > 1e-9
-        predicted = old['markerset.coord'][()][before, -1] - shift
-        np.testing.assert_allclose(new['markerset.coord'][()][after, -1], predicted,
-                                   rtol=0, atol=1e-10)
-
-
-def check_wall_averages(exe, out):
-    # The bottom moves 1e-4 m and is reset on every step. The reset
-    # must not cancel its velocity in a four-step averaging window.
-    cfg = configuration()
-    cfg['sim'].update(max_steps='4', output_step_interval='4', is_outputting_averaged_fields='yes',
-                      is_waiting_for_full_window='yes', has_output_during_remeshing='no')
-    cfg['mesh'].update(resolution='.2', remeshing_option='1', min_quality='.01',
-                       max_boundary_distortion='.00025', quality_check_step_interval='4')
-    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='.1', vbc_val_z1='0')
-    log = run_des(exe, out, 'input', cfg, timeout=90)
-    assert log.stdout.count('Remeshing starts') >= 3
-    with h5py.File(out/'reset.save.000001.vtkhdf') as frame:
-        assert int(frame['steps'][0]) == 4
-        for name in ('velocity', 'strain-rate', 'stress', 'plastic strain-rate'):
-            mean = frame[name+' averaged']
-            assert mean != frame[name] and mean.shape == frame[name].shape
-            assert np.isfinite(mean[()]).all()
-        bottom = (frame['bcflag'][()].ravel() & 16) != 0
-        assert bottom.any()
-        np.testing.assert_allclose(frame['velocity averaged'][()][bottom, -1], .1, atol=1e-10)
-
-
-def check_surface_half_life(exe, out):
-    # At rest there is neither plastic production nor deposition. Seed
-    # both surface and interior elements to distinguish decay from dilution.
-    cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
-    cfg['sim'].update(modelname='flat', has_marker_output='yes')
-    cfg['mesh'].update(resolution='.25', min_quality='.01')
-    cfg['bc'].update(vbc_val_z1='0')
-    cfg['control'].update(characteristic_speed='1e-9')
-    run_des(exe, out/'seed', 'input', cfg)
-    with h5py.File(out/'seed/flat.save.000000.vtkhdf', 'r+') as f:
-        f['plastic strain'][...] = .5
-        top = ((f['bcflag'][()].ravel()[f['connectivity'][()]] & 32) != 0).any(axis=1)
-        assert top.any() and not top.all()
-    # At 100 years the old hard-coded 100-year law halved the surface strain.
-    for half_life, steps, stride in [(None, 2, 1), (0, 4, 500), (100, 2, 1),
-                                     (100, 4, 500), (10000, 2, 1), (50000, 4, 500)]:
-        if half_life is not None:
-            cfg['control']['surface_plstrain_half_life_in_yr'] = str(half_life)
-        cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out/'seed/flat'),
-                          restarting_from_frame='0', max_steps=str(steps))
-        cfg['control']['fixed_dt'] = str(100*YEAR2SEC/steps)
-        cfg['mesh']['quality_check_step_interval'] = str(stride)
-        dest = out/f'{half_life}-{steps}'
-        run_des(exe, dest, 'input', cfg)
-        with h5py.File(dest/f'flat.save.{steps:06d}.vtkhdf') as f:
-            np.testing.assert_allclose(f['time_yr'][0], 100., rtol=1e-13)
-            surface = .5 * 2**(-100 / half_life) if half_life else .5
-            np.testing.assert_allclose(f['plastic strain'][()].ravel(), np.where(top, surface, .5),
-                                       rtol=1e-13, atol=0)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path); parser.add_argument('output', type=Path)
@@ -431,15 +364,12 @@ def main():
     with h5py.File(out/'restart-explicit/fresh/reset.save.000000.vtkhdf', 'r') as initial:
         ndims = initial['coord0'].shape[1]
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
-    matched += check_wall_crossing(exe, out/'wall-crossing')
-    check_wall_averages(exe, out/'wall-averages')
     check_close_nodes(exe, out/'close-nodes')
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
     if ndims == 2:  # The peaked-top diffusion fixture uses a 2D .poly file.
-        check_surface_markers_at_wall_remesh(exe, out)
-        check_surface_half_life(exe, out/'half-life')
+        check_surface_plastic_strain(exe, out/'surface-strain')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
         cases += '/surface'
     check_flattened_bottom(exe, out/'flattened-bottom')

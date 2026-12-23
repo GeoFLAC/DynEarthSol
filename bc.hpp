@@ -43,9 +43,6 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 // Intersecting supports must leave the top nodes' vertical motion free.
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel);
 void apply_platen_force(const Param& param, const Variables& var, array_t& force);
-#ifndef THREED
-void decay_surface_plastic_strain(const Param& param, const Variables& var, double_vec& plstrain);
-#endif
 // save_surface_element_volumes(var, *var.volume_old) goes before the surface move and
 // restore_top_volumes after correct_surface_element, which reads the saved volumes:
 // surface_processes and the MPI surface steps.

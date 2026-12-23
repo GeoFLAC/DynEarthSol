@@ -676,7 +676,6 @@ struct MpiSimulation::Impl {
     tensor_t average_strain, average_stress;
     double_vec average_plastic;
     double average_time = 0;
-    bool partial_window = false;
 
     void command(const Command& received) {
         local.steps = received.steps;
@@ -1280,13 +1279,7 @@ struct MpiSimulation::Impl {
         gather_rows(false, element_fields(local), root_element_fields, false, &queries_e);
     }
 
-    void transfer_averages(bool to_ranks) {
-        if (to_ranks) {
-            average_coord.resize(local.nnode, false);
-            average_strain.resize(local.nelem, false);
-            average_stress.resize(local.nelem, false);
-            average_plastic.resize(local.nelem);
-        }
+    void collect_averages() {
         Fields root_node_fields, root_element_fields, local_node_fields, local_element_fields;
         local_node_fields.add(&average_coord);
         local_element_fields.add(&average_strain);
@@ -1304,13 +1297,8 @@ struct MpiSimulation::Impl {
             root_element_fields.add(&output.stress_avg);
             root_element_fields.add(&output.delta_plstrain_avg);
         }
-        if (to_ranks) {
-            scatter_rows(true, false, root_node_fields, local_node_fields);
-            scatter_rows(false, false, root_element_fields, local_element_fields);
-        } else {
-            gather_rows(true, local_node_fields, root_node_fields);
-            gather_rows(false, local_element_fields, root_element_fields);
-        }
+        gather_rows(true, local_node_fields, root_node_fields);
+        gather_rows(false, local_element_fields, root_element_fields);
     }
 
     void execute(MpiOp op, double arg) {
@@ -1377,10 +1365,6 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::Coordinate:
-#ifndef THREED
-            // Each rank owns its top elements even when surface transport is idle.
-            decay_surface_plastic_strain(param, var, *var.plstrain);
-#endif
             update_coordinate(var, *var.coord);
             exchange(MpiEntity::Node, {{var.coord->data(), NDIMS}});
             break;
@@ -1396,7 +1380,6 @@ struct MpiSimulation::Impl {
             const bool hydraulic = op == MpiOp::Mass && param.control.has_hydraulic_diffusion;
             compute_mass(param, var, arg, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass,
                          *var.tmp_result, hydraulic);
-            if (rank == 0) master->boundary_distorted = var.boundary_distorted;
             exchange(MpiEntity::Node, {{var.volume_n->data(), 1}, {var.mass->data(), 1}, {var.tmass->data(), 1},
                                        {var.ymass->data(), 1}, {var.hmass->data(), hydraulic ? 1 : 0}});
             break;
@@ -1502,10 +1485,8 @@ struct MpiSimulation::Impl {
         }
         case MpiOp::Remesh:
             full();
-            if (partial_window) transfer_averages(false);
             if (rank == 0) remesh(param, *master, int(arg));
             distribute(true);
-            if (partial_window) transfer_averages(true);
             break;
         case MpiOp::PhaseChange:
             // The rules change marker materials and, with them, any material volume
@@ -1541,7 +1522,7 @@ struct MpiSimulation::Impl {
         }
         case MpiOp::Collect:
             full();
-            if (arg != 0) transfer_averages(false);
+            if (arg != 0) collect_averages();
             break;
         case MpiOp::Geometry:
             geometry();
@@ -1554,7 +1535,6 @@ struct MpiSimulation::Impl {
             query();
             break;
         case MpiOp::Average:
-            partial_window = arg != 0;
             Output::average_fields(var, param.mesh.quality_check_step_interval,
                                    average_time, average_coord, average_strain, average_stress, average_plastic);
             break;

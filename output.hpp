@@ -62,7 +62,8 @@ private:
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
                 CheckpointStage stage=checkpoint_regular);
     void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage) const;
-    void hold_window_averages(const Variables& var, int samples);
+    // Fills held_ from the window that ends on this step.
+    void hold_window_averages(const Variables& var);
     // Shared with compact compute ranks; the caller waits before host use.
     static void average_fields(const Variables&, int interval, double& time0,
                                array_t& coord0, tensor_t& strain0,
@@ -85,10 +86,6 @@ public:
     // Whether this mesh check ends a full window, past a restart between mesh checks.
     bool has_full_window() const { return !awaits_window_; }
     int last_frame_step() const { return last_frame_step_; }
-    // A wall crossing can change the mesh before a window ends.
-    bool partial_window(int step) const { return window_opened_ && step % average_interval != 0; }
-    AveragedFields* remesh_averages(const Variables& var);
-    void restore_window(const Variables& var);
     // The held averages of step, which a remesh carries to its new mesh; null if none.
     AveragedFields* held_averages(int step) { return held_step_ == step ? &held_ : nullptr; }
     // After a remesh that does not carry them: the held averages are of the old mesh.

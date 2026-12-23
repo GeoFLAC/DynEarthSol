@@ -2080,7 +2080,7 @@ double compute_dt(const Param& param, Variables& var)
     return dt;
 }
 
-void compute_mass(const Param &param, Variables &var,
+void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
                   double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
                   elem_cache &tmp_result, bool rebuild_hydraulics)
@@ -2208,45 +2208,17 @@ void compute_mass(const Param &param, Variables &var,
         }
     }
 
-    // The wall limit is a displacement, independent of the cadence of the
-    // full element-quality scan. Reuse the hydraulic check and its MPI reduction.
-    const bool check_wall = param.control.has_moving_mesh && var.steps > 0 &&
-        var.steps % param.mesh.quality_check_step_interval != 0 &&
-        (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13);
-    var.boundary_distorted = false;
-    if (hydraulic || check_wall) {
-        const int bottom = check_wall ? int(var.bnodes[iboundz0]->size()) : 0;
-        const int sides = check_wall && param.mesh.remeshing_option == 13 ? mpi_ne : 0;
-        const double limit = param.mesh.max_boundary_distortion * param.mesh.resolution;
-        const int elements = hydraulic ? mpi_ee : 0;
-        const int count = std::max({bottom, sides, elements});
-        int invalid = 0, displaced = 0;
+    if (hydraulic) {
+        int invalid_hydraulics = 0;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(tmp_result,param,var) firstprivate(bottom,sides,limit,elements,count) \
-            reduction(|:invalid,displaced) if(count >= 256)
+        #pragma omp parallel for default(none) shared(tmp_result) firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(bottom,sides,limit,elements,count) \
-            reduction(|:invalid,displaced)
-        for (int i = 0; i < count; ++i) {
-            if (i < elements) invalid |= tmp_result[i][hydraulic_check_slot] != 0;
-            if (i < bottom) {
-                const int n = (*var.bnodes[iboundz0])[i];
-                displaced |= std::fabs((*var.coord)[n][NDIMS-1] + param.mesh.zlength) > limit;
-            }
-            if (i < sides)
-                displaced |= side_distorted(param.mesh, (*var.bcflag)[i], (*var.coord)[i], limit);
-        }
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
+        for (int e = mpi_eb; e < mpi_ee; ++e)
+            invalid_hydraulics |= tmp_result[e][hydraulic_check_slot] != 0;
         #pragma acc wait
-#ifdef USEMPI
-        if (var.mpi && var.mpi->in_kernel()) {
-            int flags[] = {invalid, displaced};
-            var.mpi->maximum(flags, 2);
-            invalid = flags[0];
-            displaced = flags[1];
-        }
-#endif
-        if (invalid) die_together(EXIT_RUNTIME_NAN, "Invalid current hydraulic properties.");
-        var.boundary_distorted = displaced != 0;
+        if (mpi_any(var, invalid_hydraulics))
+            die_together(EXIT_RUNTIME_NAN, "Invalid current hydraulic properties.");
     }
 }
 

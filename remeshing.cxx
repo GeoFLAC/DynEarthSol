@@ -3733,14 +3733,30 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
     if (param.mesh.remeshing_option == 13) {
         index = -1;
         double dist = param.mesh.max_boundary_distortion * param.mesh.resolution;
+        double xlen = param.mesh.xlength;
+#ifdef THREED
+        double ylen = param.mesh.ylength;
+#endif
         int side = INT_MAX;
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, param, dist) reduction(min:side)
+#ifdef THREED
+        #pragma omp parallel for default(none) shared(var, dist, xlen, ylen) reduction(min:side)
+#else
+        #pragma omp parallel for default(none) shared(var, dist, xlen) reduction(min:side)
+#endif
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:side) async
         for (int i=0; i<var.nnode; ++i) {
-            if (i < side && side_distorted(param.mesh, (*var.bcflag)[i], (*var.coord)[i], dist))
-                side = i;
+            if (i >= side) continue;
+            const uint f = (*var.bcflag)[i];
+            bool bad = false;
+            if (is_x0(f))      bad = std::fabs((*var.coord)[i][0]) > dist;
+            else if (is_x1(f)) bad = std::fabs((*var.coord)[i][0] - xlen) > dist;
+#ifdef THREED
+            else if (is_y0(f)) bad = std::fabs((*var.coord)[i][1]) > dist;
+            else if (is_y1(f)) bad = std::fabs((*var.coord)[i][1] - ylen) > dist;
+#endif
+            if (bad) side = i;
         }
         #pragma acc wait
         for (int i = side; i < var.nnode && i == side; ++i) {   // at most the one offender
@@ -6869,18 +6885,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
-    // A wall remesh between mesh checks: the surface change since the last
-    // check still waits for the marker correction, which the new mesh would drop.
-    {
-        #pragma acc wait
-        const double_vec &dhacc = *var.surfinfo.dhacc;
-        const int_vec &top = *var.surfinfo.top_nodes;
-        if (std::any_of(top.begin(), top.end(), [&dhacc](int n) { return dhacc[n] != 0.; })) {
-            var.markersets[0]->correct_surface_marker(param, var, *var.volume, dhacc,
-                                                      *var.elemmarkers, *var.markers_in_elem);
-            for (int n : top) (*var.surfinfo.dhacc)[n] = 0.;
-        }
-    }
 
     SideInflowState side_inflow;
     // Side-profile LIFECYCLE, on the old mesh. ERASE a wall's column (wall_shift is kept) when the
@@ -6972,8 +6976,12 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         rs.spr_blend_weight = std::make_unique<double_vec>(var.nelem);
     }
     rs.spr_p_ref_old = std::make_unique<double_vec>(var.nelem);
-    // A wall can cross its limit mid-window even without remesh output.
-    AveragedFields *averages = var.output->remesh_averages(var);
+    // Output's held averages of this step, which only the frame after the remesh writes: carried
+    // to the new mesh, or else dropped, as they are of the old mesh. Here, not in the caller, so
+    // that rank zero's remesh inside the MPI op does the same.
+    AveragedFields *averages = param.sim.has_output_during_remeshing
+                               ? var.output->held_averages(var.steps) : nullptr;
+    if (!averages) var.output->drop_held_averages();
     rs.averages = averages;
     if (averages && spr_stress)
         rs.avg_stress_n = std::make_unique<tensor_t>(var.nnode);
@@ -7477,7 +7485,6 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     #pragma acc wait
 
-    var.output->restore_window(var);
     if (!projected_radiogenic_power.empty()) {
         // Recover H using the projected porosity and the restored temperatures.
         for (int e = 0; e < var.nelem; ++e) {

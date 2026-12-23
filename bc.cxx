@@ -2161,26 +2161,6 @@ namespace {
 }
 
 
-#ifndef THREED
-void decay_surface_plastic_strain(const Param& param, const Variables& var, double_vec& plstrain)
-{
-    const double half_life = param.control.surface_plstrain_half_life_in_yr;
-    if (half_life == 0 || var.steps == 0 || !var.ntop_elems) return;
-
-    PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Deposition dilutes strain separately in correct_surface_element().
-    const double factor = std::exp2(-var.motion_dt / (half_life * YEAR2SEC));
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, plstrain) firstprivate(factor) if(var.ntop_elems >= 256)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(factor)
-    for (int ti = 0; ti < var.ntop_elems; ++ti) {
-        const int e = (*var.top_elems)[ti];
-        plstrain[e] *= factor;
-    }
-}
-#endif
-
 // Writes each top element's volume at the present coordinates into VOLUME. Before the
 // surface move, volume_old holds it for correct_surface_element: volume_old is free for
 // this, as update_mesh swaps it into volume, which compute_volume fills.

@@ -1,7 +1,6 @@
 #ifndef DYNEARTHSOL3D_GEOMETRY_HPP
 #define DYNEARTHSOL3D_GEOMETRY_HPP
 
-#include <cmath>
 #include <functional>
 #include <vector>
 
@@ -222,20 +221,7 @@ double_vec dt_controls(const Param& param);
 double compute_dt(const Param& param, Variables& var);
 
 
-// A restored wall measures displacement normal to its original plane.
-#pragma acc routine seq
-inline bool side_distorted(const Mesh &mesh, uint flag, ConstArrayAccessor x, double limit)
-{
-    if (flag & BOUNDX0) return std::fabs(x[0]) > limit;
-    if (flag & BOUNDX1) return std::fabs(x[0] - mesh.xlength) > limit;
-#ifdef THREED
-    if (flag & BOUNDY0) return std::fabs(x[1]) > limit;
-    if (flag & BOUNDY1) return std::fabs(x[1] - mesh.ylength) > limit;
-#endif
-    return false;
-}
-
-void compute_mass(const Param &param, Variables &var,
+void compute_mass(const Param &param, const Variables &var,
                   double max_vbc_val, double_vec &volume_n,
                   double_vec &mass, double_vec &tmass, double_vec &hmass, double_vec &ymass,
                   elem_cache &tmp_result, bool rebuild_hydraulics = true);
