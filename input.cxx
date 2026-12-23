@@ -752,6 +752,10 @@ static void declare_parameters(opt::Registry &cfg,
          "deposition (2D only).")
         ("control.surface_diffusivity", opt::value<double>(&p.control.surface_diffusivity)->default_value(1e-6),
          "Finite nonnegative diffusivity of surface topography (m^2/s).")
+        ("control.surface_plstrain_half_life_in_yr",
+         opt::value<double>(&p.control.surface_plstrain_half_life_in_yr)->default_value(0.),
+         "Half-life of accumulated plastic strain at the surface of a 2D moving mesh (years). "
+         "Zero disables time decay. Fresh sediment still dilutes plastic strain.")
         ("control.surf_diff_ratio_terrig", opt::value<double>(&p.control.surf_diff_ratio_terrig)->default_value(1.),
          "Finite nonnegative ratio of terrigenous to standard diffusivity in 2D.")
         ("control.surf_diff_ratio_marine", opt::value<double>(&p.control.surf_diff_ratio_marine)->default_value(1.),
@@ -3390,6 +3394,16 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.control.ref_pressure_option = 0;
             std::cerr << "Warning: mat.num_materials is 1, using simplest control.ref_pressure_option.\n";
         }
+        const double half_life = p.control.surface_plstrain_half_life_in_yr;
+        if (!std::isfinite(half_life) || half_life < 0)
+            die(EXIT_CONFIG_VALUE, "control.surface_plstrain_half_life_in_yr must be finite and nonnegative.");
+#ifdef THREED
+        if (half_life > 0)
+            die(EXIT_UNSUPPORTED_DIM, "control.surface_plstrain_half_life_in_yr is only available in 2D.");
+#endif
+        if (half_life > 0 && !p.control.has_moving_mesh)
+            die(EXIT_CONFIG_VALUE, "control.surface_plstrain_half_life_in_yr requires a moving mesh.");
+
         // The values surface_processes() handles in this build; another one would stop the run at
         // its first surface update, and a fixed mesh never reaches one.
         {

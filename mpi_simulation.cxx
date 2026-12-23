@@ -1377,6 +1377,10 @@ struct MpiSimulation::Impl {
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::Coordinate:
+#ifndef THREED
+            // Each rank owns its top elements even when surface transport is idle.
+            decay_surface_plastic_strain(param, var, *var.plstrain);
+#endif
             update_coordinate(var, *var.coord);
             exchange(MpiEntity::Node, {{var.coord->data(), NDIMS}});
             break;

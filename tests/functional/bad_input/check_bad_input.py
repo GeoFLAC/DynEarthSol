@@ -35,6 +35,7 @@ BASE_CFG = HERE.parent / "plane_strain_elastic" / "plane_strain_elastic.cfg"
 EXIT_CONFIG = 10
 EXIT_CONFIG_VALUE = 11
 EXIT_CONFIG_DATA = 12
+EXIT_UNSUPPORTED_DIM = 30
 
 # Part of the message for a key or section name that is not letters, digits and _
 NAME_RULE = "letters, digits and _"
@@ -181,6 +182,15 @@ REJECTED = [
     ("surface process option that does not exist (2 was never implemented)",
      replace("surface_process_option = 0", "surface_process_option = 2"),
      EXIT_CONFIG_VALUE, "surface_process_option = 2 is not one of"),
+    ("negative surface plastic strain half-life",
+     replace("[control]", "[control]\nsurface_plstrain_half_life_in_yr = -1"),
+     EXIT_CONFIG_VALUE, "control.surface_plstrain_half_life_in_yr must be finite and nonnegative"),
+    ("non-finite surface plastic strain half-life",
+     replace("[control]", "[control]\nsurface_plstrain_half_life_in_yr = nan"),
+     EXIT_CONFIG_VALUE, "control.surface_plstrain_half_life_in_yr must be finite and nonnegative"),
+    ("surface plastic strain decay on a fixed mesh",
+     replace("[control]", "[control]\nsurface_plstrain_half_life_in_yr = 10000"),
+     EXIT_CONFIG_VALUE, "control.surface_plstrain_half_life_in_yr requires a moving mesh"),
     ("negative surface diffusivity",
      replace("surface_process_option = 0", "surface_process_option = 1\nsurface_diffusivity = -1"),
      EXIT_CONFIG_VALUE, "control.surface_diffusivity must be finite and nonnegative"),
@@ -446,6 +456,14 @@ def main() -> int:
     if args.exe3d:
         exe3d = args.exe3d.resolve()
         base3d = (HERE.parent / "3d-evp-regular.cfg").read_text()
+        with tempfile.TemporaryDirectory(prefix="des-bad-input-3d-") as tmp:
+            config = base3d.replace("[control]", "[control]\nsurface_plstrain_half_life_in_yr = 10000")
+            result = run(exe3d, config, Path(tmp))
+            check("rejects: surface plastic strain decay in 3D",
+                  result.returncode == EXIT_UNSUPPORTED_DIM and
+                  "surface_plstrain_half_life_in_yr is only available in 2D" in result.stdout,
+                  result.stdout)
+            tested_3d += 1
         for key, values in (("max_ratio", ("nan", "inf", "-inf", "0.5")),
                             ("min_tet_angle", ("nan", "inf", "-inf", "-1", "45", "46", "90"))):
             for value in values:

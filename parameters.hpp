@@ -250,6 +250,7 @@ struct Control {
 
     int surface_process_option;
     double surface_diffusivity;
+    double surface_plstrain_half_life_in_yr;
     double surf_diff_ratio_terrig;
     double surf_diff_ratio_marine;
     double surf_base_level;

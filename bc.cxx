@@ -2161,11 +2161,15 @@ namespace {
 }
 
 
-void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
+#ifndef THREED
+void decay_surface_plastic_strain(const Param& param, const Variables& var, double_vec& plstrain)
 {
+    const double half_life = param.control.surface_plstrain_half_life_in_yr;
+    if (half_life == 0 || var.steps == 0 || !var.ntop_elems) return;
+
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    // Exact decay over one physical step, independent of marker maintenance.
-    const double factor = std::exp2(-var.motion_dt / (100. * YEAR2SEC));
+    // Deposition dilutes strain separately in correct_surface_element().
+    const double factor = std::exp2(-var.motion_dt / (half_life * YEAR2SEC));
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, plstrain) firstprivate(factor) if(var.ntop_elems >= 256)
 #endif
@@ -2175,6 +2179,7 @@ void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
         plstrain[e] *= factor;
     }
 }
+#endif
 
 // Writes each top element's volume at the present coordinates into VOLUME. Before the
 // surface move, volume_old holds it for correct_surface_element: volume_old is free for

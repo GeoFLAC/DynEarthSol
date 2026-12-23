@@ -739,16 +739,19 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- In 2D moving meshes, surface plastic strain decays with its 100-year
-  half-life independently of the mesh quality check interval. This changes
-  surface weakening histories, including the core-complex benchmark.
-  Previously only the time step at a quality check counted. With a check
-  every 100 equal small steps, the effective half-life was about 10,000
-  years. The 100-year law acts on strength history only. Plastic pore
-  volume and recoverable dilation still follow their own volume laws ([#220]).
+- **2D results change.** On moving meshes, surface plastic strain no longer
+  decays with time by default. Set `control.surface_plstrain_half_life_in_yr`
+  to a positive number of years to apply decay every step. Previously only
+  the time step at a mesh check counted, giving an effective half-life of
+  about 10,000 years for checks every 100 equal small steps. This affects
+  surface weakening, including in the core-complex example. Deposition still
+  dilutes plastic strain in 2D and 3D. The half-life does not affect plastic
+  pore volume or recoverable dilation ([#220]).
 - Moving meshes now check `mesh.max_boundary_distortion` after every move.
   A bottom boundary (options 1 and 13) or side wall (option 13) can trigger
-  remeshing between scheduled element-quality checks ([#220]).
+  remeshing between scheduled element-quality checks. Before rebuilding the
+  mesh, DES applies any pending erosion or deposition correction to surface
+  markers on the old mesh ([#220]).
 - Where a slant boundary that holds its normal velocity meets another side
   that holds its normal, the corner or edge now keeps both values. Before,
   a nonzero value of either side was lost there, and in 2D such a corner

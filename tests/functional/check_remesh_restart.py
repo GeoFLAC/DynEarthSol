@@ -337,6 +337,31 @@ def check_wall_crossing(exe, out):
     return count
 
 
+def check_surface_markers_at_wall_remesh(exe, out):
+    # Diffuse a peak while the bottom wall triggers a remesh on step one.
+    # Markers should follow the material motion alone, even though the
+    # regular marker correction is not due until step 500.
+    cfg = diffusing_surface(out/'wall.poly')
+    cfg['mesh'].update(resolution='.2', remeshing_option='1', min_quality='.01',
+                       max_boundary_distortion='.00025', quality_check_step_interval='500')
+    cfg['control'].update(fixed_dt='.001', surface_diffusivity='.001')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='.1')
+    run_des(exe, out/'markers', 'input', cfg)
+    model = out/'markers/reset'
+    frames = [checkpoint_file(f"{model}.save.{r['frame']:06d}") for r in scan_frames(str(model))
+              if r['steps'] == 1]
+    with h5py.File(frames[-2]) as old, h5py.File(frames[-1]) as new:
+        assert new['nremesh'][0] == old['nremesh'][0] + 1
+        _, before, after = np.intersect1d(old['markerset.id'][()], new['markerset.id'][()],
+                                          return_indices=True)
+        nodes = old['connectivity'][()][old['markerset.elem'][()][before]]
+        shift = (old['markerset.eta'][()][before] * old['dhacc'][()][nodes]).sum(axis=1)
+        assert np.max(np.abs(shift)) > 1e-9
+        predicted = old['markerset.coord'][()][before, -1] - shift
+        np.testing.assert_allclose(new['markerset.coord'][()][after, -1], predicted,
+                                   rtol=0, atol=1e-10)
+
+
 def check_wall_averages(exe, out):
     # The bottom moves 1e-4 m and is reset on every step. The reset
     # must not cancel its velocity in a four-step averaging window.
@@ -372,16 +397,21 @@ def check_surface_half_life(exe, out):
         f['plastic strain'][...] = .5
         top = ((f['bcflag'][()].ravel()[f['connectivity'][()]] & 32) != 0).any(axis=1)
         assert top.any() and not top.all()
-    for steps, stride in [(2, 1), (4, 500)]:
+    # At 100 years the old hard-coded 100-year law halved the surface strain.
+    for half_life, steps, stride in [(None, 2, 1), (0, 4, 500), (100, 2, 1),
+                                     (100, 4, 500), (10000, 2, 1), (50000, 4, 500)]:
+        if half_life is not None:
+            cfg['control']['surface_plstrain_half_life_in_yr'] = str(half_life)
         cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out/'seed/flat'),
                           restarting_from_frame='0', max_steps=str(steps))
         cfg['control']['fixed_dt'] = str(100*YEAR2SEC/steps)
         cfg['mesh']['quality_check_step_interval'] = str(stride)
-        dest = out/str(steps)
+        dest = out/f'{half_life}-{steps}'
         run_des(exe, dest, 'input', cfg)
         with h5py.File(dest/f'flat.save.{steps:06d}.vtkhdf') as f:
             np.testing.assert_allclose(f['time_yr'][0], 100., rtol=1e-13)
-            np.testing.assert_allclose(f['plastic strain'][()].ravel(), np.where(top,.25,.5),
+            surface = .5 * 2**(-100 / half_life) if half_life else .5
+            np.testing.assert_allclose(f['plastic strain'][()].ravel(), np.where(top, surface, .5),
                                        rtol=1e-13, atol=0)
 
 
@@ -408,6 +438,7 @@ def main():
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
     if ndims == 2:  # The peaked-top diffusion fixture uses a 2D .poly file.
+        check_surface_markers_at_wall_remesh(exe, out)
         check_surface_half_life(exe, out/'half-life')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
         cases += '/surface'

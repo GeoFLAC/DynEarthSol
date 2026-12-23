@@ -1226,6 +1226,13 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
     PROFILE_RANGE(__FUNCTION__);
 
     var.motion_dt = var.dt;
+#ifndef THREED
+#ifdef USEMPI
+    // Distributed runs update owned elements in the existing coordinate command.
+    if (!var.mpi || !var.mpi->distributed())
+#endif
+        decay_surface_plastic_strain(param, var, *var.plstrain);
+#endif
     update_coordinate(var, *var.coord);
 
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
