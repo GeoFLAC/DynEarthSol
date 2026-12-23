@@ -1011,7 +1011,7 @@ struct Mat {
     double_vec duvaut_lions_time;
 
     // hydraulic parameters
-    int permeability_evolution_option;  // 0 fixed, 1 Kozeny-Carman, 2 power law; 3 compaction-flow k = hydraulic_perm*max(phi - phi_c, 0)^n
+    int permeability_evolution_option;  // 0 fixed, 1 Kozeny-Carman, 2 power law; 3 compaction-flow k = k0*max(phi - phi_c, 0)^n
     // The hydraulic permeability follows the porosity (laws 1 and 2); law 3 is compaction flow's own.
     bool hydraulic_permeability_evolves() const
     { return permeability_evolution_option == 1 || permeability_evolution_option == 2; }
@@ -1019,6 +1019,7 @@ struct Mat {
     double_vec permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
+    double compaction_perm0 = 0;  // compaction-flow k0 = hydraulic_perm/(phi_ref - phi_c)^n (validate_parameters)
     double_vec percolation_threshold;   // phi_c: at or below it the pore fluid is disconnected
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)

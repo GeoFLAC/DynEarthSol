@@ -63,7 +63,7 @@ inline double cf_eta_f(const Param& p)  { return p.mat.fluid_visc[0]; }
 #pragma acc routine seq
 inline double cf_cp_f(const Param& p)   { return p.mat.fluid_heat_capacity[0]; }
 #pragma acc routine seq
-inline double cf_perm0(const Param& p)  { return p.mat.hydraulic_perm[0]; }
+inline double cf_perm0(const Param& p)  { return p.mat.compaction_perm0; }  // k0 of k = k0*max(phi - phi_c, 0)^n
 #pragma acc routine seq
 inline double cf_n_perm(const Param& p) { return p.mat.permeability_exponent[0]; }
 #pragma acc routine seq

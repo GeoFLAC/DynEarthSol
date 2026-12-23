@@ -2029,7 +2029,9 @@ static void declare_parameters(opt::Registry &cfg,
          "and finite grain modulus. Finite-density flow updates calibrated isotropic moduli and "
          "Biot coupling with storage porosity (output field 'porosity') using spherical modified DEM.")
         ("mat.permeability_reference_porosity", opt::list()->default_value("[]"),
-         "Legacy permeability-only measurement porosity. Cannot be combined with mat.reference_porosity.")
+         "Legacy permeability-only measurement porosity. Cannot be combined with mat.reference_porosity. "
+         "Compaction flow requires it: one value above mat.percolation_threshold, at which "
+         "mat.hydraulic_perm is the permeability.")
         ("mat.pore_recovery_time", opt::list()->default_value("[0]"),
          "Recovery time in seconds at pore_recovery_temperature; 0 disables recovery. "
          "Recovery acts on the Biot porosity change from plastic volumetric strain. "
@@ -2043,7 +2045,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Legacy alias for ic.porosity_by_mattype.")
         ("mat.permeability_evolution_option", opt::value<int>(&p.mat.permeability_evolution_option)->default_value(0),
          "Permeability: 0 fixed, 1 Kozeny-Carman, 2 power law, 3 the compaction flow "
-         "law k = hydraulic_perm*max(phi - percolation_threshold, 0)^permeability_exponent. "
+         "law k = hydraulic_perm*((phi - percolation_threshold)/(permeability_reference_porosity - "
+         "percolation_threshold))^permeability_exponent, 0 at or below the threshold. "
          "Models 1 and 2 require evolving porosity (control.porosity_evolution_option 1 or 2) and use "
          "the porosity field under option 1 and structural porosity under option 2; model 3 "
          "is the law of porosity option 3 (compaction-flow melt transport), which requires it.")
@@ -2052,7 +2055,7 @@ static void declare_parameters(opt::Registry &cfg,
          "and of the compaction-flow law (option 3). "
          "Evaluate each material at the transport porosity before taking the harmonic mean.")
         ("mat.hydraulic_perm", opt::list()->default_value("[1e-14]"),
-         "Isotropic intrinsic permeability at the reference porosity (m^2). Mixed elements use the harmonic mean over their markers.")
+         "Isotropic intrinsic permeability at the reference porosity (m^2); under compaction flow, at mat.permeability_reference_porosity. Mixed elements use the harmonic mean over their markers.")
         ("mat.percolation_threshold", opt::list()->default_value("[0]"),
          "Compaction-flow percolation threshold phi_c, below which melt is immobile: k = 0 at or below it "
          "(mat.permeability_evolution_option 3); an element at or below phi_c may only gain melt "
@@ -3612,6 +3615,22 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             one_value("mat.hydraulic_perm", p.mat.hydraulic_perm);
             one_value("mat.permeability_exponent", p.mat.permeability_exponent);
             one_value("mat.percolation_threshold", p.mat.percolation_threshold);
+            // hydraulic_perm is k_ref, the permeability at phi_ref = mat.permeability_reference_porosity (#157):
+            // k = k_ref*((phi - phi_c)/(phi_ref - phi_c))^n = k0*max(phi - phi_c, 0)^n, with k0 derived here once.
+            {
+                double_vec phi_ref;
+                if (read_numbers(vm.str("mat.permeability_reference_porosity"), phi_ref, 0) == 0)
+                    die(EXIT_CONFIG_VALUE, "Compaction flow requires mat.permeability_reference_porosity, the porosity "
+                        "at which mat.hydraulic_perm is the permeability.");
+                get_numbers(vm, "mat.permeability_reference_porosity", phi_ref, p.mat.nmat, nmat_key, true);
+                one_value("mat.permeability_reference_porosity", phi_ref);
+                const double phi_c = p.mat.percolation_threshold[0];
+                if (!(phi_ref[0] > phi_c && phi_ref[0] < 1))
+                    die(EXIT_CONFIG_VALUE, "Under compaction flow mat.permeability_reference_porosity must lie above "
+                        "mat.percolation_threshold and below 1.");
+                p.mat.compaction_perm0 = p.mat.hydraulic_perm[0] /
+                    std::pow(phi_ref[0] - phi_c, p.mat.permeability_exponent[0]);
+            }
         }
     }
 
