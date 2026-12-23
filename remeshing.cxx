@@ -777,7 +777,7 @@ void interpolate_grid_faces(const Mesh &mesh, array_t &coord, const array_t &old
 
             double value = 0.;
             const bool prescribed = prescribed_grid_coordinate(mesh,normal,side,value);
-            #pragma omp parallel for default(none) shared(coord,old_coord,size,a,b,normal,prescribed,value) firstprivate(index) collapse(2)
+            #pragma omp parallel for default(none) shared(coord,old_coord,size,normal,value) firstprivate(index,a,b,prescribed) collapse(2)
             for (int i=1; i<size[a]-1; ++i) {
                 for (int j=1; j<size[b]-1; ++j) {
                     index[a] = i;
@@ -797,7 +797,7 @@ void interpolate_grid_interior(array_t &coord, const GridIndex &size)
         const int a = axis == 0 ? 1 : 0;
 #ifdef THREED
         const int b = axis == NDIMS-1 ? 1 : NDIMS-1;
-        #pragma omp parallel for default(none) shared(coord,size,a,b,axis)
+        #pragma omp parallel for default(none) shared(coord,size,axis) firstprivate(a,b)
 #endif
         for (int i=1; i<size[a]-1; ++i) {
             GridIndex index{};

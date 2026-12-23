@@ -3392,9 +3392,11 @@ void HydraulicStep::assemble_flux_rates(const Param &param, Variables &var, Subc
     double drain = std::numeric_limits<double>::max(), drift_limit = drain, exponential_limit = drain;
     double defect = 0, exchange = 0;
     int transport_flags = 0;
-    const StageFluxAssembler flux{cf,mu,nu,dc,thermal,initial,host_pores,run.use_exponential_integration,integration_stage};
-    const RowClock clock{faces,cf,well_peak,startup_limit,elapsed,span,horizon,thermal,wells,points,
-                         host_pores,stabilized,short_start,classify,internal_flow,adapt,quiescent,run.use_exponential_integration};
+    // GCC 8 treats const objects as implicitly shared and rejects them in shared().
+    // Both helpers use only const methods in the parallel region.
+    StageFluxAssembler flux{cf,mu,nu,dc,thermal,initial,host_pores,run.use_exponential_integration,integration_stage};
+    RowClock clock{faces,cf,well_peak,startup_limit,elapsed,span,horizon,thermal,wells,points,
+                   host_pores,stabilized,short_start,classify,internal_flow,adapt,quiescent,run.use_exponential_integration};
     // Assemble face pairs before reducing their nodal rates and limits.
     // The implicit barrier between the two loops is required.
 #if defined(_OPENMP) && !defined(ACC)
