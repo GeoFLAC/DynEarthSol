@@ -94,12 +94,12 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 // around q's nearest old node nn (at squared distance dd), then a capped search outward, else
 // the element of nn with nn's own coordinates and notify outside_node.
 template<class OutsideNode>
-static int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool interior,
-                                 const Barycentric_transformation &bary,
-                                 const array_t &old_coord, const conn_t &old_connectivity,
-                                 const Support &old_support,
-                                 const std::vector<char> *affected_old_node,
-                                 const OutsideNode &outside_node, double r[NDIMS])
+int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool interior,
+                          const Barycentric_transformation &bary,
+                          const array_t &old_coord, const conn_t &old_connectivity,
+                          const Support &old_support,
+                          const std::vector<char> *affected_old_node,
+                          const OutsideNode &outside_node, double r[NDIMS])
 {
     int e;
     // elements surrounding nn
