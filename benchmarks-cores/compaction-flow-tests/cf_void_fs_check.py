@@ -12,6 +12,9 @@ the strain rate behind the coordinates). At every frame, on the interior element
 band never cavitates):
 
     the melt volume is kept:          max |phi*J_own - phi0| <= 1e-12 (J_own: the element's own A/A0);
+    the frame fields keep it too:     max |(porosity - vapour porosity)*J_own - phi0| <= 1e-12, frame 0
+                                      included: the liquid volume a reader recovers from a frame, across
+                                      the restart of the second leg while the void is open (#157);
     the void follows the closed form: max |vap - (J - 1)/J| <= DES_VAP_TOL (default 5e-4;
                                       the small-strain void misses it by 0.077 at 16 kyr);
     the void is open everywhere:      vap > 0, and phi + vap < 1;
@@ -62,6 +65,7 @@ assert len(frames) >= 2, 'need >= 2 frames of ' + MODEL
 with h5py.File(frames[0], 'r') as f:
     X0, c0, phi0 = f['coordinate'][:], f['connectivity'][:], f[record_name(f, 'liquid porosity')][:]
     inner = ~np.any((f['bcflag'][:][c0] & TOP) > 0, axis=1)
+    frame0_err = float(np.abs(f['porosity'][:] - f['vapour porosity'][:] - phi0)[inner].max())
 A0 = area(X0, c0)
 rows, same_conn = [], True
 for p in frames[1:]:
@@ -71,6 +75,7 @@ for p in frames[1:]:
             same_conn = False
             break
         phi, vap, t = f[record_name(f, 'liquid porosity')][:][inner], f['vapour porosity'][:][inner], float(f['time_yr'][0])
+        pore = f['porosity'][:][inner]
     J_own = area(X, c) / A0
     J = np.exp(patch_avg(np.log(J_own), X, c))[inner]
     J_own = J_own[inner]
@@ -79,21 +84,24 @@ for p in frames[1:]:
                  'vap_mean': float(vap.mean()), 'closed_form_mean': float(closed.mean()),
                  'small_strain_mean': float(np.log(J).mean()), 'err_max': float(np.abs(vap - closed).max()),
                  'dphi_max': float(np.abs(phi * J_own - phi0[inner]).max()), 'vap_min': float(vap.min()),
+                 'dframe_max': float(np.abs((pore - vap) * J_own - phi0[inner]).max()),
                  'fill_max': float((phi + vap).max())})
 
 res = {'model': MODEL, 'n_inner': int(inner.sum()), 'same_connectivity': same_conn, 'frames': rows,
+       'frame0_err': frame0_err,
        'vap_tol': VAP_TOL, 'j_min': J_MIN}
 j_peak = max((r['J_mean'] for r in rows), default=0.0)
 res['j_peak'] = j_peak
-res['pass'] = bool(same_conn and rows and j_peak >= J_MIN and rows[-1]['J_mean'] <= j_peak - 0.2
+res['pass'] = bool(same_conn and rows and frame0_err <= 1e-12 and j_peak >= J_MIN and rows[-1]['J_mean'] <= j_peak - 0.2
                    # 1e-12: round-off slack (phi*V has no flux and no melting here)
-                   and all(r['err_max'] <= VAP_TOL and r['dphi_max'] <= 1e-12 and r['vap_min'] > 0.0
+                   and all(r['err_max'] <= VAP_TOL and r['dphi_max'] <= 1e-12 and r['dframe_max'] <= 1e-12
+                           and r['vap_min'] > 0.0
                            and r['fill_max'] < 1.0 for r in rows))
 print(f"{res['n_inner']} interior elements; connectivity kept: {same_conn}")
 for r in rows:
     print(f"  {r['t_kyr']:5.1f} kyr: J {r['J_mean']:.4f} (spread {r['J_spread']:.1e}), vap {r['vap_mean']:.5f} vs closed "
           f"form {r['closed_form_mean']:.5f} (max err {r['err_max']:.1e}, tol {VAP_TOL:.0e}); small strain "
-          f"{r['small_strain_mean']:.5f}; |d(phi J)| {r['dphi_max']:.1e}; min vap {r['vap_min']:.4f}; "
+          f"{r['small_strain_mean']:.5f}; |d(phi J)| {r['dphi_max']:.1e}, frame fields {r['dframe_max']:.1e}; min vap {r['vap_min']:.4f}; "
           f"max phi + vap {r['fill_max']:.4f}")
 print('PASS' if res['pass'] else 'FAIL')
 if JSON_MODE:
