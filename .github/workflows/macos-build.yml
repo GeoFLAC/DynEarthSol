@@ -18,6 +18,12 @@ on:
     branches: [ "master" ]
     paths-ignore: *docs-only
 
+# A new push to a pull request cancels its older run. Each run on a branch has its
+# own group, so none is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # The build runs on a self-hosted macOS runner of the repository when one is online and idle,
   # else on GitHub's macos-latest. Only the repository's own runners count: a runner that the

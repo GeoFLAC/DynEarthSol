@@ -18,6 +18,12 @@ on:
     branches: [ "master" ]
     paths-ignore: *docs-only
 
+# A new push to a pull request cancels its older run. Each run on a branch has its
+# own group, so none is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # The Geodynamic World Builder commit built and tested against; bump it deliberately.
   GWB_SHA: c092c5aa629bc28dbacf7fdc7cb6fe033f283af0

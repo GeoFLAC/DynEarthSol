@@ -19,6 +19,12 @@ on:
     branches: [ "master" ]
     paths-ignore: *docs-only
 
+# A new push to a pull request cancels its older run. Each run on a branch has its
+# own group, so none is cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   # The image these jobs run in; see ci-image-resolve.yml. It has SEACAS's
   # exodus library in /opt/seacas, built on Ubuntu's NetCDF and HDF5.
