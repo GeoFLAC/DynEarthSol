@@ -487,11 +487,11 @@ cf-t0-run:
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
 	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-tiny.cfg FRAME=2
-	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
+	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg FRAME=120
 	cd .. && DES_MODE=extrude DES_PHI_C=0.035 DES_JSON=1 \
 		DES_MODEL_PATH=benchmarks-cores/cf-facet-extrude-tiny-test \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_facet_gate_check.py
-	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg
+	${MAKE} restart-cmp CASE=compaction-flow-tests/test-cf-facet-extrude-tiny.cfg FRAME=120
 	${MAKE} cmp CASE=compaction-flow-tests/test-cf-facet-damage-tiny.cfg FRAME=2
 	cd .. && DES_MODEL_PATH=benchmarks-cores/cf-facet-damage-tiny-test DES_JSON=1 \
 		${PYTHON} benchmarks-cores/compaction-flow-tests/cf_damage_check.py
