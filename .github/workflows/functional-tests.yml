@@ -4,24 +4,22 @@ permissions:
   contents: read
   packages: read
 
+# Are the results right? Each step is one test.
 on:
-  push:
-    branches: [ "master", "bugfix*" ]
-    paths-ignore: &docs-only
+  pull_request:
+    branches: [ "master" ]
+    paths-ignore:
       - '**.md'
       - '**/LICENSE*'
       - 'CITATION.cff'
       - '.zenodo.json'
       - '.gitignore'
       - '.github/workflows/notify-*.yml'
-  pull_request:
-    branches: [ "master" ]
-    paths-ignore: *docs-only
+  workflow_dispatch:
+  workflow_call:
 
-# A new push to a pull request cancels its older run. Each run on a branch has its
-# own group, so none is cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: functional-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -48,10 +46,6 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
-
-    # In a container the workspace belongs to the runner's user, not root.
-    - name: Fix git safe directory
-      run: git config --global --add safe.directory '*'
 
     - uses: ./.github/actions/mmg-cache
       with:
@@ -211,6 +205,9 @@ jobs:
     - name: test that bad config files are rejected
       run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d
 
+    - name: test that a build without gwb refuses option 936
+      run: python3 gwb/check_gwb.py --exe ../../dynearthsol2d --unsupported gwb/gwb-2d.cfg
+
     - name: test 2d hydraulic subcycling
       env:
         OMP_NUM_THREADS: 1
@@ -272,10 +269,6 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
-
-    # In a container the workspace belongs to the runner's user, not root.
-    - name: Fix git safe directory
-      run: git config --global --add safe.directory '*'
 
     - uses: ./.github/actions/mmg-cache
       with:
