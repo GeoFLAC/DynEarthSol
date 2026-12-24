@@ -47,11 +47,8 @@ jobs:
     # In a container the workspace belongs to the runner's user, not root.
     - name: Fix git safe directory
       run: git config --global --add safe.directory '*'
+    # Functional tests build opt=2 openmp=1 in the same image.
     - name: make debug 2d
-      run: make clean ndims=2; make ndims=2 opt=0 openmp=0
+      run: make -j4 ndims=2 opt=0 openmp=0
     - name: make debug 3d
-      run: make clean ndims=3; make ndims=3 opt=0 openmp=0
-    - name: make 2d
-      run: make clean ndims=2; make ndims=2 opt=2 openmp=1
-    - name: make 3d
-      run: make clean ndims=3; make ndims=3 opt=2 openmp=1
+      run: make -j4 ndims=3 opt=0 openmp=0
