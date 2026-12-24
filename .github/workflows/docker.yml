@@ -123,10 +123,20 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # The same digest from our copy (ci-image-copy.yml), since Amazon refuses a
+    # pull now and then. A new digest has no copy until that workflow runs.
+    # build.sh reads UBUNTU too.
+    - name: take the base image from ghcr.io
+      run: |
+        copy=ghcr.io/geoflac/dynearthsol/ubuntu@$(sed -n 's/^ARG UBUNTU=.*@//p' Dockerfile)
+        if docker buildx imagetools inspect "$copy" > /dev/null; then
+          echo "UBUNTU=$copy" >> $GITHUB_ENV
+        fi
+
     - name: build the image
       run: |
         docker buildx build --load -t des-test $BUILD_ARGS $CACHE_FROM \
-          --build-arg USER_ID=$IMAGE_UID .
+          ${UBUNTU:+--build-arg UBUNTU=$UBUNTU} --build-arg USER_ID=$IMAGE_UID .
 
     # Offline: the image must hold everything a build needs.
     - name: test the plain image
@@ -183,6 +193,7 @@ jobs:
       if: env.CACHE_TO != '' && !env.ACT
       run: |
         docker buildx build $BUILD_ARGS --target env-$GOSPL \
+          ${UBUNTU:+--build-arg UBUNTU=$UBUNTU} \
           --cache-to type=registry,ref=$CACHE_TO,mode=max,image-manifest=true .
 
     # build.sh once, on the default builder a user has.

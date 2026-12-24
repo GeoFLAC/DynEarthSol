@@ -24,9 +24,9 @@ workflows on master if master has moved, and again after a failure. Weekly:
 g++ 10 to 14 and all Docker images. Every workflow can be started by hand on any
 branch (*Actions* > *Run workflow*).
 
-The rest is not a check: `ci-image-*` builds and deletes the images the jobs run in,
-`rerun-infra-failures` repeats a run that only a missing runner or a refused
-container stopped, `notify-*` tells other repositories, and
+The rest is not a check: `ci-image-*` builds, copies and deletes the images the
+jobs run in, `rerun-infra-failures` repeats a run that only a missing runner or a
+refused container stopped, `notify-*` tells other repositories, and
 `release-with-submodules-and-zenodo` packages a release.
 
 ## Rules
@@ -55,7 +55,7 @@ container stopped, `notify-*` tells other repositories, and
 | What | Where |
 |---|---|
 | A test of results | a step in `functional-tests.yml`, in the 2D or the 3D job |
-| A g++ version | the lists in `compile.yml` |
+| A g++ version | the lists in `compile.yml` and `ci-image-copy.yml` |
 | An optional library or make switch | its flags in the last 3D build of `features.yml`, and a step that runs it |
 | An nvc++ version | a row of `IMAGES` in `ci-image-resolve.yml`, a stage in `docker/Dockerfile.cuda`, and a job like `nvc-build-26` |
 | A package that the Linux jobs need | `docker/Dockerfile.ci` |

@@ -1,0 +1,64 @@
+name: CI image copy
+
+# Copies the public images that CI uses from Docker Hub to
+# ghcr.io/geoflac/dynearthsol/: gcc for compile.yml, and the Dockerfile's base
+# image for docker.yml. Docker Hub and Amazon ECR Public refuse a pull now and
+# then. If Docker Hub refuses the weekly copy, CI goes on with the last one.
+#
+# To add a g++ version, add it here and in compile.yml. The pull request starts
+# both workflows, so Compile's new job fails until the copy is there: rerun it.
+
+on:
+  # Before the weekly runs of Compile and Docker.
+  schedule:
+    - cron: '0 5 * * 0'
+  workflow_dispatch:
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - '.github/workflows/ci-image-copy.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-image-copy
+
+jobs:
+  copy:
+    # A fork cannot write GeoFLAC's packages.
+    if: >-
+      github.repository == 'GeoFLAC/DynEarthSol' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Layers that ghcr.io already has are not copied again.
+      - name: copy the images
+        run: |
+          status=0
+          copy() {
+            echo "== $*"
+            skopeo copy --retry-times 3 "$@" || { echo "::error::not copied: $*"; status=1; }
+          }
+          # amd64 only, the runner's platform.
+          for v in 8 9 10 11 12 13 14 15; do
+            copy "docker://docker.io/library/gcc:$v" "docker://ghcr.io/geoflac/dynearthsol/gcc:$v"
+          done
+          # Every platform, so that the digest is the one in the Dockerfile.
+          digest=$(sed -n 's/^ARG UBUNTU=.*@//p' Dockerfile)
+          copy --all "docker://docker.io/library/ubuntu@$digest" docker://ghcr.io/geoflac/dynearthsol/ubuntu:22.04
+          exit $status
