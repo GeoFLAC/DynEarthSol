@@ -31,8 +31,8 @@ jobs:
       packages: write
       actions: read
 
-  # Two jobs, one per dimension, each on its own runner with its own build. They take about
-  # the same time, so a run takes about half as long as one job with both builds.
+  # Three jobs, each on its own runner with its own build: 2D, 3D, and the 3D tests in
+  # hydromechanics/, which take as long as all the other 3D tests together.
   tests-2d:
     name: 2D build and tests
     needs: ci-image
@@ -279,15 +279,6 @@ jobs:
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
 
-    # check_mass.py starts its longest cases first.
-    - name: test 3d finite-density water and evolving pore properties
-      env:
-        OMP_NUM_THREADS: 1
-      run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --jobs 4 --cases remap heat mass opening relaxed-opening biot-limit pore-cycle opening-heat long-substeps unsaturated unsaturated-flux unsaturated-remap
-        python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
-        python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
-
     - name: test 3D slant-boundary conditions alone and at corners over several steps
       run: python3 bc/check_slant_corners.py ../../dynearthsol3d --ndims 3 --workdir "$RUNNER_TEMP/slant-corners-3d"
 
@@ -323,16 +314,6 @@ jobs:
     - name: test that bad 3d mesh settings are rejected
       run: python3 bad_input/check_bad_input.py --only-3d --exe3d ../../dynearthsol3d
 
-    - name: test 3d hydraulic subcycling
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol3d
-        "$RUNNER_TEMP/hydraulic-multirate-3d" 3
-
-    - name: test 3d Darcy flux output
-      run: OMP_NUM_THREADS=1 python3 hydromechanics/check_darcy_flux.py ../../dynearthsol3d
-
     - name: test 3d external temperature input
       run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d
 
@@ -367,3 +348,44 @@ jobs:
 
     - name: test memory leak 3d evp regular remesh temp-dome
       run: ../../dynearthsol3d 3d-evp-regular.cfg && rm -rf functional-test.*
+
+  tests-3d-hydromechanics:
+    name: 3D hydromechanics tests
+    needs: ci-image
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+    defaults:
+      run:
+        working-directory: ./tests/functional
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - uses: ./.github/actions/mmg-cache
+      with:
+        image: ${{ needs.ci-image.outputs.image }}
+
+    - name: make 3d
+      working-directory: .
+      run: make -j ndims=3 opt=2 openmp=1
+
+    # check_mass.py starts its longest cases first.
+    - name: test 3d finite-density water and evolving pore properties
+      env:
+        OMP_NUM_THREADS: 1
+      run: |
+        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --jobs 4 --cases remap heat mass opening relaxed-opening biot-limit pore-cycle opening-heat long-substeps unsaturated unsaturated-flux unsaturated-remap
+        python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
+        python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
+
+    - name: test 3d hydraulic subcycling
+      env:
+        OMP_NUM_THREADS: 1
+      run: >-
+        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol3d
+        "$RUNNER_TEMP/hydraulic-multirate-3d" 3
+
+    - name: test 3d Darcy flux output
+      run: OMP_NUM_THREADS=1 python3 hydromechanics/check_darcy_flux.py ../../dynearthsol3d

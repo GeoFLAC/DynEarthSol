@@ -36,9 +36,9 @@ refused container stopped, `notify-*` tells other repositories, and
 2. **A workflow is one question and one trigger, a job is one image and
    toolchain, a step is one check.**
 3. **A push may use 20 jobs at once.** That is GitHub's limit for all of GeoFLAC's
-   repositories together, 5 of them on macOS. A push now uses at most 18, with the
-   4 of CodeQL, plus 2 when Docker starts. More jobs wait in a queue and delay the
-   next push, so add a step before you add a job.
+   repositories together, 5 of them on macOS. A push now uses at most 19, with the
+   4 of CodeQL, plus 2 when Docker starts, so there is no room for one more. Jobs
+   over the limit wait and delay the next push: add a step, not a job.
 4. **Split a job only when it is the longest one and there is room for it.** Fuse
    jobs that share an image and end well before the longest one.
 5. **Use the cheapest form that can fail.** Parse for a language or deprecation
@@ -54,7 +54,7 @@ refused container stopped, `notify-*` tells other repositories, and
 
 | What | Where |
 |---|---|
-| A test of results | a step in `functional-tests.yml`, in the 2D or the 3D job |
+| A test of results | a step in `functional-tests.yml`: the 2D job, the 3D job, or for a 3D test in `hydromechanics/` its own job |
 | A g++ version | the lists in `compile.yml` and `ci-image-copy.yml` |
 | An optional library or make switch | its flags in the last 3D build of `features.yml`, and a step that runs it |
 | An nvc++ version | a row of `IMAGES` in `ci-image-resolve.yml`, a stage in `docker/Dockerfile.cuda`, and a job like `nvc-build-26` |
