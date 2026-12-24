@@ -6,14 +6,16 @@ the split closes M+R, while sensible heat is (Cs+cf*M)*T. References use a
 constant-compressibility EOS and Eulerian Biot porosity, with explicit
 reservoir mass/enthalpy reactions and geometric loss/import at remeshing.
 
-    check_mass.py EXECUTABLE OUTPUT [--cases CASE ...]
+    check_mass.py EXECUTABLE OUTPUT [--cases CASE ...] [--jobs N]
 """
 import argparse
 from collections import namedtuple
+from concurrent.futures import ProcessPoolExecutor
 import copy
 from functools import partial
 import json
 import math
+import os
 from pathlib import Path
 import re
 import sys
@@ -2376,6 +2378,11 @@ def opening_checks(exe, out, timeout=600):
     return dict(passed=True)
 
 
+def run_case(case):
+    check, exe, out, timeout = case
+    return check(exe, out, timeout=timeout)
+
+
 def main():
     checks = {
         'mass': mass_checks,
@@ -2408,17 +2415,24 @@ def main():
     parser.add_argument('--cases', nargs='+', choices=tuple(checks), default=defaults)
     parser.add_argument('--timeout', type=float, default=600,
                         help='Wall-clock limit in seconds per solver case, independent of physical timesteps')
+    parser.add_argument('--jobs', type=int, default=min(6, os.cpu_count() or 1),
+                        help='Cases that run at a time (default: the cores, at most 6)')
     args = parser.parse_args()
     if not (args.timeout > 0 and math.isfinite(args.timeout)):
         parser.error('--timeout must be positive and finite')
+    if args.jobs < 1:
+        parser.error('--jobs must be at least 1')
 
     exe = args.executable.resolve()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     results = {}
-    for name in args.cases:
-        results[name] = checks[name](exe, output/name, timeout=args.timeout)
-        print('PASS', name, flush=True)
+    # Each case runs in its own folder. The results come in the order of --cases.
+    with ProcessPoolExecutor(args.jobs) as pool:
+        runs = pool.map(run_case, [(checks[name], exe, output/name, args.timeout) for name in args.cases])
+        for name, result in zip(args.cases, runs):
+            results[name] = result
+            print('PASS', name, flush=True)
     write_summary(output, dict(passed=True, checks=results))
 
 

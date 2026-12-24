@@ -90,11 +90,12 @@ jobs:
         OMP_NUM_THREADS=1 python3 hydromechanics/check_fluid_remap.py
         ../../dynearthsol2d fluid-remap-2d
 
+    # check_mass.py starts its longest cases first.
     - name: test 2d finite-density water and evolving pore properties
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass opening relaxed-opening biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap repeated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --jobs 4 --cases remap heat mass opening relaxed-opening biot-limit pore-cycle opening-heat long-substeps unsaturated unsaturated-flux unsaturated-remap repeated-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
         python3 hydromechanics/check_hydraulic_input.py ../../dynearthsol2d
         python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
@@ -269,11 +270,12 @@ jobs:
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
 
+    # check_mass.py starts its longest cases first.
     - name: test 3d finite-density water and evolving pore properties
       env:
         OMP_NUM_THREADS: 1
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass opening relaxed-opening biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap
+        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --jobs 4 --cases remap heat mass opening relaxed-opening biot-limit pore-cycle opening-heat long-substeps unsaturated unsaturated-flux unsaturated-remap
         python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
         python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
 
