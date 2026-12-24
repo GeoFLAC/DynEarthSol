@@ -8651,7 +8651,8 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     if (param.sim.has_output_during_remeshing) {
         // re-computed only when outputting right after remeshing
         update_strain_rate(param, var, *var.strain_rate);
-        smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
+        if (param.control.is_compaction_flow())   // as the next step does
+            smooth_strain_rate(var, *var.strain_rate, *var.ntmp, *var.etmp);
     }
 
     #pragma acc wait
