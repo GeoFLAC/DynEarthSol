@@ -1,0 +1,130 @@
+name: Compile
+
+# Does each compiler accept the code? Every job builds 2D and 3D as C++17 with
+# OpenMP. The g++ jobs are the gate for the pragmas: g++ stops on a
+# `default(none)` data-sharing violation, and what it accepts changed between
+# versions (8 and 9+). Only a real build finds that. g++ 15 and clang then
+# parse the sources as C++20, which the code must also compile as
+# (CONTRIBUTING.md): the two report different deprecations. g++ 15 also parses
+# the code inside `#ifdef ACC`. MPI tests parse the MPI code as C++20.
+#
+# A pull request and the nightly run build with g++ 8, 9 and 15, the weekly run
+# on master with g++ 10-14, and a manual run with all eight.
+
+permissions:
+  contents: read
+  packages: read
+
+on:
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - '**.cxx'
+      - '**.hpp'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - 'Makefile'
+      - '.gitmodules'
+      - 'mmg'
+      - 'nanoflann'
+      - 'knn-bvh'
+      - '3x3-C/Makefile'
+      - 'utils/gen_*'
+      - '.github/workflows/compile.yml'
+      - '.github/workflows/scripts/install-debian-deps.sh'
+      - '.github/workflows/scripts/parse-check.sh'
+      - '.github/workflows/ci-image-resolve.yml'
+      - 'docker/Dockerfile.ci'
+      - '.github/actions/**'
+  schedule:
+    - cron: '30 6 * * 1'
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      gcc:
+        description: The g++ versions, a JSON list
+        type: string
+        default: '[8, 9, 15]'
+
+concurrency:
+  group: compile-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  gcc:
+    name: g++ ${{ matrix.gcc }}
+    strategy:
+      fail-fast: false
+      matrix:
+        gcc: ${{ fromJSON(inputs.gcc || github.event_name == 'pull_request' && '[8, 9, 15]' || github.event_name == 'schedule' && '[10, 11, 12, 13, 14]' || '[8, 9, 10, 11, 12, 13, 14, 15]') }}
+    runs-on: ubuntu-latest
+    # Docker Hub's official gcc images, from their mirror on Amazon ECR Public:
+    # Docker Hub refuses a pull now and then.
+    container: public.ecr.aws/docker/library/gcc:${{ matrix.gcc }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      # In a container the workspace belongs to the runner's user, not root. The
+      # CI images set this themselves. `|| true` tolerates act runs from a git
+      # worktree.
+      - name: Fix git safe directory
+        run: git config --global --add safe.directory '*' || true
+
+      - name: g++ version
+        run: g++ --version
+
+      - name: install build dependencies
+        run: bash .github/workflows/scripts/install-debian-deps.sh
+
+      - name: make 2d
+        run: make -j4 ndims=2 opt=2 openmp=1
+
+      - name: make 3d
+        run: make -j4 ndims=3 opt=2 openmp=1
+
+      # The newest g++ is enough for both parses.
+      - name: parse as C++20
+        if: matrix.gcc == 15
+        run: bash .github/workflows/scripts/parse-check.sh c++20 opt=2 openmp=1
+
+      - name: parse the OpenACC code
+        if: matrix.gcc == 15
+        run: bash .github/workflows/scripts/parse-check.sh acc opt=2 openmp=1
+
+  # The image the clang job runs in; see ci-image-resolve.yml.
+  ci-image:
+    uses: ./.github/workflows/ci-image-resolve.yml
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+
+  clang:
+    needs: ci-image
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ needs.ci-image.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: ./.github/actions/mmg-cache
+        with:
+          image: ${{ needs.ci-image.outputs.image }}
+          compiler: clang
+
+      - name: clang version
+        run: clang++ --version
+
+      - name: make 2d
+        run: make -j4 ndims=2 CXX=clang++ opt=2 openmp=1
+
+      - name: make 3d
+        run: make -j4 ndims=3 CXX=clang++ opt=2 openmp=1
+
+      - name: parse as C++20
+        run: bash .github/workflows/scripts/parse-check.sh c++20 CXX=clang++ opt=2 openmp=1
