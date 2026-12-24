@@ -995,7 +995,9 @@ DrainedFrame FrameCurve::at(double phi) const
         const double db = (bs-B)*std::expm1(-.6*y);
         const double beta = db > -.5*bs ? bs+db : B+(bs-B)*std::exp(-.6*y);
         const double log_ratio = db > -.5*bs ? std::log1p(db/(bs+B)) : std::log((beta+B)/(bs+B));
-        y -= (y-2*t+log_ratio/3)/(1+.2*(B-beta)/(beta+B));
+        const double next = y-(y-2*t+log_ratio/3)/(1+.2*(B-beta)/(beta+B));
+        if (next == y) break;
+        y = next;
     }
     const double db = (bs-B)*std::expm1(-.6*y);
     const double log_k = -y-(db > -.5*bs ? std::log1p(db/bs) :
@@ -1048,6 +1050,17 @@ void MatProps::prepare_storage()
             std::reverse(samples.begin()+offsets.back(),samples.end());
             samples.push_back(origin);
             extend(1);
+            // The quintic is fixed on each interval. Share its coefficients
+            // between the inverse and every subsequent mass/tangent query.
+            for (std::size_t i = offsets.back(); i+1 < samples.size(); ++i) {
+                auto &a = samples[i];
+                const auto &b = samples[i+1];
+                const double h = b.x-a.x, v = a.slope*h, w = a.curvature*h*h/2;
+                const double d = (b.phi-a.phi)-v-w, u = b.slope*h-v-2*w, z = b.curvature*h*h/2-w;
+                a.c3 = 10*d-4*u+z;
+                a.c4 = -15*d+7*u-2*z;
+                a.c5 = 6*d-3*u+z;
+            }
         }
         offsets.push_back(samples.size());
     }
@@ -1076,6 +1089,19 @@ static inline MatProps::StoragePoint quadratic_storage(const FrameCurve &c, doub
     return {p,fraction*(2-fraction)};
 }
 
+// The value and tangent must use the same quintic on a knot interval.
+#pragma acc routine seq
+template <class Sample>
+static inline MatProps::StoragePoint storage_segment(const Sample &a, const Sample &b, double x)
+{
+    const double h = b.x-a.x, t = (x-a.x)/h;
+    const double v = a.slope*h, w = a.curvature*h*h/2;
+    const double c3 = a.c3, c4 = a.c4, c5 = a.c5;
+    const double p = a.phi+t*(v+t*(w+t*(c3+t*(c4+t*c5))));
+    const double slope = (v+t*(2*w+t*(3*c3+t*(4*c4+5*t*c5))))/h;
+    return {p,p+slope};
+}
+
 MatProps::StoragePoint MatProps::curve_state(int m, double x, int *interval) const
 {
     const auto &c = frames[m];
@@ -1086,21 +1112,28 @@ MatProps::StoragePoint MatProps::curve_state(int m, double x, int *interval) con
         const double rate = a.slope/a.phi, p = a.phi*std::exp(rate*(x-a.x));
         return {p,(1+rate)*p};
     }
-    if (x >= samples[hi].x) return {c.limit,1};
+    if (x >= samples[hi].x) {
+        const auto &last = samples[hi];
+        // With unit critical porosity the DEM frame has alpha = 1 to
+        // working precision here. Integrate dphi/dx = 1-phi to infinity.
+        if (c.limit == 1) return {1-(1-last.phi)*std::exp(last.x-x),1};
+        if (x == last.x) return {last.phi,last.phi+last.slope};
+        return {c.limit,1};
+    }
+    // The inverse starts in a known interval. Keep the same half-open knot
+    // convention when a Newton iterate or the elastic shift crosses its edge.
+    if (interval && *interval >= lo && *interval < hi &&
+        x >= samples[*interval].x && x < samples[*interval+1].x) {
+        lo = *interval;
+        hi = lo+1;
+    }
     while (hi-lo > 1) {
         const int mid = lo+(hi-lo)/2;
         if (x < samples[mid].x) hi = mid;
         else lo = mid;
     }
     if (interval) *interval = lo;
-    const auto &a = samples[lo], &b = samples[hi];
-    const double h = b.x-a.x, t = (x-a.x)/h;
-    const double v = a.slope*h, w = a.curvature*h*h/2;
-    const double d = (b.phi-a.phi)-v-w, u = b.slope*h-v-2*w, z = b.curvature*h*h/2-w;
-    const double c3 = 10*d-4*u+z, c4 = -15*d+7*u-2*z, c5 = 6*d-3*u+z;
-    const double p = a.phi+t*(v+t*(w+t*(c3+t*(c4+t*c5))));
-    const double slope = (v+t*(2*w+t*(3*c3+t*(4*c4+5*t*c5))))/h;
-    return {p,p+slope};
+    return storage_segment(samples[lo],samples[hi],x);
 }
 
 MatProps::StoragePoint MatProps::host_state(int e, double x) const
@@ -1123,7 +1156,7 @@ MatProps::StoragePoint MatProps::host_state(int e, double x) const
     return {phi/total,a/total};
 }
 
-double MatProps::curve_coordinate(int m, double phi) const
+double MatProps::curve_coordinate(int m, double phi, int *interval) const
 {
     const auto &c = frames[m];
     if (c.quadratic()) {
@@ -1134,18 +1167,37 @@ double MatProps::curve_coordinate(int m, double phi) const
     const auto &first = samples[lo];
     if (phi <= first.phi)
         return first.x+std::log(phi/first.phi)*first.phi/first.slope;
+    if (interval && *interval >= lo && *interval < hi &&
+        phi >= samples[*interval].phi && phi < samples[*interval+1].phi) {
+        lo = *interval;
+        hi = lo+1;
+    }
     while (hi-lo > 1) {
         const int mid = lo+(hi-lo)/2;
         if (phi < samples[mid].phi) hi = mid;
         else lo = mid;
     }
     const auto &a = samples[lo], &b = samples[hi];
-    double x = a.x+(phi-a.phi)*(b.x-a.x)/(b.phi-a.phi);
+    // Only the final knot can be the right endpoint of the lookup.
+    // Invert the upper tail directly, avoiding a zero Newton tangent.
+    if (phi >= b.phi)
+        return c.limit == 1 ? b.x+std::log((1-b.phi)/(1-phi)) : b.x;
+    // Cubic Hermite interpolation of x(phi) using dx/dphi = 1/(alpha-phi).
+    const double h = b.x-a.x, d = b.phi-a.phi, t = (phi-a.phi)/d;
+    const double z = t*(1-t)*((1-t)*(d/a.slope-h)-t*(d/b.slope-h));
+    double x = a.x+t*h+z;
+    if (!(x >= a.x && x <= b.x)) x = a.x+t*h;
     for (int i = 0; i < 3; ++i) {
-        const auto s = curve_state(m,x);
+        // Stay on the located segment while Newton iterates are interior.
+        // At a knot or outside the segment retain the full lookup and tails.
+        const auto s = x > samples[lo].x && x < samples[lo+1].x ?
+            storage_segment(samples[lo],samples[lo+1],x) : curve_state(m,x,&lo);
         if (s.phi == phi) break;
-        x += (phi-s.phi)/(s.coupling-s.phi);
+        const double next = x+(phi-s.phi)/(s.coupling-s.phi);
+        if (next == x) break;
+        x = next;
     }
+    if (interval) *interval = lo;
     return x;
 }
 
@@ -1193,7 +1245,7 @@ double MatProps::opened_biot(int e, double pore) const
 
 // Each intact constituent starts at the same local trial fraction.
 // Integrate its elastic shift on the calibrated host curve.
-MatProps::StoragePoint MatProps::opened_state(int e, double pore, double dx) const
+MatProps::StoragePoint MatProps::opened_state(int e, double pore, double dx, OpeningCoordinate *anchor) const
 {
     const auto f = pore_frame(e);
     const double ref = pore/f.weight;
@@ -1206,7 +1258,33 @@ MatProps::StoragePoint MatProps::opened_state(int e, double pore, double dx) con
         if (!w || porosity0[m] > 0) continue;
         const auto &c = frames[m];
         if (ref >= c.limit) return {std::numeric_limits<double>::quiet_NaN(),0};
-        const auto s = c.quadratic() ? quadratic_storage(c,ref,dx) : curve_state(m,curve_coordinate(m,ref)+dx);
+        StoragePoint s;
+        if (c.quadratic()) {
+            s = quadratic_storage(c,ref,dx);
+        } else {
+            // Plastic strain sets the origin. Pressure and temperature
+            // shift x but do not change that origin in the local inverse.
+            OpeningCoordinate local;
+            auto &a = only >= 0 && anchor ? *anchor : local;
+            if (a.phi != ref) {
+                a.x = curve_coordinate(m,ref,&a.interval);
+                a.phi = ref;
+            }
+            const auto &tail = samples[offsets[m]];
+            if (ref <= tail.phi && a.x+dx <= tail.x && ref >= std::numeric_limits<double>::min()) {
+                // The exponential tail is translation invariant. Shift from
+                // the actual pore fraction so small increments retain precision.
+                const double rate = tail.slope/tail.phi;
+                const double p = ref*std::exp(rate*dx);
+                s = {p,(1+rate)*p};
+            } else {
+                int interval = a.interval;
+                const double x = a.x+dx;
+                s = interval >= 0 && x > samples[interval].x && x < samples[interval+1].x ?
+                    storage_segment(samples[interval],samples[interval+1],x) : curve_state(m,x,&interval);
+            }
+        }
+        if (only >= 0) return s;
         phi += w*s.phi;
         coupling += w*s.coupling;
     }
@@ -1381,7 +1459,10 @@ MatProps::CreepState MatProps::creep_state(int e) const
     T /= NODES_PER_ELEM;
 
     // pressure, positive in compression
-    const double pressure = -mean_normal_stress(stress[e], stressyy ? &(*stressyy)[e] : nullptr);
+    // Only plane strain supplies an out-of-plane component. Keep the
+    // vector access inside that branch on the device.
+    const double pressure = stressyy ? -mean_normal_stress(stress[e], &(*stressyy)[e])
+                                     : -mean_normal_stress(stress[e], nullptr);
 
     // strain-rate
     double edot = second_invariant(strain_rate[e]);
@@ -2055,12 +2136,6 @@ double MatProps::transport_porosity(int e) const
     return plastic_transport ? (*plastic_porosity)[e] : phi(e);
 }
 
-// Reference porosity of the current material mixture for storage and hydraulic activity.
-double MatProps::phi0(int e) const
-{
-    return cache_props[std::size_t(e) * MP_STRIDE + MPC_PHI0];
-}
-
 double MatProps::material_permeability(int m, double pore) const
 {
     const double k = hydraulic_perm[m];
@@ -2128,12 +2203,6 @@ double MatProps::alpha_solid(int e) const
 double MatProps::alpha_fluid(int e) const
 {
     return arithmetic_property(fluid_alpha, e);
-}
-
-double MatProps::beta_fluid(int e) const
-{
-    // Already stored as the compressibility; see refresh_elem_cache().
-    return cache_props[std::size_t(e) * MP_STRIDE + MPC_BETA_FLUID];
 }
 
 double MatProps::rho_fluid_reference(int e) const

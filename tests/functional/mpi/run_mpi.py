@@ -69,6 +69,25 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     return cfg
 
 
+def configure_duvaut_lions(ndims, steps, output_interval):
+    """Lower cohesion so the remeshed example yields during a short run."""
+    cfg = configure(ndims, True, 1000, steps=steps, output_interval=output_interval)
+    cfg["mat"].update(rheology_type="elasto-duvautlions", duvaut_lions_time="[1e10]",
+                      cohesion0="[1e6]", cohesion1="[1e6]")
+    return cfg
+
+
+def check_duvaut_lions(label, reference, control):
+    """Check that relaxation slows active plastic flow relative to tau = 0."""
+    relaxed, unrelaxed = plastic_flow(reference), plastic_flow(control)
+    if not (relaxed > 0 and relaxed < 0.5 * unrelaxed):
+        raise RuntimeError(f"{label}: the case must yield and tau must slow the plastic flow; "
+                           f"integrated plastic strain rate {relaxed:.3e} with tau = 1e10 s "
+                           f"and {unrelaxed:.3e} with tau = 0")
+    print(f"{label}: integrated plastic strain rate {relaxed:.3e} (tau = 1e10 s), "
+          f"{unrelaxed:.3e} (tau = 0)", flush=True)
+
+
 def plastic_flow(directory):
     """The volume-integrated plastic strain rate, summed over the frames after the first:
     positive when the run flows plastically. Unlike the plastic strain, remeshing does not
@@ -880,22 +899,14 @@ def main():
     # the comparison covers the relaxed return. Before comparing, the serial run must flow
     # plastically, and tau must slow the flow: an unrelaxed run (tau = 0) is a control.
     for ndims in ((2, 3) if args.serial3d else (2,)):
-        cfg = configure(ndims, True, 1000, steps=40, output_interval=10)
-        cfg["mat"].update(rheology_type="elasto-duvautlions", duvaut_lions_time="[1e10]",
-                          cohesion0="[1e6]", cohesion1="[1e6]")
+        cfg = configure_duvaut_lions(ndims, 40, 10)
         suffix = "" if ndims == 2 else "3d"
         label = f"duvaut-lions-{ndims}d"
         reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
         control_cfg = copy.deepcopy(cfg)
         control_cfg["mat"]["duvaut_lions_time"] = "[0]"
         control, _ = run(label + "-tau0", control_cfg, executables["serial" + suffix])
-        relaxed, unrelaxed = plastic_flow(reference), plastic_flow(control)
-        if not (relaxed > 0 and relaxed < 0.5 * unrelaxed):
-            raise RuntimeError(f"{label}: the case must yield and tau must slow the plastic flow; "
-                               f"integrated plastic strain rate {relaxed:.3e} with tau = 1e10 s "
-                               f"and {unrelaxed:.3e} with tau = 0")
-        print(f"{label}: integrated plastic strain rate {relaxed:.3e} (tau = 1e10 s), "
-              f"{unrelaxed:.3e} (tau = 0)", flush=True)
+        check_duvaut_lions(label, reference, control)
         frames = sorted(int(p.name.split(".")[2]) for p in reference.glob("result.save.*.vtkhdf"))
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi" + suffix], ranks)

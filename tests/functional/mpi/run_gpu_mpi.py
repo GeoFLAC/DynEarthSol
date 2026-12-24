@@ -16,10 +16,10 @@ import shlex
 import tempfile
 
 from run_mpi import (SLIP_BAND_FRAMES, SLIP_CASES, SLIP_RIGIDITY, check_slip_band_frames, check_slip_source,
-                     configure, configure_slip, execute, metrics)
+                     check_duvaut_lions, configure, configure_duvaut_lions, configure_slip, execute, metrics)
 
 ROOT = Path(__file__).resolve().parents[3]
-MECHANICAL_CASES = ('fixed', 'remesh', 'hydraulic', 'averaged')
+MECHANICAL_CASES = ('fixed', 'remesh', 'hydraulic', 'averaged', 'duvaut-lions')
 
 
 def compare_fields(reference, current, frame, rtol=1e-8, prefix='result'):
@@ -97,7 +97,7 @@ def main():
     if bool(a.cpu3d)!=bool(a.gpu3d):p.error('Provide both 3D executables')
     if min(a.ranks)<1 or len(set(a.ranks))!=len(a.ranks) or 1 not in a.ranks:p.error('Use distinct positive ranks including one GPU')
     if a.steps<1 or a.output_interval<1 or a.steps%a.output_interval:p.error('Steps must be a positive multiple of output interval')
-    if a.restart and 'remesh' in a.cases and a.steps//a.output_interval<4:
+    if a.restart and {'remesh', 'duvaut-lions'}.intersection(a.cases) and a.steps//a.output_interval<4:
         p.error('Remesh restart checks require at least four output intervals')
     if not 0<a.rtol<=1e-8:p.error('rtol must be positive and no larger than 1e-8')
     a.workdir.mkdir(parents=True,exist_ok=True)
@@ -127,10 +127,12 @@ def main():
             suffix='' if dim==2 else '3d'
             for case in a.cases:
                 slip = case[5:] if case.startswith('slip-') else None
-                moving = case in ('remesh', 'averaged', 'slip-ramp')
+                moving = case in ('remesh', 'averaged', 'slip-ramp', 'duvaut-lions')
                 expected_moment = None
                 if slip:
                     cfg, expected_moment = configure_slip(dim, slip, work)
+                elif case == 'duvaut-lions':
+                    cfg = configure_duvaut_lions(dim, a.steps, a.output_interval)
                 else:
                     cfg = configure(dim, moving, 1000, steps=a.steps, output_interval=a.output_interval)
                 if case=='hydraulic':
@@ -143,13 +145,18 @@ def main():
                 label='{}-{}d'.format(case,dim)
                 reference,_,baseline=run(label+'-cpu',cfg,executables['cpu'+suffix])
                 if moving and not baseline['remeshes']:raise RuntimeError('Remesh case did not remesh: '+label)
+                if case == 'duvaut-lions':
+                    control_cfg = configure_duvaut_lions(dim, a.steps, a.output_interval)
+                    control_cfg['mat']['duvaut_lions_time'] = '[0]'
+                    control, _, _ = run(label+'-tau0', control_cfg, executables['cpu'+suffix])
+                    check_duvaut_lions(label, reference, control)
                 restart_reference=None
                 frames = cfg.getint('sim', 'max_steps') // cfg.getint('sim', 'output_step_interval')
                 restart_frame = frames // 2
                 continuation = range(restart_frame + 1, frames + 1)
                 # Averaged output restarts reset the parent's averaging window;
                 # use non-averaged MMG checkpoints for trajectory restart checks.
-                if a.restart and case in ('remesh', 'slip-ramp'):
+                if a.restart and case in ('remesh', 'slip-ramp', 'duvaut-lions'):
                     cfg['sim'].update(is_restarting='yes',restarting_from_modelname=str(reference/'result'),
                                       restarting_from_frame=str(restart_frame))
                     restart_reference,_,_=run(label+'-cpu-restart',cfg,executables['cpu'+suffix])

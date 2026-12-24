@@ -114,7 +114,7 @@ The rate-and-state types use the same helper around their return. Pseudo-transie
 restart from the stored start-of-step state, so the blend applies to each trial's increment and a
 converged PT step is the backward-Euler state. A positive $\tau$ is refused with
 \code{mesh.force\_balanced\_stress\_remap}, whose yield projection would remove the overstress at
-every remesh, and in GPU builds. Verification: with $\tau=0$ each Duvaut--Lions type is
+every remesh. With $\tau=0$ each Duvaut--Lions type is
 bit-identical to its plastic type (\code{2d-ep-irregular} explicit and PT, \code{3d-evp-regular},
 \code{ep\_rsf\_creep}); MPI runs are compared with serial ones in \code{run\_mpi.py}.
 
@@ -585,8 +585,9 @@ strongly without removing it on these meshes.
 
 \paragraph{Rheologies and platforms.} The elasto-plastic, elasto-visco-plastic and both
 rate-and-state plastic returns are regularized; the rate-and-state combination and PT were checked
-for $\tau=0$ identity and a $\tau>0$ response, not for convergence. GPU builds refuse the
-Duvaut--Lions types until they are tested.
+for $\tau=0$ identity and a $\tau>0$ response, not for convergence. OpenACC builds use the
+same relaxation time and plastic return as CPU builds. The \code{duvaut-lions} case in
+\code{run\_gpu\_mpi.py} compares remeshed GPU states with the serial CPU solution.
 
 \paragraph{Reproducibility of this note.} The figures and tables of Sects.~\ref{sec:conv}--\ref{sec:recipe}
 come from the issue \#109 study. The scripts are in \code{regularization/nonlocal-figures/scripts/},

@@ -1022,7 +1022,7 @@ void new_uniformed_regular_mesh(const Param &param, Variables &var,
     // interpolate the x with left and right side nodes
     for (int j = 1; j < var.nz - 1; ++j) {
         double xi = (*var.coord)[j][0];
-        double xe = (*var.coord)[(var.nx - 1) * var.nz - 1 + j][0];
+        double xe = (*var.coord)[(var.nx - 1) * var.nz + j][0];
         double dx = (xe - xi) / (var.nx - 1);
         for (int i = 1; i < var.nx - 1; ++i)
             (*var.coord)[i * var.nz + j][0] = xi + i * dx;

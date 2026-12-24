@@ -224,8 +224,13 @@ public:
     bool evolving_frame() const { return !frames.empty(); }
     #pragma acc routine seq
     double opened_biot(int e, double pore) const;
+    // One corner on a single constituent's tabulated storage curve.
+    struct OpeningCoordinate {
+        double phi = -1, x = 0;
+        int interval = -1;
+    };
     #pragma acc routine seq
-    StoragePoint opened_state(int e, double pore, double dx) const;
+    StoragePoint opened_state(int e, double pore, double dx, OpeningCoordinate *anchor = nullptr) const;
     // Frame evaluation is element-local. The caller supplies pressure effects
     // through pore strain and opening, independent of the pressure discretization.
     #pragma acc routine seq
@@ -267,7 +272,7 @@ public:
     #pragma acc routine seq
     double created_porosity(int e) const;
     #pragma acc routine seq
-    double phi0(int e) const;
+    double phi0(int e) const { return cache_props[std::size_t(e) * MP_STRIDE + MPC_PHI0]; }
     #pragma acc routine seq
     double perm(int e) const;
     #pragma acc routine seq
@@ -281,7 +286,7 @@ public:
     #pragma acc routine seq
     double pore_recovery_rate(int e) const;
     #pragma acc routine seq
-    double beta_fluid(int e) const;
+    double beta_fluid(int e) const { return cache_props[std::size_t(e) * MP_STRIDE + MPC_BETA_FLUID]; }
     // Constant material reference density for Darcy gravity and mixture weight.
     #pragma acc routine seq
     double rho_fluid_reference(int e) const;
@@ -508,7 +513,10 @@ private:
     double_vec cache_props;
     std::vector<PoreFrame> pore_frames;
     std::vector<FrameCurve> frames;
-    struct PoreSample { double x, phi, slope, curvature, bulk, shear; };
+    struct PoreSample {
+        double x, phi, slope, curvature, bulk, shear;
+        double c3 = 0, c4 = 0, c5 = 0;
+    };
     std::vector<PoreSample> samples;
     int_vec offsets;
     void prepare_storage();
@@ -517,7 +525,7 @@ private:
     #pragma acc routine seq
     DrainedFrame sample_frame(int m, int interval, const StoragePoint &state) const;
     #pragma acc routine seq
-    double curve_coordinate(int m, double phi) const;
+    double curve_coordinate(int m, double phi, int *interval=nullptr) const;
     #pragma acc routine seq
     PoreFrame intact_frame(int e) const;
 

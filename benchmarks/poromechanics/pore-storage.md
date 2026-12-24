@@ -349,6 +349,131 @@ pressure. A PT trial uses projected openings at fixed pressure. Only the
 accepted physical step commits the corner volumes and liquid content.
 Hydraulic substeps remain explicit with either mechanical integrator.
 
+### Pressure feedback during dilation
+
+During an explicit dilatant shear return DES estimates the local
+pressure change with frozen neighbours, coefficients and geometry.
+Let $N=d+1$, $g_i=\nabla N_i$ for shape function $N_i$, $A$ the
+mobility tensor including relative permeability, and $q$ the starting
+Darcy flux. Dividing each incoming mass transfer by the lumped volume
+$V/N$ and the local density gives the rate
+
+$$R_i = \sum_{j\ne i} (g_i-g_j)^T q \, \rho_{\rm up}/\rho_i.$$
+
+The donor supplies the density. An empty corner without host water
+cannot donate. For equal densities and an intact stencil the sum reduces
+to $N g_i^T q$. For storage $S_i$ use the volume-weighted mean of the
+host and opening tangents over the incident cells with pore space at
+this node. A closed corner contributes no storage even if its other
+corners have water.
+
+With $c_i=b-\alpha_i$ and $D_i=N g_i^T A g_i$, a constant plastic
+volume strain rate gives the diagonal approximation
+
+$$S_i\,\dot{\delta p_i}+D_i\,\delta p_i
+=R_i-c_i\,\dot\epsilon_v^p.$$
+
+For a filled corner, $\delta p_i=f_i(\Delta t R_i-c_i\Delta\epsilon_v^p)$
+where $x_i=\Delta t D_i$ and $f_i=(1-\exp(-x_i/S_i))/x_i$. At zero
+conductance $f_i=1/S_i$. At first contact with zero storage and positive
+conductance $f_i=1/x_i$. A vented corner first needs enough supply to
+fill its deficit $(1-s_i)\phi_i$ and the additional opening estimated
+by a trial shear return at ambient pressure. Only the remaining supply
+can raise its pressure. Prescribed and held pressures have zero increment
+in this predictor. Both the predictor and transport identify those nodes
+from hydraulic exterior facets at the start of the step. Touching the
+boundary at a vertex alone leaves the pressure free.
+The mean of $c_i\delta p_i$ shifts the trial stress and adds a nonnegative
+volumetric modulus. DES removes the prediction before storing stress.
+A filled pore can still sustain negative pressure.
+
+The drainage condition matters as a pore closes. In a homogeneous
+spherical frame with a trapped liquid, $S/\phi$ tends to
+$1/K_f+3/(4G_s)$ at zero gauge pressure. The added modulus
+$(b-\alpha)^2/S$ can therefore diverge even as $\alpha$ tends to zero.
+The plastic dilation of a loaded shear face can be of order $\phi$
+and still cause a finite pressure change. DES retains that volume from
+the return with the added modulus, before removing the pressure shift
+from the stress. Subtracting elastic from total strain afterwards can
+lose the entire increment to roundoff.
+
+A vented pore at zero gauge pressure has no such resistance to opening.
+The yield shift of a filled pore also retains the specified failure
+coefficient $b$ at finite suction. A vanishing elastic Biot coefficient
+alone does not imply a dry yield surface. These limits assume the liquid
+remains continuous once trapped. DES does not model cavitation here.
+
+In a cell with saturated host pores and vented openings, the pressure
+work on plastic volume uses the same load as the yield criterion.
+For host and opening coefficients $b_h$ and $b_o$ including their
+material weights, the load is $b_h\langle p\rangle +
+b_o\langle s p\rangle$, where $s$ measures filling of the new pores
+and brackets denote the corner mean. The host can sustain suction
+while the vented share contributes zero pressure work.
+
+### First contact during an explicit step
+
+A plastic increment can open a corner partway through a mechanical
+step. For a conducting element without host pores, let $r$ denote the
+fraction of time **remaining** at first yield. Evaluate the smaller
+of the shear and tensile margins on the elastic predictor path
+
+$$\sigma(r)=\sigma_{\rm trial}-r\,\Delta\sigma_{\rm el},\qquad
+F(r)=\min(\sigma_{\min}-N_\phi\sigma_{\max}+A_{\rm MC},
+          T_{\max}-\sigma_{\max}).$$
+
+Here $N_\phi$, $A_{\rm MC}$ and $T_{\max}$ are the return mapping's
+friction factor, cohesion term and tension limit at the start of the
+step, including the same pore pressure shift. The increment includes
+the applied pressure increment. When $F(1)>0>F(0)$, bracket the zero
+in $[0,1]$ and recompute the principal stresses along the path. A
+secant gives the crossing directly on one affine face. This follows
+the [elastic intersection procedure of Sloan, Abbo and Sheng, §3.1](https://www.newcastle.edu.au/__data/assets/pdf_file/0006/22578/47_a_Refined-explicit-integration-of-elastoplastic-models-with-automatic-error-control.pdf#page=7).
+If the step starts on or outside yield, assume continued loading and
+use $r=1$. PT iterations supply no physical loading path.
+
+Existing pore space carries flow for the entire step. A closed corner
+with no positive plastic volume increment has zero exposure. A newly
+opened corner has exposure $r$ under explicit coupling, otherwise
+one. Use the smaller endpoint exposure for each signed Darcy transfer
+and its stability bound. This preserves pairwise mass and advected
+heat balance. Heat conduction is unchanged. For a newly opening
+corner the local dilation predictor uses $r\Delta t$ in the supply
+and conductance terms. The volume term uses the accepted plastic
+increment over the mechanical step.
+
+With Duvaut–Lions relaxation the backward Euler weight is
+$w=\Delta t/(\tau+\Delta t)$. First yield sets $r$ on the elastic
+path. Relaxation scales the trial plastic volume by $w$. The corner
+fills if the available supply covers the initial deficit and this
+relaxed volume. On a fixed shear face, let $D$ be the driving stress,
+$A$ the mechanical return modulus and $H$ the additional hydraulic
+modulus for a unit accepted increment. The accepted multiplier solves
+
+$$\gamma=w(D-H\gamma)/A=\frac{wD}{A+wH}.$$
+
+Thus the weight enters both the numerator and the feedback term.
+A prescribed neighbour contributes zero feedback. The
+`relaxed-opening` check compares these limits at $\tau/\Delta t=0,1,9$,
+including the transition from partial filling to positive pressure.
+This is a check of the discrete predictor with frozen neighbours.
+
+For the first explicit transport sample at an empty growing corner,
+write $B=b_{\rm open}\Delta\epsilon_v^p/\Delta t$ for the accepted
+creation rate and $\bar R_i=rR_i$, $\bar D_i=rD_i$ for step averages.
+If $\bar R_i\le B$ the corner admits all incoming water at zero gauge
+pressure. Otherwise the linearized density and Darcy diagonal give
+
+$$p_*=(\bar R_i-B)/(\bar D_i+\beta_f B),\qquad
+R_* = B(1+\beta_f p_*).$$
+
+The incoming edges share $R_*$ in proportion to their mass rates.
+Only the first flux uses this estimate. The finite-density mass inverse
+recovers pressure and filling at every stage. Averaging the exposed
+time assumes frozen coefficients and spreads the accepted opening over
+the transport interval. Refine the mechanical step to check transients
+when stresses or neighbouring pressures change rapidly.
+
 ## Limits on plastic shear flow
 
 With evolving porosity, DES scales negative dilation angles by
@@ -482,6 +607,14 @@ created pore space, occupied volume, water mass and its sensible heat.
 The filling fraction follows from the transferred volumes. A pressure
 solve on each new patch closes its water balance. Unchanged cells retain
 their corner values. Plastic transport porosity uses cell overlap volumes.
+
+At a mixed wetting front, a small overlap with vented pores can bring
+a pressurized corner to atmospheric pressure. The local reconstruction
+`separate_front` can fill that overlap from vented parcels in the same
+receiving simplex. It moves the same fraction of their water mass and
+sensible heat. If the simplex cannot supply the whole deficit, it keeps
+the geometric projection. This is a remapping assumption. No physical
+time passes and no pressure gradient drives the redistribution.
 
 Where a reconstructed interface separates originally porous and intact
 constituents, use each group's mean inventory within its part of the
