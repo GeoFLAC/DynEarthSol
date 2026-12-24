@@ -2,16 +2,11 @@ name: OMP g++ matrix
 
 permissions:
   contents: read
-  packages: read
 
-# Two gates for OpenMP pragma correctness:
-#   1. compile-matrix: g++ 8-15 hard-error on default(none) data-sharing
-#      violations, whose rules changed across versions (gcc 8 vs 9+).
-#      g++ 15 also parses the code inside `#ifdef ACC`
-#      (scripts/acc-syntax-check.sh).
-#   2. thread-count-check: 1-thread vs 4-thread runs compared with
-#      compare.py, which tolerates reduction round-off (<1e-8) but fails
-#      on race-sized divergence or NaN.
+# A gate for OpenMP pragma correctness: g++ 8-15 hard-error on default(none)
+# data-sharing violations, whose rules changed across versions (gcc 8 vs 9+).
+# g++ 15 also parses the code inside `#ifdef ACC` (scripts/acc-syntax-check.sh).
+# Functional tests compare a 1-thread run with 4-thread runs.
 
 on:
   pull_request:
@@ -24,9 +19,6 @@ on:
       - '.github/workflows/omp-gcc-matrix.yml'
       - '.github/workflows/scripts/install-debian-deps.sh'
       - '.github/workflows/scripts/acc-syntax-check.sh'
-      - '.github/workflows/ci-image-resolve.yml'
-      - 'docker/Dockerfile.ci'
-      - '.github/actions/**'
   workflow_dispatch:
 
 concurrency:
@@ -34,14 +26,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # The image these jobs run in; see ci-image-resolve.yml.
-  ci-image:
-    uses: ./.github/workflows/ci-image-resolve.yml
-    permissions:
-      contents: read
-      packages: write
-      actions: read
-
   compile-matrix:
     strategy:
       fail-fast: false
@@ -76,49 +60,3 @@ jobs:
       - name: parse the OpenACC code
         if: matrix.gcc == 15
         run: bash .github/workflows/scripts/acc-syntax-check.sh opt=2 openmp=1
-
-  thread-count-check:
-    needs: ci-image
-    runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci-image.outputs.image }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          submodules: recursive
-
-      # In a container the workspace belongs to the runner's user, not root.
-      - name: Fix git safe directory
-        run: git config --global --add safe.directory '*'
-
-      - uses: ./.github/actions/mmg-cache
-        with:
-          image: ${{ needs.ci-image.outputs.image }}
-
-      - name: make 2d openmp
-        run: make -j4 ndims=2 opt=2 openmp=1
-
-      - name: reference run, 1 thread
-        working-directory: ./tests/functional
-        run: |
-          OMP_NUM_THREADS=1 ../../dynearthsol2d 2d-ep-irregular.cfg
-          mkdir ref-omp1 && mv functional-test.* ref-omp1/
-
-      - name: run A, 4 threads, compare
-        working-directory: ./tests/functional
-        run: |
-          OMP_NUM_THREADS=4 ../../dynearthsol2d 2d-ep-irregular.cfg
-          cd ../../benchmarks-cores
-          python compare.py ../tests/functional/ref-omp1/functional-test \
-                            ../tests/functional/functional-test 4
-
-      # Second multithreaded run: races are schedule-dependent and one
-      # clean pass is weak evidence.
-      - name: run B, 4 threads, compare
-        working-directory: ./tests/functional
-        run: |
-          rm -f functional-test.*
-          OMP_NUM_THREADS=4 ../../dynearthsol2d 2d-ep-irregular.cfg
-          cd ../../benchmarks-cores
-          python compare.py ../tests/functional/ref-omp1/functional-test \
-                            ../tests/functional/functional-test 4

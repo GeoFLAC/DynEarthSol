@@ -243,6 +243,22 @@ jobs:
         python3 check_temperature_remap.py ../../dynearthsol2d ../../dynearthsol2d
         "$RUNNER_TEMP/temperature-remap-2d" --ndims 2
 
+    # compare.py tolerates reduction round-off (<1e-8) but fails on race-sized divergence or
+    # NaN. Two runs with 4 threads: races are schedule-dependent and one clean pass is weak
+    # evidence.
+    - name: test that 1 thread and 4 threads give the same 2d results
+      run: |
+        for run in 1-ref 4-a 4-b; do
+          mkdir "$RUNNER_TEMP/threads-$run"
+          (cd "$RUNNER_TEMP/threads-$run" &&
+            OMP_NUM_THREADS=${run%-*} "$GITHUB_WORKSPACE/dynearthsol2d" "$GITHUB_WORKSPACE/tests/functional/2d-ep-irregular.cfg")
+        done
+        cd ../../benchmarks-cores
+        for run in 4-a 4-b; do
+          python3 compare.py "$RUNNER_TEMP/threads-1-ref/functional-test" \
+            "$RUNNER_TEMP/threads-$run/functional-test" 4
+        done
+
   tests-3d:
     name: 3D build and tests
     needs: ci-image
