@@ -8,8 +8,9 @@ permissions:
 # partitions and root-failure termination. Every saved field of the MPI runs, and
 # every checkpoint dataset of the fixed and remeshing runs, must match the serial
 # build exactly, and a restart reads a checkpoint that MPI wrote. It also catches
-# a field missing from mpi_local_fields.hpp. C++20 compilation of the MPI build
-# stays in cxx20-compat.yml.
+# a field missing from mpi_local_fields.hpp. It also compares pseudo-transient
+# mechanics with the serial build and checks the halo kernels compiled as C++17
+# and as C++20. C++20 compilation of the MPI build stays in cxx20-compat.yml.
 
 on:
   pull_request:
@@ -21,8 +22,10 @@ on:
       - '**.c'
       - '**.h'
       - 'Makefile'
+      - 'mmg'
       - 'tests/functional/mpi/**'
-      # run_mpi.py imports the test helpers and runs the examples
+      # run_mpi.py and run_pt_mpi.py import the test helpers and run these cfgs
+      - 'tests/functional/pt_*'
       - 'tests/functional/des_test_utils.py'
       - 'tests/functional/hydromechanics/**'
       - 'examples/*.cfg'
@@ -90,6 +93,25 @@ jobs:
             --launcher 'mpiexec --oversubscribe --bind-to none' \
             --workdir "$RUNNER_TEMP/des-mpi"
 
+      # Explicit host mode validates transport/indexing, not GPU execution.
+      - name: check host halo kernels in both standards
+        run: |
+          for cpp_std in c++17 c++20; do
+            python3 tests/functional/mpi/run_accelerator_checks.py --mode host \
+              --std "$cpp_std" --ranks 1 2 3 4 \
+              --launcher 'mpiexec --oversubscribe --bind-to none' \
+              --workdir "$RUNNER_TEMP/des-halo-$cpp_std"
+          done
+
+      - name: compare PT mechanics with the serial solver
+        run: |
+          /usr/bin/python3 tests/functional/mpi/run_pt_mpi.py \
+            --serial ./dynearthsol2d --mpi ./dynearthsol2d.mpi \
+            --serial3d ./dynearthsol3d --mpi3d ./dynearthsol3d.mpi \
+            --ranks 3 4 --cases elastic maxwell hydrostatic dynamic failure \
+            --launcher 'mpiexec --oversubscribe --bind-to none' \
+            --workdir "$RUNNER_TEMP/des-pt-mpi"
+
       - name: retain logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -99,3 +121,8 @@ jobs:
           path: |
             ${{ runner.temp }}/des-mpi/**/results.json
             ${{ runner.temp }}/des-mpi/**/*.log
+            ${{ runner.temp }}/des-halo-*/accelerator-*/results.json
+            ${{ runner.temp }}/des-halo-*/accelerator-*/*.log
+            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/results.json
+            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/*.log
+            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/*/*.log
