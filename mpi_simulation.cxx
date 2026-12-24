@@ -1339,7 +1339,10 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::Dvoldt:
             compute_dvoldt(var, *var.ntmp, *var.etmp);
-            exchange(MpiEntity::Node, {{var.ntmp->data(), 1}});
+            // Carry the lumped dilation predictor with the strain halo.
+            if (hydraulic_dilation_predictor(param,var))
+                exchange(MpiEntity::Node, {{var.ntmp->data(), 1}, {var.hmass->data(), 1}});
+            else exchange(MpiEntity::Node, {{var.ntmp->data(), 1}});
             break;
         case MpiOp::Edvoldt:
             compute_edvoldt(var, *var.ntmp, *var.edvoldt);

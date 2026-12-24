@@ -12,9 +12,15 @@
 
 // Constant-compressibility fluid density; rho0 is referenced to p=0 and T0.
 #pragma acc routine seq
+inline double fluid_density(double rho0, double beta, double alpha, double p, double t, double t0)
+{
+    return rho0*std::exp(beta*p-alpha*(t-t0));
+}
+
+#pragma acc routine seq
 inline double fluid_density(const MatProps &mat, int e, double p, double t, double t0)
 {
-    return mat.rho_fluid_reference(e)*std::exp(mat.beta_fluid(e)*p-mat.alpha_fluid(e)*(t-t0));
+    return fluid_density(mat.rho_fluid_reference(e),mat.beta_fluid(e),mat.alpha_fluid(e),p,t,t0);
 }
 
 // phi*fluid + (alpha - phi)*solid: a fluid and a grain property weighted by
@@ -334,6 +340,32 @@ inline bool hydraulic_explicit_coupling(const Param &param)
             param.control.has_poroelastic_pressure_feedback);
 }
 
+// In the predictor's hmass scratch, zero is a free corner at first
+// opening. A fixed reservoir has zero response even for a filled pore.
+constexpr double fixed_pressure_storage = -1.;
+
+// Between the strain-rate update and transport, these two predictor
+// quantities reuse element and node scratch owned by the linear solve.
+#pragma acc routine seq
+inline double& post_yield_fraction(const Variables &var, int e)
+{
+    return (*var.edvoldt)[e];
+}
+
+#pragma acc routine seq
+inline double& predictor_storage(const Variables &var, int n)
+{
+    return (*var.hmass)[n];
+}
+
+#pragma acc routine seq
+inline bool hydraulic_dilation_predictor(const Param &param, const Variables &var)
+{
+    return var.created_pores && param.control.fluid_mass_option == 1 &&
+           (param.mat.rheol_type & MatProps::rh_plastic) && hydraulic_explicit_coupling(param);
+}
+
+#pragma acc routine seq
 inline bool hydraulic_strain_form(const Param &param)
 {
     return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
@@ -411,23 +443,31 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
     return state;
 }
 
-// Minimum nodal tangent bounds the local undrained modulus. Density cancels
-// from the mass equation; the wave storage has units of inverse pressure.
+// Bound the undrained increment alpha_e * max_j(alpha_j / S_j).
+// Each corner's pressure response uses its own coupling and storage. After
+// remeshing both can vanish together while the element coupling stays finite.
 #pragma acc routine seq
-inline double hydraulic_wave_storage(const Variables &var, int e, double inverse_biot)
+inline double hydraulic_wave_increment(const Variables &var, int e, double inverse_biot)
 {
+    const double alpha = var.mat->alpha_biot(e);
     if (!var.fluid_split || !(var.fluid_reference_temperature > 0))
-        return inverse_biot;
+        return alpha*alpha/inverse_biot;
     const auto conn = (*var.connectivity)[e];
     double p, t;
     fluid_means(var, e, p, t);
-    double storage = inverse_biot;
+    double increment = alpha*alpha/inverse_biot;
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
         const auto state = nodal_fluid_state(var,e,conn[j],p,t);
-        if (state.pressure_slope > 0 || !var.mat->can_open(e))
-            storage = std::min(storage,state.pressure_slope/state.density);
+        double coupling = alpha;
+        if (var.mat->can_open(e)) {
+            const double pore = (*var.created_pores)[e*NODES_PER_ELEM+j];
+            coupling = var.mat->host_coupling(e)+var.mat->opened_biot(e,pore);
+            if (coupling == 0) continue;
+        }
+        const double storage = state.pressure_slope/state.density;
+        increment = std::max(increment,alpha*coupling/storage);
     }
-    return storage;
+    return increment;
 }
 
 #pragma acc routine seq
@@ -681,11 +721,37 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var);
 // After nodal remapping, reset derived assembly data without replacing the
 // transferred pressure or pending increment.
 void reset_hydraulic_assembly(const Param &param, Variables &var);
-// Physical Darcy volume flux (m/s); tensor, relative permeability and gravity conventions
-// match pressure assembly. Reuse caller-owned gradients when supplied.
+// Write the physical Darcy volume flux (m/s) and return the mobility
+// including relative permeability. Reuse the gradients and densities
+// of this evaluation for the local pressure response.
 #pragma acc routine seq
-void hydraulic_element_flux(const Param &param, const Variables &var, int e, double *q,
-                            const double (*gradient)[NODES_PER_ELEM] = nullptr);
+double hydraulic_element_flux(const Param &param, const Variables &var, int e, double *q,
+                            const double (*gradient)[NODES_PER_ELEM] = nullptr,
+                            double *corner_density = nullptr);
+
+#pragma acc routine seq
+inline double corner_conductance(const MatProps &mat, int e, double mobility,
+                                 const double g[NDIMS][NODES_PER_ELEM], int i)
+{
+    double grad[NDIMS], projected[NDIMS];
+    for (int d = 0; d < NDIMS; ++d) grad[d] = g[d][i];
+    mat.permeability_shape_at(e).apply(grad,mobility,projected);
+    double diagonal = 0;
+    for (int d = 0; d < NDIMS; ++d) diagonal += grad[d]*projected[d];
+    return NODES_PER_ELEM*diagonal;
+}
+
+// P1 transfer into i from j, divided by V/N and the receiver density.
+// Use the same upstream density for incipient and established flow.
+#pragma acc routine seq
+inline double corner_inflow(const double g[NDIMS][NODES_PER_ELEM], const double q[NDIMS],
+                            const double rho[NODES_PER_ELEM], int i, int j)
+{
+    double flux = 0;
+    for (int d = 0; d < NDIMS; ++d) flux += (g[d][i]-g[d][j])*q[d];
+    return flux > 0 ? flux*rho[j]/rho[i] : flux;
+}
+
 // Fix the well screens in the material of the whole mesh (var.well_pieces): the
 // configured vertical screens, or, after a remesh, the previous pieces from the
 // positions of their ends (2*NDIMS per piece, see well_screen_positions).
@@ -724,6 +790,7 @@ private:
     std::vector<TransportGeometry> geometry;
     std::vector<std::array<double,NODES_PER_ELEM*(NODES_PER_ELEM-1)/2>> conduction, edge_flux;
     elem_cache reference, transport, aux_transport;
+    uint_vec pressure_tags;
     double_vec pressure, temperature, initial_mass, initial_split;
     double_vec mass, target, target_roundoff, lag, rate, row, outgoing, boundary_rate, source_rate;
     double_vec candidate, candidate_mass, candidate_fill;
@@ -731,6 +798,7 @@ private:
         double pore, pressure;
     };
     std::vector<OpeningStep> opening;
+    std::vector<MatProps::OpeningCoordinate> opening_origin;
     struct ElasticStep {
         MatProps::ElasticFrame start;
         double shear_norm, mean_shear_load, initial_shear;

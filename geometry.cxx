@@ -1928,10 +1928,7 @@ double compute_dt(const Param& param, Variables& var)
 #ifndef ACC
             if (uses_ti) modulus = ti_modulus;
 #endif
-            if (!drained_wave_limit) {
-                const double alpha = var.mat->alpha_biot(e);
-                modulus += alpha*alpha / hydraulic_wave_storage(var, e, inverse_biot);
-            }
+            if (!drained_wave_limit) modulus += hydraulic_wave_increment(var,e,inverse_biot);
             // Use the same CFL safety factor (1/5) as global_dt_min below.
             if (!param.control.is_quasi_static) {
                 // Pores at residual saturation give the lowest density, and the
@@ -2812,9 +2809,20 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
         const Point &start = current[(p+1)%N], &end = current[(p+2)%N];
         const Real ex = end[0]-start[0], ey = end[1]-start[1];
         Plane plane{};
-        if (p >= N) plane = scaled_plane(half_spaces[p - N], source, scale);
+        Real tolerance = 0;
+        if (p >= N) {
+            plane = scaled_plane(half_spaces[p - N], source, scale);
+            // In the source frame |x_d| <= 1. Bound the signed-distance
+            // roundoff on both sides of a cut in the same units as the
+            // plane. A point contact must not transfer a wet corner.
+            tolerance = 16*std::numeric_limits<Real>::epsilon()*
+                (std::fabs(plane[0])+std::fabs(plane[1])+std::fabs(plane[2]));
+        }
         const auto side = [&](const Point &q) {
-            if (p >= N) return evaluate(plane,q);
+            if (p >= N) {
+                const Real value = evaluate(plane,q);
+                return std::fabs(value) <= tolerance ? Real{0} : value;
+            }
             const Real lhs = ex*(q[1]-start[1]), rhs = ey*(q[0]-start[0]);
             const Real det = lhs - rhs;
             const Real roundoff = 4*std::numeric_limits<Real>::epsilon()*(std::fabs(lhs)+std::fabs(rhs));

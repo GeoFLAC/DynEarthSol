@@ -195,6 +195,22 @@ def main():
         share = np.array([abs(np.linalg.det(x[1:]-x[0]))/math.factorial(n) for x, _ in donor])
         np.testing.assert_allclose(pieces.sum(axis=1), np.repeat(share[:, None], n, axis=1), rtol=3e-11)
         np.testing.assert_allclose(pieces, opposite.swapaxes(1, 2), atol=2e-12, rtol=3e-11)
+        if dimension == 2:
+            # A stationary endpoint may move by one ULP in global coordinates.
+            # The median duals touch at the base midpoint. Moving the right
+            # endpoint by d in local units opens a wedge of area d²/(2+4d).
+            triangle = unit + [8., 0.]
+            delta = 2.**-20
+            for scale in (2.**-10, 1., 2.**10):
+                contact = []
+                for shift in (0., np.spacing(triangle[1, 0]), delta):
+                    moved = triangle.copy()
+                    moved[1, 0] += shift
+                    moved[2, 0] -= .25
+                    contact.append((triangle*scale, moved*scale))
+                wedge = overlap_output(exe, contact, '--corners').reshape(-1, n, n)[:, 0, 1]
+                np.testing.assert_array_equal(wedge[:2], 0.)
+                np.testing.assert_allclose(wedge[2], scale**2 * delta**2 / (2+4*delta), rtol=2e-9)
         volume, product = calculate(exe, pairs)
         reverse, transpose = calculate(exe, [(b, a) for a, b in pairs])
         np.testing.assert_allclose(volume, expected, rtol=2e-10, atol=2e-12)

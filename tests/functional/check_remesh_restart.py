@@ -214,6 +214,27 @@ def check_close_nodes(exe, out):
     np.testing.assert_allclose(u[middle, 0], 0., rtol=0, atol=1e-14)
 
 
+def check_regular_rows(exe, out):
+    # A depth-dependent velocity tilts the right wall. Each horizontal
+    # line must interpolate the endpoints at its own elevation.
+    cfg = configuration()
+    cfg['mesh'].update(meshing_elem_shape='1', resolution='.25', smallest_size='.01',
+                       largest_size='1', max_boundary_distortion='1e-9')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_z0='0', vbc_val_z1='0', vbc_x1='3',
+                     vbc_val_x1='-.1', vbc_val_division_x1_min='.25', vbc_val_division_x1_max='.75',
+                     vbc_val_x1_ratio0='1', vbc_val_x1_ratio1='.75',
+                     vbc_val_x1_ratio2='.25', vbc_val_x1_ratio3='0')
+    run_des(exe, out, 'input', cfg)
+    rows = check_remesh_frames(out/'reset')
+    model = Dynearthsol(str(out/'reset'))
+    points = model.read_field(rows[-1]['frame'], 'coordinate')
+    nz = np.unique(points[:, 1]).size
+    x = points[:, 0].reshape(-1, nz)
+    assert min(x.shape) > 2
+    assert np.ptp(x[-1]) > 0.
+    np.testing.assert_allclose(x, np.linspace(x[0], x[-1], len(x)), rtol=0, atol=1e-14)
+
+
 def check_flattened_bottom(exe, out):
     cfg = configuration()
     cfg['sim']['modelname'] = 'floor'
@@ -368,7 +389,8 @@ def main():
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
-    if ndims == 2:  # The peaked-top diffusion fixture uses a 2D .poly file.
+    if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.
+        check_regular_rows(exe, out/'regular-rows')
         check_surface_plastic_strain(exe, out/'surface-strain')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
         cases += '/surface'

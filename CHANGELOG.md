@@ -742,6 +742,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- On a 2D regular grid, remeshing now interpolates between the two
+  walls at the same elevation, including when the right wall tilts.
+- In 2D creep calculations, the GPU reads out-of-plane stress only
+  when the plane-strain field exists.
+- Nearly closed, liquid-filled pores retain small plastic dilation increments
+  that can control the pressure response during undrained shear.
+- In a mixture of saturated rock and vented openings, plastic heating uses
+  the same liquid pressure load as the yield criterion.
+- The dilation predictor and water balance apply prescribed or held pressure
+  only through exposed hydraulic facets. A corner contact alone stays free.
 - `examples/gwb-slab-3d.cfg`: the slab's trench is at x = 150 km instead of
   80 km, so the slab and its fault end inside the box instead of at the
   x = 0 wall ([#224]).
