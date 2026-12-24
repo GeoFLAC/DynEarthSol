@@ -23,7 +23,8 @@ the submodules.
 * Parallel loops use `#pragma omp parallel for default(none)` and declare every
   variable in `shared`/`private`/`firstprivate`, so nothing is shared by
   accident. What a clause list may contain changed between g++ 8 and 9, so CI
-  compiles with g++ 8 to 15 to keep the pragmas portable. Keep the paired
+  compiles with g++ 8, 9 and 15 on each push to a pull request, and with g++ 10
+  to 14 weekly on master, to keep the pragmas portable. Keep the paired
   `#pragma acc parallel loop` clauses in step.
 * Exit via `die(EXIT_...)` in `utils.hpp`, which prints the code and its
   category, so never `exit()` a bare number. `exit_codes.hpp` lists the codes

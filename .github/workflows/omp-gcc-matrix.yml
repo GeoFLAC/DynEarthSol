@@ -7,6 +7,9 @@ permissions:
 # data-sharing violations, whose rules changed across versions (gcc 8 vs 9+).
 # g++ 15 also parses the code inside `#ifdef ACC` (scripts/acc-syntax-check.sh).
 # Functional tests compare a 1-thread run with 4-thread runs.
+#
+# A pull request builds with g++ 8, 9 and 15, the weekly run on master with g++
+# 10-14, and a manual run with all eight.
 
 on:
   pull_request:
@@ -19,6 +22,8 @@ on:
       - '.github/workflows/omp-gcc-matrix.yml'
       - '.github/workflows/scripts/install-debian-deps.sh'
       - '.github/workflows/scripts/acc-syntax-check.sh'
+  schedule:
+    - cron: '30 6 * * 1'
   workflow_dispatch:
 
 concurrency:
@@ -30,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        gcc: [8, 9, 10, 11, 12, 13, 14, 15]
+        gcc: ${{ fromJSON(github.event_name == 'pull_request' && '[8, 9, 15]' || github.event_name == 'schedule' && '[10, 11, 12, 13, 14]' || '[8, 9, 10, 11, 12, 13, 14, 15]') }}
     runs-on: ubuntu-latest
     # Docker Hub's official gcc images, from their mirror on Amazon ECR Public:
     # Docker Hub refuses a pull now and then.
