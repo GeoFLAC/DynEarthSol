@@ -31,6 +31,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   In `elasto-visco-duvautlions`, the Maxwell stress may lie outside the yield
   surface, but not farther than the relaxed stress; where the plastic return is
   rejected the run stops with exit 54, as without Duvaut-Lions ([#196]).
+- OpenACC builds now accept all four Duvaut-Lions rheologies, with or
+  without MPI. They use the same per-material relaxation time as CPU builds.
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).

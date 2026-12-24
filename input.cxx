@@ -3585,9 +3585,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (relaxed && p.mesh.force_balanced_stress_remap)
                 die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap would remove the Duvaut-Lions "
                     "overstress at each remesh; use it only with mat.duvaut_lions_time = 0.");
-#ifdef ACC
-            die(EXIT_CONFIG_VALUE, "The *-duvautlions rheologies have not been checked in GPU builds.");
-#endif
         }
 
         // Hydraulic parameters
