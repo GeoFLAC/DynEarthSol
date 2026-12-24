@@ -166,6 +166,8 @@ repeated here.
   question is whether the change altered results -- CI cannot tell -- so run
   the comparison above and report it. Open as a draft until CI is green, then
   request review from at least one other developer.
+  [`.github/workflows/README.md`](.github/workflows/README.md) lists what CI
+  builds and tests on a pull request, on master and weekly.
 
 ## AI-assisted contributions
 
