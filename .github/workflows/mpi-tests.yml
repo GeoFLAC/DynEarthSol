@@ -22,6 +22,11 @@ on:
       - '**.h'
       - 'Makefile'
       - 'tests/functional/mpi/**'
+      # run_mpi.py imports the test helpers and runs the examples
+      - 'tests/functional/des_test_utils.py'
+      - 'tests/functional/hydromechanics/**'
+      - 'examples/*.cfg'
+      - 'examples/*.poly'
       - '.github/workflows/mpi-tests.yml'
       - '.github/workflows/ci-image-resolve.yml'
       - 'docker/Dockerfile.ci'

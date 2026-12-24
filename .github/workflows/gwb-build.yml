@@ -14,7 +14,6 @@ on:
       - '.zenodo.json'
       - '.gitignore'
       - '.github/workflows/notify-*.yml'
-      - '*.py'
   pull_request:
     branches: [ "master" ]
     paths-ignore: *docs-only
