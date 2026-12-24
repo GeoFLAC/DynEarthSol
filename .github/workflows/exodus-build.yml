@@ -52,7 +52,7 @@ jobs:
       with:
         image: ${{ needs.ci-image.outputs.image }}
     - name: make 3d
-      run: make ndims=3 useexo=1 EXO_INCLUDE=/opt/seacas/include EXO_LIB_DIR=/opt/seacas/lib
+      run: make -j4 ndims=3 useexo=1 EXO_INCLUDE=/opt/seacas/include EXO_LIB_DIR=/opt/seacas/lib
 
     # The build reads no mesh. A wrong node number in the import stops this run at startup,
     # with exit 61.
