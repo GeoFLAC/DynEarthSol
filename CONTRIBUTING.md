@@ -15,7 +15,7 @@ the submodules.
 * The code is C++17: the Makefile passes `-std=c++17` and `constants.hpp`
   stops an older standard with a `static_assert`. C++17 features are fine, but
   the code must also compile as C++20, so use nothing C++20 removed or
-  deprecates (the `cxx20-compat` workflow checks this with g++ and clang) and
+  deprecates (the `Compile` workflow checks this with g++ and clang) and
   add no compiler extensions (the g++ and clang builds stop on a variable-length
   array). The oldest supported g++ is 8, which needs `-lstdc++fs` to link
   `std::filesystem`; add that to the g++ branch of the Makefile with the first
@@ -167,7 +167,8 @@ repeated here.
   the comparison above and report it. Open as a draft until CI is green, then
   request review from at least one other developer.
   [`.github/workflows/README.md`](.github/workflows/README.md) lists what CI
-  builds and tests on a pull request, on master and weekly.
+  builds and tests on a pull request, at night and weekly, and the rules for
+  adding a check.
 
 ## AI-assisted contributions
 
