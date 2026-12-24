@@ -402,6 +402,182 @@ static void check_restart_revision(const Param &param, const std::string &path, 
               "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
 }
 
+static void read_pending_shear_heat(HDF5Input &bin, Variables &var)
+{
+    const int shear_heat_field_count = int(bin.has_array("shear heat version")) +
+                                       int(bin.has_array("pending shear heat")) +
+                                       int(bin.has_array("shear heating"));
+    if (shear_heat_field_count == 0) return;
+    if (shear_heat_field_count != 3)
+        die(EXIT_IO_RESTART, "Incomplete shear-heat checkpoint.");
+
+    int shear_heat_format = 0;
+    bin.read_scalar(shear_heat_format, "shear heat version");
+    if (shear_heat_format != 1) die(EXIT_IO_RESTART, "Unsupported shear-heat checkpoint version.");
+    double_vec pending(var.nelem), power(var.nelem);
+    bin.read_array(pending, "pending shear heat");
+    bin.read_array(power, "shear heating");
+    for (int e = 0; e < var.nelem; ++e) {
+        if (!(std::isfinite(pending[e]) && pending[e] >= 0 &&
+              std::isfinite(power[e]) && power[e] >= 0))
+            die(EXIT_IO_RESTART, "Invalid shear-heat checkpoint energy or power.");
+        if (!var.pending_shear_heat && pending[e] != 0)
+            die(EXIT_IO_RESTART, "Cannot disable shear heating with undeposited checkpoint energy.");
+    }
+    if (var.pending_shear_heat) {
+        *var.pending_shear_heat = pending;
+        *var.shear_heating_rate = power;
+    }
+}
+
+static bool finite_pore_value(double value, int)
+{
+    return std::isfinite(value);
+}
+
+static void read_transport_state(const Param &param, HDF5Input &bin, Variables &var)
+{
+    if (var.fluid_split) {
+        if (!(bin.has_array("hydraulic coupling version") &&
+              bin.has_array("hydraulic pressure consumed")))
+            die(EXIT_IO_RESTART,"Finite-density checkpoint lacks pressure ownership.");
+        int version = 0, consumed = 0;
+        bin.read_scalar(version,"hydraulic coupling version");
+        bin.read_scalar(consumed,"hydraulic pressure consumed");
+        if (version != 2 || (consumed != 0 && consumed != 1) ||
+            (param.control.has_PT && consumed && param.mat.frames.empty()))
+            die(EXIT_IO_RESTART,"Incompatible finite-density pressure ownership.");
+        var.fluid_pressure_consumed = consumed;
+        if (!(bin.has_array("fluid reference temperature") &&
+              bin.has_array("hydraulic reference law")))
+            die(EXIT_IO_RESTART,"Finite-density checkpoint lacks its reference law.");
+        bin.read_scalar(var.fluid_reference_temperature,"fluid reference temperature");
+        const auto reference = hydraulic_reference(param);
+        const char *mismatch = "Finite-density restart requires its saved EOS, porosity law and geometry ownership.";
+        if (bin.rows("hydraulic reference law") != reference.size())
+            die(EXIT_IO_RESTART, mismatch);
+        double_vec saved(reference.size());
+        bin.read_array(saved, "hydraulic reference law");
+        if (saved != reference || !std::isfinite(var.fluid_reference_temperature))
+            die(EXIT_IO_RESTART, mismatch);
+        const char *incomplete = "Incomplete finite-density content checkpoint.";
+        const char *invalid = "Invalid finite-density content checkpoint.";
+        read_required(bin, *var.fluid_split, "hydraulic split buffer", incomplete, invalid, finite_pore_value);
+        read_required(bin, *var.solid_mass, "solid mass", incomplete, invalid,
+                      [](double mass, int) { return mass > 0 && std::isfinite(mass); });
+        read_required(bin, *var.solid_capacity, "solid heat capacity", incomplete, invalid,
+                      [](double capacity, int) { return capacity >= 0 && std::isfinite(capacity); });
+        read_required(bin, *var.pending_temperature, "pending temperature increment",
+                      incomplete, invalid, finite_pore_value);
+        if (bin.has_array("fluid mass balance"))
+            bin.read_array(*var.fluid_balance,"fluid mass balance");
+        if (var.energy_balance && bin.has_array("sensible energy balance"))
+            bin.read_array(*var.energy_balance,"sensible energy balance");
+        if (var.energy_balance && bin.has_array("fixed-stress energy balance"))
+            bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
+    } else if (bin.has_array("fluid balance"))
+        bin.read_array(*var.fluid_balance, "fluid balance");
+}
+
+static void read_pore_strain(HDF5Input &bin, Variables &var)
+{
+    int version = 0;
+    if (bin.has_array("pore closure version")) {
+        bin.read_scalar(version,"pore closure version");
+        if (version != 1) die(EXIT_IO_RESTART,"Unsupported pore closure version.");
+    }
+    read_required(bin, *var.pore_strain, "pore strain",
+                  "Evolving porosity requires pore strain in the checkpoint.",
+                  "Invalid porosity checkpoint state.", [&var,version](double strain, int e) {
+                      // Preserve the actual pore volume of a checkpoint
+                      // written with the unbounded Biot strain coordinate.
+                      if (version == 0 && strain < 0) {
+                          const double ref = var.mat->phi0(e), a = var.mat->existing_biot(e);
+                          if (ref > 0 && a > ref) {
+                              const double old = biot_porosity(ref,a,strain);
+                              if (!(old > 0)) return false;
+                              if (old < pore_transition(ref,a))
+                                  (*var.pore_strain)[e] = biot_pore_strain(ref,a,old);
+                          }
+                      }
+                      const double phi = var.mat->phi(e);
+                      return std::isfinite(strain) &&
+                          ((phi == 0 && var.mat->phi0(e) == 0) ||
+                           (phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e)));
+                  });
+}
+
+static void read_pore_history(const Param &param, HDF5Input &bin, Variables &var, bool saved_structure)
+{
+    const bool plastic_transport = param.control.porosity_evolution_option == 2;
+    if (plastic_transport != bin.has_array("transport porosity model"))
+        die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
+    if (plastic_transport || saved_structure) {
+        // A separate storage field identifies frames with plastic history in "porosity".
+        const char *structural_porosity_field = plastic_transport && bin.has_array("storage porosity") ?
+            "porosity" : "structural porosity";
+        read_required(bin,*var.plastic_porosity,structural_porosity_field,
+                      "Missing plastic porosity.", "Invalid plastic porosity.",
+                      [](double x,int) { return x >= 0 && x < 1; });
+    }
+    if (var.created_pores) {
+        read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
+                      "Invalid created pore volumes.",[&var](double x,int i) {
+                          const double w = var.mat->pore_frame(i/NODES_PER_ELEM).weight;
+                          return x == 0 || (x > 0 && x < w);
+                      });
+        read_required(bin,*var.pore_fill,"created pore saturation","Missing created pore filling.",
+                      "Invalid created pore filling.",[](double x,int) { return x >= 0 && x <= 1; });
+    }
+    if (var.pore_strain) read_pore_strain(bin, var);
+    if (var.plastic_porosity && !plastic_transport && !saved_structure) {
+        std::cerr << "Warning: no saved structural porosity. Initializing it from storage porosity.\n";
+        for (int e = 0; e < var.nelem; ++e)
+            (*var.plastic_porosity)[e] = var.mat->phi(e);
+    }
+    if (var.pore_dilation) {
+        const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
+        read_required(bin, *var.pore_dilation, "pore dilation", missing,
+                      "Invalid recoverable pore dilation checkpoint.",
+                      [](double value, int) { return value >= 0 && std::isfinite(value); });
+        read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
+                      "Invalid plastic pore volume checkpoint.", finite_pore_value);
+    }
+}
+
+static void check_saved_water_mass(HDF5Input &bin, const Param &param, const Variables &var)
+{
+    // A legacy nodal pressure or temperature gradient may sample both
+    // sides of the transition even if the mean pore volume is unchanged.
+    double_vec saved(var.nnode);
+    bin.read_array(saved,"fluid mass");
+    for (int n = 0; n < var.nnode; ++n) {
+        const double mass = nodal_fluid_mass(param,var,n);
+        if (!(std::fabs(saved[n]-mass) <= 1e-10*std::max(saved[n],mass)))
+            die(EXIT_IO_RESTART,"Legacy pore closure would change the saved nodal water mass.");
+    }
+}
+
+static bool check_hydraulic_order(const Param &param, HDF5Input &bin, Variables &var)
+{
+    bool hydraulic_order_changed = false;
+    if (param.control.has_hydraulic_diffusion) {
+        const bool saved_strain_form = bin.has_array("physical hydraulic step");
+        if (saved_strain_form) {
+            int marker = 0;
+            bin.read_scalar(marker, "physical hydraulic step");
+            if (marker != 1) die(EXIT_IO_RESTART, "Invalid hydraulic step ordering in checkpoint.");
+        }
+        const bool initial = var.steps == 0 && std::all_of(var.dppressure->begin(),
+            var.dppressure->end(), [](double dp) { return dp == 0; });
+        hydraulic_order_changed = saved_strain_form != hydraulic_strain_form(param);
+        if (hydraulic_order_changed && !initial)
+            die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
+    }
+    return hydraulic_order_changed;
+}
+
+
 void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
     std::cout << "Initializing mesh and field data from a checkpoint frame...\n";
@@ -745,30 +921,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         read_prescribed_slip_checkpoint(param, var, bin);
         bin.read_array(*var.radiogenic_source, "radiogenic source");
-        const bool heat_version = bin.has_array("shear heat version");
-        const bool heat_pending = bin.has_array("pending shear heat");
-        const bool heat_power = bin.has_array("shear heating");
-        if (heat_version || heat_pending || heat_power) {
-            if (!(heat_version && heat_pending && heat_power))
-                die(EXIT_IO_RESTART, "Incomplete shear-heat checkpoint.");
-            int version = 0;
-            bin.read_scalar(version, "shear heat version");
-            if (version != 1) die(EXIT_IO_RESTART, "Unsupported shear-heat checkpoint version.");
-            double_vec pending(var.nelem), power(var.nelem);
-            bin.read_array(pending, "pending shear heat");
-            bin.read_array(power, "shear heating");
-            for (int e = 0; e < var.nelem; ++e) {
-                if (!(std::isfinite(pending[e]) && pending[e] >= 0 &&
-                      std::isfinite(power[e]) && power[e] >= 0))
-                    die(EXIT_IO_RESTART, "Invalid shear-heat checkpoint energy or power.");
-                if (!var.pending_shear_heat && pending[e] != 0)
-                    die(EXIT_IO_RESTART, "Cannot disable shear heating with undeposited checkpoint energy.");
-            }
-            if (var.pending_shear_heat) {
-                *var.pending_shear_heat = pending;
-                *var.shear_heating_rate = power;
-            }
-        }
+        read_pending_shear_heat(bin, var);
         bin.read_array(*var.ppressure, "pore pressure");
         if (!var.matrix_pressure && bin.has_array("matrix pressure"))
             die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
@@ -781,104 +934,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                 read_required(bin, *var.matrix_pressure, "matrix pressure",
                               "Matrix exchange requires matrix pressure in the checkpoint.",
                               "Non-finite matrix pressure checkpoint.", finite);
-            if (var.fluid_split) {
-                if (!(bin.has_array("hydraulic coupling version") &&
-                      bin.has_array("hydraulic pressure consumed")))
-                    die(EXIT_IO_RESTART,"Finite-density checkpoint lacks pressure ownership.");
-                int version = 0, consumed = 0;
-                bin.read_scalar(version,"hydraulic coupling version");
-                bin.read_scalar(consumed,"hydraulic pressure consumed");
-                if (version != 2 || (consumed != 0 && consumed != 1) ||
-                    (param.control.has_PT && consumed && param.mat.frames.empty()))
-                    die(EXIT_IO_RESTART,"Incompatible finite-density pressure ownership.");
-                var.fluid_pressure_consumed = consumed;
-                if (!(bin.has_array("fluid reference temperature") &&
-                      bin.has_array("hydraulic reference law")))
-                    die(EXIT_IO_RESTART,"Finite-density checkpoint lacks its reference law.");
-                bin.read_scalar(var.fluid_reference_temperature,"fluid reference temperature");
-                const auto reference = hydraulic_reference(param);
-                const char *mismatch = "Finite-density restart requires its saved EOS, porosity law and geometry ownership.";
-                if (bin.rows("hydraulic reference law") != reference.size())
-                    die(EXIT_IO_RESTART, mismatch);
-                double_vec saved(reference.size());
-                bin.read_array(saved, "hydraulic reference law");
-                if (saved != reference || !std::isfinite(var.fluid_reference_temperature))
-                    die(EXIT_IO_RESTART, mismatch);
-                const char *incomplete = "Incomplete finite-density content checkpoint.";
-                const char *invalid = "Invalid finite-density content checkpoint.";
-                read_required(bin, *var.fluid_split, "hydraulic split buffer", incomplete, invalid, finite);
-                read_required(bin, *var.solid_mass, "solid mass", incomplete, invalid,
-                              [](double mass, int) { return mass > 0 && std::isfinite(mass); });
-                read_required(bin, *var.solid_capacity, "solid heat capacity", incomplete, invalid,
-                              [](double capacity, int) { return capacity >= 0 && std::isfinite(capacity); });
-                read_required(bin, *var.pending_temperature, "pending temperature increment",
-                              incomplete, invalid, finite);
-                if (bin.has_array("fluid mass balance"))
-                    bin.read_array(*var.fluid_balance,"fluid mass balance");
-                if (var.energy_balance && bin.has_array("sensible energy balance"))
-                    bin.read_array(*var.energy_balance,"sensible energy balance");
-                if (var.energy_balance && bin.has_array("fixed-stress energy balance"))
-                    bin.read_array(var.split_energy_balance,"fixed-stress energy balance");
-            } else if (bin.has_array("fluid balance"))
-                bin.read_array(*var.fluid_balance, "fluid balance");
-            const bool plastic_transport = param.control.porosity_evolution_option == 2;
-            if (plastic_transport != bin.has_array("transport porosity model"))
-                die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
-            if (plastic_transport || saved_structure) {
-                // A separate storage field identifies frames with plastic history in "porosity".
-                const bool plastic_field = plastic_transport && bin.has_array("storage porosity");
-                read_required(bin,*var.plastic_porosity,plastic_field ? "porosity" : "structural porosity",
-                              "Missing plastic porosity.", "Invalid plastic porosity.",
-                              [](double x,int) { return x >= 0 && x < 1; });
-            }
-            if (var.created_pores) {
-                read_required(bin,*var.created_pores,"created pore volume fractions","Missing created pore volumes.",
-                              "Invalid created pore volumes.",[&var](double x,int i) {
-                                  const double w = var.mat->pore_frame(i/NODES_PER_ELEM).weight;
-                                  return x == 0 || (x > 0 && x < w);
-                              });
-                read_required(bin,*var.pore_fill,"created pore saturation","Missing created pore filling.",
-                              "Invalid created pore filling.",[](double x,int) { return x >= 0 && x <= 1; });
-            }
-            if (var.pore_strain) {
-                int version = 0;
-                if (bin.has_array("pore closure version")) {
-                    bin.read_scalar(version,"pore closure version");
-                    if (version != 1) die(EXIT_IO_RESTART,"Unsupported pore closure version.");
-                }
-                read_required(bin, *var.pore_strain, "pore strain",
-                              "Evolving porosity requires pore strain in the checkpoint.",
-                              "Invalid porosity checkpoint state.", [&var,version](double strain, int e) {
-                                  // Preserve the actual pore volume of a checkpoint
-                                  // written with the unbounded Biot strain coordinate.
-                                  if (version == 0 && strain < 0) {
-                                      const double ref = var.mat->phi0(e), a = var.mat->existing_biot(e);
-                                      if (ref > 0 && a > ref) {
-                                          const double old = biot_porosity(ref,a,strain);
-                                          if (!(old > 0)) return false;
-                                          if (old < pore_transition(ref,a))
-                                              (*var.pore_strain)[e] = biot_pore_strain(ref,a,old);
-                                      }
-                                  }
-                                  const double phi = var.mat->phi(e);
-                                  return std::isfinite(strain) &&
-                                      ((phi == 0 && var.mat->phi0(e) == 0) ||
-                                       (phi > 0 && phi < 1 && phi <= var.mat->alpha_biot(e)));
-                              });
-            }
-            if (var.plastic_porosity && !plastic_transport && !saved_structure) {
-                std::cerr << "Warning: no saved structural porosity. Initializing it from storage porosity.\n";
-                for (int e = 0; e < var.nelem; ++e)
-                    (*var.plastic_porosity)[e] = var.mat->phi(e);
-            }
-            if (var.pore_dilation) {
-                const char *missing = "Pore recovery requires saved recoverable dilation; its plastic history cannot be reconstructed.";
-                read_required(bin, *var.pore_dilation, "pore dilation", missing,
-                              "Invalid recoverable pore dilation checkpoint.",
-                              [](double value, int) { return value >= 0 && std::isfinite(value); });
-                read_required(bin, *var.pore_plastic_increment, "plastic volume increment", missing,
-                              "Invalid plastic pore volume checkpoint.", finite);
-            }
+            read_transport_state(param, bin, var);
+            read_pore_history(param, bin, var, saved_structure);
         }
         if (param.control.has_PT) {
             // Optional save diagnostic, not a new checkpoint requirement.
@@ -1027,31 +1084,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         #pragma acc wait
     }
 #endif
-    // A legacy nodal pressure or temperature gradient may sample both
-    // sides of the transition even if the mean pore volume is unchanged.
-    if (check_inventory) {
-        double_vec saved(var.nnode);
-        bin.read_array(saved,"fluid mass");
-        for (int n = 0; n < var.nnode; ++n) {
-            const double mass = nodal_fluid_mass(param,var,n);
-            if (!(std::fabs(saved[n]-mass) <= 1e-10*std::max(saved[n],mass)))
-                die(EXIT_IO_RESTART,"Legacy pore closure would change the saved nodal water mass.");
-        }
-    }
-    bool hydraulic_order_changed = false;
-    if (param.control.has_hydraulic_diffusion) {
-        const bool saved_strain_form = bin.has_array("physical hydraulic step");
-        if (saved_strain_form) {
-            int marker = 0;
-            bin.read_scalar(marker, "physical hydraulic step");
-            if (marker != 1) die(EXIT_IO_RESTART, "Invalid hydraulic step ordering in checkpoint.");
-        }
-        const bool initial = var.steps == 0 && std::all_of(var.dppressure->begin(),
-            var.dppressure->end(), [](double dp) { return dp == 0; });
-        hydraulic_order_changed = saved_strain_form != hydraulic_strain_form(param);
-        if (hydraulic_order_changed && !initial)
-            die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
-    }
+    if (check_inventory) check_saved_water_mass(bin, param, var);
+    const bool hydraulic_order_changed = check_hydraulic_order(param, bin, var);
     validate_hydraulic_boundaries(param, var);
     validate_temperature_bcs(param, var);
     restore_sources(param, var, bin);
