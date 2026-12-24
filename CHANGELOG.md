@@ -700,8 +700,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   default to -1 (unset), so `ic.temperature_option = 1` and an active
   `phase_change_option = 3` rule stop at startup until the material they read
   is set ([#110]).
-- In 2D, the surface plastic strain decays in every top element, oceanic crust
-  included, so 2D runs with oceanic crust at the surface change ([#110]).
+- **2D results change.** On moving meshes, surface elements now keep their
+  accumulated plastic strain between deformation and deposition events.
+  Previously, each mesh quality check reduced this strain, so the rate of
+  weakening depended on the check interval. Fresh sediment still dilutes
+  plastic strain in both 2D and 3D ([#110], [#220]).
 - An MMG remesh prints only its trigger, "Remeshing starts", "New mesh" and
   "Remeshing finished" at the default `meshing_verbosity = -1`; `0` restores
   the stage log. Each MMG quality retry prints one line naming the bad elements
@@ -1461,5 +1464,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#213]: https://github.com/GeoFLAC/DynEarthSol/pull/213
 [#217]: https://github.com/GeoFLAC/DynEarthSol/pull/217
 [#219]: https://github.com/GeoFLAC/DynEarthSol/pull/219
+[#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224

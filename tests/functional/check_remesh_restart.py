@@ -44,6 +44,35 @@ def diffusing_surface(poly):
     return cfg
 
 
+def check_surface_plastic_strain(exe, out):
+    # Diffuse a peak with fixed walls. Only added sediment dilutes the
+    # initial strain. Erosion removes material with the same strain.
+    out.mkdir()
+    cfg = diffusing_surface(out/'peak.poly')
+    cfg['mesh'].update(resolution='.2', min_quality='.01')
+    cfg['control'].update(fixed_dt='1', surface_diffusivity='.001', characteristic_speed='1e-9')
+    cfg['bc'].update(vbc_z1='1', vbc_val_x0='0', vbc_val_x1='0')
+    run_des(exe, out/'seed', 'input', cfg)
+    with h5py.File(out/'seed/reset.save.000000.vtkhdf', 'r+') as f:
+        f['plastic strain'][...] = .5
+        conn = f['connectivity'][()]
+        initial = simplex_volumes(f['coordinate'][()], conn)
+
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out/'seed/reset'),
+                      restarting_from_frame='0')
+    for interval in (1, 100):
+        cfg['mesh']['quality_check_step_interval'] = str(interval)
+        run = out/str(interval)
+        run_des(exe, run, 'input', cfg)
+        with h5py.File(run/'reset.save.000001.vtkhdf') as f:
+            np.testing.assert_array_equal(f['connectivity'][()], conn)
+            volume = simplex_volumes(f['coordinate'][()], conn)
+            assert np.any(volume > 1.0001*initial) and np.any(volume < .9999*initial)
+            expected = .5 * np.minimum(initial/volume, 1.)
+            np.testing.assert_allclose(f['plastic strain'][()].ravel(), expected,
+                                       rtol=0, atol=5e-14)
+
+
 def check_surface_displacement(before, after):
     with h5py.File(before, 'r') as old, h5py.File(after, 'r') as new:
         np.testing.assert_array_equal(old['steps'][()], new['steps'][()])
@@ -340,6 +369,7 @@ def main():
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
     if ndims == 2:  # The peaked-top diffusion fixture uses a 2D .poly file.
+        check_surface_plastic_strain(exe, out/'surface-strain')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
         cases += '/surface'
     check_flattened_bottom(exe, out/'flattened-bottom')

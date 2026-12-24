@@ -2161,22 +2161,6 @@ namespace {
 }
 
 
-void surface_plstrain_diffusion(const Variables& var, double_vec& plstrain)
-{
-    PROFILE_RANGE_DETAIL(__FUNCTION__);
-    double half_life = 1.e2 * YEAR2SEC;
-    double lambha = 0.69314718056 / half_life; // ln2
-    // Top elements only, but a host loop here would drag plstrain off the device on every call.
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, plstrain, lambha)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int ti = 0; ti < var.ntop_elems; ++ti) {
-        const int e = (*var.top_elems)[ti];
-        plstrain[e] -= plstrain[e] * lambha * var.dt;
-    }
-}
-
 // Writes each top element's volume at the present coordinates into VOLUME. Before the
 // surface move, volume_old holds it for correct_surface_element: volume_old is free for
 // this, as update_mesh swaps it into volume, which compute_volume fills.
@@ -2527,10 +2511,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     }
 
 #ifndef THREED
-    if (!(var.steps % param.mesh.quality_check_step_interval &&  var.steps != 0))
-        // correct the plastic strain of urface element for preventing surface landslide.
-        surface_plstrain_diffusion(var,plstrain);
-
     if ( param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 &&  var.steps != 0  ) {
         double max_dh = 0., min_dh = 0.;
         for (int i=0;i<var.surfinfo.ntop;i++) {
