@@ -23,7 +23,8 @@ on:
       - '.github/workflows/scripts/docker-cache-prune.sh'
       # read by the tests below
       - 'gospl_driver/**'
-      - 'examples/defaults.cfg'
+      # not examples/defaults.cfg: each new parameter edits it, and the push to
+      # master tests it
       - '!**.md'
   push:
     branches: [ "master" ]
