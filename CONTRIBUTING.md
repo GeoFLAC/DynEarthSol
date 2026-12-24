@@ -63,6 +63,10 @@ Philosophy of Software Design*.
 
 ## Benchmarks and regression testing
 
+`python3 tests/functional/run_tests.py 2` (or `3`) runs the functional tests that
+CI runs, several at a time; `--only TEXT` picks some. A new one is a row in that
+file.
+
 Regression tests live in `benchmarks-cores/`. All targets run from inside that
 directory; see the comment block at the top of `benchmarks-cores/Makefile` for
 the full variable and target reference.
