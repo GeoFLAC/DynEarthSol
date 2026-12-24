@@ -18,10 +18,19 @@ permissions:
 # merge, all its builds in one tree.
 
 on:
+  # Each push to master: its run saves the earlier merges' executables, which the pull
+  # requests restore.
   push:
     branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
+    paths-ignore:
+      - '**.md'
+      - '**/LICENSE*'
+      - 'CITATION.cff'
+      - '.zenodo.json'
+      - '.gitignore'
+      - '.github/workflows/notify-*.yml'
   workflow_dispatch:
 
 concurrency:

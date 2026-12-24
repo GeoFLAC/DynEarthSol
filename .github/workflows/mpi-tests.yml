@@ -26,6 +26,7 @@ on:
       - '.github/workflows/ci-image-resolve.yml'
       - 'docker/Dockerfile.ci'
       - '.github/actions/**'
+      - '!**.md'
   workflow_dispatch:
 
 concurrency:

@@ -24,6 +24,7 @@ on:
       # read by the tests below
       - 'gospl_driver/**'
       - 'examples/defaults.cfg'
+      - '!**.md'
   push:
     branches: [ "master" ]
     paths:

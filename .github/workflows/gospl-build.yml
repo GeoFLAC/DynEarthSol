@@ -7,22 +7,17 @@ permissions:
 on:
   push:
     branches: [ "master" ]
-    paths-ignore:
-      - '**/README.md'
-      - 'LICENSE'
-      - '.zenodo.json'
+    paths-ignore: &docs-only
+      - '**.md'
+      - '**/LICENSE*'
       - 'CITATION.cff'
-      - '*.md'
+      - '.zenodo.json'
+      - '.gitignore'
+      - '.github/workflows/notify-*.yml'
       - '*.py'
   pull_request:
     branches: [ "master" ]
-    paths-ignore:
-      - '**/README.md'
-      - 'LICENSE'
-      - '.zenodo.json'
-      - 'CITATION.cff'
-      - '*.md'
-      - '*.py'
+    paths-ignore: *docs-only
 
 jobs:
   # The image these jobs run in; see ci-image-resolve.yml.
