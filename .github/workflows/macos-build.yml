@@ -3,25 +3,32 @@ name: macOS build
 permissions:
   contents: read
 
+# Does the README's macOS path work? The builds use the commands and the Homebrew
+# packages that the README gives.
 on:
-  push:
-    branches: [ "master", "*macOS*" ]
-    paths-ignore: &docs-only
-      - '**.md'
-      - '**/LICENSE*'
-      - 'CITATION.cff'
-      - '.zenodo.json'
-      - '.gitignore'
-      - '.github/workflows/notify-*.yml'
-      - '*.py'
   pull_request:
     branches: [ "master" ]
-    paths-ignore: *docs-only
+    paths:
+      - '**.cxx'
+      - '**.hpp'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - 'Makefile'
+      - '.gitmodules'
+      - 'mmg'
+      - 'nanoflann'
+      - 'knn-bvh'
+      - '3x3-C/Makefile'
+      - 'utils/gen_*'
+      - '.github/workflows/macos-build.yml'
+      # the leak check's model
+      - 'benchmarks-cores/test-3d-tiny.cfg'
+  workflow_dispatch:
+  workflow_call:
 
-# A new push to a pull request cancels its older run. Each run on a branch has its
-# own group, so none is cancelled.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  group: macos-build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -90,11 +97,23 @@ jobs:
     # zero-config path regresses. HDF5 comes from the Homebrew prefix matching
     # the build architecture, not whichever brew happens to be first on PATH.
     - name: make debug 2d
-      run: make clean ndims=2; make -j3 ndims=2 opt=0 openmp=0
+      run: |
+        make clean ndims=2; make -j3 ndims=2 opt=0 openmp=0
+        otool -L dynearthsol2d | grep -q libomp \
+          && { echo "::error::openmp=0 build is linked against libomp"; exit 1; }
+        sleep 1   # make 3.81 compares mtimes to the second
+
+    # Changing a build flag must rebuild, so there is deliberately no clean here. Objects are
+    # named only for ndims and the openacc suffix, so before the flag stamp `make openmp=0`
+    # followed by `make` relinked nothing and silently left a single-threaded executable.
+    - name: make 2d, which must rebuild for the changed flags
+      run: |
+        make -j3 ndims=2 opt=2 openmp=1
+        otool -L dynearthsol2d | grep -q libomp \
+          || { echo "::error::openmp=1 after openmp=0 did not relink against libomp"; exit 1; }
+
     - name: make debug 3d
       run: make clean ndims=3; make -j3 ndims=3 opt=0 openmp=0
-    - name: make 2d
-      run: make clean ndims=2; make -j3 ndims=2 opt=2 openmp=1
     - name: make 3d
       run: make clean ndims=3; make -j3 ndims=3 opt=2 openmp=1
 
@@ -121,21 +140,6 @@ jobs:
         grep -q 'Remeshing starts' leaks.log \
           || { echo "::error::the leak check run did not remesh"; exit 1; }
         exit "$status"
-
-    # Changing a build flag must rebuild. Objects are named only for ndims and the
-    # openacc suffix, so before the flag stamp `make openmp=0` followed by `make`
-    # relinked nothing and silently left a single-threaded executable -- and the
-    # `make clean` on every line above is what hid it. Deliberately no clean here.
-    - name: changing a flag rebuilds
-      run: |
-        make clean ndims=2
-        make -j3 ndims=2 opt=2 openmp=0
-        otool -L dynearthsol2d | grep -q libomp \
-          && { echo "::error::openmp=0 build is linked against libomp"; exit 1; }
-        sleep 1   # make 3.81 compares mtimes to the second
-        make -j3 ndims=2 opt=2 openmp=1
-        otool -L dynearthsol2d | grep -q libomp \
-          || { echo "::error::openmp=1 after openmp=0 did not relink against libomp"; exit 1; }
 
     # The in-tree external/openmp-install prefix still takes priority over the
     # package managers, so a checkout that already has one keeps building against
