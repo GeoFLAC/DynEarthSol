@@ -1221,6 +1221,7 @@ static void test_material_trials() {
                 delete flags; delete normals;
             }
             delete baseline; delete heat; delete pending_heat;
+            delete m->var.pore_plastic_increment; delete m->var.pore_dilation;
         }
     }
 }
