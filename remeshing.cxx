@@ -7446,4 +7446,5 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     build_serpentinization_grid(param, var);
 
     var.nremesh += 1;
+    check_remesh(param, var);
 }

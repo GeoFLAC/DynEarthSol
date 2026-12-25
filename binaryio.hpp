@@ -1,6 +1,9 @@
 #ifndef DYNEARTHSOL3D_BINARYIO_HPP
 #define DYNEARTHSOL3D_BINARYIO_HPP
 
+#include <set>
+#include <string>
+
 #include "H5Lpublic.h"
 #include "H5Gpublic.h"
 #include "H5Ppublic.h"
@@ -136,6 +139,9 @@ public:
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N);
 
+    // Adds the names in a group of the file. The root has one for every array and scalar.
+    void add_names(std::set<std::string>& names, const char *group = "/") const;
+
     void add_soft_link(const std::string& assemblyNodePath, const std::string& linkName,
                         const std::string& targetAbsPath);
     hid_t create_group_with_order(const std::string& path);
@@ -146,6 +152,7 @@ class HDF5Input
 private:
     hid_t file_id = -1;
     int restart_revision_ = -1;
+    std::set<std::string> read_;
 
     void read_header();
 
@@ -157,6 +164,14 @@ public:
     int restart_revision() const { return restart_revision_; }
 
     bool has_array(const char *name) const;
+    // Adds the names at the root of the file, which has one for every array and scalar.
+    void add_names(std::set<std::string>& names) const;
+    // Whether read_scalar() or read_array() read name; has_array() alone does not count.
+    bool was_read(const std::string& name) const { return read_.count(name) > 0; }
+    // Counts name as read, for a dataset that the restart leaves unread on purpose: only its
+    // presence matters, or a changed input replaces it. check_restart() stops on any other,
+    // in a build with fieldcheck=1.
+    void mark_read(const std::string& name) { read_.insert(name); }
     // The rows of the array name; 0 if the file has no such array.
     std::size_t rows(const char *name) const;
     // Whether the names a and b are links to one object.

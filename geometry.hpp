@@ -222,6 +222,13 @@ double_vec dt_controls(const Param& param);
 
 double compute_dt(const Param& param, Variables& var);
 
+// Whether the time loop chooses dt at every step, and not only at the slow updates.
+inline bool chooses_dt_every_step(const Param& param)
+{
+    return param.control.use_global_velocity_scaling || param.control.fluid_mass_option == 1 ||
+           param.control.porosity_evolution_option != 0 ||
+           (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0);
+}
 // Whether new sediment can introduce a faster Maxwell mode between the slow updates.
 bool sediment_limits_dt(const Param& param);
 // Whether update_mesh() can change the materials of the elements in this step: surface marker maintenance at

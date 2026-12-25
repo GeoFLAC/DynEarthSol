@@ -3,7 +3,8 @@
 
     run_tests.py 2|3 [--jobs N] [--only TEXT] [--list]
 
-Needs dynearthsol2d or dynearthsol3d in the repository root. To add a test, add a row to TESTS.
+Needs dynearthsol2d or dynearthsol3d in the repository root, built with fieldcheck=1 as in CI. To
+add a test, add a row to TESTS.
 The rows start in the order of the table, --jobs at a time: put a long test near the top. A test
 runs in tests/functional on one thread, and writes only to a temporary folder or to {out}, a path
 of its own that does not exist yet. A test that needs more threads or other make variables is a
@@ -161,7 +162,7 @@ def main():
         print('\n'.join(name for name, _ in tests))
         return 0
     exe = HERE.parents[1] / f'dynearthsol{args.ndims}d'
-    assert exe.is_file(), f'{exe} does not exist: build it with make ndims={args.ndims}'
+    assert exe.is_file(), f'{exe} does not exist: build it with make ndims={args.ndims} fieldcheck=1'
 
     work = Path(tempfile.mkdtemp(prefix='des-tests-'))
     start, failed = time.time(), []

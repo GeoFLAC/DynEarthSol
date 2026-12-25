@@ -157,6 +157,7 @@ void init(const Param& param, Variables& var)
 
     create_top_elems(var);
     create_surface_info(param,var,var.surfinfo);
+    check_allocated(param, var);
 
     for(int i=0; i<var.nnode; i++)
         for(int d=0; d<NDIMS; d++)
@@ -260,7 +261,11 @@ static int read_material_points(HDF5Input &bin, const std::string &prefix, int e
         (positions && bin.has_array((prefix + " point positions").c_str()));
     if (fields != 0 && fields != (positions ? 4 : 3))
         die_error(EXIT_IO_RESTART, "Incomplete ", prefix, " checkpoint state.");
-    if (count <= 0 || count != expected) return count;
+    if (count <= 0 || count != expected) {
+        for (const char *part : {" point elements", " point weights", " point positions"})
+            bin.mark_read(prefix + part);
+        return count;
+    }
     if (positions) {
         positions->resize(std::size_t(count)*NDIMS);
         bin.read_array(*positions, (prefix + " point positions").c_str());
@@ -511,6 +516,7 @@ static void read_pore_strain(HDF5Input &bin, Variables &var)
 static void read_pore_history(const Param &param, HDF5Input &bin, Variables &var, bool saved_structure)
 {
     const bool plastic_transport = param.control.porosity_evolution_option == 2;
+    bin.mark_read("transport porosity model");
     if (plastic_transport != bin.has_array("transport porosity model"))
         die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
     if (plastic_transport || saved_structure) {
@@ -711,6 +717,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_top_elems(var);
     create_surface_info(param,var,var.surfinfo);
+    check_allocated(param, var);
 
     bin.read_array(*var.coord0, "coord0");
 
@@ -880,6 +887,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             double_vec packed(direct ? 0 : bin.rows("side wall support reference"));
             var.side_reference = new SurfaceReference;
             if (packed.empty()) {
+                bin.mark_read("side wall support reference");
                 var.side_reference->build(param, var);
                 std::cout << "  " << filename_save << " holds no side-wall support of its run's initial "
                           "surface (restart revision " << bin.restart_revision() << "): a side wall with a "
@@ -1126,6 +1134,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
                 die(EXIT_IO_RESTART, "Invalid boundary condition controls in checkpoint.");
             velocity_boundary_changed = apply_changed_vbcs(param, var, saved, *var.vel);
+            bin.mark_read("rigid top platen");
             velocity_boundary_changed |= bin.has_array("rigid top platen") != (param.bc.vbc_z1 == 8);
         }
         else if (version == 0 && bin.has_array("velocity boundary controls") &&
@@ -1242,6 +1251,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART,"Invalid monitor checkpoint count.");
     }
 
+    check_restart(param, var, bin, marker_bin);
     report_mesh_info(var, "restart");
 
 }

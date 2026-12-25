@@ -12,9 +12,18 @@
 // in some of those frames only, and one ending in * starts several names.
 // `dynearthsol2d --list-fields` prints the table. The MPI_ sections are also the lists of the
 // fields that the compute ranks hold: MPI kernels read a field that is in none of them as
-// nullptr. tests/functional/check_field_table.py finds a member or a dataset without a row, and a
-// rebuild function that does not exist.
+// nullptr. In a build with fieldcheck=1, check_frame(), check_remesh() and check_restart() compare
+// each frame, remesh and restart with the table; tests/functional/check_field_table.py finds a member
+// or a dataset without a row, and a rebuild function that does not exist.
 namespace field_table {
+
+// Whether a run is checked against the table. Without make fieldcheck=1, which CI sets, a restart only
+// warns of the known gaps that make the run continue in another way.
+#ifdef FIELD_CHECK
+constexpr bool field_check = true;
+#else
+constexpr bool field_check = false;
+#endif
 
 enum Role {
     STATE,      // needed to continue the run
@@ -51,7 +60,7 @@ enum AtFrame {
     LAG,        // of the last update, which not every step makes
     PENDING,    // another field of the frame holds a change not applied yet
     WINDOW,     // of the open averaging window; not saved
-    GAP         // known gap: can be out of date or rebuilt to another value
+    GAP         // known gap: can be out of date or rebuilt to another value; a check of it only warns
 };
 
 // How remesh() gets the field onto the new mesh, with the default options: a conservative remap
@@ -72,7 +81,7 @@ constexpr bool ALWAYS = true;
 
 // How a restart gets the field: one of these, or the function that rebuilds it.
 constexpr char READ[] = "read";
-constexpr char LOST[] = "not restored";     // known gap
+constexpr char LOST[] = "not restored";     // known gap: a restart that needs the field warns
 constexpr char UNNEEDED[] = "-";
 
 struct Kind {
@@ -495,5 +504,51 @@ constexpr int slow_updates_interval = 10;
  MPI_NODE_VECTORS(F) MPI_NODE_ARRAYS(F) MPI_ELEMENT_VECTORS(F) MPI_ELEMENT_ARRAYS(F) \
  MPI_ELEMENT_CORNERS(F) MPI_IMMUTABLE_ELEMENT_TABLES(F) EVERY_RANK_FIELDS(F) \
  RANK_ZERO_FIELDS(F) UNUSED_FIELDS(F)
+
+namespace field_table {
+
+#define FIELD_NAME(name, ...) #name,
+constexpr const char* member_names[] = {MEMBER_FIELDS(FIELD_NAME)};
+#undef FIELD_NAME
+constexpr int member_count = sizeof(member_names) / sizeof(member_names[0]);
+
+#define FIELD_KIND(name, kind, ...) kind,
+constexpr Kind member_kinds[] = {MEMBER_FIELDS(FIELD_KIND)};
+#undef FIELD_KIND
+
+// Whether a name, or the first of a list of names separated by commas, is also the first of list.
+constexpr bool is_first(const char* name, const char* list)
+{
+    while (*name && *name != ',' && *name == *list) { ++name; ++list; }
+    return (!*name || *name == ',') && (!*list || *list == ',');
+}
+
+// The position in names of the first name of list, or -1.
+template <int N>
+constexpr int position(const char* const (&names)[N], const char* list)
+{
+    for (int i = 0; i < N; ++i)
+        if (is_first(names[i], list)) return i;
+    return -1;
+}
+
+template <int I> struct Member {
+    static_assert(I >= 0, "FIELD() names no member in field_table.hpp");
+    static constexpr int index = I;
+};
+
+} // namespace field_table
+
+#define FIELD(name) field_table::Member<field_table::position(field_table::member_names, #name)>::index
+
+// Whether this run can have the known gap of a field's row.
+inline bool is_known_gap(const Param& param, int field)
+{
+    if (field_table::member_kinds[field].at_frame != field_table::GAP) return false;
+    // On a fixed mesh the masses can keep the density of an earlier temperature or saturation.
+    if (field == FIELD(mass) || field == FIELD(tmass))
+        return !param.control.has_moving_mesh && !param.control.use_global_velocity_scaling;
+    return true;
+}
 
 #endif
