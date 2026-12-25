@@ -248,7 +248,7 @@ void flatten_y1(const uint_vec &old_bcflag, double *qcoord,
 // - Outward: the R4 strip, in its outward form (rule_side_strip).
 // - Every restored wall: the wall metric clamp, R3 pinning and R5's wall target clamp. R5 skips
 //   the elements beside the wall of a side not receiving.
-// remesh()'s side-profile lifecycle and restore_side_fields' wall_shift also read the state.
+// prepare_side_inflow() and restore_side_fields' wall_shift also read the state.
 struct SideInflowState {
     double pos_in[NSIDEWALL];   // inward extent of the old wall along its axis (lower: max; upper: min)
     double pos_out[NSIDEWALL];  // outward extent of the old wall along its axis (lower: min; upper: max)
@@ -761,31 +761,37 @@ double grid_face_height(const array_t &coord, const array_t &old_coord, const Gr
 void interpolate_grid_faces(const Mesh &mesh, array_t &coord, const array_t &old_coord,
                             const GridIndex &size)
 {
-    for (int normal=NDIMS-1; normal>=0; --normal) {
-        const int a = normal == 0 ? 1 : 0;
-        const int b = normal == NDIMS-1 ? 1 : NDIMS-1;
-        for (int side=0; side<2; ++side) {
-            GridIndex index{};
-            index[normal] = side*(size[normal]-1);
-            for (int i=1; i<size[a]-1; ++i) {
-                index[a] = i;
-                interpolate_grid_line(coord,size,index,b);
-            }
-            for (int j=1; j<size[b]-1; ++j) {
-                index[b] = j;
-                interpolate_grid_line(coord,size,index,a);
-            }
-
-            double value = 0.;
-            const bool prescribed = prescribed_grid_coordinate(mesh,normal,side,value);
-            #pragma omp parallel for default(none) shared(coord,old_coord,size) \
-                firstprivate(index,a,b,normal,prescribed,value) collapse(2)
-            for (int i=1; i<size[a]-1; ++i) {
-                for (int j=1; j<size[b]-1; ++j) {
+    #pragma omp parallel default(none) shared(mesh,coord,old_coord,size)
+    {
+        for (int normal=NDIMS-1; normal>=0; --normal) {
+            const int a = normal == 0 ? 1 : 0;
+            const int b = normal == NDIMS-1 ? 1 : NDIMS-1;
+            for (int side=0; side<2; ++side) {
+                GridIndex index{};
+                index[normal] = side*(size[normal]-1);
+                // Both tangential components read only the fixed edges.
+                #pragma omp for nowait
+                for (int i=1; i<size[a]-1; ++i) {
                     index[a] = i;
+                    interpolate_grid_line(coord,size,index,b);
+                }
+                #pragma omp for
+                for (int j=1; j<size[b]-1; ++j) {
                     index[b] = j;
-                    coord[grid_node(size,index)][normal] = prescribed ? value :
-                        grid_face_height(coord,old_coord,size,index,a,b,normal);
+                    interpolate_grid_line(coord,size,index,a);
+                }
+
+                double value = 0.;
+                const bool prescribed = prescribed_grid_coordinate(mesh,normal,side,value);
+                // Stencils need both components. Adjacent faces share only read-only edges.
+                #pragma omp for collapse(2) nowait
+                for (int i=1; i<size[a]-1; ++i) {
+                    for (int j=1; j<size[b]-1; ++j) {
+                        index[a] = i;
+                        index[b] = j;
+                        coord[grid_node(size,index)][normal] = prescribed ? value :
+                            grid_face_height(coord,old_coord,size,index,a,b,normal);
+                    }
                 }
             }
         }
@@ -2900,6 +2906,26 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
 }
 
 
+void load_adapted_mesh(Variables &var, MMGOutput &mmg_out)
+{
+    var.nnode = mmg_out.nnode;
+    var.nelem = mmg_out.nelem;
+    var.nseg  = mmg_out.nseg;
+
+    array_t   new_coord(var.nnode);
+    conn_t    new_connectivity(var.nelem);
+    segment_t new_segment(var.nseg);
+    segflag_t new_segflag(var.nseg);
+    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
+    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
+    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
+    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
+    *var.coord = std::move(new_coord);
+    *var.connectivity = std::move(new_connectivity);
+    *var.segment = std::move(new_segment);
+    *var.segflag = std::move(new_segflag);
+}
+
 #ifdef THREED
 void prepare_adapt_boundary(const Param &param, const uint_vec &old_bcflag, double *qcoord,
                             int_vec &points_to_delete, const RefineFloors &floors)
@@ -2924,26 +2950,6 @@ void prepare_adapt_boundary(const Param &param, const uint_vec &old_bcflag, doub
     default:
         die_error(EXIT_CONFIG_VALUE, "unknown remeshing_option: ", param.mesh.remeshing_option);
     }
-}
-
-void load_adapted_mesh(Variables &var, MMGOutput &mmg_out)
-{
-    var.nnode = mmg_out.nnode;
-    var.nelem = mmg_out.nelem;
-    var.nseg  = mmg_out.nseg;
-
-    array_t   new_coord(var.nnode);
-    conn_t    new_connectivity(var.nelem);
-    segment_t new_segment(var.nseg);
-    segflag_t new_segflag(var.nseg);
-    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
-    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
-    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
-    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
-    *var.coord = std::move(new_coord);
-    *var.connectivity = std::move(new_connectivity);
-    *var.segment = std::move(new_segment);
-    *var.segflag = std::move(new_segflag);
 }
 
 void optimize_mesh(const Param &param, Variables &var, int bad_quality,
@@ -3399,22 +3405,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                                          "passes ran out") << ".\n";
     }
 
-    var.nnode = mmg_out.nnode;
-    var.nelem = mmg_out.nelem;
-    var.nseg  = mmg_out.nseg;
-
-    array_t   new_coord(var.nnode);
-    conn_t    new_connectivity(var.nelem);
-    segment_t new_segment(var.nseg);
-    segflag_t new_segflag(var.nseg);
-    new_coord.load_from_buffer(mmg_out.coord.data(), var.nnode);
-    new_connectivity.load_from_buffer(mmg_out.conn.data(), var.nelem);
-    new_segment.load_from_buffer(mmg_out.seg.data(), var.nseg);
-    new_segflag.load_from_buffer(mmg_out.segflag.data(), var.nseg);
-    *var.coord = std::move(new_coord);
-    *var.connectivity = std::move(new_connectivity);
-    *var.segment = std::move(new_segment);
-    *var.segflag = std::move(new_segflag);
+    load_adapted_mesh(var, mmg_out);
 }
 #endif  // end of if THREED
 
@@ -3767,7 +3758,7 @@ double side_wall_top_z(const Variables &var, int t)
 }
 
 // Record var.side_profile[t] (SideProfile) for each restored wall in side_bits. Called at run start
-// for the walls with an inflow vbc (dynearthsol.cxx) and by remesh()'s side-profile lifecycle when
+// for the walls with an inflow vbc (dynearthsol.cxx) and by prepare_side_inflow() when
 // a wall starts receiving.
 void detect_side_profile(const Param& param, Variables& var, uint side_bits)
 {
@@ -4435,9 +4426,9 @@ void restore_side_fields(const Param &param, Variables &var,
 {
     if (param.mesh.remeshing_option != 13) return;
 
-    // Accumulate each profiled wall's signed snap-back to its plane (SideProfile::wall_shift). A
-    // wall still profiled here receives, or has an inflow vbc and no drift, which adds 0 (remesh()'s
-    // side-profile lifecycle erased the other columns).
+    // Accumulate each profiled wall's signed shift back to its plane.
+    // prepare_side_inflow() kept only receiving walls and prescribed inlets.
+    // A stationary inlet adds zero.
     for (int t = 0; t < NSIDEWALL; ++t) {
         SideProfile &prof = var.side_profile[t];
         if (!prof.empty()) prof.wall_shift += side_wall_plane(param.mesh, t) - sis.pos_in[t];
@@ -6795,6 +6786,9 @@ void report_remesh_memory(const Param &param, const char *stage)
 #endif
 }
 
+// Keep the column while a wall receives material or prescribes inflow.
+// Clearing an idle column preserves wall_shift. Sample a missing column on
+// the old mesh when the wall starts receiving material.
 SideInflowState prepare_side_inflow(const Param &param, Variables &var)
 {
     SideInflowState side_inflow;
@@ -6864,7 +6858,8 @@ void prepare_remap_stress(const Param &param, Variables &var, RemeshScratch &rs)
     if (remap_stress)
         rs.stress_remap_acceleration = donor_stress_acceleration(param,var,rs.stress_remap_platen_acceleration);
 
-    // Only viscous elements can use the recovered nodal stress.
+    // Without viscosity the Maxwell time is infinite. The high-De limit
+    // keeps the nearest element stress, so there is no need for SPR.
     const bool spr_stress = !remap_stress && (var.mat->rheol_type & MatProps::rh_viscous) != 0;
     if (spr_stress) {
         rs.stress_n = std::make_unique<tensor_t>(var.nnode);
@@ -7215,6 +7210,8 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
     // Finish device reads before moving the fields referenced by MatProps.
     #pragma acc wait
     capture_donor_fields(param, var, rs, donor);
+    // MatProps refers to the old fields. Do not read it until
+    // reallocate_variables() rebuilds it on the new mesh.
     delete var.mat;
     var.mat = nullptr;
     OldMesh old(var);
