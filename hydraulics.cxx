@@ -1093,13 +1093,20 @@ __attribute__((noinline)) static double table_relative_permeability(const MatPro
     return element_mean_relative_permeability(mat, e, conn, laws, se_mean);
 }
 
-static void assemble_pressure_elements(const Param &param, const Variables &var,
-                                       const double_vec &ppressure, elem_cache &tmp_result,
-                                       const tensor_t &stress, const double_vec &old_mean_stress,
-                                       double dt, const PressureElement *prepared,
-                                       const double *kr_table, const double *se_table,
-                                       double &source, double &exchanged)
+struct PressureSources {
+    HydraulicBoundaryValues boundary;
+    PointSourceBalance points;
+    double well_ratio, element_source, matrix_exchange;
+};
+
+static PressureSources assemble_pressure_sources(const Param &param, const Variables &var,
+                                                const double_vec &ppressure, elem_cache &tmp_result,
+                                                const tensor_t &stress, const double_vec &old_mean_stress,
+                                                double dt, double start, double stop, const PressureElement *prepared,
+                                                const double *kr_table, const double *se_table)
 {
+    // Keep the async reductions on local scalars until the flux assembly needs the rows.
+    double source = 0, exchanged = 0;
     const bool has_partial_saturation = var.mat->active_retention;
     const bool weighted_storage = has_partial_saturation && var.mat->saturation_weighted_storage;
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
@@ -1168,6 +1175,24 @@ static void assemble_pressure_elements(const Param &param, const Variables &var,
             for (int d = 0; d < NDIMS; ++d) tr[i] += coef.grad[d][i] * flux[d];
         }
     }
+
+    // Ghost elements take their rows, and the pore and fluid weights that the
+    // node update reads, from the ranks that own them; the boundary flux below
+    // is added afterwards to every local facet, so each owned node receives
+    // each facet once.
+    const int synced = !has_partial_saturation ? NODES_PER_ELEM
+                     : weighted_storage ? fluid_storage_weight_index + 1 : pore_volume_weight_index + 1;
+    mpi_sync(var, tmp_result, MpiEntity::Element, synced);
+
+    // Use the same signed supply rate for both source types over the substep.
+    PointSourceBalance points;
+    if (param.fluid_point_sources.enabled)
+        assemble_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,start,stop,
+                               *var.fluid_point_source,&points);
+    const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
+    const auto boundary = hydraulic_boundary_values(param, var, start, stop);
+    #pragma acc wait
+    return {boundary, points, well_ratio, source, exchanged};
 }
 
 static double add_prescribed_flux(const Param &param, const Variables &var, elem_cache &tmp_result,
@@ -1195,8 +1220,10 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
                                    double_vec &pending_pressure_drop, double_vec &tdot, elem_cache &tmp_result,
                                    double dt, double well_ratio, const HydraulicBoundaryValues &boundary_value,
                                    PressureFaces faces, const uint *porous_tags,
-                                   double &stored, double &wells, double &boundary)
+                                   double &stored_volume, double &well_volume, double &boundary_volume)
 {
+    // Preserve the element exchange and the imposed boundary flux in the nodal sums.
+    double stored = stored_volume, wells = well_volume, boundary = boundary_volume;
     const int mpi_ne = mpi_node_end(var);
     const bool has_partial_saturation = var.mat->active_retention;
     const bool has_wells = param.bc.num_wells > 0;
@@ -1267,6 +1294,9 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
     }
 
     #pragma acc wait
+    stored_volume = stored;
+    well_volume = wells;
+    boundary_volume = boundary;
     if (bad_source_storage)
         die(EXIT_RUNTIME_LOOKUP, "A fluid source reaches a node with invalid hydraulic storage.");
     if ((has_partial_saturation || boundary_value.hydrostatic) && mpi_any(var, invalid))
@@ -1282,9 +1312,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
 {
     PROFILE_RANGE(__FUNCTION__);
 
-    double source = 0, exchanged = 0;
     const bool has_partial_saturation = var.mat->active_retention;
-    const bool weighted_storage = has_partial_saturation && var.mat->saturation_weighted_storage;
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     const int nmat = var.mat->nmat, nnode = var.nnode;
     double *const kr_table = law_table;
@@ -1308,40 +1336,24 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         }
     }
 
-    assemble_pressure_elements(param, var, ppressure, tmp_result, stress, old_mean_stress,
-                               dt, prepared, kr_table, se_table, source, exchanged);
+    auto sources = assemble_pressure_sources(param, var, ppressure, tmp_result, stress, old_mean_stress,
+                                             dt, start, stop, prepared, kr_table, se_table);
+    const double prescribed_flux = add_prescribed_flux(param, var, tmp_result, sources.boundary, dt, prepared, facets);
+    double stored = sources.matrix_exchange, wells = 0, boundary = -prescribed_flux;
+    advance_pressure_nodes(param, var, ppressure, pending_pressure_drop, tdot, tmp_result, dt, sources.well_ratio,
+                           sources.boundary, faces, porous_tags, stored, wells, boundary);
 
-    // Ghost elements take their rows, and the pore and fluid weights that the
-    // node update reads, from the ranks that own them; the boundary flux below
-    // is added afterwards to every local facet, so each owned node receives
-    // each facet once.
-    const int synced = !has_partial_saturation ? NODES_PER_ELEM
-                     : weighted_storage ? fluid_storage_weight_index + 1 : pore_volume_weight_index + 1;
-    mpi_sync(var, tmp_result, MpiEntity::Element, synced);
-
-    // Use the same signed supply rate for both source types over the substep.
     const bool has_points = param.fluid_point_sources.enabled;
-    PointSourceBalance point_balance;
-    if (has_points)
-        assemble_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,start,stop,
-                               *var.fluid_point_source,&point_balance);
-    const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
-    const auto boundary_value = hydraulic_boundary_values(param, var, start, stop);
-    #pragma acc wait
-    const double prescribed_flux = add_prescribed_flux(param, var, tmp_result, boundary_value, dt, prepared, facets);
-    double stored = exchanged, wells = 0, boundary = -prescribed_flux;
-    advance_pressure_nodes(param, var, ppressure, pending_pressure_drop, tdot, tmp_result, dt, well_ratio,
-                           boundary_value, faces, porous_tags, stored, wells, boundary);
-
+    double source = sources.element_source;
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double sums[] = {stored, source, wells, boundary, static_cast<double>(point_balance.assembled)};
+        double sums[] = {stored, source, wells, boundary, static_cast<double>(sources.points.assembled)};
         var.mpi->sum(sums, has_points ? 5 : 4);
         stored = sums[0]; source = sums[1]; wells = sums[2]; boundary = sums[3];
-        point_balance.assembled = sums[4];
+        sources.points.assembled = sums[4];
     }
 #endif
-    if (has_points) point_balance.check();
+    if (has_points) sources.points.check();
     if (var.fluid_balance) {
         const double value[] = {stored, source, wells, boundary, stored + source + wells - boundary};
         for (int i = 0; i < 5; ++i) (*var.fluid_balance)[i] += value[i];
