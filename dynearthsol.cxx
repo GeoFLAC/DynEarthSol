@@ -2019,10 +2019,10 @@ int main(int argc, const char* argv[])
     print_time_ns(computation_time);
     std::cout << " (" <<  std::setw(5) << std::fixed << std::setprecision(2) << std::setfill(' ')
         << 100.*computation_time/duration_ns << "%)";
-    // No per-step time when the run made no step (max_steps = 0).
-    if (var.steps > 0)
-        std::cout << "/ " << var.steps << " = " << std::setprecision(6)
-            << computation_time * 1.e-9 / var.steps << " s/step";
+    const int steps_taken = var.steps - first_step;
+    if (steps_taken > 0)
+        std::cout << "/ " << steps_taken << " = " << std::setprecision(6)
+            << computation_time * 1.e-9 / steps_taken << " s/step";
     std::cout << "\n";
     if (var.nremesh > 0) {
         double remesh_time_avg = var.func_time.remesh_time * 1.e-9 / var.nremesh;
@@ -2070,7 +2070,7 @@ int main(int argc, const char* argv[])
 #endif
     }
 
-    write_manifest_end(param, manifest, var, var.steps - first_step,
+    write_manifest_end(param, manifest, var, steps_taken,
                        duration_ns, init_time, computation_time, peak_rss_gib);
 #ifdef USEMPI
     mpi.report();

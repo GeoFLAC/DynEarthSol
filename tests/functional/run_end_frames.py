@@ -109,8 +109,10 @@ def main():
     assert steps(out, 'plain2250') == [0, 500, 1000, 1500, 2000, 2250], steps(out, 'plain2250')
     restart(exe, src, out, 'again', 'plain', 3, max_steps=1250)
     assert steps(out, 'again') == [1250], steps(out, 'again')
+    assert 's/step' not in (out / 'again.log').read_text()
     restart(exe, src, out, 'longer', 'plain', 3, max_steps=2250)
     assert steps(out, 'longer') == [1250, 1500, 2000, 2250], steps(out, 'longer')
+    assert '/ 1000 =' in (out / 'longer.log').read_text()
     same_frames(out, 'plain2250', 'longer', [1500, 2000, 2250])
 
     avg = dict(is_outputting_averaged_fields='yes')
