@@ -1,6 +1,11 @@
 #ifndef DYNEARTHSOL3D_BC_HPP
 #define DYNEARTHSOL3D_BC_HPP
 
+// OpenMP: a loop over fewer boundary nodes or elements than this runs on one thread, because
+// starting and joining the threads costs more than the loop. From timings of the 2D surface step
+// with 6 threads: 256 is slower than threading every loop at 150 top nodes with g++.
+const int min_threaded_loop = 128;
+
 bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
 double find_max_vbc(const BC &bc);

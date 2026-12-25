@@ -176,6 +176,7 @@ void init(const Param& param, Variables& var)
     allocate_variables(param, var);
 
     create_top_elems(var);
+    create_boundary_elems(param, var);
     create_surface_info(param,var,var.surfinfo);
     check_allocated(param, var);
 
@@ -803,6 +804,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.refined_elem_size_n->resize(var.nnode);
 
     create_top_elems(var);
+    create_boundary_elems(param, var);
     create_surface_info(param,var,var.surfinfo);
     check_allocated(param, var);
 
@@ -1085,6 +1087,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         // for surface marker correction after surface processes
         bin.read_array(*var.surfinfo.dhacc, "dhacc");
+        if (!param.bc.has_winkler_bottom_restore)
+            for (int n : *var.bnodes[iboundz0])
+                if ((*var.surfinfo.dhacc)[n] != 0. && !((*var.bcflag)[n] & BOUNDZ1))
+                    die(EXIT_IO_RESTART, "The markers have not followed the restored bottom of this frame yet. "
+                        "Restart with bc.has_winkler_bottom_restore = yes, or from a frame at a mesh check.");
         bin.read_array(*var.init_elem_size_n, "init_elem_size_n");
         bin.read_array(*var.refined_elem_size_n, "refined_elem_size_n");
         {   // the last surface-process dh, stored per node (Output::write_checkpoint_arrays)

@@ -13,6 +13,8 @@ void create_surface_connectivity(Variables& var);
 // Each top facet as element * FACETS_PER_ELEM + facet, in the order of var.bfacets[iboundz1].
 int_vec top_facet_ids(const Variables& var);
 void create_top_elems(Variables& var);
+// var.boundary_elems, from var.top_elems. Stops the run if an element touches the top and the bottom.
+void create_boundary_elems(const Param& param, Variables& var);
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
 void update_surface_info(const Variables& var, SurfaceInfo& surfinfo);
 // From surfinfo.top_nodes, ntop and var.connectivity_surface: the top-node numbering, each

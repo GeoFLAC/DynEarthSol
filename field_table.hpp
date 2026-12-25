@@ -55,7 +55,7 @@ enum Cadence {
     STEP = 32,      // any step
     WRITE = 64,     // each step that writes a frame
     NEW_DT = 256,   // each step that chooses a new dt, see can_choose_dt()
-    SURFACE = 512,  // each step of a run with a surface process
+    SURFACE = 512,  // each step of a run with a surface process or bc.has_winkler_bottom_restore
     // Only for functions:
     EVENT = 4,      // when another function makes it due, or needs it
     ISOSTASY = 128  // each step of isostasy_adjustment()
@@ -182,7 +182,7 @@ constexpr int slow_updates_interval = 10;
  F(nodal_pressure_storage,         derived("compute_mass", STEP, "HydraulicStep::begin, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
  F(ymass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
- F(temperature,                    state(STEP, "update_temperature, HydraulicStep::advance", FRAME, LINEAR), \
+ F(temperature,                    state(STEP, "update_temperature, surface_processes, HydraulicStep::advance", FRAME, LINEAR), \
                                                                                            ALWAYS,                                "temperature") \
  F(water_saturation_in_new_pores,  state(STEP, "HydraulicStep::advance", FRAME, INTEGRAL), var.new_porosity_at_vertex,            "created pore saturation") \
  F(ppressure,                      state(STEP, "update_pore_pressure, HydraulicStep::advance", FRAME, RECOVERED), \
@@ -207,7 +207,8 @@ constexpr int slow_updates_interval = 10;
  /* field          kind                               held when  datasets */ \
  F(coord,          state(STEP, "update_coordinate, surface_processes", FRAME, MESHED), \
                                                       ALWAYS,    "coordinate") \
- F(coord0,         state(INIT|REMESH, FRAME, LINEAR), ALWAYS,    "coord0") \
+ F(coord0,         state(INIT|REMESH|SURFACE, "surface_processes", FRAME, LINEAR), \
+                                                      ALWAYS,    "coord0") \
  F(vel,            state(STEP, "run_physical_step_pt, update_velocity, apply_platen_velocity, apply_vbcs, HydraulicStep::advance", FRAME, LINEAR), \
                                                       ALWAYS,    "velocity") \
  F(force,          output(STEP, "run_physical_step_pt, update_force", FRAME, REBUILT), \
@@ -226,7 +227,7 @@ constexpr int slow_updates_interval = 10;
  F(plstrain,                         state(STEP, "run_physical_step_pt, update_stress, surface_processes", FRAME, NEAREST), \
                                                                                                                      ALWAYS,                                     "plastic strain") \
  F(delta_plstrain,                   output(STEP, "run_physical_step_pt, update_stress", CHKPT, NEAREST),            ALWAYS,                                     "plastic strain increment") \
- F(plstrain_remesh,                  state(INIT|REMESH, CHKPT, REBUILT),                                             ALWAYS,                                     "plstrain_remesh") \
+ F(plstrain_remesh,                  state(INIT|REMESH|SURFACE, "surface_processes", CHKPT, REBUILT),                ALWAYS,                                     "plstrain_remesh") \
  F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
@@ -363,7 +364,7 @@ constexpr int slow_updates_interval = 10;
  F(tmp_result,                  scratch(STEP, RESET),                                                      ALWAYS,                                "")
 
 // Rank zero alone: mesh management, markers, surface processes, output and the run's record.
-// An MPI build refuses high-pass damping and NPROF.
+// An MPI build refuses high-pass damping, bc.has_winkler_bottom_restore and NPROF.
 #define RANK_ZERO_FIELDS(F) \
  /* field                        kind                                                                 held when                         datasets */ \
  /* mesh */ \
@@ -395,6 +396,11 @@ constexpr int slow_updates_interval = 10;
  F(highpass_rate,                state(INIT, CHKPT, KEPT),                                            var.vel_highpass_mean,            "high-pass damping rate") \
  F(highpass_averaging_time,      state(INIT, CHKPT, KEPT),                                            var.vel_highpass_mean,            "high-pass averaging time") \
  F(vel_highpass_mean_from_chkpt, scratch(INIT, KEPT),                                                 ALWAYS,                           "") \
+ /* bottom that each step restores */ \
+ F(boundary_elems,               derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
+                                                                                                                                        "") \
+ F(bottom_strain_jump,           scratch(STEP, RESET),                                                param.bc.has_winkler_bottom_restore, \
+                                                                                                                                        "") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
