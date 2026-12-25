@@ -196,7 +196,15 @@ def default_boundary_remesh(exe, folder):
         assert not diff, (frame, diff)
 
 
-def rsf_reference(times, theta0, widths):
+# Sealed, constant-volume shear cell with no heat conduction.
+BIOT, FAILURE_COEFF, POROSITY = .8, 1., .2
+FLUID_BULK, FLUID_ALPHA = 2.2e9, 2e-4
+WET_CAPACITY = (1-POROSITY)*heat.CAPACITY+POROSITY*1000*4180
+STORAGE = POROSITY/FLUID_BULK+(BIOT-POROSITY)*(1-BIOT)/heat.BULK
+THERMAL_CONTENT = POROSITY*FLUID_ALPHA
+
+
+def rsf_reference(times, theta0, widths, conn, volume, coupled, split_storage):
     """Aging Euler solution and scalar boundary work minus elastic storage."""
     a, b, distance, speed0 = .01, .015, .01, .001
     speed = 2*heat.RATE*widths
@@ -205,14 +213,38 @@ def rsf_reference(times, theta0, widths):
     factors = np.vstack((np.ones(len(widths)), np.cumprod(1-intervals[:, None]*speed/distance, axis=0)))
     theta = equilibrium+(theta0-equilibrium)*factors
     mu = np.tan(np.pi/6)+a*np.log(speed/speed0)+b*np.log(speed0*theta/distance)
-    strength = (heat.YIELD+heat.CONFINING*mu)/np.sqrt(1+mu*mu)
     tau, energy = np.zeros_like(theta), np.zeros_like(theta)
+    pressure = None
+    if coupled:
+        vertices = conn.ravel()
+        weights = np.repeat(volume, conn.shape[1])
+        node_volume = np.bincount(vertices, weights)
+
+        def lump(values):
+            return np.bincount(vertices, weights*np.repeat(values, conn.shape[1]))/node_volume
+
+        pressure = np.zeros((len(times), len(node_volume)))
+        dp = np.zeros(len(node_volume))
+        pending_heat = np.zeros(len(volume))
+
     for i, dt in enumerate(intervals, 1):
-        tau[i] = np.minimum(tau[i-1]+2*heat.SHEAR*heat.RATE*dt, strength[i])
+        confinement = heat.CONFINING
+        if coupled:
+            # The previous step's work heats the nodes. Pressure uses element
+            # means of the nodal source, then distributes it back to the nodes.
+            source = THERMAL_CONTENT*lump(pending_heat)/WET_CAPACITY+split_storage*dp
+            dp = lump(source[conn].mean(axis=1))/(STORAGE+split_storage)
+            pressure[i] = pressure[i-1]+dp
+            # PT updates stress before pressure. Explicit stepping reverses them.
+            p = pressure[i-1] if split_storage else pressure[i]
+            confinement = heat.CONFINING+(BIOT-FAILURE_COEFF)*p[conn].mean(axis=1)
+        strength = (heat.YIELD+confinement*mu[i])/np.sqrt(1+mu[i]*mu[i])
+        tau[i] = np.minimum(tau[i-1]+2*heat.SHEAR*heat.RATE*dt, strength)
         external = (tau[i-1]+tau[i])*heat.RATE*dt
         stored = (tau[i]*tau[i]-tau[i-1]*tau[i-1])/(2*heat.SHEAR)
-        energy[i] = energy[i-1]+np.maximum(0., external-stored)
-    return theta, mu, tau, energy
+        pending_heat = np.maximum(0., external-stored)
+        energy[i] = energy[i-1]+pending_heat
+    return theta, mu, tau, energy, pressure
 
 
 def rsf_case(exe, folder, dim, dt=.005, steps=12, coupled=False, method='pt1'):
@@ -223,27 +255,39 @@ def rsf_case(exe, folder, dim, dt=.005, steps=12, coupled=False, method='pt1'):
                       characteristic_distance='[.01]', characteristic_velocity='[.001]',
                       friction_angle0='[30]', friction_angle1='[30]')
     cfg['control']['rsf_slip_rate_projection_option'] = '1'
-    capacity = heat.CAPACITY
+    capacity, split_storage = heat.CAPACITY, 0.
     if coupled:
         cfg['control'].update(has_hydraulic_diffusion='true', has_thermal_diffusion='true',
                               has_darcy_heat_advection='true', has_thermal_pressurization='true')
-        cfg['ic']['porosity_by_mattype'] = '[.2]'
-        cfg['mat'].update(biot_coeff='[.8]',
-                          fluid_bulk_modulus='[2.2e9]', hydraulic_perm='[0]',
-                          fluid_rho0='[1000]', fluid_heat_capacity='[4180]', fluid_alpha='[2e-4]')
-        capacity = .8*2700*1000+.2*1000*4180
+        cfg['ic']['porosity_by_mattype'] = repr([POROSITY])
+        # Derive grain stiffness from the shear cell's drained modulus and Biot coefficient.
+        cfg['mat'].pop('bulk_modulus_s', None)
+        cfg['mat'].update(biot_coeff=repr([BIOT]), failure_pressure_coeff=repr([FAILURE_COEFF]),
+                          fluid_bulk_modulus=repr([FLUID_BULK]), hydraulic_perm='[0]',
+                          fluid_rho0='[1000]', fluid_heat_capacity='[4180]', fluid_alpha=repr([FLUID_ALPHA]))
+        capacity = WET_CAPACITY
+        if method.startswith('pt'):
+            split_storage = BIOT**2/(heat.BULK+(heat.SHEAR/3 if dim == 2 else 0))
     model = heat.run(exe, folder, cfg)
     times = np.array([row['time'] for row in heat.scan_frames(model.modelname)])
     theta0 = model.read_field(model.frames[0], 'friction state variable')
     x, conn = (model.read_field(model.frames[0], key) for key in ('coordinate', 'connectivity'))
     volume = simplex_volumes(x, conn)
     widths = simplex_heights(x, conn, volume)
-    theta, mu, tau, energy = rsf_reference(times, theta0, widths)
-    result = heat.analyze(model, capacity=capacity,
-        reference=lambda ts: rsf_reference(ts, theta0, widths)[3] @ volume / volume.sum())
+
+    def reference(ts):
+        return rsf_reference(ts, theta0, widths, conn, volume, coupled, split_storage)
+
+    theta, mu, tau, energy, expected_pressure = reference(times)
+    result = heat.analyze(model, capacity=capacity, reference=lambda ts: energy @ volume / volume.sum())
     for i, frame in enumerate(model.frames[1:], 1):
         np.testing.assert_allclose(model.read_field(frame, 'friction state variable'), theta[i], rtol=2e-13)
         np.testing.assert_allclose(model.read_field(frame, 'dynamic friction coefficient'), mu[i], rtol=2e-13)
+        if coupled:
+            # Accumulated temperature roundoff, converted to pressure in Pa.
+            tolerance = i*np.finfo(float).eps*heat.T0*THERMAL_CONTENT/STORAGE
+            np.testing.assert_allclose(model.read_field(frame, 'pore pressure'), expected_pressure[i],
+                                       rtol=2e-12, atol=tolerance)
         stress = model.read_field(frame, 'stress')
         np.testing.assert_allclose((stress[:, 0]-stress[:, dim-1])/2, tau[i], rtol=2e-12)
     restart = copy.deepcopy(cfg)
@@ -251,19 +295,18 @@ def rsf_case(exe, folder, dim, dt=.005, steps=12, coupled=False, method='pt1'):
     restart['sim'].update(is_restarting='true', restarting_from_modelname=str(folder/'cell'),
                           restarting_from_frame=str(middle))
     resumed = heat.run(exe, folder, restart, 'resumed')
-    result['exact_continuation_payloads'] = heat.continuation(
-        model, resumed, ('friction state variable', 'dynamic friction coefficient'))
+    extra = ('friction state variable', 'dynamic friction coefficient')
+    if coupled:
+        extra += ('pore pressure',)
+    result['exact_continuation_payloads'] = heat.continuation(model, resumed, extra)
     restart['control']['fixed_dt'] = repr(.4*dt)
     changed = heat.run(exe, folder, restart, 'changed')
     result['changed_timestep'] = heat.analyze(changed, initial_generated=energy[middle] @ volume, capacity=capacity,
-        reference=lambda ts: rsf_reference(np.r_[times[:middle], ts], theta0, widths)[3][middle:] @ volume / volume.sum())
+        reference=lambda ts: reference(np.r_[times[:middle], ts])[3][middle:] @ volume / volume.sum())
     result['element_widths_m'] = widths.tolist()
     result['coupled'] = coupled
     result['heat_capacity_J_m3_K'] = capacity
     if coupled:
-        storage = .2/2.2e9+(.8-.2)/1e11
-        beta = .2*2e-4
-        lag = .8**2/(heat.BULK+(heat.SHEAR/3 if dim == 2 else 0)) if method.startswith('pt') else 0.
         epsilon0 = model.read_field(model.frames[0], 'strain')[:, :dim].sum(axis=1)
         balances = []
         for frame in model.frames:
@@ -271,7 +314,8 @@ def rsf_case(exe, folder, dim, dt=.005, steps=12, coupled=False, method='pt1'):
             temperature = model.read_field(frame, 'temperature')[conn].mean(axis=1)
             epsilon = model.read_field(frame, 'strain')[:, :dim].sum(axis=1)-epsilon0
             pending = heat.water.checkpoint_field(model, frame, 'pending pore pressure increment')
-            balance = (storage*pressure+.8*epsilon-beta*(temperature-heat.T0)-lag*pending[conn].mean(axis=1)) @ volume
+            content = STORAGE*pressure+BIOT*epsilon-THERMAL_CONTENT*(temperature-heat.T0)
+            balance = (content-split_storage*pending[conn].mean(axis=1)) @ volume
             balances.append(float(balance))
         assert max(abs(value) for value in balances) < 1e-15, balances
         result['split_fluid_budget_m3'] = balances
