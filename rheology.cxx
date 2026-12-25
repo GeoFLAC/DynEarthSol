@@ -9,6 +9,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "mpi_simulation.hpp"
 #include "matprops.hpp"
 #include "fields.hpp"
@@ -2794,6 +2795,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                    double_vec& dyn_fric_coeff, double_vec& state_variable,
                    bool trial_reference_geometry, bool initial_equilibrium)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Stress, var, var.slip_step_increment)) return;
 #endif

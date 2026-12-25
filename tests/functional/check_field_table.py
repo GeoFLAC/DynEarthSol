@@ -11,6 +11,11 @@ SideProfile, are not checked.
 Every dataset name that is a string in a write or read call must be in a row too. A name that
 the code puts together, such as the side_prof_ ones, is not seen here. And every function that a
 derived() row says rebuilds the field must be defined.
+
+Each function of UPDATE_CALLS must have a MARK_CALL() or a MARK_CALL_IF().
+
+Each function that the time loop, the explicit step, update_mesh() or the isostasy adjustment calls must
+have a row in UPDATE_CALLS or a line in WITHOUT_ROW. A call inside such a function is not seen here.
 """
 import argparse
 from collections import Counter
@@ -21,7 +26,31 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 ROW = re.compile(r'\bF\(\s*(?:"([^"]+)"|([\w.]+))\s*,')
+# The tables that hold no rows of fields.
+OTHER_TABLES = re.compile(r"#define (UPDATE_CALLS)\b.*?\n\n", re.S)
 DERIVED = re.compile(r'\bF\(\s*("[^"]+"|[\w.]+)\s*,\s*derived\("([^"]+)"')
+
+# The parts of dynearthsol.cxx that advance the run, each up to its opening brace.
+LOOPS = {
+    "the time loop": r"while \(continues\(\)\) {",
+    "run_physical_step_explicit()": r"static void run_physical_step_explicit\([^{;]*{",
+    "update_explicit_motion()": r"static inline void update_explicit_motion\([^{;]*{",
+    "update_mesh()": r"static bool update_mesh\([^{;]*{",
+    "the isostasy adjustment": r"for \(int n=0; n<iso_steps; n\+\+\) {",
+}
+# The functions that they call without a row in UPDATE_CALLS. First those whose fields or calls the run
+# checks or that need no row, then those that only report or write, then those that change no field.
+WITHOUT_ROW = set("""
+    run_physical_step_explicit update_explicit_motion update_mesh remesh_if_needed
+    compute_mass refresh_elem_cache build_serpentinization_grid
+
+    calculate_residual_force monitor_write_if_due update_earthquake_tracking handle_ats_output write
+    regular_output_is_due last_frame_step warn print_time_ns get_nanoseconds
+
+    mark_due check_calls require_pt_convergence check_saturation_phase_change
+    has_temperature_transport hydraulic_strain_form hydraulic_mean_stress_source
+    uses_serpentinization_grid can_deposit sediment_limits_dt material_weight side_wall_top_z distributed collect boundary empty resize
+""".split())
 
 
 def without_comments(text):
@@ -74,6 +103,37 @@ def dataset_names(text):
     return found
 
 
+def marked_functions(text):
+    """The name of each function with a MARK_CALL(), without its class."""
+    for match in re.finditer(r"\bMARK_CALL(?:_IF)?\(.*var\);", text):
+        head = re.compile(r"^\w[\w:<>,&* ]*?(\w+)\s*\([^;{]*\)\s*(?:const)?\s*{", re.M)
+        yield [m[1] for m in head.finditer(text, 0, match.start())][-1]
+
+
+def check_marks(table, code):
+    """The functions of UPDATE_CALLS that have no MARK_CALL()."""
+    rows = next(match[0] for match in OTHER_TABLES.finditer(table) if match[1] == "UPDATE_CALLS")
+    marked = set(marked_functions(code))
+    for name in dict.fromkeys(re.findall(r"^ F\(([\w:]+),", rows, re.M)):
+        if name.split("::")[-1] not in marked:
+            yield f"{name}(), which UPDATE_CALLS lists, has no MARK_CALL()"
+
+
+def check_loops(table, main, code):
+    """The functions that the time loop calls and that have no row in UPDATE_CALLS."""
+    rows = next(match[0] for match in OTHER_TABLES.finditer(table) if match[1] == "UPDATE_CALLS")
+    listed = {name.split("::")[-1] for name in re.findall(r"^ F\(([\w:]+),", rows, re.M)}
+    defined = set(re.findall(r"^\s*\w[\w:<>,&* ]*?[ *&:](\w+)\([^;{}]*\)[^;{}()]*{", code, re.M))
+    called = set()
+    for loop, head in LOOPS.items():
+        names = set(re.findall(r"\b(\w+)\(", block(main, head))) & defined - listed
+        called |= names
+        for name in sorted(names - WITHOUT_ROW):
+            yield f"{loop} calls {name}(), which has no row in UPDATE_CALLS"
+    for name in sorted(WITHOUT_ROW - called):
+        yield f"no part of the time loop calls {name}(), which WITHOUT_ROW names"
+
+
 def is_defined(function, text):
     """A definition starts at the head of a line and has a body, not a semicolon."""
     return re.search(rf"^\w[\w:<>,&* ]*\b{function}\([^;{{]*\)[^;{{]*{{", text, re.M) is not None
@@ -88,9 +148,10 @@ def main():
     expected = [m for m in members(parameters, "Variables") if m != "surfinfo"]
     expected += ["surfinfo." + m for m in members(parameters, "SurfaceInfo")]
     table = without_comments((root / "field_table.hpp").read_text())
-    rows = Counter(quoted or member for quoted, member in ROW.findall(table))
+    fields = OTHER_TABLES.sub("", table)
+    rows = Counter(quoted or member for quoted, member in ROW.findall(fields))
 
-    listed = {name.strip(" ?") for text in re.findall(r'"([^"]*)"', table) for name in text.split(",")}
+    listed = {name.strip(" ?") for text in re.findall(r'"([^"]*)"', fields) for name in text.split(",")}
     unlisted = {}
     sources = {source.name: without_comments(source.read_text()) for source in sorted(root.glob("*.cxx"))}
     for source, text in sources.items():
@@ -98,9 +159,11 @@ def main():
             if not any(fnmatchcase(name, pattern) for pattern in listed):
                 unlisted.setdefault(name, source)
 
-    code = "\n".join(sources.values())
+    headers = "\n".join(without_comments(header.read_text()) for header in sorted(root.glob("*.hpp")))
+    code = "\n".join(sources.values()) + headers
     undefined = [(name, function) for name, functions in DERIVED.findall(table)
                  for function in functions.split(", ") if not is_defined(function, code)]
+    mistakes = [*check_marks(table, code), *check_loops(table, sources["dynearthsol.cxx"], code)]
     missing = [m for m in expected if not rows[m]]
     repeated = [name for name, count in rows.items() if count > 1]
     for name in missing:
@@ -111,7 +174,9 @@ def main():
         print(f"{source}: dataset '{name}' is in no row of field_table.hpp")
     for name, function in undefined:
         print(f"{name}: no source file defines {function}(), which its row says rebuilds it")
-    if missing or repeated or unlisted or undefined:
+    for mistake in mistakes:
+        print(mistake)
+    if missing or repeated or unlisted or undefined or mistakes:
         print("Name each dataset in a row. Give each member one row, in an MPI_ section if a "
               "distributed kernel reads it.")
         return 1

@@ -4105,7 +4105,7 @@ void get_input_parameters(const char* filename, Param& p)
             ;
         // The patterns are split across literals: a whole copy in .rodata would surface as a
         // stray match in the very extraction they describe.
-        std::cout << "\nFields of a run and their datasets:\n"
+        std::cout << "\nFields of a run, their datasets and the functions that it must call:\n"
                      "    ./" << exe << " --list-fields\n";
         std::cout << "\nBuild snapshot:\n"
                      "  The build identity is embedded in the executable. A run\n"

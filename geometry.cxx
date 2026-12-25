@@ -15,6 +15,7 @@
 #include "utils.hpp"
 #include "geometry.hpp"
 #include "remesh-scratch.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "hydraulics.hpp"
 #include "bc.hpp"
@@ -239,6 +240,7 @@ void update_volume(const Variables &var)
 
 void update_element_volumes(Variables &var)
 {
+    MARK_CALL(var);
     std::swap(var.volume, var.volume_old);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var)) return;
@@ -248,6 +250,7 @@ void update_element_volumes(Variables &var)
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Dvoldt, var, 0.0)) return;
 #endif
@@ -298,6 +301,7 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 void compute_edvoldt(const Variables &var, double_vec &dvoldt,
                      double_vec &edvoldt)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Edvoldt, var, 0.0)) return;
 #endif
@@ -332,6 +336,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
                 double_vec *stressyy)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 : 0)) return;
 #endif
@@ -1466,6 +1471,7 @@ static double remesh_pore_load(const Variables &var, const double_vec &excess, i
 void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceReference &surface, RemeshScratch &rs)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Transfer the stress relative to the reference pressure (rock and loading water) and excess
     // pore load.
@@ -1508,6 +1514,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
                       const tensor_t &stress, const double_vec *stressyy,
                       tensor_t *stress_n, double_vec *stressyy_n)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
     // the OLD mesh, after center_stress_to_ref removed the reference loads.
@@ -1763,6 +1770,7 @@ bool can_deposit(const Param& param, const Variables& var, int step)
 
 double compute_dt(const Param& param, Variables& var)
 {
+    MARK_CALL(var);
     const bool fixed_step = param.control.fixed_dt != 0;
     if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 

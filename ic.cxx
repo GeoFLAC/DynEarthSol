@@ -6,6 +6,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "matprops.hpp"
 #include "markerset.hpp"
@@ -374,6 +375,7 @@ void initial_stress_state(const Param &param, const Variables &var,
                           tensor_t &stress, double_vec &stressyy, double_vec &old_mean_stress, tensor_t &strain,
                           double &compensation_pressure)
 {
+    MARK_CALL(var);
     if (param.control.gravity == 0) {
         compensation_pressure = 0;
         if (param.ic.initial_stress_option == 1)
@@ -664,12 +666,14 @@ void initial_weak_zone(const Param &param, int nelem, const array_t &coord_all,
 void initial_weak_zone(const Param &param, const Variables &var,
                        double_vec &plstrain)
 {
+    MARK_CALL(var);
     initial_weak_zone(param, var.nelem, *var.coord, *var.connectivity, plstrain);
 }
 
 void initial_friction_coeff(const Param &param, const Variables &var,
                             double_vec &friction_coeff)
 {
+    MARK_CALL(var);
     const auto get_param_value = [](const double_vec& values, int m) -> double {
         if (values.empty()) return 0.0;
         if (values.size() == 1) return values[0];
@@ -699,6 +703,7 @@ void initial_friction_coeff(const Param &param, const Variables &var,
 void initial_state_variable(const Param &param, const Variables &var,
                             double_vec &state_variable)
 {
+    MARK_CALL(var);
     const auto get_param_value = [](const double_vec& values, int m) -> double {
         if (values.empty()) return 0.0;
         if (values.size() == 1) return values[0];
@@ -859,6 +864,7 @@ void initial_temperature(const Param &param, const Variables &var,
                          double_vec &temperature, double_vec &radiogenic_source,
                          double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, const int_vec2D& markers_in_elem)
 {
+    MARK_CALL(var);
     switch(param.ic.temperature_option) {
     case 0:
         {

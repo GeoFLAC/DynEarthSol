@@ -59,6 +59,7 @@ void init_var(const Param& param, Variables& var)
     var.func_time.phase_change_time = 0;
     var.func_time.surface_time = 0;
     var.func_time.start_time = get_nanoseconds();
+    create_marks(var);
     var.init_elem_size_n = new double_vec(0);
     var.refined_elem_size_n = new double_vec(0);
     var.reference_frame_time = 0.0;
@@ -144,6 +145,7 @@ void init(const Param& param, Variables& var)
 
     gwb_build(param);   // ic options 936 query the world from meshing on
     create_new_mesh(param, var);
+    mark_due(field_table::INIT, param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
     validate_stress_remap_boundaries(param, var);
@@ -241,6 +243,7 @@ void init(const Param& param, Variables& var)
     #pragma acc wait
     *var.refined_elem_size_n = *var.init_elem_size_n;
 
+    check_calls(var, "init() skipped ");
     report_mesh_info(var, "initial");
 
 }
@@ -1342,6 +1345,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
     const int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
 
     for (int n=0; n<iso_steps; n++) {
+        mark_due(field_table::ISOSTASY, param, var);
         update_strain_rate(var, *var.strain_rate);
         compute_dvoldt(var, *var.ntmp, *var.etmp);
         compute_edvoldt(var, *var.ntmp, *var.edvoldt);
@@ -1380,7 +1384,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
         }
 
         update_mesh(param, var);
-
+        check_calls(var, "The isostasy adjustment skipped ");
     }
     if (iso_steps > 0 && !param.control.use_global_velocity_scaling)
         var.dt = compute_dt(param, var);
@@ -1755,6 +1759,7 @@ int main(int argc, const char* argv[])
 #ifdef NPROF_DETAIL
         nvtxRangePush("kernel");
 #endif
+        mark_due(field_table::STEP, param, var);
         const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;

@@ -9,6 +9,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "hydraulics.hpp"
@@ -738,6 +739,7 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var)
 void initial_hydrostatic_state(const Param &param, const Variables &var,
                                double_vec &ppressure, double_vec &pending_pressure_drop)
 {
+    MARK_CALL(var);
     const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
@@ -928,6 +930,7 @@ static void commit_plastic_pore_content(const Variables &var)
 void update_porosity(const Param &param, const Variables &var)
 {
     if (!var.pore_strain) return;
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Porosity, var)) return;
 #endif
@@ -982,6 +985,7 @@ void update_porosity(const Param &param, const Variables &var)
 void update_old_mean_stress(const Param& param, const Variables& var, const tensor_t& stress,
                    double_vec& old_mean_stress)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::OldMeanStress, var, 0.0)) return;
 #endif
@@ -1416,6 +1420,7 @@ void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &p, double_vec &dp, double_vec &rate,
                          elem_cache &work, const tensor_t &stress, const double_vec &old_stress)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PorePressure, var, 0.0)) return;
 #endif
@@ -1975,6 +1980,7 @@ static double elastic_shear_norm(const Variables &var, int e, double shear)
 void HydraulicStep::begin(const Param &param, const Variables &var)
 {
     if (!var.fixed_stress_buffer && !var.recoverable_dilation) return;
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PoreStart, var)) return;
 #endif
@@ -2216,6 +2222,7 @@ double HydraulicStep::prepare_motion(const Param &param, Variables &var, bool tr
 void HydraulicStep::advance(const Param &param, Variables &var)
 {
     if (!var.fixed_stress_buffer) return;
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::FluidStep, var)) return;
     auto *mpi = var.mpi && var.mpi->in_kernel() ? var.mpi : nullptr;

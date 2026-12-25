@@ -1135,6 +1135,9 @@ struct Variables {
     int info_display_next_step;
     Time func_time;
     Output *output = nullptr;
+    // Of field_table.hpp, only in a build with fieldcheck=1:
+    int_vec *stale_fields = nullptr;   // one mark per member and row of UPDATE_CALLS
+    struct FieldWatch *field_watch = nullptr;
 
     int nnode;
     int nelem;
