@@ -59,7 +59,7 @@ as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $
 today. With pore fluid, the body force of an element uses the bulk density of its solid and
 water, and only the saturated share of the water weight in partly saturated pores. An elastic
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
-their boundary forces.
+their boundary forces. The force before damping is kept as the residual force.
 
 ### 2.1.1 Damping
 
