@@ -1,0 +1,358 @@
+# The time step of DynEarthSol
+
+This note describes one time step of the main loop (`main()` in `dynearthsol.cxx`). It
+follows the method section of Choi et al. (2013), and its sections are
+numbered as Section 2 there. Equation numbers such as (C13-8) refer to that paper; the others
+are numbered here. Where the code keeps the 2013 algorithm, the note says so and gives only
+what changed.
+
+## 2.0 Overview of a step
+
+The loop advances the time by the current step, $t^{n+1} = t^n + \Delta t^n$, and then
+performs, in this order:
+
+1. the temperature update (section 2.5);
+2. the mechanical step, either explicit (sections 2.1–2.4) or pseudo-transient (section 2.7);
+3. the pore-pressure and porosity updates (section 2.6);
+4. every 10 steps, the phase changes (section 2.8);
+5. the velocity boundary conditions, then the mesh update: node positions, surface processes,
+   element volumes, nodal masses and the next time step (sections 2.1.2, 2.1.3, 2.4, 2.8);
+6. the objective rotation of stress and strain (section 2.3.6);
+7. monitor and frame output;
+8. at each quality check, every `mesh.quality_check_step_interval` steps (default 100),
+   the mesh-quality test and, if needed, remeshing (section 2.9).
+
+Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
+changes and, when no other branch has chosen it, the next time step), and every quality
+check (surface marker correction, remeshing and the end of an averaging window).
+
+## 2.1 Equation of motion
+
+The momentum balance (C13-1) is solved in Lagrangian form on linear triangles (2D) or
+tetrahedra (3D), with displacement, velocity, force and temperature on the nodes and
+stress, strain and material properties constant in each element. The nodal equation is
+(C13-2),
+
+$$
+m_a \mathbf a_a = \mathbf f_a = \mathbf f_a^{\rm int} + \mathbf f_a^{\rm bc} + \mathbf f_a^{\rm ext},
+\tag{1}
+$$
+
+with the internal force (C13-4), boundary tractions (C13-5) and body force (C13-6) assembled
+as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $\mathbf f_a$
+today. With pore fluid, the body force of an element uses the bulk density of its solid and
+water, and only the saturated share of the water weight in partly saturated pores. An elastic
+(Winkler) foundation, a pushing platen and prescribed traction boundaries add their
+boundary forces. The assembly keeps an undamped copy of the force for the residual
+$\|\mathbf f\|$ that reports how close the step is to equilibrium.
+
+### 2.1.1 Damping
+
+The default damping (`control.damping_option = 1`, `damping_factor` $c_d = 0.8$) is that of
+(C13-8):
+
+$$
+f_{a,i} \leftarrow f_{a,i} - c_d \,\mathrm{sgn}(u_{a,i})\,|f_{a,i}| , \tag{2}
+$$
+
+applied where $|u_{a,i}| > 10^{-13}$ m/s. Option 2 damps in proportion to the force,
+$f \leftarrow (1-c_d) f$; option 3 damps when force and velocity are parallel and weakly
+amplifies otherwise; option 4 takes the larger of the force term (2) and a critical viscous
+term $2\sqrt{m_a Y_a}\,u_{a,i}$, with $Y_a$ the lumped Young's modulus. An optional
+high-pass damping (`control.has_highpass_damping`) removes the fluctuating part of the
+velocity about a running mean $\bar{\mathbf u}_a$:
+
+$$
+\mathbf f_a \leftarrow \mathbf f_a - m_a(\mathbf u_a - \bar{\mathbf u}_a)\,
+\frac{1-e^{-\alpha\Delta t}}{\Delta t} , \tag{3}
+$$
+
+where $\alpha$ is `control.highpass_damping_rate` and $\bar{\mathbf u}_a$ relaxes toward
+$\mathbf u_a$ over `control.highpass_averaging_time`, once per step after the boundary
+conditions.
+
+### 2.1.2 Mass scaling
+
+In quasi-static runs (`control.is_quasi_static`, the default) the nodal mass uses a
+fictitious density, as in (C13-9) (`compute_mass()` in `geometry.cxx`):
+
+$$
+\rho_f = \frac{K}{(c_1 V)^2}, \qquad m_a = \sum_{e \ni a} \frac{\rho_f \Omega_e}{M} , \tag{4}
+$$
+
+with $K$ the element bulk modulus, $c_1$ = `control.inertial_scaling` (default $10^5$) and
+$M$ the number of element vertices. By default $V$ is the largest prescribed boundary
+speed. With global velocity scaling (`control.use_global_velocity_scaling`), $V$ is instead
+the largest element speed $|\mathbf u|_{\max}$ in the model, so the inertia follows the
+fastest motion, for example a rupture, and the scaled wave speed is capped by the physical one:
+
+$$
+\rho_f = \frac{K}{\min\!\left(c_1\,|\mathbf u|_{\max},\ \sqrt{M_s/\rho}\right)^2} , \tag{5}
+$$
+
+with $\rho$ the physical density and $M_s$ the shear modulus by default
+(`control.mass_scaling_reference_speed = shear`) or the bulk modulus. The fictitious density
+then never falls below $\rho K/M_s$. In dynamic runs the
+physical density is used; with pore fluid, the bulk density of solid and water. The same pass
+lumps the thermal capacitance (C13-41) and, with hydraulic diffusion, the hydraulic storage.
+
+### 2.1.3 Time step
+
+The next step (`compute_dt()` in `geometry.cxx`) is the smallest of the limits that apply,
+times `control.dt_fraction` (default 1):
+
+$$
+\Delta t = c_{\Delta t}\,\min\!\left(
+\frac{h_{\min}}{2 c_1 V},\ \frac{h_{\min}}{2V},\ \frac{\eta_{\min}}{2G},\
+\frac{h_{\min}^2}{2\kappa},\ \Delta t_{\rm hydro},\ \Delta t_{\rm RSF},\ \Delta t_{\rm adv}
+\right) , \tag{6}
+$$
+
+with $h_{\min}$ the smallest element height. The terms are the scaled elastic wave (in
+dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material), the advection of the mesh, the Maxwell relaxation
+time, thermal diffusion, the hydraulic diffusion and wave limits (the diffusion limit times
+`control.hydraulic_dt_multiplier` when the pressure is subcycled), the change of the
+rate-and-state state variable per step when `control.rsf_dtheta_max` is set, and Darcy heat
+advection. A prescribed `control.fixed_dt` replaces the dynamic value. With global velocity
+scaling, $V$ in the first two terms is $|\mathbf u|_{\max}$, and the elastic limit is kept no
+smaller than $\min_e h_e\big/\!\left(5\sqrt{M_s/\rho}\right)$, the step that the density
+floor of (5) allows.
+
+## 2.2 Nodal mixed discretization
+
+### 2.2.1 Strain rate
+
+The antilocking correction of the strain rate is that of (C13-10)–(C13-14): the
+volume-weighted nodal average of the volumetric strain rate (`compute_dvoldt()`),
+
+$$
+\dot\epsilon_a = \frac{\sum_{e\ni a} \mathrm{tr}(\dot{\boldsymbol\epsilon}_e)\,\Omega_e}
+{\sum_{e\ni a}\Omega_e} , \tag{7}
+$$
+
+is averaged back to each element (`compute_edvoldt()`), $\bar{\dot\epsilon}_e = \frac1M\sum_{a\in e}\dot\epsilon_a$,
+and replaces the isotropic part of the element strain rate (C13-14) in the strain and stress
+updates. In plane strain the in-plane trace is the volumetric rate, since
+$\dot\epsilon_{yy} = 0$.
+
+### 2.2.2 Mixed stress
+
+The same averaging is now also applied to the isotropic part of the stress increment
+(`NMD_stress()`, on by default, `control.is_using_mixed_stress`). With
+$\Delta\tau_e = \Delta\,\mathrm{tr}(\boldsymbol\sigma_e)$ the change of the stress trace in
+the stress update of this step,
+
+$$
+\Delta\tau_a = \frac{\sum_{e\ni a}\Delta\tau_e\,\Omega_e}{\sum_{e\ni a}\Omega_e},\qquad
+\overline{\Delta\tau}_e = \frac1M\sum_{a\in e}\Delta\tau_a,\qquad
+\sigma_{e,ii} \leftarrow \sigma_{e,ii} + \frac{\overline{\Delta\tau}_e - \Delta\tau_e}{D} , \tag{8}
+$$
+
+for each normal component $i$, with $D$ = NDIMS, or NDIMS + 1 with the out-of-plane stress
+$\sigma_{yy}$ in plane strain. The trace increment of each element thus becomes the smoothed
+one, while the deviatoric stress is unchanged; this smooths the element-to-element pressure
+oscillations of nearly incompressible plastic and viscous flow. The initial isostasy adjustment
+(`ic.isostasy_adjustment_time_in_yr`), which steps the same equations before the main loop,
+applies it after each stress update as well.
+
+## 2.3 Constitutive update
+
+The stress update (`update_stress()` in `rheology.cxx`) runs element by element. The strain
+is accumulated with the corrected strain rate (C13-15), $\boldsymbol\epsilon^{t+\Delta t} =
+\boldsymbol\epsilon^t + \Delta t\,\dot{\boldsymbol\epsilon}^{t+\Delta t}$, and the increment
+$\Delta\boldsymbol\epsilon$ drives the rheology chosen by `mat.rheology_type`.
+
+### 2.3.1 Elastic, viscous and Maxwell
+
+Elastic stress follows Hooke's law with $K$ and $G$. The viscous rheology replaces the
+deviatoric stress by $2\eta\,\mathrm{dev}(\dot{\boldsymbol\epsilon})$ and keeps an elastic
+volumetric response. The Maxwell update is (C13-16)–(C13-18). The viscosity comes from a
+temperature- and strain-rate-dependent power law, bounded by `mat.min_viscosity` and
+`mat.max_viscosity`. Transversely isotropic elasticity and viscosity replace $K$, $G$ and
+$\eta$ by their tensors where they are set.
+
+### 2.3.2 Elastoplasticity
+
+The elastoplastic update is the Mohr–Coulomb return mapping of (C13-19)–(C13-32): an elastic
+trial stress, the shear and tensile yield functions (C13-20)–(C13-21), the decision
+function (C13-22) between them, and a return in principal stresses with the dilation angle
+of the flow potential (C13-23)–(C13-24). Cohesion, friction and dilation soften linearly with
+the accumulated plastic strain between `mat.pls0` and `mat.pls1`. The plastic strain
+increment of the step is kept for output and for the earthquake detection.
+
+Three extensions enter the return. With pore pressure, the yield test uses the effective
+stress $\boldsymbol\sigma' = \boldsymbol\sigma + b\,p\,\mathbf I$ (tension positive), with
+$b$ = `mat.failure_pressure_coeff` (default 1, Terzaghi's effective stress). The pressure of a
+dilating element is predicted within the step: with the lumped Darcy operator giving a
+relaxation rate $D/S$, the return integrates
+
+$$
+S\,\frac{dp}{dt} + D\,(p - p_0) = q_{\rm in} - (b - \alpha)\,\frac{d\epsilon_p^v}{dt} \tag{9}
+$$
+
+over the step at constant plastic strain rate, with $q_{\rm in}$ the inflow from frozen
+neighbours and $\epsilon_p^v$ the plastic volume change. Only the yield estimate sees this
+prediction; the transport of section 2.6 advances the water with the accepted plastic volume.
+With evolving porosity, compaction and dilation follow the pore volume, and dilation stops at
+the critical state. A return that finds no admissible stress stops the run with a message,
+rather than accepting a stress outside the yield surface.
+
+### 2.3.3 Elasto-visco-plasticity
+
+For `elasto-visco-plastic`, both the Maxwell stress $\boldsymbol\sigma_{\rm ve}$ and the
+elastoplastic stress $\boldsymbol\sigma_{\rm ep}$ are computed, and the one with the smaller
+second invariant is kept, as in the 2013 paper.
+
+### 2.3.4 Duvaut–Lions regularization
+
+The `*-duvautlions` rheologies relax the plastic return over a time $\tau$
+(`mat.duvaut_lions_time`):
+
+$$
+\boldsymbol\sigma^{t+\Delta t} = \boldsymbol\sigma_{\rm trial} + w\,(\boldsymbol\sigma_{\rm ret} - \boldsymbol\sigma_{\rm trial}),
+\qquad w = \frac{\Delta t}{\tau + \Delta t} , \tag{10}
+$$
+
+where $\boldsymbol\sigma_{\rm ret}$ is the rate-independent return. The plastic strain
+increment, the plastic volume change and the pore-pressure response (9) to that volume are
+scaled by the same $w$. $\tau = 0$ recovers the rate-independent return. The stress
+may then stay outside the yield surface by an overstress that decays over $\tau$. This
+introduces a length scale set by $\tau$ and the slip rate, which reduces the mesh dependence of
+a shear band's width; it does not remove it once the band is narrower than about three elements.
+
+### 2.3.5 Rate-and-state friction
+
+For `elasto-plastic-rate-state-friction`, the friction coefficient of the shear yield function
+follows a rate-and-state law, with $\mu_0$ the tangent of the softened friction angle.
+`mat.state_var_model` chooses the state evolution: by default (0) friction is at steady state,
+$\mu = \mu_0 + (a-b)\ln(V/V_0)$, with no state variable; with the aging (1) or slip (2) law
+for the state variable $\theta$,
+$\mu = \mu_0 + a\ln(V/V_0) + b\ln(V_0\theta/D_c)$. The slip rate $V$ is by default the element
+velocity projected onto the direction of maximum shear inferred from the stress, or
+$V = 2w\dot\epsilon_{II}$ with $w$ the element's smallest altitude
+(`control.rsf_slip_rate_projection_option`). With global velocity scaling, the mass and time
+step of section 2.1.2 follow the slip, so one run covers interseismic loading and rupture.
+
+Prescribed fault slip (`slip_source.slip_option`) adds an eigenstrain to a band of elements.
+Only the remainder of the strain increment loads the stress.
+
+### 2.3.6 Objective rotation
+
+The Jaumann rotation (C13-33)–(C13-35) is applied after the mesh update of section 2.4, to
+both stress and strain, with the time step of the step just taken (`rotate_stress()`). It
+uses the spin of the current velocity.
+
+## 2.4 Velocity and displacement update
+
+The velocity is updated with the damped acceleration (C13-36),
+
+$$
+\mathbf u_a^{t+\Delta t} = \mathbf u_a^t + \Delta t\,\frac{\mathbf f_a}{m_a} , \tag{11}
+$$
+
+then the platen and velocity boundary conditions are imposed (`apply_platen_velocity()`,
+`apply_vbcs()`). Boundaries can be slant (a frame turned to each facet's normal), and each side
+can prescribe its components independently. On a moving mesh (`control.has_moving_mesh`) the
+node positions follow (C13-37), $\mathbf x_a^{t+\Delta t} = \mathbf x_a^t + \Delta t\,
+\mathbf u_a^{t+\Delta t}$ (`update_coordinate()`), followed by the surface processes
+(section 2.8), the element volumes and shape-function derivatives, and the masses and time step
+of sections 2.1.2 and 2.1.3.
+
+## 2.5 Thermal evolution
+
+The heat equation (C13-38) is integrated explicitly on the lumped capacitance (C13-39)–(C13-42)
+(`update_temperature()`), at the start of the step. It is subcycled when the conduction or
+advection limit is shorter than the mechanical step. Terms beyond the 2013 conduction: an
+anisotropic conductivity tensor, radiogenic heating, shear heating (the accepted nonelastic
+work of the previous step, `control.has_shear_heating`), Darcy heat advection by the pore fluid
+and thermal pressurization when hydraulic diffusion is on, and point heat sources.
+
+## 2.6 Pore fluid
+
+With `control.has_hydraulic_diffusion`, the pore pressure $p$ on the nodes obeys Biot's
+poroelasticity,
+
+$$
+S\,\dot p = \nabla\!\cdot\!\left(\frac{k}{\mu_f}(\nabla p - \rho_f\mathbf g)\right) - \alpha\,\dot\epsilon_v , \tag{12}
+$$
+
+with storage $S$, permeability $k$, fluid viscosity $\mu_f$ and Biot coefficient $\alpha$
+(`update_pore_pressure()` in `hydraulics.cxx`). With the poroelastic feedback
+(`control.has_poroelastic_pressure_feedback`, on by default) $S$ is the inverse Biot modulus;
+without it, the reduced storage of the flow model. Further sources add to the right side when
+enabled: the plastic pore-volume change, thermal pressurization
+(`control.has_thermal_pressurization`), exchange with a matrix pressure
+(`mat.dual_porosity_exchange`), and wells and point sources. The volumetric coupling term is evaluated
+either from the strain (before the stress update, which then reads the new pressure) or from
+the mean-stress change (after it), depending on the formulation. The update is explicit and
+can be subcycled (`control.hydraulic_dt_multiplier`). With `control.fluid_mass_option = 1`,
+the finite-density form conserves water mass instead, with partly saturated pores, evolving
+pore volume and local recovery of pressure after remeshing; its transport runs after the mesh
+update and recomputes force and velocity with the new pressure. The porosity then follows its
+model (`control.porosity_evolution_option`): fixed, elastic-plus-plastic, or with a separate
+plastic (structural) porosity for the permeability.
+
+## 2.7 The pseudo-transient alternative
+
+With `control.has_PT`, the explicit mechanical step of sections 2.1–2.4 is replaced by a
+pseudo-transient iteration to equilibrium within each physical step
+(`run_physical_step_pt()`). Each trial restores the mechanical state at the start of the step,
+evaluates the full constitutive update of section 2.3 over the physical $\Delta t$ on the fixed
+reference geometry, applies the mixed stress (8), and assembles the force. With pore fluid,
+each trial also projects the pressure response to its deformation; the transport is committed
+only after the solve accepts the state. Iterations stop when the projected undamped residual
+meets $R \le \max(R_{\rm abs} + R_{\rm rel}R_0,\ R_{\rm round})$, where $R_{\rm round}$ is
+$1000\,\epsilon$ times the rms of the assembled forces, so a step that starts near equilibrium
+can still converge; `control.PT_use_running_scale` replaces the first term by $10^{-6}$ times
+the largest initial residual so far. The accepted state is then committed once; a solve that
+fails restores the state at the start of the step and stops the run. Mesh motion and
+surface processes run after the solve, as in the explicit path.
+
+## 2.8 Surface processes, phase changes and markers
+
+After the nodes move, the surface processes (`control.surface_process_option`) change the
+elevation of the top nodes: diffusion, sediment deposition, or coupling to the landscape model
+GoSPL. The top elements then receive their volume change, and new sediment dilutes their
+accumulated plastic strain by the ratio of old to new volume. Markers in the top elements are
+corrected for the surface change, and sediment markers are created, at each quality check.
+
+Every 10 steps, the phase changes convert the material of markers that cross a
+pressure–temperature reaction boundary (for example, oceanic crust to eclogite, or mantle to
+serpentinite, `mat.phase_change_option`), and the element composition is updated from them.
+
+## 2.9 Remeshing
+
+At each quality check the mesh is tested (`remesh_if_needed()`): the smallest element quality
+against `mesh.min_quality` (default 0.4), and, with `mesh.remeshing_option` 1 or 13, the
+distance of the bottom (and, for 13, the side walls) from their initial planes against
+`mesh.max_boundary_distortion` times `mesh.resolution`. A wall can pass that limit by up to one
+check interval of motion before it is restored. When a test fails, the boundaries are restored
+to their planes, nodes too close to a restored plane are deleted, and a new mesh is built, with
+Triangle or TetGen as in the 2013 paper or with MMG, which adapts the element size to a metric
+(for example finer where plastic strain localizes). Under option 13, material entering through
+a side wall gets the structure recorded at that wall.
+
+The fields move to the new mesh in three ways. Nodal fields are interpolated linearly, as in
+the 2013 paper. Element fields use nearest-neighbour or superconvergent patch recovery for the
+stress, or, when enabled, the conservative overlap transfer of (C13-43)–(C13-45),
+
+$$
+\chi'_q = \frac{1}{\Omega_q}\sum_{p}\chi_p\,\Omega_{p\cap q} , \tag{13}
+$$
+
+with exact simplex intersections for plastic strain, temperature, materials, radiogenic heat and
+pore water. Markers keep their positions and are relocated in the new mesh; empty elements are
+refilled. The stress can then be re-equilibrated (`mesh.force_balanced_stress_remap`).
+
+## 2.10 Output
+
+Frames are written on a time or step schedule, or, with global velocity scaling, more often
+during an earthquake (`sim.earthquake_output_step_interval`). Each frame is a VTKHDF file that
+ParaView reads directly and that also holds the checkpoint data, so a run can restart from any
+frame. Averaged fields over a check interval can be written instead of the instantaneous ones.
+
+## Reference
+
+Choi, E., Tan, E., Lavier, L. L., and Calo, V. M. (2013). DynEarthSol2D: An efficient
+unstructured finite element method to study long-term tectonic deformation. *J. Geophys. Res.
+Solid Earth*, 118, 2429–2444. doi:10.1002/jgrb.50148
