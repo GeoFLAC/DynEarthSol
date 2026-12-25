@@ -13,6 +13,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "mpi_simulation.hpp"
 
 #include "barycentric-fn.hpp"
@@ -4425,6 +4426,7 @@ void restore_side_fields(const Param &param, Variables &var,
                          AveragedFields *averages)
 {
     if (param.mesh.remeshing_option != 13) return;
+    MARK_CALL(var);
 
     // Accumulate each profiled wall's signed shift back to its plane.
     // prepare_side_inflow() kept only receiving walls and prescribed inlets.
@@ -7402,6 +7404,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #endif
 
     PROFILE_RANGE(__FUNCTION__);
+    mark_due(field_table::REMESH, param, var);
     correct_pending_markers(param, var);
     // Where the sources sit in the material, to place them again on the new mesh.
     const SourcePositions sources = source_positions(var);

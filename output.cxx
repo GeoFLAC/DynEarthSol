@@ -402,9 +402,57 @@ std::string flag_names(unsigned flags, const char* const (&names)[N])
     return set.empty() ? "-" : set;
 }
 
-const char* const cadences[] = {"init", "remesh", "check", "slow", "step", "frame", "new dt", "surface"};
+const char* const cadences[] = {"init", "remesh", "event", "check", "slow", "step", "frame",
+                                "isostasy", "new dt", "surface"};
 
 } // anonymous namespace
+
+
+void create_marks(Variables& var)
+{
+    if (!field_table::field_check) return;
+    var.field_watch = new FieldWatch;
+    var.stale_fields = new int_vec(field_table::mark_count, 0);
+}
+
+
+void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    FieldWatch& watch = *var.field_watch;
+    if (cadence == STEP || cadence == REMESH) watch.in_step = cadence == STEP;
+
+    // The cadences of UPDATE_CALLS that begin now.
+    const unsigned now = cadence == STEP && (var.steps + 1) % slow_updates_interval == 0 ? STEP|SLOW : cadence;
+    // A function may run in a step if a row says so, or if no row of a step applies to this run.
+    char applies[call_count] = {}, runs[call_count] = {}, has_step[call_count] = {};
+    int row = 0;
+#define IF_DUE(name, call_cadence, when) { \
+        constexpr int first = position(call_names, #name); \
+        const bool is_wanted = when; \
+        if (((call_cadence) & now) && is_wanted) mark_stale(var, {member_count + row}); \
+        if ((call_cadence) & (STEP|SLOW|EVENT)) { \
+            has_step[first] = 1; \
+            applies[first] |= is_wanted; \
+            runs[first] |= is_wanted && ((call_cadence) & (now|EVENT)); \
+        } \
+    } ++row;
+    UPDATE_CALLS(IF_DUE)
+#undef IF_DUE
+    watch.may_run.resize(call_count);
+    for (int i = 0; i < call_count; ++i) watch.may_run[i] = has_step[i] && (runs[i] || !applies[i]);
+}
+
+
+void check_calls(const Variables& var, const char *where)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    for (int i = member_count; i < mark_count; ++i)
+        if ((*var.stale_fields)[i])
+            stop(where, call_names[i - member_count], "(), at step ", var.steps, ".");
+}
 
 
 template <class T> static bool is_null(const T&) { return false; }
@@ -452,6 +500,7 @@ void Output::check_frame(const Variables& var, const std::set<std::string>& name
         stop("Output: the frame holds '", *unlisted.begin(), "', which field_table.hpp does not list "
              "for this run.");
 
+    check_calls(var, "Output: before this frame, the run skipped ");
 }
 
 
@@ -459,6 +508,7 @@ void check_remesh(const Param& param, const Variables& var)
 {
     using namespace field_table;
     if (!field_check) return;
+    check_calls(var, "The remesh skipped ");
     check_allocated(param, var);
 
     const std::size_t nn = var.nnode, ne = var.nelem;
@@ -547,12 +597,23 @@ namespace {
 std::string condition(std::string text)
 {
     if (text == "ALWAYS" || text == "true") return "always";
+    if (text == "false") return "when another function makes it due";
     for (const char *name : {"param.", "var.", "MatProps::"})
         for (std::size_t at; (at = text.find(name)) != std::string::npos; )
             text.erase(at, std::strlen(name));
     for (std::size_t at = 0; (at = text.find('|', at)) != std::string::npos; at += 2)
         text.insert(at, 1, '\\');   // a bare | ends a markdown cell
     return text;
+}
+
+// The members whose rows name a call.
+std::string changed_by(const char *call)
+{
+    std::string fields;
+    for (int i = 0; i < field_table::member_count; ++i)
+        if (field_table::holds_name(field_table::member_kinds[i].calls, call))
+            fields += (fields.empty() ? "" : ", ") + std::string(field_table::member_names[i]);
+    return fields.empty() ? "-" : fields;
 }
 
 void print_section(std::ostream& out, const char *title, std::initializer_list<field_table::Row> rows)
@@ -587,7 +648,7 @@ void print_section(std::ostream& out, const char *title, std::initializer_list<f
 void print_field_table(std::ostream& out)
 {
     using namespace field_table;
-    out << "The fields of a run, from field_table.hpp.\n\n"
+    out << "The fields of a run and the functions that it must call, from field_table.hpp.\n\n"
            "- role: state is needed to continue the run, derived is rebuilt from the state, output is\n"
            "  for the user, scratch holds nothing between its uses, and no code reads an unused field.\n"
            "- can change at: step, any step; slow, every " << slow_updates_interval << " steps; check, each step with a mesh\n"
@@ -612,6 +673,19 @@ void print_field_table(std::ostream& out)
     print_section(out, "Mesh management, markers, output and surface", {RANK_ZERO_FIELDS(MEMBER_ROW)});
     print_section(out, "Unused members", {UNUSED_FIELDS(MEMBER_ROW)});
     print_section(out, "Other data and computed datasets", {OTHER_DATA(OTHER_ROW)});
+
+    out << "\n## Functions that the run must call, in this order\n\n"
+           "init is once, in init(), slow every " << slow_updates_interval << " steps, and isostasy every step of the isostasy\n"
+           "adjustment. A function that is called at several places has a row for each, and event is a call\n"
+           "without a fixed place. changes: the fields that the call can change in a step, without scratch.\n"
+           "Not here: the time loop itself, main above, and compute_mass() and refresh_elem_cache(), which\n"
+           "only a changed input needs.\n\n"
+           "| function | called in each | when | changes |\n|---|---|---|---|\n";
+#define PRINT_CALL(name, cadence, when) \
+    out << "| " #name " | " << flag_names(cadence, cadences) << " | " << condition(#when) << " | " \
+        << ((cadence) & (STEP|SLOW|EVENT) ? changed_by(#name) : "-") << " |\n";
+    UPDATE_CALLS(PRINT_CALL)
+#undef PRINT_CALL
 }
 
 
@@ -1008,6 +1082,7 @@ void Output::hold_window_averages(const Variables& var)
 
 void Output::average_fields(Variables& var)
 {
+    MARK_CALL(var);
     // The step on which the average_fields() below opens a window, here or on the compute ranks.
     if (var.steps % average_interval == 1) {
         window_opened_ = true;

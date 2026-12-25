@@ -21,7 +21,11 @@ void print_field_table(std::ostream& out);
 // check_remesh(): stops if the run holds a nodal, element or surface array that is not allocated.
 void check_allocated(const Param& param, const Variables& var);
 
-// At the end of remesh(): stops if a nodal or element array does not have the length of the new mesh.
+// Stops if a function of UPDATE_CALLS is still due. where: the start of the message.
+void check_calls(const Variables& var, const char *where);
+
+// At the end of remesh(): stops if it skipped a function of UPDATE_CALLS, or if a nodal or element
+// array does not have the length of the new mesh.
 void check_remesh(const Param& param, const Variables& var);
 
 // At the end of restart(): stops if a field that the table says is read was not, or if one was
@@ -85,7 +89,8 @@ private:
     // written at a fatal error.
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
                 CheckpointStage stage=checkpoint_regular);
-    // Stops if a frame's datasets are not those of field_table.hpp or in another group.
+    // Stops if a frame's datasets are not those of field_table.hpp or in another group, or if the run
+    // skipped a function of UPDATE_CALLS.
     // checkpoint_names: the names of its /Checkpoint group.
     void check_frame(const Variables& var, const std::set<std::string>& names,
                      const std::set<std::string>& checkpoint_names);
