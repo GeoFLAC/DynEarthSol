@@ -1,11 +1,16 @@
 #ifndef DYNEARTHSOL3D_OUTPUT_HPP
 #define DYNEARTHSOL3D_OUTPUT_HPP
 
+#include <iosfwd>
+
 #include "parameters.hpp"
 #include "runtime_info.hpp"
 
 class HDF5Output;
 class HDF5Input;
+
+// Prints field_table.hpp as markdown.
+void print_field_table(std::ostream& out);
 
 class Output
 {

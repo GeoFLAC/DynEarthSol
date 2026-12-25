@@ -680,11 +680,11 @@ INCS =	\
 	mmg_utils.hpp \
 	mpi_simulation.hpp \
 	mpi_partition.hpp \
-	mpi_local_fields.hpp \
 	mpi_transport.hpp \
 	mpi_halo_kernels.hpp \
 	mpi_acc.hpp \
 	exit_codes.hpp \
+	field_table.hpp \
 	monitor.hpp \
 	nn-interpolation.hpp \
 	output.hpp \

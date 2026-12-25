@@ -294,10 +294,11 @@ changes any field must therefore not be on the list; one that only reads
 fields or computes scalars may be added to it.
 
 **6. Fields and offload.** A new per-node or per-element field of `Variables`
-goes into `mpi_local_fields.hpp`, or compact meshes never get it.
-`tests/functional/mpi/check_mpi_fields.py` fails for a field allocated with
-`new` that is in neither that list nor its own list of fields that never leave
-rank 0. An OpenACC loop that can also run on rank 0's management mesh needs
+that a distributed kernel reads goes into an `MPI_` section of `field_table.hpp`,
+or compact meshes never get it.
+`tests/functional/check_field_table.py` fails for a member of `Variables`
+without a row there, but it cannot tell whether the section is the right one.
+An OpenACC loop that can also run on rank 0's management mesh needs
 `if(des_acc_offload_enabled())`; in a GPU MPI build that mesh stays on the host.
 
 **Options.** An MPI build accepts only the checked values of the options that
