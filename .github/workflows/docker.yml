@@ -1,7 +1,9 @@
 name: Docker
 
-# Builds and tests every build.sh image on amd64 and arm64, then publishes
-# the tested layers as a cache on ghcr.io:
+# Do the user images build and run? A pull request builds two of build.sh's
+# images, which cover both compilers, both architectures, and GoSPL on and off.
+# Master and the weekly run build all eight. Each publishes its tested layers as
+# a cache on ghcr.io:
 #   <variant>-<arch>      from master; build.sh and every run read it
 #   <variant>-<arch>-pr<N> from a pull request; only that pull request reads it
 # Only GeoFLAC/DynEarthSol publishes; a fork cannot write its packages.
@@ -21,9 +23,10 @@ on:
       - '.gitmodules'
       - '.github/workflows/docker.yml'
       - '.github/workflows/scripts/docker-cache-prune.sh'
-      # read by the tests below
+      # read by the tests below, as is examples/defaults.cfg: not listed, because
+      # each new parameter edits it; the weekly run tests it
       - 'gospl_driver/**'
-      - 'examples/defaults.cfg'
+      - '!**.md'
   push:
     branches: [ "master" ]
     paths:
@@ -34,9 +37,7 @@ on:
       - '.gitmodules'
       - '.github/workflows/docker.yml'
       - '.github/workflows/scripts/docker-cache-prune.sh'
-      # read by the tests below
       - 'gospl_driver/**'
-      - 'examples/defaults.cfg'
   # Weekly, without the cache: catches a new Ubuntu or conda package that
   # breaks an image before a user does.
   schedule:
@@ -54,25 +55,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant:
-          - { name: gcc-11,         cxx: gcc-11,   gospl: 0, ndims: 2 }
-          - { name: clang-14,       cxx: clang-14, gospl: 0, ndims: 2 }
-          - { name: gcc-11-gospl,   cxx: gcc-11,   gospl: 1, ndims: 3 }
-          - { name: clang-14-gospl, cxx: clang-14, gospl: 1, ndims: 3 }
-        # Native runners: conda under QEMU is far slower.
-        arch:
-          - { name: amd64, runner: ubuntu-latest }
-          - { name: arm64, runner: ubuntu-24.04-arm }
-    runs-on: ${{ matrix.arch.runner }}
+        image: >-
+          ${{ fromJSON(github.event_name == 'pull_request'
+          && '["gcc-11-gospl-amd64", "clang-14-arm64"]'
+          || '["gcc-11-amd64", "clang-14-amd64", "gcc-11-gospl-amd64", "clang-14-gospl-amd64",
+               "gcc-11-arm64", "clang-14-arm64", "gcc-11-gospl-arm64", "clang-14-gospl-arm64"]') }}
+    # Native runners: conda under QEMU is far slower.
+    runs-on: ${{ endsWith(matrix.image, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     permissions:
       contents: read
       packages: write
-    name: ${{ matrix.variant.name }} ${{ matrix.arch.name }}
+    name: ${{ matrix.image }}
     env:
+      GOSPL: ${{ contains(matrix.image, 'gospl') && '1' || '0' }}
       BUILD_ARGS: >-
-        --build-arg CXXVERSION=${{ matrix.variant.cxx }}
-        --build-arg GOSPL=${{ matrix.variant.gospl }}
-        --build-arg NDIMS=${{ matrix.variant.ndims }}
+        --build-arg CXXVERSION=${{ startsWith(matrix.image, 'clang') && 'clang-14' || 'gcc-11' }}
+        --build-arg GOSPL=${{ contains(matrix.image, 'gospl') && '1' || '0' }}
+        --build-arg NDIMS=${{ contains(matrix.image, 'gospl') && '3' || '2' }}
     steps:
     # Keep the token out of .git/config, which the image copies. No `submodules:`:
     # the image fetches them itself, as it does from a plain clone with build.sh.
@@ -96,7 +95,7 @@ jobs:
     # Write: master's tag from master; -pr<N> from a same-repo pull request.
     - name: pick the cache tags
       env:
-        TAG: ghcr.io/geoflac/dynearthsol/docker-cache:${{ matrix.variant.name }}-${{ matrix.arch.name }}
+        TAG: ghcr.io/geoflac/dynearthsol/docker-cache:${{ matrix.image }}
         EVENT: ${{ github.event_name }}
         REF: ${{ github.ref }}
         PR: ${{ github.event.pull_request.number }}
@@ -124,16 +123,26 @@ jobs:
         username: ${{ github.actor }}
         password: ${{ secrets.GITHUB_TOKEN }}
 
+    # The same digest from our copy (ci-image-copy.yml), since Amazon refuses a
+    # pull now and then. A new digest has no copy until that workflow runs.
+    # build.sh reads UBUNTU too.
+    - name: take the base image from ghcr.io
+      run: |
+        copy=ghcr.io/geoflac/dynearthsol/ubuntu@$(sed -n 's/^ARG UBUNTU=.*@//p' Dockerfile)
+        if docker buildx imagetools inspect "$copy" > /dev/null; then
+          echo "UBUNTU=$copy" >> $GITHUB_ENV
+        fi
+
     - name: build the image
       run: |
         docker buildx build --load -t des-test $BUILD_ARGS $CACHE_FROM \
-          --build-arg USER_ID=$IMAGE_UID .
+          ${UBUNTU:+--build-arg UBUNTU=$UBUNTU} --build-arg USER_ID=$IMAGE_UID .
 
     # Offline: the image must hold everything a build needs.
     - name: test the plain image
-      if: matrix.variant.gospl == 0
+      if: env.GOSPL == '0'
       run: |
-        docker run --rm --network none -e CXX_ARG=${{ matrix.variant.cxx == 'clang-14' && 'CXX=clang++' || '' }} des-test bash -c '
+        docker run --rm --network none -e CXX_ARG=${{ startsWith(matrix.image, 'clang') && 'CXX=clang++' || '' }} des-test bash -c '
           set -e
           mkdir -p /tmp/t && cd /tmp/t
           sed -e "s/^max_steps = .*/max_steps = 200/" \
@@ -147,7 +156,7 @@ jobs:
 
     # The coupled example from ./runs, run with the image's executable.
     - name: test the GoSPL image
-      if: matrix.variant.gospl == 1
+      if: env.GOSPL == '1'
       run: |
         mkdir -p runs && chown $IMAGE_UID runs
         # 400 steps = 2 couplings at gospl_coupling_frequency = 200.
@@ -166,7 +175,7 @@ jobs:
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;
     # GoSPL must still run (gospl-driver.cxx). The network is for pip only.
     - name: test the GoSPL image with a pip wheel of h5py
-      if: matrix.variant.gospl == 1
+      if: env.GOSPL == '1'
       run: |
         docker run --rm -v "$PWD/runs":/home/human/DynEarthSol/runs des-test bash -lc '
           set -e
@@ -183,12 +192,13 @@ jobs:
     - name: publish the layer cache
       if: env.CACHE_TO != '' && !env.ACT
       run: |
-        docker buildx build $BUILD_ARGS --target env-${{ matrix.variant.gospl }} \
+        docker buildx build $BUILD_ARGS --target env-$GOSPL \
+          ${UBUNTU:+--build-arg UBUNTU=$UBUNTU} \
           --cache-to type=registry,ref=$CACHE_TO,mode=max,image-manifest=true .
 
     # build.sh once, on the default builder a user has.
     - name: build with build.sh
-      if: matrix.variant.name == 'gcc-11' && matrix.arch.name == 'amd64'
+      if: matrix.image == 'gcc-11-gospl-amd64'
       run: BUILDX_BUILDER=default ./build.sh
 
 
