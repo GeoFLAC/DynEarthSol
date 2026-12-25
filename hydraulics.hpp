@@ -685,6 +685,16 @@ ElementPressure partial_element_pressure(const Variables &var, int e, const doub
 #pragma acc routine seq
 double partial_bulk_density(const Variables &var, int e);
 
+// Body forces and density-based remeshing use the same physical mass per
+// volume. Keep the saturation choice outside the element loop.
+#pragma acc routine seq
+inline double element_bulk_density(const Param &param, const Variables &var, int e, bool partial)
+{
+    if (!param.control.has_hydraulic_diffusion) return var.mat->rho(e);
+    if (partial) return partial_bulk_density(var, e);
+    return hydraulic_bulk_density(param, var, e);
+}
+
 // The hydraulic residual and constitutive increment use opposite signs.
 // Keep each subtraction order, including the saturated raw-pressure path.
 #pragma acc routine seq

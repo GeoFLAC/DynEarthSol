@@ -91,6 +91,7 @@ TESTS = [
     ('2', 'explicit and GVS restart continuation', 'python3 check_remesh_restart.py {exe} {out}'),
     ('2', 'monitor CSV restart', 'python3 monitor_restart/run_monitor_restart.py --exe {exe} --threads 1'),
 
+    ('23', 'MMG field refinement and recovery', 'python3 check_mmg_refinement.py {exe} {out} --ndims {nd}'),
     ('23', 'material remapping', 'python3 check_material_remap.py {exe} {out} --ndims {nd} --hydraulic'),
     ('23', 'conservative temperature remapping', 'python3 check_temperature_remap.py {exe} {exe} {out} --ndims {nd}'),
     ('23', 'deposition', 'python3 check_material_surface.py {exe} {out} --ndims {nd}'),

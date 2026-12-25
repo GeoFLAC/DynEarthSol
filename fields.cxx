@@ -1040,10 +1040,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 
             double buoy = 0;
             if (param.control.gravity != 0) {
-                // Unsaturated pores carry only S of their water weight.
-                const double density = partial ? partial_bulk_density(var, e)
-                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(param, var, e)
-                    : var.mat->rho(e);
+                const double density = element_bulk_density(param, var, e, partial);
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 

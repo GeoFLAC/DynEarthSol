@@ -1298,6 +1298,7 @@ static void refine_initial_weak_zone(const Param &param, Variables &var,
         int &nnode, int &nelem, int &nseg,
         double *&pcoord, int *&pconn, int *&pseg, int *&psegflag, double *&pregattr)
 {
+    if (!(param.mesh.mmg_refinement_criteria & refine_plastic_strain)) return;
     if (!param.control.has_moving_mesh || param.mesh.mmg_remesh_size_recovery_ratio <= 0) return;
     if (!pregattr)   // Triangle/TetGen stamp a region attribute (nregions >= 1), MMG copies it
         die(EXIT_INTERNAL_ASSERT, "refine_initial_weak_zone: the initial mesh has no regions");
