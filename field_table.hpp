@@ -619,7 +619,7 @@ constexpr bool names_members(const FieldList& list)
 // comes too late. A frame, and the end of init(), of an isostasy step or of the remesh, stop the run if
 // a call is still due. A row with EVENT has no fixed place: surface_processes() makes
 // restore_surface_porosity() due, and MPI ranks call it earlier. A force-balanced stress remap calls
-// update_force() many times, so the one for the frame after the remesh is not checked there.
+// update_force() many times, so the one for the output after the remesh is not checked there.
 
 #define UPDATE_CALLS(F) \
 /* function                  cadence         when */ \
@@ -681,9 +681,9 @@ constexpr bool names_members(const FieldList& list)
  F(spr_elem_to_node,          REMESH,         (param.mat.rheol_type & MatProps::rh_viscous) && !param.mesh.force_balanced_stress_remap) \
  F(restore_side_fields,       REMESH,         param.mesh.remeshing_option == 13) \
  F(compute_dt,                REMESH,         true) \
- F(update_strain_rate,        REMESH,         param.sim.has_output_during_remeshing) \
- F(update_viscosity,          REMESH,         param.sim.has_output_during_remeshing && (param.mat.rheol_type & MatProps::rh_viscous)) \
- F(update_force,              REMESH,         param.sim.has_output_during_remeshing && !param.mesh.force_balanced_stress_remap)
+ F(update_strain_rate,        REMESH,         writes_after_remesh(param)) \
+ F(update_viscosity,          REMESH,         writes_after_remesh(param) && (param.mat.rheol_type & MatProps::rh_viscous)) \
+ F(update_force,              REMESH,         writes_after_remesh(param) && !param.mesh.force_balanced_stress_remap)
 
 // The fields that compute_mass() computes.
 #define MASS_FIELDS "volume_n, mass, tmass, nodal_pressure_storage, ymass"

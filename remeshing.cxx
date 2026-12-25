@@ -14,6 +14,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "field_table.hpp"
+#include "monitor.hpp"
 #include "mpi_simulation.hpp"
 
 #include "barycentric-fn.hpp"
@@ -7369,7 +7370,7 @@ void restore_fluid_and_inertia(const Param &param, Variables &var, RemeshScratch
 
 void restore_remesh_output(const Param &param, Variables &var)
 {
-    if (param.sim.has_output_during_remeshing) {
+    if (writes_after_remesh(param)) {
         update_strain_rate(var, *var.strain_rate);
         if (param.mat.rheol_type & MatProps::rh_viscous) update_viscosity(var, *var.viscosity);
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
