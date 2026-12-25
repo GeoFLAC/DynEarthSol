@@ -6,10 +6,10 @@ workflow in this folder.
 | Workflow | Question | Configurations | Pull request starts it on |
 |---|---|---|---|
 | Compile | Does each compiler accept the code? | g++ 8, 9 and 15, and clang 18; 2D and 3D, `opt=2`. g++ 15 and clang also parse it as C++20, g++ 15 also the OpenACC code. Weekly: g++ 10 to 14 | sources |
-| Features | Do the debug build and the optional parts work? | `opt=0 openmp=0` in 2D and 3D; `usegwb=1` in 2D; `useexo=1 usegospl=1 usegwb=1` in 3D | any file but documentation |
-| Functional tests | Are the results right? | g++ 13, 2D and 3D, `opt=2`; 3D also `opt=-1` | any file but documentation |
-| MPI tests | Does MPI give the serial results? | 2D and 3D, serial and `usempi=1`; the MPI code parsed as C++20 | sources and its tests |
-| Backward compatibility | Does earlier output still read? | the output of the last five merges, read by the current code | any file but documentation |
+| Features | Do the debug build and the optional parts work? | `opt=0 openmp=0` in 2D and 3D; with `fieldcheck=1`, `usegwb=1` in 2D and `useexo=1 usegospl=1 usegwb=1` in 3D | any file but documentation |
+| Functional tests | Are the results right? | g++ 13, `fieldcheck=1`, 2D and 3D, `opt=2`; 3D also `opt=-1` | any file but documentation |
+| MPI tests | Does MPI give the serial results? | `fieldcheck=1`, 2D and 3D, serial and `usempi=1`; the MPI code parsed as C++20 | sources and its tests |
+| Backward compatibility | Does earlier output still read? | the output of the last five merges, read by the current code without `fieldcheck=1`, as users build it | any file but documentation |
 | nvc build | Does the GPU build pass? | nvc++ 25.7 and 26.5, 2D and 3D: `openacc=1`, `openacc=1 nprof=1`, `nprof=1 opt=0` | sources and its image |
 | macOS build | Does the README's macOS path work? | Apple clang, 2D and 3D, `opt=0 openmp=0` and `opt=2`; a leak check | sources |
 | Docker | Do the user images build and run? | g++ 11 with GoSPL on amd64, clang 14 without on arm64; on master and weekly all eight images | the files the images use |
@@ -55,6 +55,7 @@ refused container stopped, `notify-*` tells other repositories, and
 | What | Where |
 |---|---|
 | A test of results | a row in `tests/functional/run_tests.py` |
+| A job that runs DES | `fieldcheck=1` in its build, or its runs do not check the fields |
 | A g++ version | first `ci-image-copy.yml`, whose run on master copies its image; then `compile.yml` |
 | An optional library or make switch | its flags in the last 3D build of `features.yml`, and a step that runs it |
 | An nvc++ version | a row of `IMAGES` in `ci-image-resolve.yml`, a stage in `docker/Dockerfile.cuda`, and a job like `nvc-build-26` |

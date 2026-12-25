@@ -345,7 +345,20 @@ struct Row {
 #define MEMBER_ROW(name, ...) \
     OTHER_ROW((static_cast<void>(sizeof(std::declval<Variables&>().name)), #name), __VA_ARGS__)
 
-constexpr Row member_rows[] = {MEMBER_FIELDS(MEMBER_ROW)};
+template <class... Args>
+[[noreturn]] void stop(const Args&... args)
+{
+    die_error(EXIT_INTERNAL_ASSERT, args...);
+}
+
+template <class Array>
+void check_length(const Param& param, const Variables& var, const Row& row, const Array *array, std::size_t n)
+{
+    if (row.held(param, var) && array->size() != n)
+        stop("The remesh left ", array->size(), " values in ", row.name, " for ", n, " of the new mesh.");
+}
+
+constexpr Row member_rows[] = {MEMBER_FIELDS(MEMBER_ROW)};   // indexed by FIELD()
 constexpr Row other_rows[] = {OTHER_DATA(OTHER_ROW)};
 
 // The table's own rule: a field needed to continue is saved or a known gap.
@@ -359,6 +372,19 @@ constexpr bool every_state_is_restored(const Row (&rows)[N])
 }
 static_assert(every_state_is_restored(member_rows) && every_state_is_restored(other_rows),
               "a state() row of field_table.hpp is neither saved nor a known gap");
+
+// Calls f(name, required, prefix) for each dataset of a row. prefix: name starts the names of
+// several datasets.
+template <class F>
+void for_each_dataset(const Row& row, F f)
+{
+    std::istringstream list(row.datasets);
+    for (std::string name; std::getline(list >> std::ws, name, ','); ) {
+        const bool some_frames = name.back() == '?', prefix = name.back() == '*';
+        if (some_frames || prefix) name.pop_back();
+        f(name, !some_frames && !prefix, prefix);
+    }
+}
 
 } // anonymous namespace
 } // namespace field_table
@@ -377,6 +403,145 @@ std::string flag_names(unsigned flags, const char* const (&names)[N])
 }
 
 const char* const cadences[] = {"init", "remesh", "check", "slow", "step", "frame", "new dt", "surface"};
+
+} // anonymous namespace
+
+
+template <class T> static bool is_null(const T&) { return false; }
+template <class T> static bool is_null(T *const& array) { return !array; }
+
+void check_allocated(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    // Not KEPT: some of those are null in a valid run, such as regattr after a restart.
+#define ALLOCATED(name, ...) \
+    if (member_kinds[FIELD(name)].at_remesh != KEPT && member_rows[FIELD(name)].held(param, var) && \
+        is_null(var.name)) stop(#name, " is not allocated.");
+    MEMBER_FIELDS(ALLOCATED)
+#undef ALLOCATED
+}
+
+
+void Output::check_frame(const Variables& var, const std::set<std::string>& names,
+                         const std::set<std::string>& checkpoint_names)
+{
+    using namespace field_table;
+    std::set<std::string> unlisted = names;
+    const auto check_datasets = [&](const Row& row) {
+        const unsigned where = row.kind.where;
+        if (!where || !row.held(param_, var)) return;
+        for_each_dataset(row, [&](const std::string& name, bool required, bool prefix) {
+            if (required && !names.count(name))
+                stop("Output: the frame lacks '", name, "', which field_table.hpp lists for ", row.name,
+                     " (held when ", row.held_text, ").");
+            // A row of several places does not say which dataset is where.
+            if ((where == FRAME || where == CHKPT) && names.count(name) &&
+                (where == CHKPT) != (checkpoint_names.count(name) > 0))
+                stop("Output: '", name, "' is ", where == CHKPT ? "outside" : "in", " the frame's "
+                     "/Checkpoint group, but field_table.hpp says ", where == CHKPT ? "CHKPT" : "FRAME", ".");
+            if (!prefix) unlisted.erase(name);
+            else for (auto it = unlisted.lower_bound(name);
+                      it != unlisted.end() && it->compare(0, name.size(), name) == 0; )
+                it = unlisted.erase(it);
+        });
+    };
+    for (const Row& row : member_rows) check_datasets(row);
+    for (const Row& row : other_rows) check_datasets(row);
+    if (!unlisted.empty())
+        stop("Output: the frame holds '", *unlisted.begin(), "', which field_table.hpp does not list "
+             "for this run.");
+
+}
+
+
+void check_remesh(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    check_allocated(param, var);
+
+    const std::size_t nn = var.nnode, ne = var.nelem;
+#define LENGTH(name, n) check_length(param, var, member_rows[FIELD(name)], var.name, n);
+#define PER_NODE(name, ...) LENGTH(name, nn)
+#define PER_ELEMENT(name, ...) LENGTH(name, ne)
+#define PER_CORNER(name, ...) LENGTH(name, ne*NODES_PER_ELEM)
+    MPI_NODE_VECTORS(PER_NODE) MPI_NODE_ARRAYS(PER_NODE)
+    MPI_ELEMENT_VECTORS(PER_ELEMENT) MPI_ELEMENT_ARRAYS(PER_ELEMENT)
+    MPI_ELEMENT_CORNERS(PER_CORNER) MPI_IMMUTABLE_ELEMENT_TABLES(PER_ELEMENT)
+    PER_NODE(bcflag) PER_NODE(vel_highpass_mean) PER_NODE(surfinfo.dhacc)
+    PER_NODE(surfinfo.total_dx) PER_NODE(surfinfo.total_slope) PER_NODE(ntmp)
+    PER_ELEMENT(connectivity) PER_ELEMENT(ref_pressure_e) PER_ELEMENT(elemmarkers)
+    PER_ELEMENT(markers_in_elem) PER_ELEMENT(etmp) PER_ELEMENT(etmp_int) PER_ELEMENT(tmp_result)
+#undef PER_CORNER
+#undef PER_ELEMENT
+#undef PER_NODE
+#undef LENGTH
+}
+
+
+// Compares a field that restart() rebuilt with the frame's.
+template <class Saved, class T>
+static void check_rebuilt_value(HDF5Input& bin, int field, const char *dataset, const std::vector<T>& rebuilt)
+{
+    const field_table::Row& row = field_table::member_rows[field];
+    const bool only_warns = row.kind.at_frame == field_table::GAP;
+    if (!bin.has_array(dataset) || !(field_table::field_check || only_warns)) return;
+    std::vector<Saved> saved(rebuilt.size());
+    bin.read_array(saved, dataset);
+    if (std::equal(rebuilt.begin(), rebuilt.end(), saved.begin(),
+                   [](T a, Saved b) { return a == static_cast<T>(b); })) return;
+    if (!only_warns)
+        field_table::stop("The restart rebuilt ", row.name, " to another value than '", dataset,
+                          "' of the frame.");
+    std::cerr << "Warning: the restart rebuilds " << row.name << " to another value than the frame's "
+                 "(known gap).\n";
+}
+
+
+void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
+                   const HDF5Input& markers)
+{
+    using namespace field_table;
+    // Every build warns if the run will not continue as before.
+    const auto warn = [&](const Row& row) {
+        if (row.kind.restart == LOST && row.held(param, var))
+            std::cerr << "Warning: the restart does not restore " << row.name << " (known gap).\n";
+    };
+    for (const Row& row : member_rows) warn(row);
+    for (const Row& row : other_rows) warn(row);
+    // A run on a fixed mesh that chooses dt at every step also computes the masses at every step.
+    if (var.steps > 0 && is_known_gap(param, FIELD(tmass)) && !chooses_dt_every_step(param) &&
+        any_thermal_expansion(param) && has_temperature_transport(param))
+        std::cerr << "Warning: the restart rebuilds the masses from the present temperature; the run can "
+                     "have those of an earlier one (known gap).\n";
+    if (member_rows[FIELD(dyn_fric_coeff)].held(param, var))
+        check_rebuilt_value<double>(bin, FIELD(dyn_fric_coeff), "dynamic friction coefficient",
+                                    *var.dyn_fric_coeff);
+    if (!field_check) return;
+
+    std::set<std::string> unread;
+    bin.add_names(unread);
+    markers.add_names(unread);
+    for (auto it = unread.begin(); it != unread.end(); )
+        it = bin.was_read(*it) || markers.was_read(*it) ? unread.erase(it) : std::next(it);
+    const auto check = [&](const Row& row) {
+        if (row.kind.restart != READ || !row.held(param, var)) return;
+        for_each_dataset(row, [&](const std::string& name, bool, bool prefix) {
+            const auto it = unread.lower_bound(name);
+            if (it != unread.end() && (prefix ? it->compare(0, name.size(), name) == 0 : *it == name))
+                stop("The restart did not read '", *it, "', which field_table.hpp lists for ",
+                     row.name, ".");
+        });
+    };
+    for (const Row& row : member_rows) check(row);
+    for (const Row& row : other_rows) check(row);
+    // A saved and rebuilt field. max_vbc_val is not here: a restart can change the speed.
+    check_rebuilt_value<int>(bin, FIELD(bcflag), "bcflag", *var.bcflag);
+}
+
+
+namespace {
 
 // The condition of a row, without the names of the structs.
 std::string condition(std::string text)
@@ -542,6 +707,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (var.mpi) var.mpi->collect(var, from_window);
 #endif
     PROFILE_RANGE(__FUNCTION__);
+    // The averaging window that this run opened is not saved, so a remesh frame must come at its
+    // end. A restart's first frame comes before any window.
+    if (is_checkpoint && stage != checkpoint_regular && window_opened_ &&
+        var.steps % average_interval != 0)
+        die(EXIT_INTERNAL_ASSERT, "Output: a remesh frame lies inside an averaging window.");
     run_time_ns = get_nanoseconds() - start_time;
 
     double dt = var.dt;
@@ -680,6 +850,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     if (is_checkpoint)
         write_checkpoint_arrays(bin, var, stage);
+    std::set<std::string> names;
 
     const bool backup = may_overwrite_ && (frame == start_frame_);
     const std::string marker_filename = frame_filename(modelname, "marker", frame);
@@ -698,6 +869,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         if (param_.sim.has_separate_marker_file) {
             HDF5Output marker_bin(marker_filename.c_str(), hdf5_compression_level, backup);
             write_markers(marker_bin);
+            if (is_checkpoint) marker_bin.add_names(names);
             // The grid's sizes, of the type the frame's grid block holds them in.
             marker_bin.write_fieldData(long(var.nnode), "nnode");
             marker_bin.write_fieldData(long(var.nelem), "nelem");
@@ -705,6 +877,12 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         } else {
             write_markers(bin);
         }
+    }
+    if (is_checkpoint && field_table::field_check) {
+        bin.add_names(names);
+        std::set<std::string> checkpoint_names;
+        bin.add_names(checkpoint_names, "/Checkpoint");
+        check_frame(var, names, checkpoint_names);
     }
 
     write_info(var, dt);
@@ -771,14 +949,17 @@ void Output::read_averages(HDF5Input& bin, const Variables& var)
 {
     if (!param_.sim.is_outputting_averaged_fields || average_interval <= 1) return;
     // A frame of a run without averages, or of an older build, may hold some of them or none;
-    // the restart's first frames then link the averaged names to the step's own fields.
+    // the restart's first frames then link the averaged names to the step's own fields. So do
+    // those of a frame that links them itself.
     const std::size_t n = var.nnode, e = var.nelem;
     if (bin.rows("velocity averaged") != n || bin.rows("strain-rate averaged") != e ||
-        bin.rows("stress averaged") != e || bin.rows("plastic strain-rate averaged") != e)
+        bin.rows("stress averaged") != e || bin.rows("plastic strain-rate averaged") != e ||
+        bin.same_object("stress averaged", "stress")) {
+        for (const char *name : {"velocity averaged", "strain-rate averaged", "stress averaged",
+                                 "plastic strain-rate averaged"})
+            bin.mark_read(name);
         return;
-    // A frame that links them to the step's own fields: its restarted frame links them too.
-    if (bin.same_object("stress averaged", "stress"))
-        return;
+    }
     held_.velocity.resize(n, false);
     held_.strain_rate.resize(e, false);
     held_.stress.resize(e, false);

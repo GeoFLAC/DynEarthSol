@@ -2,6 +2,8 @@
 #define DYNEARTHSOL3D_OUTPUT_HPP
 
 #include <iosfwd>
+#include <set>
+#include <string>
 
 #include "parameters.hpp"
 #include "runtime_info.hpp"
@@ -11,6 +13,23 @@ class HDF5Input;
 
 // Prints field_table.hpp as markdown.
 void print_field_table(std::ostream& out);
+
+// The check_*() functions below do nothing in a build without fieldcheck=1, except for the warnings of
+// check_restart(). Output::check_frame() is not called there.
+
+// In init() and restart(), after the arrays are created and before their first use, and in
+// check_remesh(): stops if the run holds a nodal, element or surface array that is not allocated.
+void check_allocated(const Param& param, const Variables& var);
+
+// At the end of remesh(): stops if a nodal or element array does not have the length of the new mesh.
+void check_remesh(const Param& param, const Variables& var);
+
+// At the end of restart(): stops if a field that the table says is read was not, or if one was
+// rebuilt to another value than the frame's. Warns, in every build, of a known gap that makes the run
+// continue in another way.
+// markers: the file the markers came from.
+void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
+                   const HDF5Input& markers);
 
 class Output
 {
@@ -66,6 +85,10 @@ private:
     // written at a fatal error.
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
                 CheckpointStage stage=checkpoint_regular);
+    // Stops if a frame's datasets are not those of field_table.hpp or in another group.
+    // checkpoint_names: the names of its /Checkpoint group.
+    void check_frame(const Variables& var, const std::set<std::string>& names,
+                     const std::set<std::string>& checkpoint_names);
     void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage) const;
     // Fills held_ from the window that ends on this step.
     void hold_window_averages(const Variables& var);

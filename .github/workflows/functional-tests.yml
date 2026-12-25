@@ -53,7 +53,7 @@ jobs:
 
     - name: make 2d
       working-directory: .
-      run: make -j ndims=2 opt=2 openmp=1
+      run: make -j ndims=2 opt=2 openmp=1 fieldcheck=1
 
     - name: run the 2D tests
       run: python3 run_tests.py 2 --jobs 4
@@ -95,7 +95,7 @@ jobs:
     - name: make 3d
       working-directory: .
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
-      run: make -j ndims=3 opt=2 openmp=1
+      run: make -j ndims=3 opt=2 openmp=1 fieldcheck=1
 
     - name: run the 3D tests
       run: python3 run_tests.py 3 --jobs 4
@@ -103,7 +103,7 @@ jobs:
     # Last: it deletes the build that the tests above run.
     - name: make 3d opt=-1
       working-directory: .
-      run: make cleanall && make -j ndims=3 opt=-1 openmp=1
+      run: make cleanall && make -j ndims=3 opt=-1 openmp=1 fieldcheck=1
 
     - name: test memory leak 3d evp regular remesh temp-dome
       run: ../../dynearthsol3d 3d-evp-regular.cfg && rm -rf functional-test.*
