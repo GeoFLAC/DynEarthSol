@@ -7011,6 +7011,8 @@ void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const
 
 void rebuild_mesh_topology(const Param &param, Variables &var, RemeshScratch &rs, const SideInflowState &side_inflow)
 {
+    // Finish device work before freeing temporary arrays so CUDA can reclaim migrated pages.
+    #pragma acc wait
     report_remesh_memory(param, "before reallocate_tmp:");
     reallocate_tmp(param, var);
 
@@ -7066,6 +7068,8 @@ void transfer_markers_and_inflow(const Param &param, Variables &var, RemeshScrat
     restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
     var.volume->resize(var.nelem);
     compute_volume(*var.coord, *var.connectivity, *var.volume);
+    // The host needs the new cell volumes to integrate heat and power over swept cells.
+    #pragma acc wait
 }
 
 void prepare_cell_targets(const Param &param, Variables &var, const RemapDonors &donor, RemapTargets &target)
