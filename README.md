@@ -123,9 +123,11 @@ defaults are not what you want.
   shell profile silently defeats a good package-manager install. `make config`
   shows which prefix was used.
 * `opt=2` is the default optimized build; `opt=3` adds `-march=native -O3`;
-  `opt=0` is for debugging; `opt=-1` adds `-fsanitize=address`, which reports
-  where a memory error occurs and where the memory was allocated without gdb or
-  valgrind, but cannot be combined with valgrind.
+  `opt=0` is for debugging, and overwrites scratch fields at each step to show a
+  stale read; `opt=-1` also adds
+  `-fsanitize=address`, which reports where a memory error occurs and where the
+  memory was allocated without gdb or valgrind, but cannot be combined with
+  valgrind.
 * `fieldcheck=1` stops a run that loses a field in a frame, a restart or a remesh, skips a call of a
   step, changes a field in another step or call than those of its row, or leaves a derived field out of
   date. It is off by default. CI sets it, and so should you while you change the code.

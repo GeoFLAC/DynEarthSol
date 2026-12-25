@@ -598,6 +598,11 @@ else
 ## check-deps rejects an unsupported compiler when CXX_SUPPORTED is unset.
 endif
 
+## A debug build also overwrites the scratch fields at each step (output.cxx).
+ifneq (,$(filter 0 -1,$(opt)))
+	CXXFLAGS += -DDES_DEBUG
+endif
+
 ifeq ($(fieldcheck), 1)
 	CXXFLAGS += -DFIELD_CHECK
 endif

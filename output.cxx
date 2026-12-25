@@ -390,6 +390,31 @@ void for_each_dataset(const Row& row, F f)
 } // namespace field_table
 
 
+#ifdef DES_DEBUG
+template <class T> static void spoil(const T&) {}
+static void spoil(double_vec *a) { if (a) std::fill(a->begin(), a->end(), 1e33); }
+static void spoil(int_vec *a) { if (a) std::fill(a->begin(), a->end(), -1000000000); }
+template <int N> static void spoil(Array2D<double,N> *a)
+{
+    if (a) std::fill(a->data(), a->data() + a->num_elements(), 1e33);
+}
+
+// A debug build overwrites the scratch arrays at the start of a step, with a finite value, as
+// check_nan() also reads dpressure where no rheology writes it. A run that needs an old value of
+// one then gives a wrong result.
+static void spoil_scratch(const Variables& var)
+{
+    using namespace field_table;
+    #pragma acc wait
+#define SPOIL(name, ...) \
+    if (member_kinds[FIELD(name)].role == SCRATCH && member_kinds[FIELD(name)].at_remesh == RESET) \
+        spoil(var.name);
+    MEMBER_FIELDS(SPOIL)
+#undef SPOIL
+}
+#endif
+
+
 namespace {
 
 // The names of the bits set in flags, from the lowest.
@@ -599,6 +624,9 @@ void create_marks(Variables& var)
 void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var)
 {
     using namespace field_table;
+#ifdef DES_DEBUG
+    if (cadence == STEP) spoil_scratch(var);
+#endif
     if (!field_check) return;
     FieldWatch& watch = *var.field_watch;
     if (cadence == STEP || cadence == REMESH) {
