@@ -432,6 +432,9 @@ small examples and expected results for CPU MPI and multiple GPUs.
   cfg from a web form.
 * Benchmark cases with analytical solutions are under `benchmarks/`; the
   regression cases the developers compare against are under `benchmarks-cores/`.
+* **What a time step does**: the order of the main loop and the equations of each stage,
+  following the method section of Choi et al. (2013), are in
+  [doc/time-step.md](doc/time-step.md).
 * **Provenance**: every executable, run and frame records where it came from:
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
