@@ -1,5 +1,10 @@
 #include "barycentric-fn.hpp"
 
+namespace {
+constexpr double triangle_tolerance = 1.e-12;
+constexpr double tetrahedron_tolerance = 5.e-11;
+}
+
 
 Barycentric_transformation::Barycentric_transformation(const array_t &coord,
                                                        const conn_t &connectivity,
@@ -199,6 +204,60 @@ template
 void Barycentric_transformation::transform<ConstArrayAccessor>(ConstArrayAccessor point, int e, double *result) const;
 
 
+// Index only the unresolved points. A ball containing the vertices
+// contains the whole simplex. Visit cells in order to break ties on faces.
+int_vec Barycentric_transformation::find_containing_elements(const array_t &points, const array_t &coord,
+                                                            const conn_t &conn, const array_t *centers) const
+{
+    int_vec owner(points.size(), -1);
+    if (points.size() == 0) return owner;
+    if (points.size() == 1) {
+        for (int e=0; e<nelem_; ++e)
+            if (is_inside_elem(points[0],e)) {
+                owner[0] = e;
+                break;
+            }
+        return owner;
+    }
+    const PointCloud cloud(points);
+    const NANOKDTree tree(NDIMS,cloud);
+    std::vector<nanoflann::ResultItem<NANOKDTree::IndexType,double>> nearby;
+    std::size_t remaining = points.size();
+    for (int e=0; e<nelem_ && remaining; ++e) {
+        const auto nodes = conn[e];
+        double center[NDIMS] = {};
+        if (centers) {
+            for (int d=0; d<NDIMS; ++d) center[d] = (*centers)[e][d];
+        } else {
+            for (int j=0; j<NODES_PER_ELEM; ++j)
+                for (int d=0; d<NDIMS; ++d) center[d] += coord[nodes[j]][d] / NODES_PER_ELEM;
+        }
+        double radius2 = 0.;
+        for (int j=0; j<NODES_PER_ELEM; ++j) {
+            double distance2 = 0.;
+            for (int d=0; d<NDIMS; ++d) {
+                const double delta = center[d] - coord[nodes[j]][d];
+                distance2 += delta*delta;
+            }
+            radius2 = std::max(radius2,distance2);
+        }
+        // At most NDIMS weights are negative. Their absolute sum expands
+        // the vertex ball by at most twice that sum, since weights sum to one.
+        constexpr double tolerance = NDIMS == 3 ? tetrahedron_tolerance : triangle_tolerance;
+        constexpr double padding = 1. + 2.*NDIMS*tolerance;
+        tree.radiusSearch(center,radius2*padding*padding,nearby,nanoflann::SearchParameters(0,false));
+        for (const auto &hit : nearby) {
+            const auto i = hit.first;
+            if (owner[i] < 0 && is_inside_elem(points[i],e)) {
+                owner[i] = e;
+                --remaining;
+            }
+        }
+    }
+    return owner;
+}
+
+
 bool Barycentric_transformation::is_inside_elem(ConstArrayAccessor point, int elem) const
 {
     double r[NDIMS];
@@ -214,7 +273,7 @@ bool Barycentric_transformation::is_inside(const double *r) const
     if (elem_dim_ == 3) {
         // 3D has larger round-off error in coeff_
         // => needs greater tolerance
-        const double tolerance = 5e-11;
+        constexpr double tolerance = tetrahedron_tolerance;
 
         if (r[0] >= -tolerance &&
             r[1] >= -tolerance &&
@@ -224,14 +283,14 @@ bool Barycentric_transformation::is_inside(const double *r) const
     } else
 #endif
     if (elem_dim_ == 2) {
-        const double tolerance = 1e-12;
+        constexpr double tolerance = triangle_tolerance;
 
         if (r[0] >= -tolerance &&
             r[1] >= -tolerance &&
             (r[0] + r[1]) <= 1 + tolerance)
             return 1;
     } else if (elem_dim_ == 1) {
-        const double tolerance = 1e-12;
+        constexpr double tolerance = triangle_tolerance;
 
         if (r[0] >= -tolerance &&
             r[0] <= 1 + tolerance)

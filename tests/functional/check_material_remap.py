@@ -104,6 +104,11 @@ def check_case(exe, out, dim, case, hydraulic, nmat=2, *, compact_layers=False, 
     assert model.ndims == dim
     _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
     assert before['time'] == after['time']
+    if case == 'closed':
+        # The entire old box is inside the new mesh, even after a change of connectivity.
+        ids, mapped = (model.read_field(r['frame'], 'markerset.id').ravel() for r in (before, after))
+        assert len(ids) and not np.setdiff1d(ids, mapped).size
+        assert np.unique(mapped).size == len(mapped)
 
     x, cells, old_v, _, old_f, _, old_phi = snapshot(model, before['frame'], False, hydraulic, densities, alphas)
     y, _, new_v, markers, new_f, rho, new_phi = snapshot(model, after['frame'], True, hydraulic, densities, alphas)

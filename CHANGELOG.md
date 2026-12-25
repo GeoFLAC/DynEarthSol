@@ -776,6 +776,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- After remeshing, DES checks unresolved markers and interior nodes against the
+  mesh before dropping markers or copying a nearby node in stretched cells.
+
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
