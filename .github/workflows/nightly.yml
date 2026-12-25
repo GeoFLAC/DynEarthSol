@@ -1,0 +1,77 @@
+name: Nightly
+
+# Is master good? Each night this runs on master what a pull request runs, if
+# master has moved since the last night that passed. A merge itself starts no
+# test: its pull request ran the same ones. The run also saves the caches that
+# pull requests restore (a pull request reads only its own caches and master's).
+#
+# After a failure the next night runs again, also on the same commit: that
+# repeats a failure of GitHub's side without a rerun by hand.
+#
+# A workflow called here needs a `concurrency` group with its own name in plain
+# text: `github.workflow` is "Nightly" in each of them, so they would cancel
+# each other.
+
+on:
+  schedule:
+    - cron: '30 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+  actions: read
+
+jobs:
+  changed:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.last.outputs.run }}
+    steps:
+      - name: compare master with the last night that passed
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          last=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/nightly.yml/runs" \
+            -f branch="$GITHUB_REF_NAME" -f status=success -F per_page=1 --jq '.workflow_runs[0].head_sha // empty')
+          echo "Last commit that passed: ${last:-none}; now: $GITHUB_SHA"
+          [ "$last" = "$GITHUB_SHA" ] && run=false || run=true
+          [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && run=true
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  compile:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/compile.yml
+
+  features:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/features.yml
+
+  functional-tests:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/functional-tests.yml
+
+  mpi-tests:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/mpi-tests.yml
+
+  backward-compat:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/backward-compat.yml
+
+  nvc-build:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/nvc-build.yml
+
+  macos-build:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    uses: ./.github/workflows/macos-build.yml
+    secrets: inherit

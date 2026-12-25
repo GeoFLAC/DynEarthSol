@@ -83,3 +83,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 COPY --from=seacas /opt/seacas /opt/seacas
+
+# In a container job the workspace belongs to the runner's user, not root, and git
+# refuses it: allow every directory.
+RUN git config --system --add safe.directory '*'
