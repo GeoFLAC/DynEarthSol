@@ -357,6 +357,7 @@ struct BC {
 
     double winkler_delta_rho;
     bool has_winkler_foundation;
+    bool has_winkler_bottom_restore;
 
     double elastic_foundation_constant;
     bool has_elastic_foundation;
@@ -940,8 +941,8 @@ struct SideProfile {
     double wall_shift = 0.;
 
     // Net rise of the wall's top point by surface processes since recording (EVOLVING; update_mesh
-    // adds the change of side_wall_top_z across each surface_processes call, which moves only the
-    // top nodes). Between the column top and the top point lies deposit (in_deposit). 3D: the top
+    // adds the change of side_wall_top_z across each surface_processes call, which above the
+    // bottom moves only the top nodes). Between the column top and the top point lies deposit (in_deposit). 3D: the top
     // point is the top edge's highest node; the column top is exact while the edge moves as one,
     // and deposit where the edge was lower than the top point when recorded is filled from the
     // profile. Temperatures stay the recorded column's, not re-conducted under the moved surface:
@@ -1180,6 +1181,9 @@ struct Variables {
 
     int_vec *top_elems = nullptr;   // create_top_elems fills it
     int ntop_elems;
+    // With bc.has_winkler_bottom_restore, else null; create_boundary_elems makes both.
+    int_vec *boundary_elems = nullptr;  // top_elems, then the elements that touch the bottom
+    tensor_t *bottom_strain_jump = nullptr;  // of the latter, by this step's restore of the bottom
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()

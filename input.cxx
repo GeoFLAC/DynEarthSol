@@ -928,6 +928,15 @@ static void declare_parameters(opt::Registry &cfg,
          "code becomes 0, and letters must give the normal as f.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
+        ("bc.has_winkler_bottom_restore", opt::value<bool>(&p.bc.has_winkler_bottom_restore)->default_value(false),
+         "Put the bottom nodes back on z = -mesh.zlength in each step? Rock then crosses the bottom, where "
+         "without this the bottom moves until a remesh restores it. The rock that enters takes the material "
+         "and the deviatoric stress of its element, and no plastic strain; markers follow "
+         "every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
+         "each step the temperature that a remesh gives it (see mesh.remeshing_option). Needs mesh.remeshing_option 1 or "
+         "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "
+         "elements; not available with hydraulic diffusion, the viscous rheology, an elastic foundation, "
+         "mesh.remesh_bottom_material or MPI.")
 
         ("bc.has_elastic_foundation", opt::value<bool>(&p.bc.has_elastic_foundation)->default_value(false),
          "Using elastic foundation for the bottom boundary?")
@@ -2428,6 +2437,7 @@ static void check_mpi_support(const Param& p)
     const Feature features[] = {
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"control.has_highpass_damping", p.control.has_highpass_damping},
+        {"bc.has_winkler_bottom_restore", p.bc.has_winkler_bottom_restore},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
     for (const Feature& feature : features) {
@@ -3314,6 +3324,27 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation",
                                 "bc.has_winkler_foundation");
         free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
+
+        if (bc.has_winkler_bottom_restore) {
+            const struct { bool conflict; const char *needs; } conditions[] = {
+                {!bc.has_winkler_foundation, "bc.has_winkler_foundation = yes and gravity"},
+                {!p.control.has_moving_mesh, "control.has_moving_mesh = yes"},
+                {p.mesh.remeshing_option != 1 && p.mesh.remeshing_option != 13,
+                 "mesh.remeshing_option 1 or 13, which restore the bottom"},
+                // Its load, and the spring of the elastic foundation, act on a displaced bottom only.
+                {bc.winkler_delta_rho != 0, "bc.winkler_delta_rho = 0"},
+                {bc.has_elastic_foundation, "bc.has_elastic_foundation = no"},
+                // The remesh finds this inflow from a displaced bottom.
+                {p.mesh.remesh_bottom_material >= 0, "mesh.remesh_bottom_material = -1"},
+                // It takes the pressure from the total strain, which the incoming rock dilutes.
+                {vm.str("mat.rheology_type") == "viscous", "another mat.rheology_type than viscous"},
+                // The pore pressure and the pore volume of the rock that enters are not defined.
+                {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion = no"},
+            };
+            for (const auto &condition : conditions)
+                if (condition.conflict)
+                    die_error(EXIT_CONFIG_VALUE, "bc.has_winkler_bottom_restore needs ", condition.needs, ".");
+        }
 
         // A side-wall or z code that sets no component is refused: it left the side free
         // without the support code 0 gives.
