@@ -45,7 +45,6 @@ The output directory keeps the configs, logs and comparison.json.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -441,8 +440,8 @@ def main():
                         help='Override a config value (repeatable)')
     parser.add_argument('--timeout', type=float, default=240,
                         help='Maximum seconds for each process (default: 240)')
-    parser.add_argument('--jobs', type=int, default=min(6, os.cpu_count() or 1),
-                        help='Restarts of part 1 that run at a time (default: the cores, at most 6)')
+    parser.add_argument('--jobs', type=int, default=1,
+                        help='Restarts of part 1 that run at a time (default: 1)')
     parser.add_argument('--restarts-only', action='store_true',
                         help='Run part 1 only: parts 2-6 check files and Python code that do not '
                              'depend on the dimension, so one run of them is enough')

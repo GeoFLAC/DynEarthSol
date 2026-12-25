@@ -15,7 +15,7 @@ the submodules.
 * The code is C++17: the Makefile passes `-std=c++17` and `constants.hpp`
   stops an older standard with a `static_assert`. C++17 features are fine, but
   the code must also compile as C++20, so use nothing C++20 removed or
-  deprecates (the `cxx20-compat` workflow checks this with g++ and clang) and
+  deprecates (the `Compile` workflow checks this with g++ and clang) and
   add no compiler extensions (the g++ and clang builds stop on a variable-length
   array). The oldest supported g++ is 8, which needs `-lstdc++fs` to link
   `std::filesystem`; add that to the g++ branch of the Makefile with the first
@@ -23,7 +23,8 @@ the submodules.
 * Parallel loops use `#pragma omp parallel for default(none)` and declare every
   variable in `shared`/`private`/`firstprivate`, so nothing is shared by
   accident. What a clause list may contain changed between g++ 8 and 9, so CI
-  compiles with g++ 8 to 15 to keep the pragmas portable. Keep the paired
+  compiles with g++ 8, 9 and 15 on each push to a pull request, and with g++ 10
+  to 14 weekly on master, to keep the pragmas portable. Keep the paired
   `#pragma acc parallel loop` clauses in step.
 * Exit via `die(EXIT_...)` in `utils.hpp`, which prints the code and its
   category, so never `exit()` a bare number. `exit_codes.hpp` lists the codes
@@ -61,6 +62,10 @@ Philosophy of Software Design*.
   code, as for `rheol_type`, not with a class hierarchy.
 
 ## Benchmarks and regression testing
+
+`python3 tests/functional/run_tests.py 2` (or `3`) runs the functional tests that
+CI runs; `--jobs N` runs N at a time and `--only TEXT` picks some. A new one is a
+row in that file.
 
 Regression tests live in `benchmarks-cores/`. All targets run from inside that
 directory; see the comment block at the top of `benchmarks-cores/Makefile` for
@@ -165,6 +170,9 @@ repeated here.
   question is whether the change altered results -- CI cannot tell -- so run
   the comparison above and report it. Open as a draft until CI is green, then
   request review from at least one other developer.
+  [`.github/workflows/README.md`](.github/workflows/README.md) lists what CI
+  builds and tests on a pull request, at night and weekly, and the rules for
+  adding a check.
 
 ## AI-assisted contributions
 

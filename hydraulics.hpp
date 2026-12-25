@@ -826,6 +826,15 @@ public:
         PoreVolumes volume = {};
         bool reconstructed = false;
     };
+    struct CellBudget {
+        double target[2] = {}, magnitude[2] = {}, difference[2] = {};
+        double dilatation = 0;
+        bool changed = true;
+    };
+    struct DualPorosityOverlap {
+        double matrix_fluid_volume = 0;
+        double uncovered_volume = 0;
+    };
     static PoreGroup pore_group(const Param &param, int m) {
         return param.ic.porosity[m] > 0 ? host_pores : opening_pores;
     }
@@ -844,14 +853,6 @@ public:
     void restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure);
 private:
     bool fluid, nonlinear;
-    struct Projection;
-    struct LinearRestore;
-    struct InventoryRestore;
-    struct CellBudget {
-        double target[2] = {}, magnitude[2] = {}, difference[2] = {};
-        double dilatation = 0;
-        bool changed = true;
-    };
     elem_cache old_content;
     uchar_vec old_porous;
     double_vec old_volumetric_strain;
@@ -859,10 +860,6 @@ private:
     std::vector<CellBudget> budget;
     double total = 0.0;
     double mapped = 0.0;
-    struct DualPorosityOverlap {
-        double matrix_fluid_volume = 0;
-        double uncovered_volume = 0;
-    };
     double_vec old_dual_porosity_matrix_content;
     std::vector<DualPorosityOverlap> dual_porosity_overlap;
     double total_matrix_fluid_volume = 0;
@@ -892,6 +889,39 @@ private:
     double inventory_total[inventory_channels] = {};
     double_vec heat_density, mapped_heat;
     double heat_total = 0;
+
+    struct DonorFields;
+    struct CellPores;
+    bool prepare_overlap_transfer(const Param &param, Variables &var, const CellTransfer &transfer_cells,
+                                  DonorFields &donors);
+    std::optional<double> project_porosity(const Param &param, Variables &var, const DonorFields &donors,
+                                           const CellTransfer &transfer_cells, int e, const std::vector<CellOverlap> &overlaps,
+                                           double covered_volume, double uncovered, std::vector<PoreOverlap> &pores) const;
+    void copy_cell_inventory(Variables &var, const DonorFields &donors, int e, int repeated,
+                             const int *match, double volume);
+    void project_donor(const Variables &var, DonorFields &donors, int e, const CellOverlap &cell_overlap,
+                       const PoreOverlap *cut_pores, bool porous, bool add_porosity, bool rebuilt_inventory,
+                       CellPores &openings);
+    void project_open_pores(Variables &var, int e, double volume, uint constrained, CellPores &openings);
+    void project_cell(const Param &param, Variables &var, DonorFields &donors, const CellTransfer &transfer_cells,
+                      int e, const std::vector<CellOverlap> &overlaps, double covered_volume, std::vector<PoreOverlap> &pores);
+    void transfer_content_to_porous_cells(const DonorFields &donors);
+
+    struct InventoryBalance;
+    struct RecoveredFields;
+    using NodalInventory = Array2D<double,inventory_channels>;
+    void project_cell_inventory(const Param &param, const Variables &var, const double_vec &inlet_pressure,
+                                NodalInventory &target, InventoryBalance &balance) const;
+    void apply_inventory_boundaries(const Param &param, Variables &var, const NodalInventory &target,
+                                    const double_vec &volume, RecoveredFields &recovered, InventoryBalance &balance) const;
+    void recover_pressure_and_temperature(const Param &param, Variables &var, const NodalInventory &target,
+                                          RecoveredFields &recovered, InventoryBalance &balance) const;
+    static double check_remap_conservation(const Param &param, const Variables &var, const NodalInventory &target,
+                                           const RecoveredFields &recovered, InventoryBalance &balance);
+    static void commit_inventory(const Param &param, Variables &var, const NodalInventory &target,
+                                 const double_vec &volume, const RecoveredFields &recovered,
+                                 double remaining_mass, double mass_tolerance);
+    void report_remap_balance(const InventoryBalance &balance) const;
     void restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const;
 };
 

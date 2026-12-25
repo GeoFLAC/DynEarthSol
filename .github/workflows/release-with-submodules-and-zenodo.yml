@@ -19,6 +19,10 @@ on:
     types: [published]
   pull_request:
     branches: [ "master" ]
+    paths:
+      - '.github/workflows/release-with-submodules-and-zenodo.yml'
+      - '.github/workflows/scripts/upload_to_zenodo.py'
+      - '.gitmodules'
 
 jobs:
   # 1. Tag pushed (or dispatched, or a PR dry run): build the tarball, and for a
