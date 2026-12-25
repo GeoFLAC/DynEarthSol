@@ -55,7 +55,7 @@ refused container stopped, `notify-*` tells other repositories, and
 | What | Where |
 |---|---|
 | A test of results | a row in `tests/functional/run_tests.py` |
-| A g++ version | the lists in `compile.yml` and `ci-image-copy.yml` |
+| A g++ version | first `ci-image-copy.yml`, whose run on master copies its image; then `compile.yml` |
 | An optional library or make switch | its flags in the last 3D build of `features.yml`, and a step that runs it |
 | An nvc++ version | a row of `IMAGES` in `ci-image-resolve.yml`, a stage in `docker/Dockerfile.cuda`, and a job like `nvc-build-26` |
 | A package that the Linux jobs need | `docker/Dockerfile.ci` |

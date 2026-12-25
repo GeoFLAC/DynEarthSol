@@ -5,8 +5,11 @@ name: CI image copy
 # image for docker.yml. Docker Hub and Amazon ECR Public refuse a pull now and
 # then. If Docker Hub refuses the weekly copy, CI goes on with the last one.
 #
-# To add a g++ version, add it here and in compile.yml. The pull request starts
-# both workflows, so Compile's new job fails until the copy is there: rerun it.
+# Only master writes there, since every pull request pulls these images. On a
+# pull request or another branch, the copy goes to the runner's disk: a test.
+#
+# To add a g++ version, add it here, start this workflow on master after the
+# merge, then add it to compile.yml in a second pull request.
 
 on:
   # Before the weekly runs of Compile and Docker.
@@ -22,15 +25,13 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-image-copy
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   copy:
     # A fork cannot write GeoFLAC's packages.
-    if: >-
-      github.repository == 'GeoFLAC/DynEarthSol' &&
-      (github.event_name != 'pull_request' ||
-       github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.repository == 'GeoFLAC/DynEarthSol'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,6 +42,7 @@ jobs:
           persist-credentials: false
 
       - uses: docker/login-action@v3
+        if: github.ref == 'refs/heads/master'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -48,6 +50,8 @@ jobs:
 
       # Layers that ghcr.io already has are not copied again.
       - name: copy the images
+        env:
+          TO: ${{ github.ref == 'refs/heads/master' && 'docker://ghcr.io/geoflac/dynearthsol' || format('dir:{0}', runner.temp) }}
         run: |
           status=0
           copy() {
@@ -56,9 +60,9 @@ jobs:
           }
           # amd64 only, the runner's platform.
           for v in 8 9 10 11 12 13 14 15; do
-            copy "docker://docker.io/library/gcc:$v" "docker://ghcr.io/geoflac/dynearthsol/gcc:$v"
+            copy "docker://docker.io/library/gcc:$v" "$TO/gcc:$v"
           done
           # Every platform, so that the digest is the one in the Dockerfile.
           digest=$(sed -n 's/^ARG UBUNTU=.*@//p' Dockerfile)
-          copy --all "docker://docker.io/library/ubuntu@$digest" docker://ghcr.io/geoflac/dynearthsol/ubuntu:22.04
+          copy --all "docker://docker.io/library/ubuntu@$digest" "$TO/ubuntu:22.04"
           exit $status
