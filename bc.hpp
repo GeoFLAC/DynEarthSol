@@ -60,6 +60,10 @@ void correct_boundary_nodes(const Variables& var, array_t& coord);
 // surfinfo.max_surf_vel, which compute_dt reads: the largest surfinfo.dh over the time DH_TIME that
 // it covers. The speed of GoSPL's last coupling interval holds while DH_TIME is 0.
 void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo);
+// For a remesh, which clears surfinfo.dhacc: corrects the markers first if it holds moves that they
+// have not seen. The mesh check of the same step has done that, unless the run restarts at a step that
+// was no mesh check in the frame's run.
+void correct_pending_markers(const Param& param, Variables& var);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \

@@ -6911,6 +6911,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #endif
 
     PROFILE_RANGE(__FUNCTION__);
+    correct_pending_markers(param, var);
     // Where the sources sit in the material, to place them again on the new mesh.
     const SourcePositions sources = source_positions(var);
 

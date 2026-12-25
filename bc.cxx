@@ -2476,7 +2476,13 @@ void update_max_surface_speed(const Param& param, const Variables& var, double d
     surfinfo.max_surf_vel = maxdh / dh_time;
 }
 
-// At a mesh check: puts the markers of the boundary elements back at their places in the rock, from
+static bool boundary_moves_pending(const Variables& var)
+{
+    const double_vec& dhacc = *var.surfinfo.dhacc;
+    return std::any_of(dhacc.begin(), dhacc.end(), [](double dh) { return dh != 0.; });
+}
+
+// At a mesh check or before a remesh: puts the markers of the boundary elements back at their places in the rock, from
 // the moves that dhacc accumulates, deletes those left outside, and adds sediment markers for the
 // deposited volume, which edvacc_surf accumulates.
 static void correct_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
@@ -2488,9 +2494,7 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
     double_vec& edvacc = *var.surfinfo.edvacc_surf;
     // Material motion preserves marker weights. A restart can carry pending
     // surface displacement and deposition even with surface processes off.
-    const bool move_markers = !skip_idle ||
-        std::any_of(var.surfinfo.top_nodes->begin(), var.surfinfo.top_nodes->end(),
-                    [&dhacc](int n) { return dhacc[n] != 0.; });
+    const bool move_markers = !skip_idle || boundary_moves_pending(var);
     const bool deposit_markers = !skip_idle ||
         std::any_of(edvacc.begin(), edvacc.end(), [](double dv) { return dv != 0.; });
     if (deposit_markers && !move_markers) {
@@ -2510,6 +2514,20 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
         for (int i=0;i<var.surfinfo.ntop;i++)
             (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
     }
+}
+
+void correct_pending_markers(const Param& param, Variables& var)
+{
+    if (!boundary_moves_pending(var)) return;
+    // The new marker counts change the means of the elements, and must not change their pores.
+    double_vec pores(var.pore_strain ? 2 * var.ntop_elems : 0);
+    if (var.pore_strain)
+        for (int i = 0; i < var.ntop_elems; ++i)
+            mix_surface_sediment(var, i, (*var.top_elems)[i], 1., pores.data(), false, 0., false, 0, 0, true);
+    correct_boundary_markers(param, var, *var.top_elems, *var.volume, var.markersets, *var.elemmarkers,
+                             *var.markers_in_elem);
+    var.mat->refresh_elem_cache();
+    if (var.pore_strain) restore_surface_porosity(var, pores);
 }
 
 // All that follows from a boundary node that moves apart from the rock: the node itself and the
