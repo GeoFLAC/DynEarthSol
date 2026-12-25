@@ -26,6 +26,7 @@ on:
       # read by the tests below, as is examples/defaults.cfg: not listed, because
       # each new parameter edits it; the weekly run tests it
       - 'gospl_driver/**'
+      - 'tests/functional/check_gospl.py'
       - '!**.md'
   push:
     branches: [ "master" ]
@@ -38,6 +39,7 @@ on:
       - '.github/workflows/docker.yml'
       - '.github/workflows/scripts/docker-cache-prune.sh'
       - 'gospl_driver/**'
+      - 'tests/functional/check_gospl.py'
   # Weekly, without the cache: catches a new Ubuntu or conda package that
   # breaks an image before a user does.
   schedule:
@@ -164,25 +166,14 @@ jobs:
           gospl_driver/examples/gaussian-weakzone-3d-with-gospl.cfg > runs/t.cfg
         grep -qx 'max_steps = 400' runs/t.cfg
         grep -q '^gospl_coupling_frequency = 200\b' runs/t.cfg
-        # A mesh check would clear dhacc, which the test below reads.
-        grep -q '^quality_check_step_interval = 2000\b' runs/t.cfg
         cp gospl_driver/examples/gospl_config_gaussian_weakzone_3D.yml runs/
         docker run --rm --network none -v "$PWD/runs":/home/human/DynEarthSol/runs des-test bash -lc '
           set -e
           cd runs
           ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
-          # The last frame still holds the change by GoSPL that a mesh check gives to the markers. The
-          # surface speed is the last change over its interval, half the run: a tenth to ten times dhacc.
-          python -c "
-        import h5py
-        f = h5py.File(\"gaussian-weakzone-3d.save.000001.vtkhdf\")
-        change = abs(f[\"dhacc\"][...]).max()
-        speed_change = f[\"max_surf_vel\"][0] * f[\"time_sec\"][0] / 2
-        print(\"GoSPL change (m):\", change, \"from the surface speed:\", speed_change)
-        assert change > 0, \"dhacc is zero: the change by GoSPL does not reach the markers\"
-        assert change / 10 < speed_change < change * 10, \"max_surf_vel is not the change over the coupling interval\"
-        "
+          python ../tests/functional/check_gospl.py ../dynearthsol-gospl check-gospl \
+            || { tail -40 check-gospl/gospl.log; exit 1; }
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;
