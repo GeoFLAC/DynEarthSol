@@ -757,6 +757,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   physically inconsistent water masses still stop the restart.
 - Solid heat capacity in a mixed cell now sums the mass times the
   specific heat of each constituent, including thermal expansion.
+- On GPU, remeshing a moving bottom boundary could intermittently stop
+  with exit 42 or transfer the wrong amount of heat into the new mesh.
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only

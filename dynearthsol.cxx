@@ -1002,7 +1002,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     }
 
     // Restored side-wall columns and wall shifts (remeshing_option 13, SideProfile); no record = no
-    // column and no shift at the checkpoint. remesh()'s side-profile lifecycle handles a side that
+    // column and no shift at the checkpoint. prepare_side_inflow() handles a side that
     // changed at the restart. A restart without option 13 drops them: nothing would erase them,
     // and the marker replenishment would keep refilling from them.
     if (param.mesh.remeshing_option == 13 && bin.has_array("side_prof_sizes")) {
