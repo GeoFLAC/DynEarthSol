@@ -161,7 +161,7 @@ void init(const Param& param, Variables& var)
         for(int d=0; d<NDIMS; d++)
             (*var.coord0)[i][d] = (*var.coord)[i][d];
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_volume(var);
 
     #pragma acc wait
 
@@ -1074,7 +1074,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->read_averages(bin, var);
     var.output->resume_at(var.steps);
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_volume(var);
     // Source placement and the legacy inventory check read volumes on the host.
     const bool check_inventory = var.fixed_stress_buffer && !bin.has_array("pore closure version") &&
                                  bin.has_array("fluid mass");
@@ -1230,9 +1230,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         // The saved interval may have been selected with a different velocity scale.
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
+    clear_inactive_pressure_nodes(var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
                  *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
-    clear_inactive_pressure_nodes(var);
 
     if (param.monitor.enabled) {
         // A changed point set relocates the configured points.
@@ -1300,11 +1300,9 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
 
     update_element_volumes(var);
 
-    // Surface marker maintenance, at a mesh check, and deposition into material
-    // volume fractions, at each step, can change the element composition.
     bool material_changed = false;
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
-    if (var.steps != 0 && (deposits_fractions || var.steps % param.mesh.quality_check_step_interval == 0)) {
+    if (var.steps != 0 && can_deposit(param, var, var.steps)) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
@@ -1877,10 +1875,7 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
-        // Sediment can introduce a faster Maxwell mode between slow updates.
-        const bool new_ti_limit = surface_material_changed && param.control.fixed_dt == 0 &&
-            param.mat.rheol_type == MatProps::rh_maxwell &&
-            (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+        const bool new_ti_limit = surface_material_changed && sediment_limits_dt(param);
         if ((slow_step || new_ti_limit) && !dt_chosen)
             var.dt = compute_dt(param, var);
 

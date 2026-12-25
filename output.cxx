@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -311,6 +312,12 @@ std::uint64_t new_frame_id()
 {
     std::random_device device;
     return (std::uint64_t(device()) << 32) | device();
+}
+
+bool has_side_profiles(const Variables& var)
+{
+    return std::any_of(var.side_profile, var.side_profile + NSIDEWALL,
+                       [](const SideProfile& p) { return p.nnode() > 0 || p.wall_shift != 0.; });
 }
 
 } // anonymous namespace
@@ -940,8 +947,6 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     {
         char aname[64];
         int_vec psz(3 * NSIDEWALL, 0);
-        int total = 0;
-        bool shifted = false;
         for (int t = 0; t < NSIDEWALL; ++t) {
             const SideProfile &prof = var.side_profile[t];
             psz[t]                 = prof.nnode();
@@ -951,11 +956,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 #else
             psz[2 * NSIDEWALL + t] = (int)prof.node_support_arr.size();
 #endif
-            total += prof.nnode();
-            shifted = shifted || prof.wall_shift != 0.;
         }
         // also with every column erased: the kept wall shifts continue the entry reference
-        if (total > 0 || shifted) {
+        if (has_side_profiles(var)) {
             bin.write_aux_array(psz, "side_prof_sizes");
             double_vec shifts(NSIDEWALL), rises(NSIDEWALL);
             for (int t = 0; t < NSIDEWALL; ++t) {

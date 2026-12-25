@@ -232,6 +232,11 @@ void barycentric_point(const Variables &var, int e, const double *w, double x[ND
     }
 }
 
+void update_volume(const Variables &var)
+{
+    compute_volume(*var.coord, *var.connectivity, *var.volume);
+}
+
 void update_element_volumes(Variables &var)
 {
     std::swap(var.volume, var.volume_old);
@@ -1741,6 +1746,20 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_heat_advection),
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
+
+bool sediment_limits_dt(const Param& param)
+{
+    return param.control.fixed_dt == 0 && param.mat.rheol_type == MatProps::rh_maxwell &&
+        (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+}
+
+
+bool can_deposit(const Param& param, const Variables& var, int step)
+{
+    return (var.material_fractions && param.control.surface_process_option != 0) ||
+        step % param.mesh.quality_check_step_interval == 0;
+}
+
 
 double compute_dt(const Param& param, Variables& var)
 {
