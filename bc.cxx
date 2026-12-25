@@ -1680,11 +1680,12 @@ namespace {
     }
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
-    void use_gospl(const Param& param, const Variables& var)
+    // Returns the coupling interval that dh covers (s), 0 in a step without coupling.
+    double use_gospl(const Param& param, const Variables& var)
     {
         if (!var.gospl_driver || !var.gospl_driver->is_initialized()) {
             std::cerr << "Error: GoSPL driver is not initialized" << std::endl;
-            return;
+            return 0;
         }
 
         // Accumulate time and steps since last coupling
@@ -1701,7 +1702,7 @@ namespace {
             do_couple = (var.gospl_driver->step_counter >= var.gospl_driver->coupling_frequency);
 
         if (!do_couple)
-            return;  // GoSPL idle this step
+            return 0;  // GoSPL idle this step
 
         // ===== COUPLING STEP =====
         double total_dt = var.gospl_driver->accumulated_dt;
@@ -1852,6 +1853,7 @@ namespace {
         if (log_event)
             std::cout << "GoSPL: dh [" << min_dh << ", " << max_dh << "]"
                       << " mean=" << sum_dh / ntop << std::endl;
+        return total_dt * SEC_PER_YR;
     }
 #endif
 
@@ -2359,8 +2361,9 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     }
 }
 
-void compute_surface_dh(const Param& param, const Variables& var)
+double compute_surface_dh(const Param& param, const Variables& var)
 {
+    double dh_time = var.dt;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
@@ -2377,8 +2380,9 @@ void compute_surface_dh(const Param& param, const Variables& var)
         break;
 #ifdef HAS_GOSPL_CPP_INTERFACE
     case 11:
+        dh_time = 0;
         if (var.gospl_driver != nullptr) {
-            use_gospl(param, var);
+            dh_time = use_gospl(param, var);
         } else {
             std::cerr << "Error: GoSPL driver not initialized for surface process option 11" << std::endl;
         }
@@ -2403,6 +2407,7 @@ void compute_surface_dh(const Param& param, const Variables& var)
         std::cout << "Error: unknown surface process option: " << param.control.surface_process_option << '\n';
         die(EXIT_CONFIG_VALUE);
     }
+    return dh_time;
 }
 
 void correct_boundary_nodes(const Variables& var, array_t& coord)
@@ -2443,13 +2448,14 @@ void correct_boundary_nodes(const Variables& var, array_t& coord)
     }
 }
 
-void update_max_surface_speed(const Param& param, const Variables& var, SurfaceInfo& surfinfo)
+void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo)
 {
     if (param.control.surface_process_option == 0) {
         #pragma acc wait
         surfinfo.max_surf_vel = 0;
         return;
     }
+    if (dh_time == 0) return;
 
     double maxdh = 0.;
 #ifndef ACC
@@ -2465,7 +2471,7 @@ void update_max_surface_speed(const Param& param, const Variables& var, SurfaceI
 
     #pragma acc wait
 
-    surfinfo.max_surf_vel = maxdh / var.dt;
+    surfinfo.max_surf_vel = maxdh / dh_time;
 }
 
 // At a mesh check: puts the markers of the boundary elements back at their places in the rock, from
@@ -2558,14 +2564,14 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
-    compute_surface_dh(param, var);
+    const double dh_time = compute_surface_dh(param, var);
     correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume,
                        markersets, elemmarkers, markers_in_elem, pore_volume_fractions);
-    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as
-    // compute_dt and the remesh take dh / dt for the speed of the surface.
+    update_max_surface_speed(param, var, dh_time, surfinfo);
+    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
+    // remesh takes dh / dt for the speed of the surface.
     if (param.control.surface_process_option == 11)
         std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
-    update_max_surface_speed(param, var, surfinfo);
 #ifndef THREED
     if (param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 && var.steps != 0)
         report_terrigenous_rates(var);

@@ -1425,7 +1425,7 @@ struct MpiSimulation::Impl {
                     AccOffloadScope host(false);
                     compute_surface_dh(param, *master);
                     correct_boundary_nodes(*master, *master->coord);
-                    update_max_surface_speed(param, *master, master->surfinfo);
+                    update_max_surface_speed(param, *master, master->dt, master->surfinfo);
                 }
                 scatter_rows(true, true, root_coord, local_coord);
             } else {
@@ -1444,7 +1444,7 @@ struct MpiSimulation::Impl {
                 }
                 share_surface_dh();
                 correct_boundary_nodes(var, *var.coord);
-                update_max_surface_speed(param, var, var.surfinfo);
+                update_max_surface_speed(param, var, var.dt, var.surfinfo);
                 allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;

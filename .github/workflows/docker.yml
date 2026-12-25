@@ -172,8 +172,17 @@ jobs:
           cd runs
           ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
-          # The last frame still holds the change by GoSPL that a mesh check gives to the markers.
-          python -c "import h5py; f = h5py.File(\"gaussian-weakzone-3d.save.000001.vtkhdf\"); assert abs(f[\"dhacc\"][...]).max() > 0, \"dhacc is zero: the change by GoSPL does not reach the markers\""
+          # The last frame still holds the change by GoSPL that a mesh check gives to the markers. The
+          # surface speed is the last change over its interval, half the run: a tenth to ten times dhacc.
+          python -c "
+        import h5py
+        f = h5py.File(\"gaussian-weakzone-3d.save.000001.vtkhdf\")
+        change = abs(f[\"dhacc\"][...]).max()
+        speed_change = f[\"max_surf_vel\"][0] * f[\"time_sec\"][0] / 2
+        print(\"GoSPL change (m):\", change, \"from the surface speed:\", speed_change)
+        assert change > 0, \"dhacc is zero: the change by GoSPL does not reach the markers\"
+        assert change / 10 < speed_change < change * 10, \"max_surf_vel is not the change over the coupling interval\"
+        "
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;
