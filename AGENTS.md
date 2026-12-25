@@ -32,6 +32,18 @@ you cannot infer from the tree.
   `if(des_acc_offload_enabled())`: in a GPU MPI build that mesh stays on the
   host. To make a kernel run on every MPI rank, follow "Adding a distributed
   kernel" in `doc/mpi.md`.
+- `doc/time-step.md` describes one time step: the order of the main loop in
+  `main()` (`dynearthsol.cxx`) and the equations of each stage. A change to that
+  order, to its cadences (every step, `slow_updates_interval`, the quality
+  check), or to what a stage computes updates the note in the same commit. The
+  stages are `update_force()` with the damping, `update_velocity()`,
+  `apply_vbcs()`, `update_mesh()`, `compute_mass()`, `compute_dt()`,
+  `compute_dvoldt()`, `compute_edvoldt()`, `NMD_stress()`, `update_stress()`,
+  `rotate_stress()`, `update_temperature()`, `update_pore_pressure()`,
+  `update_porosity()`, `run_physical_step_pt()`, `surface_processes()`,
+  `phase_changes()`, `remesh_if_needed()` and `remesh()`. A new option that changes one of them
+  gets its line in the matching section. A change that leaves every stage's
+  equations and the order unchanged, such as a refactor, does not.
 - When a user asks to learn DES, to be tutored, or to set up a case themselves
   with your guidance, follow `skills/des-guided-setup/SKILL.md`: the user
   chooses the cfg values and predicts their effect, and you question and check.
