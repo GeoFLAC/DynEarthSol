@@ -7371,6 +7371,7 @@ void restore_remesh_output(const Param &param, Variables &var)
 {
     if (param.sim.has_output_during_remeshing) {
         update_strain_rate(var, *var.strain_rate);
+        if (param.mat.rheol_type & MatProps::rh_viscous) update_viscosity(var, *var.viscosity);
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
     }
 

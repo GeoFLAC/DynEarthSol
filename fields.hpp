@@ -121,6 +121,8 @@ void validate_temperature_bcs(const Param &param, const Variables &var, double_v
 #pragma acc routine seq
 bool prescribed_temperature(const Param &param, const Variables &var, int n, double &value);
 void update_strain_rate(const Variables& var, tensor_t& strain_rate);
+// From the present temperature, stress and strain rate, for a frame before update_stress() has run.
+void update_viscosity(const Variables& var, double_vec& viscosity);
 // force_undamped optionally receives a caller-owned nnode-sized copy of the force with
 // the physical loads but without artificial damping. It must not alias force,
 // force_residual or assembly inputs. damp_force=false skips artificial damping.

@@ -403,6 +403,29 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
+def check_remesh_viscosity(exe, out):
+    # Without activation energy or volume, the creep law needs only the strain rate, so the frame
+    # before the remesh and the one after it must both follow the law with their own strain rate.
+    # No element reaches a viscosity limit here.
+    exponent, coefficient = 3., 6e-20
+    cfg = read_config(ROOT/'tests/functional/2d-ep-irregular.cfg')
+    cfg['sim'].update(modelname='creep', max_steps='200', output_step_interval='200',
+                      has_output_during_remeshing='yes')
+    cfg['mesh'].update(quality_check_step_interval='200', min_quality='.99')
+    cfg['control']['surface_process_option'] = '0'
+    cfg['mat'].update(rheology_type='elasto-visco-plastic', visc_exponent=f'[{exponent}]',
+                      visc_coefficient=f'[{coefficient}]', visc_activation_energy='[0]',
+                      visc_activation_volume='[0]', min_viscosity='1e18', max_viscosity='1e24')
+    run_des(exe, out, 'input', cfg)
+    model = Dynearthsol(str(out/'creep'))
+    for row in check_remesh_frames(out/'creep')[1:]:
+        rate = model.read_field(row['frame'], 'strain-rate')
+        rate = np.sqrt(.25*(rate[:, 0] - rate[:, 1])**2 + rate[:, 2]**2)
+        law = .25e6 * (.75*coefficient)**(-1/exponent) * rate**(1/exponent - 1)
+        np.testing.assert_allclose(model.read_field(row['frame'], 'viscosity').ravel(), law,
+                                   rtol=1e-9, err_msg=f"viscosity of frame {row['frame']}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path); parser.add_argument('output', type=Path)
@@ -425,6 +448,7 @@ def main():
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
     if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.
+        check_remesh_viscosity(exe, out/'remesh-viscosity')
         check_regular_rows(exe, out/'regular-rows')
         check_surface_plastic_strain(exe, out/'surface-strain')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
