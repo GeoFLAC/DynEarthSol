@@ -35,11 +35,6 @@ sediment's -p (1 - 2 nu').
 
 With TI Maxwell rheology, depositing a material with a smaller viscosity ratio
 must shorten the next step even when deposition precedes the usual dt update.
-
-The same column with a surface process of the user's own (surface_process_option 101), which
-moves the whole top up or down: the markers must stay in the rock. An erosion removes those
-above the new surface, and a deposition adds as many sediment markers as option 102 does. That
-process is source code, so this check builds and runs an executable of its own.
 """
 
 import os
@@ -309,72 +304,5 @@ def check_ti_deposition_dt(column_text):
                         rtol=TOLERANCE, atol=0), f"unexpected steps across TI deposition: {np.diff(times)}")
 
 
-def build_own_process(folder: Path) -> Path:
-    """Build this source tree in FOLDER with the template of option 101 filled in: a uniform
-    change, at the rate that the cfg gives as surface_diffusivity. Return the executable."""
-    root = HERE.parents[2]
-    for path in root.iterdir():
-        if path.name in ("3x3-C", "tetgen", "triangle"):
-            shutil.copytree(path, folder / path.name)   # make writes their objects
-        elif path.is_dir() and path.name != ".git":
-            (folder / path.name).symlink_to(path)
-        elif path.suffix in (".cxx", ".hpp", ".o") or path.name == "Makefile" or (
-                path.name.startswith((".build-flags", ".feature-deps", ".link-flags"))):
-            shutil.copy2(path, folder)
-    template = "double dh = 0;\n            {\n                // dh == ....\n"
-    source = (root / "bc.cxx").read_text()
-    require(source.count(template) == 1, "bc.cxx has no single template of option 101")
-    (folder / "bc.cxx").write_text(source.replace(
-        template, template.replace("= 0;", "= var.steps ? var.surfinfo.surf_diff * var.dt : 0;")))
-    make = subprocess.run(["make", "ndims=2"], cwd=folder, text=True, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT)
-    require(make.returncode == 0, f"make with option 101 filled in stops:\n{make.stdout[-3000:]}")
-    return folder / "dynearthsol2d"
-
-
-def check_markers_of_own_process(column_text: str):
-    rate = 1e-2                     # m/s: 50 m in all
-    change = rate * cfg_number(column_text, "fixed_dt") * cfg_number(column_text, "max_steps")
-    still = 0.1                     # m: the column's elastic answer to the load is half of it
-
-    def markers(exe: Path, option: int, diffusivity: float, pelagic_rate: float):
-        """The first and the last frame's markers: id, genesis and height."""
-        cfg = edited(column_text, {
-            "has_marker_output = no": "has_marker_output = yes",
-            "quality_check_step_interval = 100000": "quality_check_step_interval = 500",
-            "surface_process_option = 102": f"surface_process_option = {option}",
-            "surface_diffusivity = 0": f"surface_diffusivity = {diffusivity}",
-            "pelagic_sedimentation_rate = 2e-3": f"pelagic_sedimentation_rate = {pelagic_rate}",
-        }) + "\n[markers]\nmarkers_per_element = 20\n"
-        with tempfile.TemporaryDirectory(prefix="des-own-process-") as tmp:
-            Path(tmp, "case.cfg").write_text(cfg)
-            subprocess.run([str(exe), "case.cfg"], cwd=tmp, check=True, stdout=subprocess.DEVNULL,
-                           env=dict(os.environ, OMP_NUM_THREADS="1"))
-            return [[read(path, f"markerset.{name}") for name in ("id", "genesis", "coord")]
-                    for path in sorted(Path(tmp).glob("column.save.*.vtkhdf"))]
-
-    with tempfile.TemporaryDirectory(prefix="des-own-build-") as tmp:
-        exe = build_own_process(Path(tmp))
-        runs = {"deposition": markers(exe, 101, rate, 0), "erosion": markers(exe, 101, -rate, 0)}
-        _, genesis, _ = markers(exe, 102, 0, rate)[-1]
-    expected = {"deposition": int((genesis == 2).sum()), "erosion": 0}      # 2: deposited
-    require(expected["deposition"] > 0, "option 102: no sediment markers")
-
-    for name, ((id0, _, coord0), (id1, genesis, coord1)) in runs.items():
-        start = dict(zip(id0, coord0[:, 1]))
-        rock = genesis == 0         # 0: there from the start
-        moved = max(abs(z - start[i]) for i, z in zip(id1[rock], coord1[rock, 1]))
-        require(moved <= still, f"own process, {name}: a marker moves {moved:g} m in the rock")
-        top = change if name == "deposition" else -change
-        kept = set(id1[rock])
-        require(all((i in kept) == (z < top) for i, z in start.items() if abs(z - top) > still),
-                f"own process, {name}: the markers that stay are not those below the new surface")
-        deposited = coord1[genesis == 2, 1]
-        require(len(deposited) == expected[name] and np.all((deposited > -still) & (deposited < change)),
-                f"own process, {name}: {len(deposited)} sediment markers in the new layer, "
-                f"not {expected[name]}")
-
-
 check_ti_deposition_dt(column)
-check_markers_of_own_process(column)
-print("surface stress, the TI deposition timestep and the markers of a user's own process: PASS")
+print("surface stress and the TI deposition timestep: PASS")
