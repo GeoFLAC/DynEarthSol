@@ -2714,8 +2714,8 @@ static StrengthLaw update_rsf_state_and_strength(
             dyn_fric_coeff, state_model, frozen_history, nullptr, start_angles, pore_pressure_contribution};
 }
 
-// An iterative return changes the accumulated plastic strain. Refresh
-// friction at that strain without advancing the state a second time.
+// Refresh friction at the returned plastic strain without advancing state twice.
+// Frozen initial equilibrium and return option 0 keep the stored coefficient.
 #pragma acc routine seq
 static void store_rsf_friction(const StrengthLaw& law, double pls, double depls,
                                double& dyn_fric_coeff)

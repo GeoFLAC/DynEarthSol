@@ -151,3 +151,7 @@ RUN set -eux; \
           -o /tmp/acc_check; \
     rm -f /tmp/acc_check.cxx /tmp/nvcc_check.cu /tmp/acc_check.o \
           /tmp/nvcc_check.o /tmp/acc_check
+
+# In a container job the workspace belongs to the runner's user, not root, and git
+# refuses it: allow every directory.
+RUN git config --system --add safe.directory '*'

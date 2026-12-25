@@ -809,6 +809,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   or elasto-visco-plastic element the stale out-of-plane deviator relaxes over
   about viscosity / shear modulus, so an old frame still serves a run that goes
   on for several such times ([#213]).
+- The initial isostasy adjustment applies the mixed-stress correction, as the
+  main loop does. Results change for runs with
+  `ic.isostasy_adjustment_time_in_yr` > 0 and `control.is_using_mixed_stress`
+  on, the default; the relative change can be much larger in the deviatoric
+  stress than in the mean stress ([#237]).
 - The initial stress starts from the reference pressure below the actual top
   surface, with the load of the relief attenuated with depth as in the stress
   remap at remeshing, instead of the lithostat below z = 0. Free-normal side
@@ -1492,3 +1497,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
+[#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
