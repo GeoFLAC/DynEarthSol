@@ -234,6 +234,8 @@ bool sediment_limits_dt(const Param& param);
 // Whether update_mesh() can change the materials of the elements in this step: surface marker maintenance at
 // a mesh check, and deposition into material volume fractions at each step.
 bool can_deposit(const Param& param, const Variables& var, int step);
+// Whether the time loop can choose a new dt in this step.
+bool can_choose_dt(const Param& param, const Variables& var, int step);
 
 
 void compute_mass(const Param &param, const Variables &var,

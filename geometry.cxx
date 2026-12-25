@@ -235,6 +235,7 @@ void barycentric_point(const Variables &var, int e, const double *w, double x[ND
 
 void update_volume(const Variables &var)
 {
+    MARK_CALL(var);
     compute_volume(*var.coord, *var.connectivity, *var.volume);
 }
 
@@ -1371,6 +1372,7 @@ void update_ref_pressure_e(const Param &param, const Variables &var, double_vec 
 void update_ref_pressure_e(const Param &param, const Variables &var,
                            const SurfaceReference &surface, double_vec &ref_pressure_e)
 {
+    MARK_CALL_IF(&ref_pressure_e == var.ref_pressure_e, var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // A host loop: it runs once per frame write, remesh or restart, so it needs no device copy of
     // the local surface.
@@ -1697,6 +1699,9 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                              const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress, double_vec *stressyy, bool averaged)
 {
+    // With a force-balanced remap, correct_remapped_stress() finishes the stress.
+    if (!averaged && !rs.force_balanced_stress_remap)
+        mark_carried(var, {FIELD(stress), FIELD(stressyy)});
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Restore total stress using the reference loads of the receiving elements.
     // The window average already contains the pore load of each sample in time.
@@ -1765,6 +1770,13 @@ bool can_deposit(const Param& param, const Variables& var, int step)
 {
     return (var.material_fractions && param.control.surface_process_option != 0) ||
         step % param.mesh.quality_check_step_interval == 0;
+}
+
+
+bool can_choose_dt(const Param& param, const Variables& var, int step)
+{
+    return chooses_dt_every_step(param) || step % slow_updates_interval == 0 ||
+        (sediment_limits_dt(param) && param.control.has_moving_mesh && can_deposit(param, var, step));
 }
 
 
@@ -2110,6 +2122,7 @@ void compute_mass(const Param &param, const Variables &var,
                   elem_cache &tmp_result, bool rebuild_hydraulics)
 
 {
+    MARK_CALL_BUT(rebuild_hydraulics ? -1 : FIELD(nodal_pressure_storage), var);
 #ifdef USEMPI
     const MpiOp op = rebuild_hydraulics ? MpiOp::Mass : MpiOp::MassFixedHydraulics;
     if (var.mpi && var.mpi->dispatch(op, var, max_vbc_val)) return;

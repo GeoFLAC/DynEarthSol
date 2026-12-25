@@ -1,10 +1,16 @@
 #ifndef DYNEARTHSOL3D_FIELD_TABLE_HPP
 #define DYNEARTHSOL3D_FIELD_TABLE_HPP
 
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <initializer_list>
 
 #include "parameters.hpp"
 #include "matprops.hpp"
+#ifdef USEMPI
+#include "mpi_simulation.hpp"
+#endif
 #include "utils.hpp"
 
 // What a run keeps, where a frame saves it and how a restart gets it back: one row
@@ -17,8 +23,8 @@
 // fields that the compute ranks hold: MPI kernels read a field that is in none of them as
 // nullptr. In a build with fieldcheck=1, check_frame(), check_remesh() and check_restart() compare
 // each frame, remesh and restart with the table; tests/functional/check_field_table.py finds a member
-// or a dataset without a row, a rebuild function that does not exist, a function of UPDATE_CALLS
-// without a MARK_CALL(), and a call of the time loop without a row.
+// or a dataset without a row, a function that a row names and that does not exist or has no
+// MARK_CALL(), and a call of the time loop without a row.
 namespace field_table {
 
 // Whether a run is checked against the tables. Without make fieldcheck=1, which CI sets, there are no
@@ -37,7 +43,8 @@ enum Role {
     UNUSED      // no code reads it
 };
 
-// When a field can change, or when the run calls a function of UPDATE_CALLS.
+// When a field can change, or when the run calls a function of UPDATE_CALLS. The check build stops if a
+// field changes in another step than the ones of its row: is_step_of() says which steps these are.
 enum Cadence {
     NEVER = 0,
     INIT = 1,       // the start of the run
@@ -46,7 +53,7 @@ enum Cadence {
     SLOW = 16,      // every slow_updates_interval steps
     STEP = 32,      // any step
     WRITE = 64,     // each step that writes a frame
-    NEW_DT = 256,   // each step that chooses a new dt
+    NEW_DT = 256,   // each step that chooses a new dt, see can_choose_dt()
     SURFACE = 512,  // each step of a run with a surface process
     // Only for functions:
     EVENT = 4,      // when another function makes it due, or needs it
@@ -84,6 +91,7 @@ enum AtRemesh {
     REBUILT,    // not carried: computed on the new mesh, by remesh() or by the next step
     RESET       // not carried: starts again, at the latest before its next use
 };
+constexpr bool is_carried(AtRemesh at_remesh) { return at_remesh >= NEAREST && at_remesh <= RELOCATED; }
 
 constexpr bool ALWAYS = true;
 
@@ -303,7 +311,7 @@ constexpr int slow_updates_interval = 10;
  F(compensation_pressure,       state(INIT, CHKPT, KEPT),                                                  ALWAYS,                                "compensation_pressure") \
  F(bottom_temperature,          state(INIT, CHKPT, KEPT),                                                  ALWAYS,                                "bottom_temperature") \
  /* material */ \
- F(mat,                         derived("allocate_variables, reallocate_variables, refresh_elem_cache", SLOW|CHECK|SURFACE, REBUILT), \
+ F(mat,                         derived("allocate_variables, reallocate_variables, refresh_materials", SLOW|CHECK|SURFACE, REBUILT), \
                                                                                                            ALWAYS,                                "") \
  F(elemmarkers,                 derived("create_elemmarkers", SLOW|CHECK, "phase_changes, surface_processes", REBUILT), \
                                                                                                            ALWAYS,                                "") \
@@ -401,6 +409,7 @@ constexpr int slow_updates_interval = 10;
  F(func_time,                    output(STEP, "phase_changes, main", NONE, KEPT),                     ALWAYS,                           "") \
  F(field_watch,                  scratch(STEP, KEPT),                                                 var.field_watch,                  "") \
  F(stale_fields,                 scratch(STEP, KEPT),                                                 var.stale_fields,                 "") \
+ F(input_sums,                   scratch(STEP, KEPT),                                                 var.input_sums,                   "") \
  /* lookup tables */ \
  F(log_table,                    derived("init_var", INIT, KEPT),                                     var.log_table,                    "") \
  F(tan_table,                    derived("init_var", INIT, KEPT),                                     var.tan_table,                    "") \
@@ -522,6 +531,12 @@ constexpr const char* member_names[] = {MEMBER_FIELDS(FIELD_NAME)};
 #undef FIELD_NAME
 constexpr int member_count = sizeof(member_names) / sizeof(member_names[0]);
 
+// The members that only rank zero has.
+#define COUNT_FIELD(...) + 1
+constexpr int rank_zero_end = member_count - (0 UNUSED_FIELDS(COUNT_FIELD));
+constexpr int rank_zero_begin = rank_zero_end - (0 RANK_ZERO_FIELDS(COUNT_FIELD));
+#undef COUNT_FIELD
+
 #define FIELD_KIND(name, kind, ...) kind,
 constexpr Kind member_kinds[] = {MEMBER_FIELDS(FIELD_KIND)};
 #undef FIELD_KIND
@@ -553,17 +568,50 @@ constexpr bool holds_name(const char* list, const char* name)
     return false;
 }
 
-// Whether function computes a derived field.
+// Whether function computes a derived field, or any of them.
 constexpr bool computes(const char* function, const Kind& kind)
 {
     return kind.role == DERIVED && holds_name(kind.restart, function);
+}
+constexpr bool computes_a_field(const char* function)
+{
+    for (const Kind& kind : member_kinds)
+        if (computes(function, kind)) return true;
+    return false;
+}
+
+// The members that a text such as "coord, volume" names, as positions in member_names.
+struct FieldList {
+    static constexpr int max_count = 8;   // a longer list does not compile: raise it then
+    int count, field[max_count];
+    constexpr const int* begin() const { return field; }
+    constexpr const int* end() const { return field + count; }
+};
+
+constexpr FieldList field_list(const char* names)
+{
+    FieldList list = {};
+    while (*names) {
+        list.field[list.count++] = position(member_names, names);
+        while (*names && *names != ',') ++names;
+        while (*names == ',' || *names == ' ') ++names;
+    }
+    return list;
+}
+
+constexpr bool names_members(const FieldList& list)
+{
+    for (int i : list)
+        if (i < 0) return false;
+    return true;
 }
 
 // The calls that init(), a step of the isostasy adjustment or of the time loop, a slow step and a
 // remesh must make, one row for each, in their order (doc/time-step.md):
 //   F(function, cadence, when)
 // with the class before the name of a member function. A function that is called at several places in
-// this order has a row for each. Not those that only a changed input needs, such as compute_mass().
+// this order has a row for each. Not those that only a changed input needs, such as compute_mass(): INPUTS
+// shows that they are missing.
 // when is an expression of param and var: true if this run makes the call. In a build with
 // fieldcheck=1, a call is due from the start of its step, remesh or init() until the function's
 // MARK_CALL(), which stops the run if the call of an earlier row is still due: that one is missing or
@@ -634,6 +682,31 @@ constexpr bool computes(const char* function, const Kind& kind)
  F(update_strain_rate,        REMESH,         param.sim.has_output_during_remeshing) \
  F(update_force,              REMESH,         param.sim.has_output_during_remeshing && !param.mesh.force_balanced_stress_remap)
 
+// The fields that compute_mass() computes.
+#define MASS_FIELDS "volume_n, mass, tmass, nodal_pressure_storage, ymass"
+
+// What a field is computed from, one row for each input and condition:
+//   F(input, derived fields, when)
+// when is an expression of param and var. The functions that compute the derived fields record a
+// checksum of the input, and each frame, restart and remesh compares it with a new one: if the input
+// changed since, whatever changed it, the derived fields are stale.
+#define INPUTS(F) \
+/* input                    derived              when */ \
+ F(coord,                  "volume",            true) \
+ F(volume,                 MASS_FIELDS,         true) \
+ F(mat,                    MASS_FIELDS,         true) \
+ F(elemmarkers,            "mat, " MASS_FIELDS, !var.material_fractions) \
+ F(material_fractions,     "mat, " MASS_FIELDS, var.material_fractions) \
+ F(pore_strain,            MASS_FIELDS,         true) \
+ F(new_porosity_at_vertex, MASS_FIELDS,         true) \
+ F(porosity,               "mass, tmass",       !var.pore_strain) \
+ F(temperature,            "tmass",             any_thermal_expansion(param)) \
+ F(temperature,            "mass",              any_thermal_expansion(param) && \
+                                                (!param.control.is_quasi_static || param.control.use_global_velocity_scaling)) \
+ F(ppressure,              "mass",              !param.control.is_quasi_static && any_partial_saturation(param)) \
+ F(max_vbc_val,            "mass",              !param.control.use_global_velocity_scaling) \
+ F(max_global_vel_mag,     "mass",              param.control.use_global_velocity_scaling)
+
 #define CALL_NAME(name, ...) #name,
 constexpr const char* call_names[] = {UPDATE_CALLS(CALL_NAME)};
 #undef CALL_NAME
@@ -692,6 +765,20 @@ constexpr bool cadence_fits_calls(const Kind& kind)
 MEMBER_FIELDS(CHECK_CHANGES)
 #undef CHECK_CHANGES
 
+struct InputRow {
+    int input;
+    FieldList derived;
+};
+#define INPUT_ROW(input, derived, when) {position(member_names, #input), field_list(derived)},
+constexpr InputRow input_rows[] = {INPUTS(INPUT_ROW)};
+#undef INPUT_ROW
+constexpr int input_count = sizeof(input_rows) / sizeof(input_rows[0]);
+#define CHECK_INPUT(input, derived, when) \
+    static_assert(names_members(field_list(#input ", " derived)), \
+                  "the row of " #input " in INPUTS names a field that is no member in field_table.hpp");
+INPUTS(CHECK_INPUT)
+#undef CHECK_INPUT
+
 template <int I> struct Member {
     static_assert(I >= 0, "FIELD() names no member in field_table.hpp");
     static constexpr int index = I;
@@ -731,22 +818,122 @@ constexpr int own_call(const char* function)
 #define FIELD(name) field_table::Member<field_table::position(field_table::member_names, #name)>::index
 #define CALL(name) field_table::Call<field_table::only_call(#name)>::index
 
-// What the check build knows of the present step.
+// What the check build knows of the present step. A field may change only in the steps, and by the calls,
+// of its row.
 struct FieldWatch {
     bool in_step = false;               // from the start of a step to a remesh in it or to the next one
     const char *call = nullptr;         // the marked call that runs, not one inside it
     std::vector<char> may_run;          // for the first row of a function in UPDATE_CALLS: in this step
+
+    // The steps, in every step: of the fields that only some steps change.
+    std::vector<std::uint64_t> rest;    // the checksum after the last step that could change the field
+    std::vector<int> rest_step;         // that step, or -1
+
+    // The calls, only in some steps, as it takes time: a look at every field at the start and the end of
+    // each marked call. A change belongs to that call, also if a function inside it makes it, or to the
+    // time loop outside the calls.
+    bool on = false;
+    void (*look)(const Variables&);     // in output.cxx
+    std::vector<std::uint64_t> sums;    // of each member, at the last look
 };
 
 // A build without fieldcheck=1 has no marks, nor do the compute ranks of an MPI run.
 inline bool has_marks(const Variables& var) { return field_table::field_check && var.stale_fields; }
 
-// Makes calls due, such as {CALL(f)}. Each function of UPDATE_CALLS has a MARK_CALL() before an MPI
-// dispatch, as only root's Variables keeps the marks.
+// A derived field is stale from the change of an input until a function of its row computes it again, and
+// one that a remesh carries from the start of the remesh to the end of its last transfer. A frame must
+// hold no stale field, and a restart or a remesh must leave none.
+// Each function of UPDATE_CALLS, and each one that a REBUILT row names, has a MARK_CALL() before an MPI
+// dispatch, as only root's Variables keeps the marks. No function names what it writes: the row of each
+// field names the calls that change it, and INPUTS shows a change that a derived field misses.
+// mark_stale() is for a call that is due, and for a function that leaves another value in a derived field.
 inline void mark_stale(const Variables& var, std::initializer_list<int> marks)
 {
     if (has_marks(var))
         for (int i : marks) (*var.stale_fields)[i] = 1;
+}
+
+// In a remesh, where the last transfer of these fields ends, not where the ones before it do.
+inline void mark_carried(const Variables& var, std::initializer_list<int> fields)
+{
+    if (has_marks(var))
+        for (int i : fields) (*var.stale_fields)[i] = 0;
+}
+
+namespace field_table {
+
+// The checksum of an input: a sum of the values, each mixed with its place, so that moved or swapped
+// values do not cancel. No value waits for the mixing of the one before, which makes it fast.
+struct Checksum {
+    std::uint64_t sum = 0, place = 0;
+
+    void add(double value)
+    {
+        std::uint64_t bits;
+        std::memcpy(&bits, &value, sizeof(bits));
+        constexpr std::uint64_t mixer = 0x9E3779B97F4A7C15u;   // 2^64 / golden ratio: odd, well mixed bits
+        bits += place += mixer;
+        bits ^= bits >> 32;
+        bits *= mixer;
+        sum += bits ^ (bits >> 29);
+    }
+    template <class T> void add(const std::vector<T>& values)
+    {
+        for (const T& value : values) add(value);
+    }
+    template <class T, int N> void add(const Array2D<T,N>& values)
+    {
+        for (std::size_t i = 0; i < std::size_t(values.num_elements()); ++i) add(values.data()[i]);
+    }
+    void add(const MatProps& mat) { add(mat.element_means()); }
+    template <class T> void add(const T *input)
+    {
+        if (input) add(*input);
+    }
+};
+
+// The checksum of the input of a row of INPUTS.
+inline std::uint64_t input_sum(const Variables& var, int row)
+{
+    Checksum checksum;
+    int i = 0;
+#define ADD_INPUT(input, derived, when) if (i++ == row) checksum.add(var.input);
+    INPUTS(ADD_INPUT)
+#undef ADD_INPUT
+    return checksum.sum;
+}
+
+// In a distributed run, root does not hold the present fields, but it keeps the markers and the
+// material fractions.
+inline bool holds_input(const Variables& var, int input)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->distributed())
+        return input == FIELD(elemmarkers) || input == FIELD(material_fractions);
+#endif
+    return true;
+}
+
+} // namespace field_table
+
+// function computes the derived fields that name it, from the present inputs. left_out: one that this
+// call does not compute, or -1.
+inline void mark_computed(const Variables& var, const char* function, int left_out = -1)
+{
+    using namespace field_table;
+    if (!has_marks(var)) return;
+    const auto is_computed = [=](int i) { return i != left_out && computes(function, member_kinds[i]); };
+    for (int i = 0; i < member_count; ++i)
+        if (is_computed(i)) (*var.stale_fields)[i] = 0;
+    #pragma acc wait
+    for (int row = 0; row < input_count; ++row) {
+        const FieldList& derived = input_rows[row].derived;
+        if (!holds_input(var, input_rows[row].input) ||
+            std::none_of(derived.begin(), derived.end(), is_computed)) continue;
+        const std::uint64_t sum = input_sum(var, row);
+        for (int k = 0; k < derived.count; ++k)
+            if (is_computed(derived.field[k])) (*var.input_sums)[row*FieldList::max_count + k] = sum;
+    }
 }
 
 // Stops if the call of an earlier row than this one is still due.
@@ -778,43 +965,84 @@ inline void mark_call(const Variables& var, int row)
 
 // A marked call, from its MARK_CALL() to its return.
 class MarkedCall {
+    const Variables& var_;
     FieldWatch* const watch_;
 public:
-    // applies: whether this call is the marked one. row: the function's first one in UPDATE_CALLS.
-    MarkedCall(const Variables& var, int row, bool applies)
-        : watch_(applies && has_marks(var) && !var.field_watch->call ? var.field_watch : nullptr)
+    // applies: whether this call is the marked one. row: the function's first one in UPDATE_CALLS, or -1.
+    MarkedCall(const Variables& var, const char* function, int row, bool computes_fields, bool applies, int left_out)
+        : var_(var), watch_(applies && has_marks(var) && !var.field_watch->call ? var.field_watch : nullptr)
     {
         if (!applies) return;
         if (watch_) {
-            watch_->call = field_table::call_names[row];
-            if (watch_->in_step && !watch_->may_run[row])
+            watch_->look(var);
+            watch_->call = row >= 0 ? field_table::call_names[row] : function;
+            if (watch_->in_step && row >= 0 && !watch_->may_run[row])
                 die_error(EXIT_INTERNAL_ASSERT, "The run calls ", watch_->call, "() in step ", var.steps,
                           ", which is not a step of its rows in UPDATE_CALLS.");
         }
-        mark_call(var, row);
+        if (row >= 0) mark_call(var, row);
+        if (computes_fields) mark_computed(var, function, left_out);
     }
-    ~MarkedCall() { if (watch_) watch_->call = nullptr; }
+    ~MarkedCall()
+    {
+        if (!watch_) return;
+        watch_->look(var_);
+        watch_->call = nullptr;
+    }
     MarkedCall(const MarkedCall&) = delete;
     MarkedCall& operator=(const MarkedCall&) = delete;
 };
 
-// In the outermost block of a function of UPDATE_CALLS, before its work. The IF form is for a function
-// that can also work on another array than that of var. __FUNCTION__ goes through a constexpr variable, as
-// g++ 8 refuses it in a template argument such as that of CALL().
-#define MARK_CALL_IF(applies, var) \
+// In the outermost block of a function of UPDATE_CALLS, and of one that a derived() row names, before its
+// work. The IF form is for a function that can also work on another array than that of var, and the BUT
+// form for one that can leave the derived field FIELD(x) out; -1 for none. __FUNCTION__ goes through
+// constexpr variables, as g++ 8 refuses it in a template argument such as that of CALL().
+#define MARK_CALL_AS(applies, left_out, var) \
     constexpr int marked_row = field_table::own_call(__FUNCTION__); \
-    static_assert(marked_row >= 0, "MARK_CALL() is in a function that no row names"); \
-    const MarkedCall marked_call(var, marked_row, applies)
-#define MARK_CALL(var) MARK_CALL_IF(true, var)
+    constexpr bool marked_computes = field_table::computes_a_field(__FUNCTION__); \
+    static_assert(marked_row >= 0 || marked_computes, "MARK_CALL() is in a function that no row names"); \
+    const MarkedCall marked_call(var, __FUNCTION__, marked_row, marked_computes, applies, left_out)
+#define MARK_CALL(var) MARK_CALL_AS(true, -1, var)
+#define MARK_CALL_IF(applies, var) MARK_CALL_AS(applies, -1, var)
+#define MARK_CALL_BUT(left_out, var) MARK_CALL_AS(true, left_out, var)
+
+// On the mesh of init() or restart(): what is built from the mesh.
+inline void mark_mesh_fields_stale(const Variables& var)
+{
+    using namespace field_table;
+    for (int i = 0; i < member_count; ++i)
+        if (member_kinds[i].role == DERIVED && member_kinds[i].at_remesh == REBUILT) mark_stale(var, {i});
+}
+
+// On the new mesh of remesh(): what it must carry or rebuild.
+inline void mark_remesh_fields_stale(const Variables& var)
+{
+    using namespace field_table;
+    mark_mesh_fields_stale(var);
+    for (int i = 0; i < member_count; ++i)
+        if (is_carried(member_kinds[i].at_remesh)) mark_stale(var, {i});
+}
+
+// After a change of the material weights: the material means of the elements, or of the given ones,
+// which must be all that changed. Returns whether a weight moved.
+inline bool refresh_materials(const Variables& var, const int_vec *elements = nullptr)
+{
+    MARK_CALL(var);
+    const bool changed = var.mat->refresh_elem_cache(elements);
+    if (elements && has_marks(var) && var.mat->refresh_elem_cache())
+        die_error(EXIT_INTERNAL_ASSERT, "refresh_materials() got a list that lacks an element whose "
+                  "materials changed, at step ", var.steps, ".");
+    return changed;
+}
 
 // In init_var().
 void create_marks(Variables& var);
 
 // At the start of init() (INIT), of a step (STEP or ISOSTASY) or of remesh() (REMESH): the calls that are
-// due.
+// due. At the end of a step, that no field changed out of its steps.
 void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var);
 
-// Whether this run can have the known gap of a field's row.
+// Whether a stale field is the known gap of its row, which only warns, and not a missing update.
 inline bool is_known_gap(const Param& param, int field)
 {
     if (field_table::member_kinds[field].at_frame != field_table::GAP) return false;

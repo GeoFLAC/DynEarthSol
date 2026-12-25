@@ -649,6 +649,7 @@ void place_well_screens(const Param &param, Variables &var, const double_vec *en
 
 void assemble_well_source(const Param &param, const Variables &var)
 {
+    MARK_CALL(var);
     if (!param.control.has_hydraulic_diffusion || param.bc.num_wells == 0) return;
     #pragma acc wait
     const BC &bc = param.bc;
@@ -1981,6 +1982,8 @@ void HydraulicStep::begin(const Param &param, const Variables &var)
 {
     if (!var.fixed_stress_buffer && !var.recoverable_dilation) return;
     MARK_CALL(var);
+    // The predictor of the opening keeps its storage there until the next compute_mass().
+    if (hydraulic_dilation_predictor(param,var)) mark_stale(var, {FIELD(nodal_pressure_storage)});
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PoreStart, var)) return;
 #endif
@@ -3749,6 +3752,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                             const conn_t &old_connectivity, bool integrate_first_moments,
                             const CellTransfer &transfer_cells)
 {
+    mark_carried(var, {FIELD(porosity), FIELD(plastic_pore_content),
+                       FIELD(pending_plastic_pore_content)});
     DonorFields donors{old_coordinate, old_connectivity};
     if (!prepare_overlap_transfer(param, var, transfer_cells, donors)) return;
     std::vector<PoreOverlap> pores;
@@ -4051,6 +4056,8 @@ void restore_dual_porosity_matrix_pressure(Variables &var, const std::vector<Con
 
 void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure)
 {
+    mark_carried(var, {FIELD(ppressure), FIELD(pending_pressure_drop), FIELD(matrix_pressure),
+                       FIELD(pending_shear_heat)});
     #pragma acc wait
     if (!heat_density.empty()) {
         *var.pending_shear_heat = mapped_heat;
@@ -4083,6 +4090,8 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
 
 void ContentRemap::restore_pore_volume(const Variables &var) const
 {
+    mark_carried(var, {FIELD(pore_strain), FIELD(structural_porosity), FIELD(new_porosity_at_vertex),
+                       FIELD(water_saturation_in_new_pores)});
     if (var.new_porosity_at_vertex)
         for (int n = 0; n < var.nnode; ++n)
             (*var.water_saturation_in_new_pores)[n] = mapped_capacity[n] > 0 ? std::clamp((*var.water_saturation_in_new_pores)[n]/mapped_capacity[n],0.,1.) : 0.;
@@ -4359,6 +4368,8 @@ void ContentRemap::report_remap_balance(const InventoryBalance &balance) const
 
 void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
 {
+    mark_carried(var, {FIELD(temperature), FIELD(solid_mass), FIELD(solid_capacity),
+                       FIELD(fixed_stress_buffer), FIELD(pending_temperature)});
     // Close each node independently. Keep its interpolated pressure until the balances pass.
     NodalInventory target(projected);
     const auto volume = lumped_volume(var);

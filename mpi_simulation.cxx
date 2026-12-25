@@ -719,7 +719,7 @@ struct MpiSimulation::Impl {
         if (rank == 0) {
             // Only root management changes marker composition. Refresh here,
             // before rebuilding the compact caches from the new marker counts.
-            master->mat->refresh_elem_cache();
+            refresh_materials(*master);
             // Marker operations stay on the management mesh. Compute ranks
             // need material counts, not copies of the individual records.
             // Serial remeshing leaves this inactive hydraulic scratch array at
@@ -1049,7 +1049,7 @@ struct MpiSimulation::Impl {
         const int nmat = param.mat.nmat;
         recv_int.resize(std::size_t(local.nelem) * nmat);
         if (rank == 0) {
-            master->mat->refresh_elem_cache();
+            refresh_materials(*master);
             counts.assign(size, 0);
             offsets.assign(size, 0);
             send_int.clear();
@@ -1474,8 +1474,9 @@ struct MpiSimulation::Impl {
                                   *master->strain_rate, *master->plstrain, *master->volume,
                                   master->surfinfo, master->markersets, *master->elemmarkers,
                                   *master->markers_in_elem, mix ? surface_pores.data() : nullptr);
-                if (surface_fractions || mix)
-                    master->mat->refresh_elem_cache(master->material_fractions ? master->top_elems : nullptr);
+                if (surface_fractions || mix) {
+                    refresh_materials(*master, master->material_fractions ? master->top_elems : nullptr);
+                }
                 if (mix) restore_surface_porosity(*master, surface_pores);
             }
             if (whole) distribute(false);

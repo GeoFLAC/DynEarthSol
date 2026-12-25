@@ -145,6 +145,7 @@ void init(const Param& param, Variables& var)
 
     gwb_build(param);   // ic options 936 query the world from meshing on
     create_new_mesh(param, var);
+    mark_mesh_fields_stale(var);
     mark_due(field_table::INIT, param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
@@ -179,7 +180,7 @@ void init(const Param& param, Variables& var)
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
-    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (refresh_materials(var)) initialize_porosity(param, var);
     if (var.structural_porosity)
         for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);
@@ -638,6 +639,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.segflag, "segflag");
     }
 
+    mark_mesh_fields_stale(var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
     validate_stress_remap_boundaries(param, var);
@@ -1320,7 +1322,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
-            material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
+            material_changed = refresh_materials(var, deposits_fractions ? var.top_elems : nullptr);
     }
 
     if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
@@ -1772,7 +1774,7 @@ int main(int argc, const char* argv[])
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
 
         // Before the mechanics, whose update_stress() reads the eigenstrain, and after
-        // refresh_elem_cache(), whose shear moduli the band's moment report reads.
+        // refresh_materials(), whose shear moduli the band's moment report reads.
         if (param.source.slip_option != 0)
             prepare_prescribed_slip(param, var, step_start_time);
 
@@ -1812,7 +1814,7 @@ int main(int argc, const char* argv[])
 #ifdef USEMPI
             if (!var.mpi || !var.mpi->distributed())
 #endif
-                var.mat->refresh_elem_cache();
+                refresh_materials(var);
         }
 
         // Objective rotation still belongs to the current physical step, even

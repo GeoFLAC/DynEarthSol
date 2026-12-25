@@ -142,6 +142,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     if (var.recoverable_dilation || var.structural_porosity || var.new_porosity_at_vertex)
         var.plastic_volume_strain_increment = new double_vec(e,0);
     var.mat = new MatProps(param, var);
+    MARK_CALL(var);
     allocate_plastic_content(param, var);
 
     var.tmp_result = new elem_cache(e);
@@ -213,6 +214,7 @@ void reallocate_variables(const Param& param, Variables& var)
     // It also binds strain_rate, recreated above. remesh() freed it (null) when the old
     // mesh was moved out.
     renew(var.mat, param, var);
+    MARK_CALL(var);
 
 }
 
