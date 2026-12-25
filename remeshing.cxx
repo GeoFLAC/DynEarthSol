@@ -5141,8 +5141,7 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
                            const std::vector<SimplexValues> &swept_bottom)
 {
     const bool restore_floor = legacy_bottom_temperature(param);
-    const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
-                                     [](double alpha) { return alpha != 0.; });
+    const bool expands = any_thermal_expansion(param);
     auto &temperature = *var.temperature;
     uchar_vec fixed(var.nnode, 1);
     double_vec lower(var.nnode, std::numeric_limits<double>::infinity());
@@ -7062,7 +7061,7 @@ void transfer_markers_and_inflow(const Param &param, Variables &var, RemeshScrat
     #pragma acc wait
     restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
     var.volume->resize(var.nelem);
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_volume(var);
     // The host needs the new cell volumes to integrate heat and power over swept cells.
     #pragma acc wait
 }

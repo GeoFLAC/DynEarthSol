@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_MATPROPS_HPP
 #define DYNEARTHSOL3D_MATPROPS_HPP
 
+#include <algorithm>
 #include <cmath>
 #include "parameters.hpp"
 #include "unsaturated.hpp"
@@ -144,6 +145,20 @@ bool shapes_differ(const std::vector<double_vec> &shapes);
 using KelvinVector = std::array<double, KELVIN_DIM>;
 // TI rheology and transport shapes that differ between materials, on the host.
 struct MaterialAnisotropy;
+
+// Whether the pores of a material can be partly saturated.
+inline bool any_partial_saturation(const Param& param)
+{
+    const int_vec& option = param.mat.pore_saturation_option;
+    return std::any_of(option.begin(), option.end(), [](int model) { return model != saturation_full; });
+}
+
+// Whether the density of a material changes with the temperature.
+inline bool any_thermal_expansion(const Param& param)
+{
+    const double_vec& alpha = param.mat.alpha;
+    return std::any_of(alpha.begin(), alpha.end(), [](double value) { return value != 0; });
+}
 
 class MatProps
 {

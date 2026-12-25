@@ -358,7 +358,7 @@ void clear_inactive_pressure_nodes(const Variables &var)
     if (!var.mat->has_nonporous_material) return;
     #pragma acc wait
     for (int n = 0; n < var.nnode; ++n)
-        if ((*var.nodal_pressure_storage)[n] == 0) (*var.ppressure)[n] = (*var.pending_pressure_drop)[n] = 0;
+        if (!hydraulic_node(n, var)) (*var.ppressure)[n] = (*var.pending_pressure_drop)[n] = 0;
 }
 
 void reset_hydraulic_assembly(const Param &param, Variables &var)
