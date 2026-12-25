@@ -2248,12 +2248,14 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
     }
 }
 
-// ELEMS must be top_elems: the pore index, the sediment mixing and the water load assume it.
 void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
     double *pore_volume_fractions)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    // The pore index, the sediment mixing and the water load below hold for the top elements only.
+    if (&elems != var.top_elems)
+        die(EXIT_INTERNAL_ASSERT, "correct_boundary_elements() has no rule for elements other than top_elems.");
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
