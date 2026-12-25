@@ -864,9 +864,12 @@ static void restore_stress_diagonals(const Variables& var)
 // ||pf^k - pf^{k-1}||^2 and ||pf^k - pf^0||^2 over the elements; with_ps adds the pair's
 // written-back trace P_s against its snapshot (taken before every sweep it is needed for).
 static void sweep_residual_sums(const Variables& var, const double_vec& pf, const double_vec& pf_start,
-                                bool with_ps, double& num_pf, double& den_pf,
-                                double& num_ps, double& den_ps)
+                                bool with_ps, double& num_pf_out, double& den_pf_out,
+                                double& num_ps_out, double& den_ps_out)
 {
+    // Reduce into locals: nvc++ sums a reduction on a reference with atomics, in the order the gangs
+    // finish, so the last digits change from run to run.
+    double num_pf = 0.0, den_pf = 0.0, num_ps = 0.0, den_ps = 0.0;
     const double_vec& pfp = *var.cf_pf_prev;
     const double_vec& psp = *var.cf_ps_prev;
     const double_vec& sd0 = *var.cf_stress_start;   // substep-start diagonals
@@ -888,6 +891,8 @@ static void sweep_residual_sums(const Variables& var, const double_vec& pf, cons
         }
     }
     #pragma acc wait   // reduction result is read on the host next
+    num_pf_out = num_pf;  den_pf_out = den_pf;
+    num_ps_out = num_ps;  den_ps_out = den_ps;
 }
 
 void cf_coupled_sweeps(const Param& param, const Variables& var)
