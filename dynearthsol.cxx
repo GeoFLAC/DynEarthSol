@@ -136,14 +136,6 @@ void init_var(const Param& param, Variables& var)
 }
 
 
-static void initialize_pore_structure(const Param &param, Variables &var)
-{
-    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
-    if (var.structural_porosity)
-        for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
-    validate_hydraulic_boundaries(param, var);
-}
-
 void init(const Param& param, Variables& var)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -183,7 +175,10 @@ void init(const Param& param, Variables& var)
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
-    initialize_pore_structure(param, var);
+    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (var.structural_porosity)
+        for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
+    validate_hydraulic_boundaries(param, var);
     {
         SurfaceReference surface;
         surface.build(param, var);

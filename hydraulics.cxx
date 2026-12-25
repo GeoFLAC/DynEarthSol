@@ -206,7 +206,7 @@ inline double nodal_fluid_density(const Variables &var, int e, int n)
 // Track the uncompressed pore structure for shear dilation. Elastic strain
 // changes the water storage independently of this history.
 #pragma acc routine seq
-inline void update_plastic_porosity(const Variables &var, int e)
+inline void update_structural_porosity(const Variables &var, int e)
 {
     if (!var.structural_porosity) return;
     double &pore = (*var.structural_porosity)[e];
@@ -220,7 +220,7 @@ inline void update_plastic_porosity(const Variables &var, int e)
 
 // Pore dilation after its recovery and the accepted plastic increment.
 #pragma acc routine seq
-inline void update_pore_dilation(const Variables &var, int e, double recovery)
+inline void update_recoverable_dilation(const Variables &var, int e, double recovery)
 {
     (*var.recoverable_dilation)[e] = std::max(0.0,(*var.recoverable_dilation)[e]-recovery+
                                        (*var.plastic_volume_strain_increment)[e]);
@@ -965,8 +965,8 @@ void update_porosity(const Param &param, const Variables &var)
     for (int e = 0; e < owned; ++e)
     {
         (*var.pore_strain)[e] = (*var.etmp)[e];
-        update_plastic_porosity(var,e);
-        if (var.recoverable_dilation) update_pore_dilation(var, e, (*var.pore_closure_strain)[e]);
+        update_structural_porosity(var,e);
+        if (var.recoverable_dilation) update_recoverable_dilation(var, e, (*var.pore_closure_strain)[e]);
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel())
@@ -2822,8 +2822,8 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         if(des_acc_offload_enabled() && var.nelem >= 256)
     for (int e = 0; e < var.nelem; ++e) {
         if (frame && !var.mat->frame_valid(e)) invalid = 1;
-        update_plastic_porosity(var,e);
-        if (var.recoverable_dilation) update_pore_dilation(var,e,step->reference[e][fluid_recovery]);
+        update_structural_porosity(var,e);
+        if (var.recoverable_dilation) update_recoverable_dilation(var,e,step->reference[e][fluid_recovery]);
     }
     #pragma acc exit data delete(param,var,step[0:1]) if(des_acc_offload_enabled() && (var.nelem >= 256 || var.nnode >= 256))
     // This solver requires a load-bearing solid. A suspension law would need
