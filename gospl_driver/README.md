@@ -235,6 +235,7 @@ scheme.
    - DES surface velocities (vx, vy, vz) are IDW-interpolated onto the GoSPL mesh via `set_surface_velocity()`.
    - `run_and_get_erosion(dt)` advances GoSPL by one step of length `dt`. Internally: horizontal advection (vx, vy), vertical uplift (vz via `upsub`), SPL erosion, and hillslope diffusion are applied to GoSPL's `hGlobal`. The returned `delta_h` contains **only the erosion and diffusion component** — the uplift (`upsub * dt`) is subtracted before returning because DES already applied the same displacement through its Lagrangian mechanical solver. Returning the full delta_h would double-count the tectonic uplift.
    - DES adds `delta_h` (erosion + diffusion only) to its surface node z-coordinates. `delta_h` is not `Δcoord_z`: the latter is DES's tectonic displacement, the former the surface-process change added on top of it.
+   - At the next mesh quality check, DES removes the markers above the new surface. Where the deposit on a surface facet has reached the volume of one marker, it adds a marker of `mat.mattype_sediment` (default 0): set it when the model has more than one material.
 3. GoSPL **owns** the topography between coupling events and accumulates its drainage network state continuously. DES remeshing does **not** reset GoSPL's elevation or drainage state, so drainage divides survive mesh adaptation.
 4. **Padded GoSPL mesh**: the GoSPL mesh extends beyond the DES domain by `gospl_mesh_padding` on each side, keeping DES surface nodes away from GoSPL's boundary artifacts.
 

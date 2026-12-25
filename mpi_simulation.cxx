@@ -1435,7 +1435,7 @@ struct MpiSimulation::Impl {
                     elem_cache* terms = var.tmp_result;
                     var.etmp = &surface_etmp;
                     var.tmp_result = &surface_terms;
-                    compute_surface_dh(param, var, *var.coord);
+                    compute_surface_dh(param, var);
                     #pragma acc wait
                     var.etmp = etmp;
                     var.tmp_result = terms;

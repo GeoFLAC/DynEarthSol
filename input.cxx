@@ -484,7 +484,7 @@ static void declare_parameters(opt::Registry &cfg,
          "from their size target are freed (see mmg_remesh_size_recovery_ratio), as is the band beside "
          "a receiving or outward-drifting restored wall (remeshing_option 13). Boundary nodes stay "
          "pinned except the free-surface nodes a surface process moves by more than 1% of resolution "
-         "per remesh interval (2D only, surface_process_option 1 or 102), the off-bottom nodes of "
+         "per remesh interval (2D only, surface_process_option 1, 101 or 102), the off-bottom nodes of "
          "unrestored side walls and slant boundaries, the nodes of repaired elements and the band "
          "nodes off an outward-drifting restored wall. Keep it > "
          "0: at 0, incidental yielding makes quiet far-field elements splittable at every remesh. "

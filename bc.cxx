@@ -1647,16 +1647,16 @@ namespace {
     }
 
 
-    void custom_surface_processes(const Variables& var, array_t& coord)
+    // Template for a user's own process: set surfinfo.dh, the change of each top node in this step.
+    void custom_surface_processes(const Variables& var)
     {
         #pragma acc wait // here is not ACC parallelized yet
 
-        const int top_bdry = iboundz1;
-        const int_vec& top_nodes = *var.bnodes[top_bdry];
-        const std::size_t ntop = top_nodes.size();
+        const array_t& coord = *var.coord;
+        const int_vec& top_nodes = *var.surfinfo.top_nodes;
 
         // loops over all top nodes
-        for (std::size_t i=0; i<ntop; ++i) {
+        for (int i=0; i<var.surfinfo.ntop; ++i) {
             int n = top_nodes[i];
 
             // coordinate of this node
@@ -1670,7 +1670,7 @@ namespace {
                 // dh == ....
             }
 
-            coord[n][NDIMS-1] += dh;
+            (*var.surfinfo.dh)[i] = dh;
         }
     }
 
@@ -1703,7 +1703,8 @@ namespace {
         var.gospl_driver->accumulated_dt = 0.0;
         var.gospl_driver->step_counter   = 0;
 
-        const int_vec& top_nodes = *var.bnodes[iboundz1];
+        #pragma acc wait   // the host reads coord and writes dh below
+        const int_vec& top_nodes = *var.surfinfo.top_nodes;
         const std::size_t ntop = top_nodes.size();
 
         // Only the first event is logged in full, as a check on the setup; later
@@ -1820,20 +1821,19 @@ namespace {
             // coupling cannot continue from it.
             die(EXIT_RUNTIME_GOSPL, "GoSPL run_and_get_erosion failed");
 
-        // Apply dh to all DES surface nodes.
+        // Return dh of all DES surface nodes; the caller moves them.
         // net_erosion contains only erosion+diffusion (uplift stripped in Python);
         // tectonic uplift is already present in DES coords from the mechanical solver.
         // The GoSPL mesh is padded beyond the DES domain (gospl_mesh_padding),
         // so all DES nodes query interior GoSPL nodes, free of boundary artifacts.
         double min_dh = 0, max_dh = 0, sum_dh = 0;
         for (std::size_t i = 0; i < ntop; ++i) {
-            int n = top_nodes[i];
             double dh = net_erosion[i];
             min_dh = std::min(min_dh, dh);
             max_dh = std::max(max_dh, dh);
             sum_dh += dh;
-            (*var.coord)[n][NDIMS-1] += dh;
-            coords[i*3+NDIMS-1]      += dh;  // keep coords in sync for recording below
+            (*var.surfinfo.dh)[i] = dh;
+            coords[i*3+NDIMS-1] += dh;  // keep coords in sync for recording below
         }
 
         // Record end-of-coupling surface coords for next interval's time-averaged velocity.
@@ -2339,7 +2339,7 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     }
 }
 
-void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
+void compute_surface_dh(const Param& param, const Variables& var)
 {
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var)
@@ -2365,7 +2365,7 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         break;
 #endif
     case 101:
-        custom_surface_processes(var, coord);
+        custom_surface_processes(var);
         break;
     case 102:
 #ifdef THREED
@@ -2443,13 +2443,19 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
 void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
                                SurfaceInfo& surfinfo)
 {
-    compute_surface_dh(param, var, coord);
+    compute_surface_dh(param, var);
     if (param.control.surface_process_option == 0) {
         #pragma acc wait
         surfinfo.max_surf_vel = 0;
         return;
     }
     apply_surface_dh(var, coord, surfinfo);
+    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as
+    // compute_dt and the remesh take dh / dt for the speed of the surface.
+    if (param.control.surface_process_option == 11) {
+        std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
+        surfinfo.max_surf_vel = 0;
+    }
 }
 
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
