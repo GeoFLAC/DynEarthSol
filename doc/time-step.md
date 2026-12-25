@@ -11,9 +11,10 @@ what changed.
 The loop advances the time by the current step, $t^{n+1} = t^n + \Delta t^n$, and then
 performs, in this order:
 
-1. the temperature update (section 2.5);
+1. the temperature update (section 2.5; with finite-density water, see the table below);
 2. the mechanical step, either explicit (sections 2.1–2.4) or pseudo-transient (section 2.7);
-3. the pore-pressure and porosity updates (section 2.6);
+3. the pore-pressure and porosity updates (section 2.6; their place depends on the coupling
+   mode, below);
 4. every 10 steps, the phase changes (section 2.8);
 5. the velocity boundary conditions, then the mesh update: node positions, surface processes,
    element volumes, nodal masses and the next time step (sections 2.1.2, 2.1.3, 2.4, 2.8);
@@ -21,6 +22,19 @@ performs, in this order:
 7. monitor and frame output;
 8. at each quality check, every `mesh.quality_check_step_interval` steps (default 100),
    the mesh-quality test and, if needed, remeshing (section 2.9).
+
+With pore fluid the place of the pressure update depends on the coupling mode
+(`update_pore_pressure()` and `HydraulicStep::advance()`, sections 2.5–2.7). Without
+finite-density water, `update_porosity()` follows the mechanics in every mode.
+
+
+| mode | pore pressure | heat |
+|---|---|---|
+| explicit, strain form (`control.fluid_mass_option = 0`, hydraulic diffusion with feedback or dynamic) | before `update_stress()`, which reads the new pressure | step 1 |
+| explicit, reduced quasi-static flow (no feedback) | after the mechanics | step 1 |
+| pseudo-transient, linear (`control.has_PT`, `fluid_mass_option = 0`) | after the solve | step 1 |
+| finite density (`fluid_mass_option = 1`), explicit | `HydraulicStep::advance()` after the mesh update; force and velocity are then recomputed with the new pressure | with the water, in `advance()`, which can use the shear heat accepted in this step |
+| finite density, pseudo-transient | `advance()` after the mesh update; no force recomputation | with the water, in `advance()` |
 
 Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
 changes and, when no other branch has chosen it, the next time step), and every quality
@@ -82,9 +96,11 @@ $$
 
 with $K$ the element bulk modulus, $c_1$ = `control.inertial_scaling` (default $10^5$) and
 $M$ the number of element vertices. By default $V$ is the largest prescribed boundary
-speed. With global velocity scaling (`control.use_global_velocity_scaling`), $V$ is instead
-the largest element speed $|\mathbf u|_{\max}$ in the model, so the inertia follows the
-fastest motion, for example a rupture, and the scaled wave speed is capped by the physical one:
+speed, or `control.characteristic_speed` when set. With global velocity scaling (`control.use_global_velocity_scaling`), $V$ is instead
+$|\mathbf u|_{\max} = \max\left(V_{\rm ref},\ \max_e|\bar{\mathbf u}_e|\right)$, the largest
+element-mean speed in the model, but not less than the reference speed $V_{\rm ref}$
+(`control.characteristic_speed` when set, otherwise the largest boundary speed), which keeps
+the mass finite when the model is at rest. The inertia thus follows the fastest motion, for example a rupture, and the scaled wave speed is capped by the physical one:
 
 $$
 \rho_f = \frac{K}{\min\!\left(c_1\,|\mathbf u|_{\max},\ \sqrt{M_s/\rho}\right)^2} , \tag{5}
@@ -182,17 +198,24 @@ increment of the step is kept for output and for the earthquake detection.
 
 Three extensions enter the return. With pore pressure, the yield test uses the effective
 stress $\boldsymbol\sigma' = \boldsymbol\sigma + b\,p\,\mathbf I$ (tension positive), with
-$b$ = `mat.failure_pressure_coeff` (default 1, Terzaghi's effective stress). The pressure of a
-dilating element is predicted within the step: with the lumped Darcy operator giving a
-relaxation rate $D/S$, the return integrates
+$b$ = `mat.failure_pressure_coeff` (default 1, Terzaghi's effective stress). With explicit finite-density water
+(`control.fluid_mass_option = 1`, no PT) and pores that open by plastic dilation, the pressure
+of a dilating element is also predicted within the step, at each corner: with the lumped Darcy
+operator giving a relaxation rate $D/S$, the return integrates
 
 $$
-S\,\frac{dp}{dt} + D\,(p - p_0) = q_{\rm in} - (b - \alpha)\,\frac{d\epsilon_p^v}{dt} \tag{9}
+S\,\frac{dp}{dt} + D\,(p - p_0) = q_{\rm in} - (b - \alpha_h - \alpha_o)\,\frac{d\epsilon_p^v}{dt} \tag{9}
 $$
 
 over the step at constant plastic strain rate, with $q_{\rm in}$ the inflow from frozen
-neighbours and $\epsilon_p^v$ the plastic volume change. Only the yield estimate sees this
-prediction; the transport of section 2.6 advances the water with the accepted plastic volume.
+neighbours, $\epsilon_p^v$ the plastic volume change, and $\alpha_h$ and $\alpha_o$ the Biot
+coefficients of the host and of the pores opened at the corner. A corner whose pores are only
+partly filled, or that opens for the first time ($S = 0$), is vented: it builds pressure only
+once the inflow over the step fills its deficit and the opening predicted at zero liquid
+pressure; until then the predictor adds nothing there. In an element without host porosity,
+only inflow from wetted corners counts, and a first opening counts only the part of the step
+after yield. Only the yield estimate sees this prediction; the transport of section 2.6 advances
+the water with the accepted plastic volume.
 With evolving porosity, compaction and dilation follow the pore volume, and dilation stops at
 the critical state. A return that finds no admissible stress stops the run with a message,
 rather than accepting a stress outside the yield surface.
@@ -261,10 +284,12 @@ of sections 2.1.2 and 2.1.3.
 ## 2.5 Thermal evolution
 
 The heat equation (C13-38) is integrated explicitly on the lumped capacitance (C13-39)–(C13-42)
-(`update_temperature()`), at the start of the step. It is subcycled when the conduction or
+(`update_temperature()`), at the start of the step; with finite-density water it advances with
+the water instead (section 2.6). It is subcycled when the conduction or
 advection limit is shorter than the mechanical step. Terms beyond the 2013 conduction: an
 anisotropic conductivity tensor, radiogenic heating, shear heating (the accepted nonelastic
-work of the previous step, `control.has_shear_heating`), Darcy heat advection by the pore fluid
+work of the previous step, `control.has_shear_heating`, or of the current one with finite-density
+water), Darcy heat advection by the pore fluid
 and thermal pressurization when hydraulic diffusion is on, and point heat sources.
 
 ## 2.6 Pore fluid
@@ -277,9 +302,14 @@ S\,\dot p = \nabla\!\cdot\!\left(\frac{k}{\mu_f}(\nabla p - \rho_f\mathbf g)\rig
 $$
 
 with storage $S$, permeability $k$, fluid viscosity $\mu_f$ and Biot coefficient $\alpha$
-(`update_pore_pressure()` in `hydraulics.cxx`). With the poroelastic feedback
-(`control.has_poroelastic_pressure_feedback`, on by default) $S$ is the inverse Biot modulus;
-without it, the reduced storage of the flow model. Further sources add to the right side when
+(`update_pore_pressure()` in `hydraulics.cxx`). $S$ is the storage coefficient of
+the discrete update, not only the physical one. In the explicit strain form (feedback on,
+`control.has_poroelastic_pressure_feedback`, the default) it is the inverse Biot modulus
+$1/M$. The linear pseudo-transient update, and the reduced flow model without feedback, use the
+fixed-stress storage $1/M + L$, with $L = \alpha^2/(K + G/3)$ in 2D and $\alpha^2/K$ in 3D, and
+with feedback the source carries the matching correction $L\,\Delta p_{\rm prev}/\Delta t$, a
+lag that vanishes as $\Delta t$ shrinks. The two can differ widely: in the 2D consolidation
+benchmark, $1/M = 1.57\times10^{-10}$ and $1/M + L = 7.51\times10^{-8}$ Pa$^{-1}$. Further sources add to the right side when
 enabled: the plastic pore-volume change, thermal pressurization
 (`control.has_thermal_pressurization`), exchange with a matrix pressure
 (`mat.dual_porosity_exchange`), and wells and point sources. The volumetric coupling term is evaluated
@@ -287,8 +317,9 @@ either from the strain (before the stress update, which then reads the new press
 the mean-stress change (after it), depending on the formulation. The update is explicit and
 can be subcycled (`control.hydraulic_dt_multiplier`). With `control.fluid_mass_option = 1`,
 the finite-density form conserves water mass instead, with partly saturated pores, evolving
-pore volume and local recovery of pressure after remeshing; its transport runs after the mesh
-update and recomputes force and velocity with the new pressure. The porosity then follows its
+pore volume and local recovery of pressure after remeshing; its transport
+(`HydraulicStep::advance()`) runs after the mesh update, and only the explicit path then
+recomputes force and velocity with the new pressure. The porosity then follows its
 model (`control.porosity_evolution_option`): fixed, elastic-plus-plastic, or with a separate
 plastic (structural) porosity for the permeability.
 
@@ -298,9 +329,9 @@ With `control.has_PT`, the explicit mechanical step of sections 2.1–2.4 is rep
 pseudo-transient iteration to equilibrium within each physical step
 (`run_physical_step_pt()`). Each trial restores the mechanical state at the start of the step,
 evaluates the full constitutive update of section 2.3 over the physical $\Delta t$ on the fixed
-reference geometry, applies the mixed stress (8), and assembles the force. With pore fluid,
-each trial also projects the pressure response to its deformation; the transport is committed
-only after the solve accepts the state. Iterations stop when the projected undamped residual
+reference geometry, applies the mixed stress (8), and assembles the force. With finite-density
+water and an evolving pore frame, each trial also projects the pressure response to its
+deformation; the transport is committed only after the solve accepts the state. Iterations stop when the projected undamped residual
 meets $R \le \max(R_{\rm abs} + R_{\rm rel}R_0,\ R_{\rm round})$, where $R_{\rm round}$ is
 $1000\,\epsilon$ times the rms of the assembled forces, so a step that starts near equilibrium
 can still converge; `control.PT_use_running_scale` replaces the first term by $10^{-6}$ times
@@ -334,14 +365,18 @@ a side wall gets the structure recorded at that wall.
 
 The fields move to the new mesh in three ways. Nodal fields are interpolated linearly, as in
 the 2013 paper. Element fields use nearest-neighbour or superconvergent patch recovery for the
-stress, or, when enabled, the conservative overlap transfer of (C13-43)–(C13-45),
+stress, or, when enabled, the conservative overlap transfer of (C13-43)–(C13-45) on exact
+simplex intersections. For a piecewise-constant cell average, such as plastic strain, material
+fractions or radiogenic heat, it is
 
 $$
-\chi'_q = \frac{1}{\Omega_q}\sum_{p}\chi_p\,\Omega_{p\cap q} , \tag{13}
+\chi'_q = \frac{1}{\Omega_q}\sum_{p}\chi_p\,\Omega_{p\cap q} . \tag{13}
 $$
 
-with exact simplex intersections for plastic strain, temperature, materials, radiogenic heat and
-pore water. Markers keep their positions and are relocated in the new mesh; empty elements are
+Temperature and pore water are nodal and conserved instead. The transfer integrates the
+sensible heat, and the fluid content or mass, with shape-function weights over the overlaps,
+then corrects the nodal temperatures and recovers the pore pressure from the transferred
+water. Markers keep their positions and are relocated in the new mesh; empty elements are
 refilled. The stress can then be re-equilibrated (`mesh.force_balanced_stress_remap`).
 
 ## 2.10 Output
@@ -349,7 +384,11 @@ refilled. The stress can then be re-equilibrated (`mesh.force_balanced_stress_re
 Frames are written on a time or step schedule, or, with global velocity scaling, more often
 during an earthquake (`sim.earthquake_output_step_interval`). Each frame is a VTKHDF file that
 ParaView reads directly and that also holds the checkpoint data, so a run can restart from any
-frame. Averaged fields over a check interval can be written instead of the instantaneous ones.
+frame, provided its markers were written: with `sim.has_marker_output = no` no frame is
+restartable, and with `sim.has_separate_marker_file` a restart needs the frame's matching
+marker file. With `sim.is_outputting_averaged_fields` (on by default), velocity, strain rate,
+plastic strain rate and stress averaged over a check interval are written alongside the
+instantaneous fields.
 
 ## Reference
 
