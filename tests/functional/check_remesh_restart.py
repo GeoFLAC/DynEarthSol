@@ -5,6 +5,7 @@ GVS runs once with the fixture's fixed dt and once choosing dt itself, so the
 dt of the last mesh motion differs from the next step's and must survive the
 restart."""
 import argparse
+import copy
 from itertools import combinations
 import json
 from pathlib import Path
@@ -17,7 +18,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional')]
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
-from des_test_utils import checkpoint_file, fields, physical_differences, read_config, run_des, runtime_key, simplex_volumes
+from des_test_utils import checkpoint_file, fields, lumped_volumes, physical_differences, read_config, run_des, runtime_key, simplex_volumes
 
 
 def configuration():
@@ -326,6 +327,39 @@ def check_gvs_isostasy(exe, out):
             np.testing.assert_array_equal(explicit, pt)
 
 
+def check_mixed_stress_isostasy(exe, out):
+    """Mixed stress in the adjustment averages each trace increment over the nodes.
+
+    One step is enough: the x0 velocity set at initialization strains the box."""
+    cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
+    cfg['sim']['modelname'] = 'iso'
+    cfg['mesh']['resolution'] = '.15'
+    cfg['control'].update(gravity='10', fixed_dt='1e-6')
+    cfg['bc'].update(vbc_val_z1='0', vbc_val_x0='-.001')
+    cfg['mat']['rho0'] = '[1000]'
+
+    def trace(name, mixed_stress, steps):
+        case = copy.deepcopy(cfg)
+        case['control']['is_using_mixed_stress'] = mixed_stress
+        case['ic']['isostasy_adjustment_time_in_yr'] = repr(steps * 1e-6 / YEAR2SEC)
+        result = run_des(exe, out/name, 'input', case)
+        assert steps == 0 or 'Adjusted isostasy for 1 steps.' in result.stdout
+        model = Dynearthsol(str(out/name/'iso'))
+        return model, model.read_field(0, 'stress')[:, :model.ndims].sum(axis=1)
+
+    _, initial = trace('initial', 'no', 0)
+    model, unmixed = trace('unmixed', 'no', 1.25)
+    _, mixed = trace('mixed', 'yes', 1.25)
+    x, conn = model.read_field(0, 'coordinate'), model.read_field(0, 'connectivity')
+    volume = simplex_volumes(x, conn)
+    increment = unmixed - initial
+    nodal = lumped_volumes(x, conn, volume*increment) / lumped_volumes(x, conn, volume)
+    expected = nodal[conn].mean(axis=1)
+    scale = np.abs(increment).max()
+    assert np.abs(expected - increment).max() > 1e-2*scale
+    np.testing.assert_allclose(mixed - initial, expected, rtol=0, atol=1e-9*scale)
+
+
 def check_gvs_fixed_restart(exe, out):
     cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
     cfg['sim'].update(modelname='motion', has_marker_output='yes')
@@ -387,6 +421,7 @@ def main():
     assert args.ndims is None or ndims == args.ndims, (exe, ndims, args.ndims)
     check_close_nodes(exe, out/'close-nodes')
     check_gvs_isostasy(exe, out/'gvs-isostasy')
+    check_mixed_stress_isostasy(exe, out/'mixed-stress-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     cases = 'explicit/GVS'
     if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.

@@ -147,15 +147,6 @@ static void initialize_surface_fractions(const Param &param, Variables &var)
     }
 }
 
-static void initialize_pore_structure(const Param &param, Variables &var)
-{
-    if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
-    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
-    if (var.structural_porosity)
-        for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
-    validate_hydraulic_boundaries(param, var);
-}
-
 void init(const Param& param, Variables& var)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -196,7 +187,11 @@ void init(const Param& param, Variables& var)
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
-    initialize_pore_structure(param, var);
+    if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
+    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (var.structural_porosity)
+        for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
+    validate_hydraulic_boundaries(param, var);
     {
         SurfaceReference surface;
         surface.build(param, var);
@@ -1382,6 +1377,11 @@ void isostasy_adjustment(const Param &param, Variables &var)
             *var.strain_rate,
             *var.ppressure, *var.pending_pressure_drop, *var.vel,
             *var.dyn_fric_coeff, *var.state_variable);
+
+        // Nodal Mixed Discretization For Stress
+        if (param.control.is_using_mixed_stress)
+            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                       param.mat.is_plane_strain ? var.stressyy : nullptr);
         var.last_step_dt = var.dt;
 
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);

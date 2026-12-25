@@ -4,25 +4,23 @@ permissions:
   contents: read
   packages: read
 
+# Are the results right? tests/functional/run_tests.py runs the tests.
 on:
-  push:
-    branches: [ "master", "bugfix*" ]
-    paths-ignore:
-      - '**/README.md'
-      - 'LICENSE'
-      - '.zenodo.json'
-      - 'CITATION.cff'
-      - '*.md'
-      - '*.py'
   pull_request:
     branches: [ "master" ]
     paths-ignore:
-      - '**/README.md'
-      - 'LICENSE'
-      - '.zenodo.json'
+      - '**.md'
+      - '**/LICENSE*'
       - 'CITATION.cff'
-      - '*.md'
-      - '*.py'
+      - '.zenodo.json'
+      - '.gitignore'
+      - '.github/workflows/notify-*.yml'
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: functional-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   # The image these jobs run in; see ci-image-resolve.yml.
@@ -33,8 +31,8 @@ jobs:
       packages: write
       actions: read
 
-  # Two jobs, one per dimension, each on its own runner with its own build. They take about
-  # the same time, so a run takes about half as long as one job with both builds.
+  # One job per dimension, each on its own runner with its own build. run_tests.py holds the table
+  # of tests; a step here is for a test that needs several threads or another build.
   tests-2d:
     name: 2D build and tests
     needs: ci-image
@@ -49,10 +47,6 @@ jobs:
       with:
         submodules: recursive
 
-    # In a container the workspace belongs to the runner's user, not root.
-    - name: Fix git safe directory
-      run: git config --global --add safe.directory '*'
-
     - uses: ./.github/actions/mmg-cache
       with:
         image: ${{ needs.ci-image.outputs.image }}
@@ -61,186 +55,24 @@ jobs:
       working-directory: .
       run: make -j ndims=2 opt=2 openmp=1
 
-    - name: test elastic plane-strain stress update
-      run: python3 plane_strain_elastic/run_plane_strain_elastic.py ../../dynearthsol2d
+    - name: run the 2D tests
+      run: python3 run_tests.py 2 --jobs 4
 
-    - name: test viscous, Maxwell and EVP plane-strain stress update
-      run: python3 plane_strain_elastic/run_plane_strain_viscous.py ../../dynearthsol2d
-
-    - name: test that the plane-strain phase changes read the mean of the three normal stresses
-      run: python3 plane_strain_elastic/run_plane_strain_phase_pressure.py ../../dynearthsol2d
-
-    - name: test that the stress of surface elements follows their volume change and growth
-      run: python3 surface_volume/check_surface_volume.py ../../dynearthsol2d
-
-    - name: test 2d prescribed-slip surface displacement
-      run: >-
-        python3 check_slip_surface.py ../../dynearthsol2d "$RUNNER_TEMP/slip-surface"
-
-    - name: test monitor CSV restart
-      run: python3 monitor_restart/run_monitor_restart.py --exe ../../dynearthsol2d --threads 1
-
-    - name: test 2d explicit and GVS restart continuation
-      env:
-        OMP_NUM_THREADS: 1
-      run: python3 check_remesh_restart.py ../../dynearthsol2d "$RUNNER_TEMP/remesh-restart-2d"
-
-    - name: test 2d linear Biot content through remeshing
-      run: >-
-        OMP_NUM_THREADS=1 python3 hydromechanics/check_fluid_remap.py
-        ../../dynearthsol2d fluid-remap-2d
-
-    - name: test 2d finite-density water and evolving pore properties
-      env:
-        OMP_NUM_THREADS: 1
+    # compare.py tolerates reduction round-off (<1e-8) but fails on race-sized divergence or
+    # NaN. Two runs with 4 threads: races are schedule-dependent and one clean pass is weak
+    # evidence.
+    - name: test that 1 thread and 4 threads give the same 2d results
       run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol2d "$RUNNER_TEMP/finite-mass-2d" --cases mass opening surface relaxed-opening local-steps biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap repeated-remap
-        python3 hydromechanics/check_recovery.py ../../dynearthsol2d "$RUNNER_TEMP/pore-recovery-2d"
-        python3 hydromechanics/check_hydraulic_input.py ../../dynearthsol2d
-        python3 hydromechanics/check_poroperm.py ../../dynearthsol2d "$RUNNER_TEMP/poroperm-2d"
-
-    - name: test 2D slant-boundary conditions alone and at corners over several steps
-      run: python3 bc/check_slant_corners.py ../../dynearthsol2d --ndims 2 --workdir "$RUNNER_TEMP/slant-corners-2d"
-
-    - name: test 2D yield and prescribed velocities through stress remapping
-      env:
-        OMP_NUM_THREADS: 1
-      run: |
-        for case in yield-affine fully-prescribed startup-boundary; do
-          python3 check_stress_remap.py ../../dynearthsol2d ../../dynearthsol2d \
-            "$RUNNER_TEMP/stress-remap-2d-$case" --ndims 2 --case "$case"
+        for run in 1-ref 4-a 4-b; do
+          mkdir "$RUNNER_TEMP/threads-$run"
+          (cd "$RUNNER_TEMP/threads-$run" &&
+            OMP_NUM_THREADS=${run%-*} "$GITHUB_WORKSPACE/dynearthsol2d" "$GITHUB_WORKSPACE/tests/functional/2d-ep-irregular.cfg")
         done
-
-    - name: test exact simplex overlap moments
-      run: >-
-        OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python3
-        hydromechanics/check_overlap.py overlap
-
-    - name: test 2d Darcy flux output
-      run: OMP_NUM_THREADS=1 python3 hydromechanics/check_darcy_flux.py ../../dynearthsol2d
-
-    # One run of 2d-ep-irregular.cfg, restarted from each frame, also those before and after a
-    # remesh; it also checks the Python readers. The geotherm and thermal expansion make the
-    # remesh's bottom-temperature reset change the masses, so the restart from the frame after a
-    # remesh fails if remesh() builds them before that reset. min_quality = 0.99 remeshes at every
-    # quality check; a check interval equal to output_step_interval puts one remesh at each averaged
-    # frame and keeps the restarts few. The viscous law gives about 1e20-1e22 Pa s, inside
-    # the limits, so the resumed remesh's viscosity reads the step's strain rate; it then fails if
-    # the frame holds only the averaged one.
-    - name: test 2d restart from every frame, with remesh frames, averaged output, viscosity, monitor points and a geotherm
-      run: >-
-        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/restart-every-frame" --jobs 4 --set sim.has_output_during_remeshing=yes
-        --set sim.is_outputting_averaged_fields=yes
-        --set monitor.enabled=yes --set monitor.num_points=2 --set 'monitor.points_x=[30e3, 50e3]'
-        --set 'monitor.points_z=[-2e3, -5e3]' --set monitor.remesh_output=both
-        --set monitor.step_interval=500 --set monitor.output_stress=yes
-        --set bc.mantle_temperature=1273 --set 'mat.alpha=[3e-5]'
-        --set mat.rheology_type=elasto-visco-plastic --set mat.min_viscosity=1e18
-        --set 'mat.visc_coefficient=[6e-20]' --set 'mat.visc_activation_energy=[0]'
-        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
-
-    # The ridge's diffusion moves the top at about 1e-7 m/s, 37-72 times the side walls' 1e-9
-    # after the halving in compute_dt, so compute_dt takes the surface speed. A restart from a
-    # frame at a quality check runs that remesh's compute_dt before a surface step: the frame
-    # after the remesh fails if the checkpoint lacks the surface speed.
-    - name: test 2d restart from every frame, with remesh frames and a ridge that diffuses
-      run: >-
-        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/restart-every-frame-ridge" --jobs 4 --restarts-only
-        --set sim.has_output_during_remeshing=yes --set sim.max_steps=4000
-        --set sim.output_step_interval=1000 --set mesh.meshing_option=90
-        --set mesh.poly_filename=2d-ridge.poly --set mesh.quality_check_step_interval=1000
-        --set mesh.min_quality=0.99 --set control.surface_diffusivity=1e-3
-
-    - name: test 2d frame layout, the virtual columns in DES and 2vtk.py and the array groups
-      run: >-
-        OMP_NUM_THREADS=1 python3 frame_layout.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/frame-layout"
-
-    - name: test 2d frames at the end of a run and after a restart between mesh checks
-      run: >-
-        OMP_NUM_THREADS=1 python3 run_end_frames.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/run-end-frames"
-
-    # Duvaut-Lions leaves the stress above the yield limits for a time tau, and shear heating
-    # counts that overstress work. A restart from every frame, frame 0 and the frames around
-    # each remesh included, must continue bit-exactly.
-    - name: test 2d restart from every frame with Duvaut-Lions and shear heating
-      run: >-
-        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/restart-every-frame-duvaut-lions" --jobs 4 --restarts-only
-        --set mat.rheology_type=elasto-duvautlions --set 'mat.duvaut_lions_time=[1e10]'
-        --set control.has_shear_heating=yes --set sim.has_output_during_remeshing=yes
-        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
-
-    # The Duvaut-Lions update against the Laghost simple-shear recursion, six relaxation times.
-    - name: test 2d Duvaut-Lions simple shear against Laghost
-      working-directory: ./benchmarks/duvaut_lions_simple_shear
-      run: >-
-        python3 run_benchmark.py --exe ../../dynearthsol2d
-        --workdir "$RUNNER_TEMP/duvaut-lions-simple-shear"
-
-    # High-pass damping keeps its mean velocity, rate and averaging time in each checkpoint and
-    # interpolates the mean velocity
-    # through remeshing. A restart from every frame, frame 0 and the frames around each remesh
-    # included, must continue bit-exactly.
-    - name: test 2d restart from every frame with high-pass damping
-      run: >-
-        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol2d 2d-ep-irregular.cfg
-        "$RUNNER_TEMP/restart-every-frame-highpass" --jobs 4 --restarts-only
-        --set control.has_highpass_damping=yes --set control.highpass_averaging_time=1e9
-        --set sim.has_output_during_remeshing=yes
-        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99
-
-    - name: test 2d RSF ATS benchmark subset
-      run: bash 2d-rsf-ats.sh
-
-    - name: test 2d RSF controls
-      env:
-        OMP_NUM_THREADS: 1
-      run: python3 rsf_controls/check_rsf_controls.py --exe ../../dynearthsol2d
-
-    - name: test 2d homogeneous initial stress
-      run: python3 initial_stress/check_initial_stress.py --exe ../../dynearthsol2d
-
-    - name: test 2d reference pressure and initial stress under relief and water loading
-      run: python3 initial_stress/check_topo_ref_pressure.py --exe ../../dynearthsol2d --ndims 2
-
-    - name: test that bad config files are rejected
-      run: python3 bad_input/check_bad_input.py --exe ../../dynearthsol2d
-
-    - name: test 2d hydraulic subcycling
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol2d
-        "$RUNNER_TEMP/hydraulic-multirate-2d" 2
-
-    - name: test 2d external temperature input
-      run: python3 external_temperature/check_external_temperature.py --exe ../../dynearthsol2d
-
-    - name: test 2d material remapping, deposition and phase change
-      env:
-        OMP_NUM_THREADS: 1
-      run: |
-        python3 check_material_remap.py ../../dynearthsol2d "$RUNNER_TEMP/material-remap-2d" --ndims 2 --hydraulic
-        python3 check_material_surface.py ../../dynearthsol2d "$RUNNER_TEMP/material-surface-2d" --ndims 2
-        python3 check_material_phase_change.py ../../dynearthsol2d "$RUNNER_TEMP/material-phase-change-2d" --ndims 2
-
-    - name: test 2d conservative scalar remapping
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 check_plastic_strain_remap.py ../../dynearthsol2d ../../dynearthsol2d
-        "$RUNNER_TEMP/scalar-remap-2d" --ndims 2
-
-    - name: test 2d conservative temperature remapping
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 check_temperature_remap.py ../../dynearthsol2d ../../dynearthsol2d
-        "$RUNNER_TEMP/temperature-remap-2d" --ndims 2
+        cd ../../benchmarks-cores
+        for run in 4-a 4-b; do
+          python3 compare.py "$RUNNER_TEMP/threads-1-ref/functional-test" \
+            "$RUNNER_TEMP/threads-$run/functional-test" 4
+        done
 
   tests-3d:
     name: 3D build and tests
@@ -256,10 +88,6 @@ jobs:
       with:
         submodules: recursive
 
-    # In a container the workspace belongs to the runner's user, not root.
-    - name: Fix git safe directory
-      run: git config --global --add safe.directory '*'
-
     - uses: ./.github/actions/mmg-cache
       with:
         image: ${{ needs.ci-image.outputs.image }}
@@ -269,87 +97,10 @@ jobs:
       # No HDF5_*_DIR here or below: the Makefile finds the paths itself.
       run: make -j ndims=3 opt=2 openmp=1
 
-    - name: test 3d finite-density water and evolving pore properties
-      env:
-        OMP_NUM_THREADS: 1
-      run: |
-        python3 hydromechanics/check_mass.py ../../dynearthsol3d "$RUNNER_TEMP/finite-mass-3d" --cases mass opening surface relaxed-opening local-steps biot-limit pore-cycle opening-heat heat long-substeps unsaturated unsaturated-flux remap unsaturated-remap
-        python3 hydromechanics/check_recovery.py ../../dynearthsol3d "$RUNNER_TEMP/pore-recovery-3d"
-        python3 hydromechanics/check_poroperm.py ../../dynearthsol3d "$RUNNER_TEMP/poroperm-3d"
+    - name: run the 3D tests
+      run: python3 run_tests.py 3 --jobs 4
 
-    - name: test 3D slant-boundary conditions alone and at corners over several steps
-      run: python3 bc/check_slant_corners.py ../../dynearthsol3d --ndims 3 --workdir "$RUNNER_TEMP/slant-corners-3d"
-
-    - name: test 3D yield, prescribed velocities, and hinge modes in stress remapping
-      env:
-        OMP_NUM_THREADS: 1
-      run: |
-        for case in yield-affine fully-prescribed; do
-          python3 check_stress_remap.py ../../dynearthsol3d ../../dynearthsol3d \
-            "$RUNNER_TEMP/stress-remap-3d-$case" --ndims 3 --case "$case"
-        done
-        python3 check_stress_remap.py ../../dynearthsol3d ../../dynearthsol3d \
-          "$RUNNER_TEMP/stress-remap-3d-hinge" --ndims 3 --case all-free --resolution .26
-
-    # Run the temperature dome from each frame, including both sides of a remesh.
-    # The dimension-independent marker, converter and reader checks run in 2D.
-    - name: test 3d restart from every frame, with remesh frames
-      run: >-
-        OMP_NUM_THREADS=1 python3 restart_every_frame.py ../../dynearthsol3d 3d-evp-regular.cfg
-        "$RUNNER_TEMP/restart-every-frame-3d" --jobs 4 --set sim.has_output_during_remeshing=yes
-        --restarts-only
-
-    - name: test seismic moment from plastic strain
-      working-directory: ./tests/earthquake-moment-test
-      run: make ndims=2 check && make ndims=3 check
-
-    - name: test Mohr-Coulomb material returns
-      working-directory: ./tests/residual-assembly-test
-      run: |
-        OMP_NUM_THREADS=1 make check ndims=2 backend=omp
-        OMP_NUM_THREADS=1 make check ndims=3 backend=omp
-
-    - name: test that bad 3d mesh settings are rejected
-      run: python3 bad_input/check_bad_input.py --only-3d --exe3d ../../dynearthsol3d
-
-    - name: test 3d hydraulic subcycling
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 hydromechanics/check_hydraulic_multirate.py ../../dynearthsol3d
-        "$RUNNER_TEMP/hydraulic-multirate-3d" 3
-
-    - name: test 3d Darcy flux output
-      run: OMP_NUM_THREADS=1 python3 hydromechanics/check_darcy_flux.py ../../dynearthsol3d
-
-    - name: test 3d external temperature input
-      run: python3 external_temperature/check_external_temperature.py --exe3d ../../dynearthsol3d
-
-    - name: test 3d reference pressure and initial stress under relief and water loading
-      run: python3 initial_stress/check_topo_ref_pressure.py --exe ../../dynearthsol3d --ndims 3
-
-    - name: test 3d material remapping, deposition and phase change
-      env:
-        OMP_NUM_THREADS: 1
-      run: |
-        python3 check_material_remap.py ../../dynearthsol3d "$RUNNER_TEMP/material-remap-3d" --ndims 3 --hydraulic
-        python3 check_material_surface.py ../../dynearthsol3d "$RUNNER_TEMP/material-surface-3d" --ndims 3
-        python3 check_material_phase_change.py ../../dynearthsol3d "$RUNNER_TEMP/material-phase-change-3d" --ndims 3
-
-    - name: test 3d conservative scalar remapping
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 check_plastic_strain_remap.py ../../dynearthsol3d ../../dynearthsol3d
-        "$RUNNER_TEMP/scalar-remap-3d" --ndims 3
-
-    - name: test 3d conservative temperature remapping
-      env:
-        OMP_NUM_THREADS: 1
-      run: >-
-        python3 check_temperature_remap.py ../../dynearthsol3d ../../dynearthsol3d
-        "$RUNNER_TEMP/temperature-remap-3d" --ndims 3
-
+    # Last: it deletes the build that the tests above run.
     - name: make 3d opt=-1
       working-directory: .
       run: make cleanall && make -j ndims=3 opt=-1 openmp=1

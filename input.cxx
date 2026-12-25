@@ -2646,7 +2646,7 @@ static void read_strength_coupling(const opt::Registry &vm, Param &p, const char
     resolve_dilation_limits(p);
 }
 
-static void check_hydraulic_coupling(const opt::Registry &vm, Param &p)
+static void check_hydraulic_coupling(const Param &p, bool remap_deposition)
 {
     for (int m = 0; m < p.mat.nmat; ++m)
         if (p.control.has_thermal_pressurization &&
@@ -2688,11 +2688,8 @@ static void check_hydraulic_coupling(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE,"Finite-density heat transport requires thermal pressurization and fluid thermal advection.");
         if (p.control.surface_process_option == 1 && !p.control.has_moving_mesh)
             die(EXIT_CONFIG_VALUE,"Finite-density surface diffusion requires a moving mesh.");
-        if (p.control.surface_process_option == 1 && p.mat.nmat > 1) {
-            if (!vm.defaulted("mesh.conservative_material_remap") && !p.mesh.conservative_material_remap)
-                die(EXIT_CONFIG_VALUE,"Finite-density deposition across materials requires conservative material fractions.");
-            p.mesh.conservative_material_remap = true;
-        }
+        if (remap_deposition && !p.mesh.conservative_material_remap)
+            die(EXIT_CONFIG_VALUE,"Finite-density deposition across materials requires conservative material fractions.");
         if (p.control.surface_process_option > 1 ||
             (p.mat.nmat > 1 && p.mat.phase_change_option != 0) ||
             std::any_of(p.mat.dual_porosity_exchange.begin(),p.mat.dual_porosity_exchange.end(),[](double h) { return h > 0; }))
@@ -2796,9 +2793,9 @@ static void resolve_biot_storage(const opt::Registry &vm, Param &p,
     }
 }
 
-static void check_heat_capacity(const Param &p, bool active)
+static void check_heat_capacity(const Param &p, bool has_retention)
 {
-    if (!active && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
+    if (!has_retention && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
         for (int m = 0; m < p.mat.nmat; ++m) {
             const double phi = p.ic.porosity[m];
             const double cs = p.mat.heat_capacity[m], cf = p.mat.fluid_heat_capacity[m];
@@ -2819,7 +2816,7 @@ static void check_heat_capacity(const Param &p, bool active)
     }
 }
 
-static void read_saturation_laws(const opt::Registry &vm, Param &p, const char *nmat_key)
+static bool read_saturation_laws(const opt::Registry &vm, Param &p, const char *nmat_key)
 {
     get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
     get_numbers(vm, "mat.pore_saturation_alpha", p.mat.pore_saturation_alpha, p.mat.nmat, nmat_key, true);
@@ -2873,7 +2870,7 @@ static void read_saturation_laws(const opt::Registry &vm, Param &p, const char *
         die(EXIT_CONFIG_VALUE, "Evolving porosity with retention requires control.fluid_mass_option=1.");
     if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
         die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling or matrix exchange.");
-    check_heat_capacity(p, active);
+    return active;
 }
 
 static void resolve_hydraulic_materials(const opt::Registry &vm, Param &p, const char *nmat_key, bool has_reference_porosity)
@@ -2896,10 +2893,15 @@ static void resolve_hydraulic_materials(const opt::Registry &vm, Param &p, const
         }
     }
 
-    check_hydraulic_coupling(vm, p);
+    const bool remap_deposition = p.control.fluid_mass_option == 1 &&
+                                  p.control.surface_process_option == 1 && p.mat.nmat > 1;
+    if (remap_deposition && vm.defaulted("mesh.conservative_material_remap"))
+        p.mesh.conservative_material_remap = true;
+    check_hydraulic_coupling(p, remap_deposition);
     if (p.control.has_hydraulic_diffusion)
         resolve_biot_storage(vm, p, grain_bulk, has_grain_bulk, has_biot);
-    read_saturation_laws(vm, p, nmat_key);
+    const bool has_retention = read_saturation_laws(vm, p, nmat_key);
+    check_heat_capacity(p, has_retention);
 }
 
 static void validate_parameters(const opt::Registry &vm, Param &p)

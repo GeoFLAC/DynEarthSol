@@ -4,32 +4,33 @@ permissions:
   contents: read
   packages: read
 
-# Earlier builds' output must stay usable: DES is built at each of the last five PR merges
-# to master (a choice: it keeps a run at five or six jobs) and runs
-# tests/backward-compat/compat-2d.cfg; the current tools and DES convert its frames, convert
-# its last checkpoint and restart from it (tests/backward-compat/check_backward_compat.py).
-# A merge whose Makefile still has the hdf5 and usemmg knobs is built twice, default and
-# hdf5=1 usemmg=1. The newest merge that has them stays in the list after it leaves the
-# five, with also hdf5=1 usemmg=0 and hdf5=0 usemmg=1, so that des-binary output and output
-# without MMG stay covered. A build that has sim.has_separate_marker_file also runs with it
-# on, so that a frame with its marker file stays covered. Each build also runs without
-# averaged output to a step where elements yield, so that the checkpoint holds a non-zero
-# plastic-strain increment (compat-2d.cfg's frames hold averaged rates). One job builds one
-# merge, all its builds in one tree.
+# Does earlier output still read? DES as it was at each of the last five PR merges to master
+# runs tests/backward-compat/compat-2d.cfg; the current tools and DES convert its frames, convert
+# its last checkpoint and restart from it (check_backward_compat.py). make_old_output.sh says
+# which merges and variants, and makes the output.
+#
+# The old output comes from a cache: an earlier merge's code does not change. The nightly run on
+# master saves it for every pull request, so a pull request builds only what merged since.
 
 on:
-  push:
-    branches: [ "master" ]
   pull_request:
     branches: [ "master" ]
+    paths-ignore:
+      - '**.md'
+      - '**/LICENSE*'
+      - 'CITATION.cff'
+      - '.zenodo.json'
+      - '.gitignore'
+      - '.github/workflows/notify-*.yml'
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: backward-compat-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
-  # The image these jobs run in; see ci-image-resolve.yml. Its tag fixes every package version, so
+  # The image this job runs in; see ci-image-resolve.yml. Its tag fixes every package version, so
   # the old merges' code keeps building on the same tools when the runner image moves on.
   ci-image:
     uses: ./.github/workflows/ci-image-resolve.yml
@@ -38,153 +39,8 @@ jobs:
       packages: write
       actions: read
 
-  window:
-    runs-on: ubuntu-latest
-    outputs:
-      matrix: ${{ steps.list.outputs.matrix }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: list the earlier builds
-        id: list
-        env:
-          # the merges before the one under test: on a push to master, HEAD is that merge
-          BASE: ${{ github.event_name == 'push' && 'HEAD^1' || 'origin/master' }}
-        run: |
-          set -eu
-          knobs() {
-            mk=$(git show "$1:Makefile")
-            echo "$mk" | grep -q '^hdf5 *=' && echo "$mk" | grep -q '^usemmg *='
-          }
-          merges=$(git log "$BASE" --first-parent --merges --format=%H -5)
-          fixed=$(for c in $(git log "$BASE" --first-parent --merges --format=%H); do
-                    if knobs "$c"; then echo "$c"; break; fi; done)
-          [ -n "$fixed" ] || { echo "no merge on $BASE has the hdf5 and usemmg knobs" >&2; exit 1; }
-          entries=
-          for c in $(printf '%s\n' $merges $fixed | awk '!seen[$0]++'); do
-            pr=$(git log -1 --format=%s "$c" | grep -oE '#[0-9]+' | head -1 | tr -d '#')
-            name=${pr:+pr$pr}
-            name=${name:-$(git rev-parse --short "$c")}
-            # hNmM = hdf5=N usemmg=M; in this order each build flips one knob of the last
-            builds=default
-            if [ "$c" = "$fixed" ]; then builds="default h0m1 h1m1 h1m0"
-            elif knobs "$c"; then builds="default h1m1"; fi
-            entries="$entries{\"sha\":\"$c\",\"name\":\"$name\",\"builds\":\"$builds\"},"
-          done
-          echo "matrix={\"include\":[${entries%,}]}" | tee -a "$GITHUB_OUTPUT"
-
-  old-output:
-    needs: [ci-image, window]
-    runs-on: ubuntu-latest
-    container:
-      image: ${{ needs.ci-image.outputs.image }}
-    # In a container the default shell is sh; the steps use bash, as on the runner.
-    defaults:
-      run:
-        shell: bash -e {0}
-    name: output of ${{ matrix.name }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.window.outputs.matrix) }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      # In a container the workspace belongs to the runner's user, not root.
-      - name: Fix git safe directory
-        run: git config --global --add safe.directory '*'
-
-      - name: check out the merge beside the current tree
-        run: git worktree add --detach old ${{ matrix.sha }}
-
-      - name: cache key
-        id: key
-        # the image is in the key: the executables link the image's shared libraries
-        env:
-          IMAGE: ${{ needs.ci-image.outputs.image }}
-        run: |
-          builds="${{ matrix.builds }}"
-          echo "key=compat-exe-$IMAGE-${{ matrix.sha }}-${builds// /-}" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@v4
-        id: cache
-        with:
-          path: exe
-          key: ${{ steps.key.outputs.key }}
-
-      - name: build each variant in the one tree
-        if: steps.cache.outputs.cache-hit != 'true'
-        # no make clean between the builds: the Makefile's flag stamps recompile only what a
-        # changed hdf5 or usemmg reaches
-        run: |
-          set -eu
-          mkdir -p exe
-          for b in ${{ matrix.builds }}; do
-            case $b in
-              default) flags= ;;
-              *) flags="hdf5=${b:1:1} usemmg=${b:3:1}" ;;
-            esac
-            echo "::group::build $b ($flags)"
-            make -C old -j"$(nproc)" ndims=2 opt=2 openmp=1 $flags
-            echo "::endgroup::"
-            cp old/dynearthsol2d exe/dynearthsol2d.$b
-          done
-
-      - name: run compat-2d.cfg with each build
-        env:
-          OMP_NUM_THREADS: 2
-        # a build that has sim.checkpoint_frame_interval checkpoints only every 10th frame by
-        # default, so it gets 1; a later build checkpoints every frame and rejects the key.
-        # A build that has sim.has_separate_marker_file runs again with it on, into -markerfile.
-        # Each build runs without averaged output into -instant, to step 15, before the first
-        # quality check: elements of the weak zone yield at that step, with MMG and without
-        # (a measured choice: after the first remeshes, most steps have no yielding element).
-        run: |
-          set -eu
-          if grep -q '"sim.checkpoint_frame_interval"' old/input.cxx; then
-            sed 's/^\[sim\]$/[sim]\ncheckpoint_frame_interval = 1/' \
-              tests/backward-compat/compat-2d.cfg > compat-old.cfg
-            grep -q '^checkpoint_frame_interval = 1$' compat-old.cfg
-          else
-            cp tests/backward-compat/compat-2d.cfg compat-old.cfg
-          fi
-          sed -e 's/^\[sim\]$/[sim]\nis_outputting_averaged_fields = no/' \
-              -e 's/^max_steps = 200$/max_steps = 15/' \
-              -e 's/^output_step_interval = 100$/output_step_interval = 15/' \
-              compat-old.cfg > compat-instant.cfg
-          [ "$(grep -cxE 'is_outputting_averaged_fields = no|max_steps = 15|output_step_interval = 15' compat-instant.cfg)" = 3 ]
-          for b in ${{ matrix.builds }}; do
-            d=out/${{ matrix.name }}-$b
-            mkdir -p $d
-            (cd $d && ../../exe/dynearthsol2d.$b ../../compat-old.cfg)
-            d=out/${{ matrix.name }}-$b-instant
-            mkdir -p $d
-            (cd $d && ../../exe/dynearthsol2d.$b ../../compat-instant.cfg)
-          done
-          if grep -q '"sim.has_separate_marker_file"' old/input.cxx; then
-            sed 's/^\[sim\]$/[sim]\nhas_separate_marker_file = yes/' \
-              compat-old.cfg > compat-markerfile.cfg
-            grep -q '^has_separate_marker_file = yes$' compat-markerfile.cfg
-            for b in ${{ matrix.builds }}; do
-              d=out/${{ matrix.name }}-$b-markerfile
-              mkdir -p $d
-              (cd $d && ../../exe/dynearthsol2d.$b ../../compat-markerfile.cfg)
-              ls $d/compat.marker.*.vtkhdf > /dev/null
-            done
-          fi
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: compat-${{ matrix.name }}
-          path: out
-          retention-days: 3
-          if-no-files-found: error
-
   check:
-    needs: [ci-image, old-output]
+    needs: ci-image
     runs-on: ubuntu-latest
     container:
       image: ${{ needs.ci-image.outputs.image }}
@@ -196,36 +52,52 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: recursive
-
-      # In a container the workspace belongs to the runner's user, not root.
-      - name: Fix git safe directory
-        run: git config --global --add safe.directory '*'
+          fetch-depth: 0
 
       - uses: ./.github/actions/mmg-cache
         with:
           image: ${{ needs.ci-image.outputs.image }}
 
+      - name: list the earlier merges
+        id: list
+        env:
+          IMAGE: ${{ needs.ci-image.outputs.image }}
+        run: |
+          cd tests/backward-compat
+          ./make_old_output.sh list origin/master > "$RUNNER_TEMP/merges.txt"
+          cat "$RUNNER_TEMP/merges.txt"
+          key=compat-output-$IMAGE-$(cat compat-2d.cfg make_old_output.sh | sha256sum | cut -c1-12)
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+          echo "merges=$(sha256sum < "$RUNNER_TEMP/merges.txt" | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      # With another list, the last cache still holds most of the merges.
+      - uses: actions/cache@v4
+        with:
+          path: old-output
+          key: ${{ steps.list.outputs.key }}-${{ steps.list.outputs.merges }}
+          restore-keys: ${{ steps.list.outputs.key }}-
+
+      - name: build and run the merges that the cache lacks
+        env:
+          OMP_NUM_THREADS: 2
+        run: tests/backward-compat/make_old_output.sh make old-output < "$RUNNER_TEMP/merges.txt"
+
       - name: make 2d
         run: make -j"$(nproc)" ndims=2 opt=2 openmp=1
-
-      - uses: actions/download-artifact@v4
-        with:
-          path: old
-          pattern: compat-*
-          merge-multiple: true
 
       - name: convert and restart each earlier build's output
         env:
           OMP_NUM_THREADS: 2
         run: |
           status=0
-          for d in old/*/; do
+          for d in old-output/*/*/; do
             d=${d%/}
-            echo "== ${d#old/}"
-            # an -instant run's checkpoint step yields (see the run step)
+            name=${d##*/}
+            echo "== $name"
+            # an -instant run's checkpoint step yields (see make_old_output.sh)
             yielding=
-            case $d in *-instant) yielding=-y ;; esac
+            case $name in *-instant) yielding=-y ;; esac
             python tests/backward-compat/check_backward_compat.py "$d" ./dynearthsol2d \
-                -w "$RUNNER_TEMP/${d#old/}" $yielding || status=1
+                -w "$RUNNER_TEMP/$name" $yielding || status=1
           done
           exit $status

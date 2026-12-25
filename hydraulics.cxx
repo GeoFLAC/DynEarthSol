@@ -210,7 +210,7 @@ inline double nodal_fluid_density(const Variables &var, int e, int n)
 // Track the uncompressed pore structure for shear dilation. Elastic strain
 // changes the water storage independently of this history.
 #pragma acc routine seq
-inline void update_plastic_porosity(const Variables &var, int e)
+inline void update_structural_porosity(const Variables &var, int e)
 {
     if (!var.structural_porosity) return;
     double &pore = (*var.structural_porosity)[e];
@@ -224,7 +224,7 @@ inline void update_plastic_porosity(const Variables &var, int e)
 
 // Pore dilation after its recovery and the accepted plastic increment.
 #pragma acc routine seq
-inline void update_pore_dilation(const Variables &var, int e, double recovery)
+inline void update_recoverable_dilation(const Variables &var, int e, double recovery)
 {
     (*var.recoverable_dilation)[e] = std::max(0.0,(*var.recoverable_dilation)[e]-recovery+
                                        (*var.plastic_volume_strain_increment)[e]);
@@ -971,8 +971,8 @@ void update_porosity(const Param &param, const Variables &var)
     for (int e = 0; e < owned; ++e)
     {
         (*var.pore_strain)[e] = (*var.etmp)[e];
-        update_plastic_porosity(var,e);
-        if (var.recoverable_dilation) update_pore_dilation(var, e, (*var.pore_closure_strain)[e]);
+        update_structural_porosity(var,e);
+        if (var.recoverable_dilation) update_recoverable_dilation(var, e, (*var.pore_closure_strain)[e]);
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel())
@@ -1100,13 +1100,20 @@ __attribute__((noinline)) static double table_relative_permeability(const MatPro
     return element_mean_relative_permeability(mat, e, conn, laws, se_mean);
 }
 
-static void assemble_pressure_elements(const Param &param, const Variables &var,
-                                       const double_vec &ppressure, elem_cache &tmp_result,
-                                       const tensor_t &stress, const double_vec &old_mean_stress,
-                                       double dt, const PressureElement *prepared,
-                                       const double *kr_table, const double *se_table,
-                                       double &source, double &exchanged)
+struct PressureSources {
+    HydraulicBoundaryValues boundary;
+    PointSourceBalance points;
+    double well_ratio, element_source, matrix_exchange;
+};
+
+static PressureSources assemble_pressure_sources(const Param &param, const Variables &var,
+                                                const double_vec &ppressure, elem_cache &tmp_result,
+                                                const tensor_t &stress, const double_vec &old_mean_stress,
+                                                double dt, double start, double stop, const PressureElement *prepared,
+                                                const double *kr_table, const double *se_table)
 {
+    // Keep the async reductions on local scalars until the flux assembly needs the rows.
+    double source = 0, exchanged = 0;
     const bool has_partial_saturation = var.mat->active_retention;
     const bool weighted_storage = has_partial_saturation && var.mat->saturation_weighted_storage;
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
@@ -1175,6 +1182,24 @@ static void assemble_pressure_elements(const Param &param, const Variables &var,
             for (int d = 0; d < NDIMS; ++d) tr[i] += coef.grad[d][i] * flux[d];
         }
     }
+
+    // Ghost elements take their rows, and the pore and fluid weights that the
+    // node update reads, from the ranks that own them; the boundary flux below
+    // is added afterwards to every local facet, so each owned node receives
+    // each facet once.
+    const int synced = !has_partial_saturation ? NODES_PER_ELEM
+                     : weighted_storage ? fluid_storage_weight_index + 1 : pore_volume_weight_index + 1;
+    mpi_sync(var, tmp_result, MpiEntity::Element, synced);
+
+    // Use the same signed supply rate for both source types over the substep.
+    PointSourceBalance points;
+    if (param.fluid_point_sources.enabled)
+        assemble_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,start,stop,
+                               *var.fluid_point_source,&points);
+    const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
+    const auto boundary = hydraulic_boundary_values(param, var, start, stop);
+    #pragma acc wait
+    return {boundary, points, well_ratio, source, exchanged};
 }
 
 static double add_prescribed_flux(const Param &param, const Variables &var, elem_cache &tmp_result,
@@ -1202,8 +1227,10 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
                                    double_vec &pending_pressure_drop, double_vec &tdot, elem_cache &tmp_result,
                                    double dt, double well_ratio, const HydraulicBoundaryValues &boundary_value,
                                    PressureFaces faces, const uint *porous_tags,
-                                   double &stored, double &wells, double &boundary)
+                                   double &stored_volume, double &well_volume, double &boundary_volume)
 {
+    // Preserve the element exchange and the imposed boundary flux in the nodal sums.
+    double stored = stored_volume, wells = well_volume, boundary = boundary_volume;
     const int mpi_ne = mpi_node_end(var);
     const bool has_partial_saturation = var.mat->active_retention;
     const bool has_wells = param.bc.num_wells > 0;
@@ -1274,6 +1301,9 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
     }
 
     #pragma acc wait
+    stored_volume = stored;
+    well_volume = wells;
+    boundary_volume = boundary;
     if (bad_source_storage)
         die(EXIT_RUNTIME_LOOKUP, "A fluid source reaches a node with invalid hydraulic storage.");
     if ((has_partial_saturation || boundary_value.hydrostatic) && mpi_any(var, invalid))
@@ -1289,9 +1319,7 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
 {
     PROFILE_RANGE(__FUNCTION__);
 
-    double source = 0, exchanged = 0;
     const bool has_partial_saturation = var.mat->active_retention;
-    const bool weighted_storage = has_partial_saturation && var.mat->saturation_weighted_storage;
     const bool feedback = param.control.has_poroelastic_pressure_feedback;
     const int nmat = var.mat->nmat, nnode = var.nnode;
     double *const kr_table = law_table;
@@ -1315,40 +1343,24 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         }
     }
 
-    assemble_pressure_elements(param, var, ppressure, tmp_result, stress, old_mean_stress,
-                               dt, prepared, kr_table, se_table, source, exchanged);
+    auto sources = assemble_pressure_sources(param, var, ppressure, tmp_result, stress, old_mean_stress,
+                                             dt, start, stop, prepared, kr_table, se_table);
+    const double prescribed_flux = add_prescribed_flux(param, var, tmp_result, sources.boundary, dt, prepared, facets);
+    double stored = sources.matrix_exchange, wells = 0, boundary = -prescribed_flux;
+    advance_pressure_nodes(param, var, ppressure, pending_pressure_drop, tdot, tmp_result, dt, sources.well_ratio,
+                           sources.boundary, faces, porous_tags, stored, wells, boundary);
 
-    // Ghost elements take their rows, and the pore and fluid weights that the
-    // node update reads, from the ranks that own them; the boundary flux below
-    // is added afterwards to every local facet, so each owned node receives
-    // each facet once.
-    const int synced = !has_partial_saturation ? NODES_PER_ELEM
-                     : weighted_storage ? fluid_storage_weight_index + 1 : pore_volume_weight_index + 1;
-    mpi_sync(var, tmp_result, MpiEntity::Element, synced);
-
-    // Use the same signed supply rate for both source types over the substep.
     const bool has_points = param.fluid_point_sources.enabled;
-    PointSourceBalance point_balance;
-    if (has_points)
-        assemble_point_sources(param.fluid_point_sources,var.fluid_points,var,var.time,start,stop,
-                               *var.fluid_point_source,&point_balance);
-    const double well_ratio = well_period_mean(param.bc, var.time, start, stop);
-    const auto boundary_value = hydraulic_boundary_values(param, var, start, stop);
-    #pragma acc wait
-    const double prescribed_flux = add_prescribed_flux(param, var, tmp_result, boundary_value, dt, prepared, facets);
-    double stored = exchanged, wells = 0, boundary = -prescribed_flux;
-    advance_pressure_nodes(param, var, ppressure, pending_pressure_drop, tdot, tmp_result, dt, well_ratio,
-                           boundary_value, faces, porous_tags, stored, wells, boundary);
-
+    double source = sources.element_source;
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
-        double sums[] = {stored, source, wells, boundary, static_cast<double>(point_balance.assembled)};
+        double sums[] = {stored, source, wells, boundary, static_cast<double>(sources.points.assembled)};
         var.mpi->sum(sums, has_points ? 5 : 4);
         stored = sums[0]; source = sums[1]; wells = sums[2]; boundary = sums[3];
-        point_balance.assembled = sums[4];
+        sources.points.assembled = sums[4];
     }
 #endif
-    if (has_points) point_balance.check();
+    if (has_points) sources.points.check();
     if (var.fluid_balance) {
         const double value[] = {stored, source, wells, boundary, stored + source + wells - boundary};
         for (int i = 0; i < 5; ++i) (*var.fluid_balance)[i] += value[i];
@@ -6247,8 +6259,8 @@ void HydraulicStep::update_pore_history(Variables &var)
         if(des_acc_offload_enabled() && var.nelem >= 256)
     for (int e = 0; e < var.nelem; ++e) {
         if (frame && !var.mat->frame_valid(e)) invalid = 1;
-        update_plastic_porosity(var,e);
-        if (var.recoverable_dilation) update_pore_dilation(var,e,step->reference[e][fluid_recovery]);
+        update_structural_porosity(var,e);
+        if (var.recoverable_dilation) update_recoverable_dilation(var,e,step->reference[e][fluid_recovery]);
     }
     // This solver requires a load-bearing solid. A suspension law would need
     // to select its regime per material before evaluating the solid response.
@@ -7015,23 +7027,12 @@ void separate_front(CornerPores *corners, const Variables &var, int e)
 } // namespace
 
 // Scratch for one overlap traversal. Every field uses the same donor intersections.
-struct ContentRemap::Projection {
-    ContentRemap &remap;
-    const Param &param;
-    Variables &var;
-    const array_t &old_coordinate;
-    const conn_t &old_connectivity;
-    const CellTransfer &transfer_cells;
-    const bool hydraulic = remap.fluid || remap.nonlinear;
-    const bool transfer_heat = !remap.heat_density.empty();
-    const bool remap_dual_porosity_matrix_fluid = !remap.old_dual_porosity_matrix_content.empty();
-    const bool transfer_plastic = var.plastic_pore_content != nullptr;
-    const bool transfer_strain = !remap.old_volumetric_strain.empty();
+struct ContentRemap::DonorFields {
+    const array_t &coordinates;
+    const conn_t &connectivity;
+    double_vec porosity{}, structural_porosity{}, new_porosity_at_vertex{}, water_saturation{};
+    double_vec plastic_content{}, pending_plastic_content{};
     bool mixed = false;
-
-    double_vec old_porosity, old_geometry, old_corner, old_fill;
-    double_vec old_plastic, old_pending_plastic;
-    std::vector<PoreOverlap> pores;
     uint constrained = 0;
 
     // A receiving cell without storage delegates the content of each porous donor
@@ -7041,369 +7042,383 @@ struct ContentRemap::Projection {
         Receiver porous, dry;
         double content[2] = {}, magnitude[2] = {};
     };
-    std::vector<DonorBudget> donor_budget;
-
-    Projection(ContentRemap &r, const Param &p, Variables &v, const array_t &coord,
-               const conn_t &conn, const CellTransfer &transfer)
-        : remap(r), param(p), var(v), old_coordinate(coord), old_connectivity(conn), transfer_cells(transfer)
-    {}
-
-    bool prepare()
-    {
-        if (!hydraulic && !var.porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return false;
-        #pragma acc wait
-        if (var.pore_strain) {
-            var.porosity->resize(var.nelem);
-        } else if (var.porosity) {
-            const double seed = param.ic.porosity.front();
-            const auto matches_seed = [seed](double phi) { return phi == seed; };
-            if (std::all_of(param.ic.porosity.begin(), param.ic.porosity.end(), matches_seed) &&
-                std::all_of(var.porosity->begin(), var.porosity->end(), matches_seed)) {
-                var.porosity->resize(var.nelem, seed);
-            } else {
-                old_porosity.swap(*var.porosity);
-                var.porosity->resize(var.nelem);
-            }
-        }
-        const bool transfer_porosity = !old_porosity.empty();
-        if (!hydraulic && !transfer_porosity && !var.structural_porosity &&
-            !transfer_heat && !transfer_plastic && !transfer_cells) return false;
-        if (var.structural_porosity) {
-            old_geometry.swap(*var.structural_porosity);
-            var.structural_porosity->resize(var.nelem);
-        }
-        if (var.new_porosity_at_vertex) {
-            old_corner.swap(*var.new_porosity_at_vertex);
-            old_fill.swap(*var.water_saturation_in_new_pores);
-            var.new_porosity_at_vertex->resize(var.nelem*NODES_PER_ELEM,0.);
-            var.water_saturation_in_new_pores->resize(var.nnode,0.);
-            remap.mapped_capacity.assign(var.nnode,0.);
-        }
-        if (transfer_plastic) {
-            old_plastic.swap(*var.plastic_pore_content);
-            old_pending_plastic.swap(*var.pending_plastic_pore_content);
-            var.plastic_pore_content->resize(var.nelem);
-            var.pending_plastic_pore_content->resize(var.nelem);
-        }
-        mixed = remap.fluid && std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
-                               param.ic.porosity.end();
-        if (remap.nonlinear) {
-            remap.projected.resize(var.nnode,0.0);
-            remap.cell_overlap_inventory.resize(var.nelem,0.0);
-        }
-        if (var.pore_strain) remap.overlap_pore_and_bulk_volume.resize(var.nelem,0.0);
-        if (transfer_heat) remap.mapped_heat.assign(var.nelem,0.0);
-        if (remap_dual_porosity_matrix_fluid) remap.dual_porosity_overlap.resize(var.nelem);
-        if (hydraulic) remap.outside.resize(var.nelem,0.0);
-        if (remap.fluid) remap.budget.resize(var.nelem);
-        donor_budget.resize(remap.old_porous.size());
-        if (var.new_porosity_at_vertex) {
-            const auto faces = pressure_faces(param.bc);
-            constrained = faces.prescribed | faces.hold_initial;
-            if (has_temperature_transport(param))
-                for (int side = 0; side < nbdrytypes_hydro; ++side)
-                    if (param.bc.tbc[side] == 1) constrained |= 1U << side;
-        }
-        return true;
-    }
-
-    std::optional<double> project_porosity(int e, const std::vector<CellOverlap> &overlaps,
-                                               double covered_volume, double uncovered)
-    {
-        const bool transfer_porosity = !old_porosity.empty();
-        const auto &porosity_donors = remap.old_pore_fraction.empty() ? old_porosity : remap.old_pore_fraction;
-        const auto porosity = transfer_cells ?
-            transfer_cells(e, overlaps, covered_volume, uncovered, porosity_donors, pores) : std::nullopt;
-        if (var.structural_porosity) {
-            const double exterior = uncovered == 0 ? 0. : var.material_fractions ?
-                initial_porosity(param.ic, (*var.material_fractions)[e]) :
-                initial_porosity(param.ic, (*var.elemmarkers)[e]);
-            (*var.structural_porosity)[e] = project_cell_average(overlaps,old_geometry,covered_volume,uncovered,exterior);
-        }
-        if (porosity && !var.pore_strain) {
-            (*var.porosity)[e] = *porosity;
-        } else if (transfer_porosity) {
-            const double exterior = uncovered > 0 ? initial_porosity(param.ic, (*var.elemmarkers)[e]) : 0;
-            (*var.porosity)[e] = project_cell_average(overlaps, old_porosity, covered_volume, uncovered, exterior);
-        }
-        return porosity;
-    }
-
-    void copy_inventory(int e, int repeated, const int *match, double volume)
-    {
-        const auto nodes = (*var.connectivity)[e];
-        // Lumped nodal inventory is already on the same support.
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            for (int k = 0; k < inventory_channels; ++k)
-                remap.projected[nodes[i]][k] += volume/NODES_PER_ELEM*remap.inventory[repeated][k*NODES_PER_ELEM+match[i]];
-        if (var.new_porosity_at_vertex) {
-            for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                const double pore = old_corner[repeated*NODES_PER_ELEM+match[i]];
-                (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] = pore;
-                remap.mapped_capacity[nodes[i]] += volume*pore/NODES_PER_ELEM;
-                (*var.water_saturation_in_new_pores)[nodes[i]] += volume*pore/NODES_PER_ELEM*
-                    old_fill[old_connectivity[repeated][match[i]]];
-            }
-        }
-    }
-
-    void project_donor(int e, const CellOverlap &cell_overlap, const PoreOverlap *cut_pores,
-                            bool porous, bool add_porosity, bool rebuilt_inventory,
-                            CornerPores *corners, bool &sharpen)
-    {
-        const int old = cell_overlap.donor;
-        const auto &overlap = cell_overlap.intersection;
-        const auto nodes = (*var.connectivity)[e];
-        const bool cut = cut_pores && cut_pores->reconstructed;
-        double host = 1., created = 1.;
-        if (cut) {
-            auto share = [&](PoreGroup group) {
-                const double support = remap.old_pore_support[old][group];
-                return support > 0 ? cut_pores->volume[group]/(overlap.volume*support) : 0.;
-            };
-            host = share(host_pores);
-            created = share(opening_pores);
-        }
-        const double opened = var.new_porosity_at_vertex ? remap.old_created[old].pore : 0.;
-        const double existing = host*(remap.old_pore_fraction.empty() ? 0. : remap.old_pore_fraction[old]-opened);
-        // An interface cut has separate host and opening measures. Use
-        // each group's mean on its region instead of smearing the donor's
-        // water into neighbors with no pore space.
-        double water = 0.;
-        if (cut) {
-            for (int j = 0; j < NODES_PER_ELEM; ++j) water += remap.inventory[old][j]/NODES_PER_ELEM;
-            water = host*std::max(0.,water-remap.old_created[old].water);
-        }
-        if (rebuilt_inventory) remap.overlap_pore_and_bulk_volume[e][0] += overlap.volume*existing;
-        // Integrate a moving wet/dry front on the median dual, whose
-        // corner volumes are the lumped weights in the mass equation.
-        double corner[NODES_PER_ELEM][NODES_PER_ELEM];
-        const bool partition = rebuilt_inventory && !cut && opened > 0.;
-        if (partition)
-            corner_overlaps(old_coordinate.view_const(old_connectivity[old]),var.coord->view_const(nodes),corner);
-        if (cut) sharpen = false;
-        double *target = nullptr, *magnitude = nullptr;
-        if (remap.fluid) {
-            if (add_porosity) remap.overlap_pore_and_bulk_volume[e][0] += overlap.volume*remap.old_pore_fraction[old];
-            auto &cell = remap.budget[e];
-            DonorBudget *donor = !remap.old_porous.empty() && remap.old_porous[old] ? &donor_budget[old] : nullptr;
-            if (donor) {
-                auto &receiver = porous ? donor->porous : donor->dry;
-                if (overlap.volume > receiver.volume) receiver = {e, overlap.volume};
-            }
-            const bool delegate = donor && !porous;
-            target = delegate ? donor->content : cell.target;
-            magnitude = delegate ? donor->magnitude : cell.magnitude;
-        }
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                remap.outside[e][i] -= overlap.product[i][j];
-                if (remap.fluid) {
-                    const double weight = overlap.product[i][j];
-                    for (int k = 0; k < 2; ++k) {
-                        const double value = remap.old_content[old][k*NODES_PER_ELEM+j];
-                        target[k] += weight*value;
-                        magnitude[k] += weight*std::fabs(value);
-                    }
-                }
-                if (rebuilt_inventory) {
-                    const double weight = overlap.product[i][j];
-                    const auto donor = remap.inventory[old];
-                    double host_water = donor[water_mass_index*NODES_PER_ELEM+j];
-                    double heat = donor[sensible_heat_index*NODES_PER_ELEM+j];
-                    if (var.new_porosity_at_vertex) {
-                        // Use the same projection for opening capacity,
-                        // occupied volume and its water. Redistributing the
-                        // water alone would compress it at a moving front.
-                        const auto &a = remap.old_created[old];
-                        const double pore = cut ? created*opened : old_corner[old*NODES_PER_ELEM+j];
-                        const double occupied = cut ? created*a.occupied : pore*old_fill[old_connectivity[old][j]];
-                        const double part = partition ? corner[i][j] : weight;
-                        auto &share = occupied == pore ? corners[i].full : corners[i].vented;
-                        share.volume += part*pore;
-                        share.occupied += part*occupied;
-                        share.water += part*(cut ? created*a.water : a.water_at[j]);
-                        share.heat += part*(cut ? created*a.heat : a.heat_at[j]);
-                        host_water = cut ? water : std::max(0.,host_water-a.water_at[j]);
-                        heat -= a.heat_at[j];
-                    }
-                    auto overlap_inventory = remap.cell_overlap_inventory[e];
-                    overlap_inventory[overlap_water_mass] += weight*host_water;
-                    overlap_inventory[overlap_solid_mass] += weight*donor[solid_mass_index*NODES_PER_ELEM+j];
-                    overlap_inventory[overlap_solid_heat_capacity] += weight*donor[solid_heat_capacity_index*NODES_PER_ELEM+j];
-                    overlap_inventory[overlap_sensible_heat] += weight*heat;
-                    auto projected = remap.projected[nodes[i]];
-                    projected[buffer_mass_index] += weight*donor[buffer_mass_index*NODES_PER_ELEM+j];
-                    projected[previous_temperature_index] += weight*donor[previous_temperature_index*NODES_PER_ELEM+j];
-                    projected[buffer_heat_index] += weight*donor[buffer_heat_index*NODES_PER_ELEM+j];
-                }
-            }
-    }
-
-    void project_created_pore_volume(int e, double volume, CornerPores *corners, bool sharpen)
-    {
-        const auto nodes = (*var.connectivity)[e];
-        const double lump = volume/NODES_PER_ELEM;
-        // Leave reconstructed material cuts and imposed reservoir
-        // exchanges on their geometric supports.
-        if (sharpen && constrained)
-            for (int i = 0; i < NODES_PER_ELEM; ++i)
-                if ((*var.bcflag)[nodes[i]] & constrained) sharpen = false;
-        if (sharpen) separate_front(corners, var, e);
-        for (int i = 0; i < NODES_PER_ELEM; ++i) {
-            const int n = nodes[i];
-            const auto &a = corners[i].vented, &b = corners[i].full;
-            (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] = (a.volume+b.volume)/lump;
-            remap.mapped_capacity[n] += a.volume+b.volume;
-            (*var.water_saturation_in_new_pores)[n] += a.occupied+b.occupied;
-            remap.projected[n][water_mass_index] += a.water+b.water;
-            remap.projected[n][sensible_heat_index] += a.heat+b.heat;
-        }
-    }
-
-    void check_uncovered_weights(int e, double volume, int repeated)
-    {
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            if (remap.outside[e][j] < -1e-9*volume) {
-                std::fprintf(stderr,"Error: remap element %d, node %d has excess donor weight %.17g of volume %.17g.\n",
-                             e,j,-remap.outside[e][j],volume);
-                const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
-                for (int i = 0; i < NODES_PER_ELEM; ++i) {
-                    for (int d = 0; d < NDIMS; ++d) std::fprintf(stderr," %.17g",coordinate[i][d]);
-                    std::fputc('\n',stderr);
-                }
-                die(EXIT_MESH_QUALITY,"Overlapping donor cells in fluid remapping.");
-            }
-            if (std::fabs(remap.outside[e][j]) < 1e-12*volume || repeated >= 0) remap.outside[e][j] = 0;
-        }
-    }
-
-    void project_cell(int e, const std::vector<CellOverlap> &overlaps, double covered_volume)
-    {
-        const bool transfer_porosity = !old_porosity.empty();
-        pores.clear();
-        const double volume = (*var.volume)[e];
-        if ((transfer_porosity || transfer_cells || transfer_heat || transfer_plastic) && covered_volume - volume > 1e-9 * volume)
-            die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
-                                                    : "Overlapping donor cells in field remapping.");
-        const double uncovered = std::max(volume - covered_volume, 0.0);
-        if (remap_dual_porosity_matrix_fluid) remap.dual_porosity_overlap[e].uncovered_volume = uncovered;
-        const auto porosity = project_porosity(e, overlaps, covered_volume, uncovered);
-        if (!hydraulic && !transfer_heat && !transfer_plastic) return;
-
-        if (hydraulic)
-            for (int j = 0; j < NODES_PER_ELEM; ++j) remap.outside[e][j] = volume/NODES_PER_ELEM;
-        const bool porous = remap.fluid && (!mixed || (var.material_fractions ?
-            initial_porosity(param.ic, (*var.material_fractions)[e]) :
-            initial_porosity(param.ic, (*var.elemmarkers)[e])) > 0);
-        const bool transfer_element_strain = transfer_strain && porous;
-        const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
-        double strain_adjustment = 0;
-        // A cell that one old cell covers takes that cell's dilatation alone.
-        const int whole = covering_donor(overlaps, volume);
-        double plastic_content = 0, pending_plastic_content = 0;
-        const auto nodes = (*var.connectivity)[e];
-        int match[NODES_PER_ELEM];
-        const int repeated = hydraulic ? matching_cell_donor(overlaps,var.coord->view_const(nodes),
-            old_coordinate,old_connectivity,remap.nonlinear ? match : nullptr) : -1;
-        if (remap.fluid) remap.budget[e].changed = repeated < 0;
-        const bool linear_pores = remap.fluid && var.pore_strain && repeated < 0;
-        if (linear_pores) {
-            // The material projection includes inlet pores. Without it, only
-            // the uncovered part enters at the marker reference porosity.
-            remap.overlap_pore_and_bulk_volume[e][1] = volume;
-            if (porosity) remap.overlap_pore_and_bulk_volume[e][0] = volume * *porosity;
-            else if (uncovered > 0.)
-                remap.overlap_pore_and_bulk_volume[e][0] = uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
-        }
-        const bool rebuilt_inventory = remap.nonlinear && repeated < 0;
-        if (rebuilt_inventory) remap.overlap_pore_and_bulk_volume[e][1] = covered_volume;
-        if (remap.nonlinear && repeated >= 0) copy_inventory(e, repeated, match, volume);
-
-        std::array<CornerPores,NODES_PER_ELEM> corners;
-        const bool remap_openings = rebuilt_inventory && var.new_porosity_at_vertex;
-        if (remap_openings) corners = {};
-        bool sharpen = remap_openings;
-        for (std::size_t o = 0; o < overlaps.size(); ++o) {
-            const int old = overlaps[o].donor;
-            const auto &overlap = overlaps[o].intersection;
-            if (transfer_heat) remap.mapped_heat[e] += overlap.volume*remap.heat_density[old];
-            if (remap_dual_porosity_matrix_fluid)
-                remap.dual_porosity_overlap[e].matrix_fluid_volume +=
-                    overlap.volume*remap.old_dual_porosity_matrix_content[old];
-            if (transfer_plastic) {
-                plastic_content += overlap.volume * old_plastic[old];
-                pending_plastic_content += overlap.volume * old_pending_plastic[old];
-            }
-            if (!hydraulic) continue;
-            if (transfer_element_strain && (whole < 0 || old == whole))
-                strain_adjustment += overlap.volume * (remap.old_volumetric_strain[old] - strain);
-            const auto *cut_pores = rebuilt_inventory && !pores.empty() ? &pores[o] : nullptr;
-            project_donor(e, overlaps[o], cut_pores, porous, linear_pores && !porosity,
-                          rebuilt_inventory, corners.data(), sharpen);
-        }
-        if (remap_openings) project_created_pore_volume(e, volume, corners.data(), sharpen);
-        if (transfer_plastic) {
-            const double weight = covered_volume + uncovered;
-            (*var.plastic_pore_content)[e] = plastic_content / weight;
-            (*var.pending_plastic_pore_content)[e] = pending_plastic_content / weight;
-        }
-        if (!hydraulic) return;
-        // New material outside the donor mesh contributes zero dilatation.
-        if (whole < 0) strain_adjustment -= uncovered * strain;
-        if (strain_adjustment != 0) {
-            const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
-            for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
-        }
-        check_uncovered_weights(e, volume, repeated);
-    }
-
-    void transfer_content_to_porous_cells()
-    {
-        if (remap.old_porous.empty()) return;
-        std::vector<Receiver> porous_support(old_coordinate.size());
-        for (int e = 0; e < static_cast<int>(donor_budget.size()); ++e) {
-            const auto receiver = donor_budget[e].porous;
-            if (receiver.cell < 0) continue;
-            const auto conn = old_connectivity[e];
-            for (int j = 0; j < NODES_PER_ELEM; ++j)
-                if (receiver.volume > porous_support[conn[j]].volume)
-                    porous_support[conn[j]] = receiver;
-        }
-        for (int e = 0; e < static_cast<int>(donor_budget.size()); ++e) {
-            const auto &donor = donor_budget[e];
-            if (donor.dry.cell < 0) continue;
-            auto receiver = donor.porous;
-            if (receiver.cell < 0) {
-                // A donor with no porous receiver can use the adjacent donor's
-                // overlap through nodes of the hydraulic support.
-                const auto conn = old_connectivity[e];
-                for (int j = 0; j < NODES_PER_ELEM; ++j)
-                    if (porous_support[conn[j]].volume > receiver.volume)
-                        receiver = porous_support[conn[j]];
-            }
-            auto &cell = remap.budget[receiver.cell >= 0 ? receiver.cell : donor.dry.cell];
-            for (int k = 0; k < 2; ++k) {
-                cell.target[k] += donor.content[k];
-                cell.magnitude[k] += donor.magnitude[k];
-            }
-        }
-    }
+    std::vector<DonorBudget> donor_budget{};
 };
+
+struct ContentRemap::CellPores {
+    std::array<CornerPores,NODES_PER_ELEM> corners;
+    bool sharpen;
+};
+
+bool ContentRemap::prepare_overlap_transfer(const Param &param, Variables &var, const CellTransfer &transfer_cells,
+                                            DonorFields &donors)
+{
+    const bool hydraulic = fluid || nonlinear;
+    const bool transfer_heat = !heat_density.empty();
+    const bool transfer_plastic = var.plastic_pore_content != nullptr;
+    if (!hydraulic && !var.porosity && !transfer_heat && !transfer_plastic && !transfer_cells) return false;
+    #pragma acc wait
+    if (var.pore_strain) {
+        var.porosity->resize(var.nelem);
+    } else if (var.porosity) {
+        const double seed = param.ic.porosity.front();
+        const auto matches_seed = [seed](double phi) { return phi == seed; };
+        if (std::all_of(param.ic.porosity.begin(), param.ic.porosity.end(), matches_seed) &&
+            std::all_of(var.porosity->begin(), var.porosity->end(), matches_seed)) {
+            var.porosity->resize(var.nelem, seed);
+        } else {
+            donors.porosity.swap(*var.porosity);
+            var.porosity->resize(var.nelem);
+        }
+    }
+    const bool transfer_porosity = !donors.porosity.empty();
+    if (!hydraulic && !transfer_porosity && !var.structural_porosity &&
+        !transfer_heat && !transfer_plastic && !transfer_cells) return false;
+    if (var.structural_porosity) {
+        donors.structural_porosity.swap(*var.structural_porosity);
+        var.structural_porosity->resize(var.nelem);
+    }
+    if (var.new_porosity_at_vertex) {
+        donors.new_porosity_at_vertex.swap(*var.new_porosity_at_vertex);
+        donors.water_saturation.swap(*var.water_saturation_in_new_pores);
+        var.new_porosity_at_vertex->resize(var.nelem*NODES_PER_ELEM,0.);
+        var.water_saturation_in_new_pores->resize(var.nnode,0.);
+        mapped_capacity.assign(var.nnode,0.);
+    }
+    if (transfer_plastic) {
+        donors.plastic_content.swap(*var.plastic_pore_content);
+        donors.pending_plastic_content.swap(*var.pending_plastic_pore_content);
+        var.plastic_pore_content->resize(var.nelem);
+        var.pending_plastic_pore_content->resize(var.nelem);
+    }
+    donors.mixed = fluid && std::find(param.ic.porosity.begin(), param.ic.porosity.end(), 0.0) !=
+                           param.ic.porosity.end();
+    if (nonlinear) {
+        projected.resize(var.nnode,0.0);
+        cell_overlap_inventory.resize(var.nelem,0.0);
+    }
+    if (var.pore_strain) overlap_pore_and_bulk_volume.resize(var.nelem,0.0);
+    if (transfer_heat) mapped_heat.assign(var.nelem,0.0);
+    if (!old_dual_porosity_matrix_content.empty()) dual_porosity_overlap.resize(var.nelem);
+    if (hydraulic) outside.resize(var.nelem,0.0);
+    if (fluid) budget.resize(var.nelem);
+    donors.donor_budget.resize(old_porous.size());
+    if (var.new_porosity_at_vertex) {
+        const auto faces = pressure_faces(param.bc);
+        donors.constrained = faces.prescribed | faces.hold_initial;
+        if (has_temperature_transport(param))
+            for (int side = 0; side < nbdrytypes_hydro; ++side)
+                if (param.bc.tbc[side] == 1) donors.constrained |= 1U << side;
+    }
+    return true;
+}
+
+std::optional<double> ContentRemap::project_porosity(const Param &param, Variables &var, const DonorFields &donors,
+                                                     const CellTransfer &transfer_cells, int e, const std::vector<CellOverlap> &overlaps,
+                                                     double covered_volume, double uncovered, std::vector<PoreOverlap> &pores) const
+{
+    const bool transfer_porosity = !donors.porosity.empty();
+    const auto &porosity_donors = old_pore_fraction.empty() ? donors.porosity : old_pore_fraction;
+    const auto porosity = transfer_cells ?
+        transfer_cells(e, overlaps, covered_volume, uncovered, porosity_donors, pores) : std::nullopt;
+    if (var.structural_porosity) {
+        const double exterior = uncovered == 0 ? 0. : var.material_fractions ?
+            initial_porosity(param.ic, (*var.material_fractions)[e]) :
+            initial_porosity(param.ic, (*var.elemmarkers)[e]);
+        (*var.structural_porosity)[e] = project_cell_average(overlaps,donors.structural_porosity,covered_volume,uncovered,exterior);
+    }
+    if (porosity && !var.pore_strain) {
+        (*var.porosity)[e] = *porosity;
+    } else if (transfer_porosity) {
+        const double exterior = uncovered > 0 ? initial_porosity(param.ic, (*var.elemmarkers)[e]) : 0;
+        (*var.porosity)[e] = project_cell_average(overlaps, donors.porosity, covered_volume, uncovered, exterior);
+    }
+    return porosity;
+}
+
+void ContentRemap::copy_cell_inventory(Variables &var, const DonorFields &donors, int e, int repeated,
+                                       const int *match, double volume)
+{
+    const auto nodes = (*var.connectivity)[e];
+    // Lumped nodal inventory is already on the same support.
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        for (int k = 0; k < inventory_channels; ++k)
+            projected[nodes[i]][k] += volume/NODES_PER_ELEM*inventory[repeated][k*NODES_PER_ELEM+match[i]];
+    if (var.new_porosity_at_vertex) {
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const double pore = donors.new_porosity_at_vertex[repeated*NODES_PER_ELEM+match[i]];
+            (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] = pore;
+            mapped_capacity[nodes[i]] += volume*pore/NODES_PER_ELEM;
+            (*var.water_saturation_in_new_pores)[nodes[i]] += volume*pore/NODES_PER_ELEM*
+                donors.water_saturation[donors.connectivity[repeated][match[i]]];
+        }
+    }
+}
+
+void ContentRemap::project_donor(const Variables &var, DonorFields &donors, int e, const CellOverlap &cell_overlap,
+                                 const PoreOverlap *cut_pores, bool porous, bool add_porosity, bool rebuilt_inventory,
+                                 CellPores &openings)
+{
+    const int old = cell_overlap.donor;
+    const auto &overlap = cell_overlap.intersection;
+    const auto nodes = (*var.connectivity)[e];
+    const bool cut = cut_pores && cut_pores->reconstructed;
+    double host = 1., created = 1.;
+    if (cut) {
+        auto share = [&](PoreGroup group) {
+            const double support = old_pore_support[old][group];
+            return support > 0 ? cut_pores->volume[group]/(overlap.volume*support) : 0.;
+        };
+        host = share(host_pores);
+        created = share(opening_pores);
+    }
+    const double opened = var.new_porosity_at_vertex ? old_created[old].pore : 0.;
+    const double existing = host*(old_pore_fraction.empty() ? 0. : old_pore_fraction[old]-opened);
+    // An interface cut has separate host and opening measures. Use
+    // each group's mean on its region instead of smearing the donor's
+    // water into neighbors with no pore space.
+    double water = 0.;
+    if (cut) {
+        for (int j = 0; j < NODES_PER_ELEM; ++j) water += inventory[old][j]/NODES_PER_ELEM;
+        water = host*std::max(0.,water-old_created[old].water);
+    }
+    if (rebuilt_inventory) overlap_pore_and_bulk_volume[e][0] += overlap.volume*existing;
+    // Integrate a moving wet/dry front on the median dual, whose
+    // corner volumes are the lumped weights in the mass equation.
+    double corner[NODES_PER_ELEM][NODES_PER_ELEM];
+    const bool partition = rebuilt_inventory && !cut && opened > 0.;
+    if (partition)
+        corner_overlaps(donors.coordinates.view_const(donors.connectivity[old]),var.coord->view_const(nodes),corner);
+    if (cut) openings.sharpen = false;
+    double *target = nullptr, *magnitude = nullptr;
+    if (fluid) {
+        if (add_porosity) overlap_pore_and_bulk_volume[e][0] += overlap.volume*old_pore_fraction[old];
+        auto &cell = budget[e];
+        auto *donor = !old_porous.empty() && old_porous[old] ? &donors.donor_budget[old] : nullptr;
+        if (donor) {
+            auto &receiver = porous ? donor->porous : donor->dry;
+            if (overlap.volume > receiver.volume) receiver = {e, overlap.volume};
+        }
+        const bool delegate = donor && !porous;
+        target = delegate ? donor->content : cell.target;
+        magnitude = delegate ? donor->magnitude : cell.magnitude;
+    }
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            outside[e][i] -= overlap.product[i][j];
+            if (fluid) {
+                const double weight = overlap.product[i][j];
+                for (int k = 0; k < 2; ++k) {
+                    const double value = old_content[old][k*NODES_PER_ELEM+j];
+                    target[k] += weight*value;
+                    magnitude[k] += weight*std::fabs(value);
+                }
+            }
+            if (rebuilt_inventory) {
+                const double weight = overlap.product[i][j];
+                const auto donor = inventory[old];
+                double host_water = donor[water_mass_index*NODES_PER_ELEM+j];
+                double heat = donor[sensible_heat_index*NODES_PER_ELEM+j];
+                if (var.new_porosity_at_vertex) {
+                    // Use the same projection for opening capacity,
+                    // occupied volume and its water. Redistributing the
+                    // water alone would compress it at a moving front.
+                    const auto &a = old_created[old];
+                    const double pore = cut ? created*opened : donors.new_porosity_at_vertex[old*NODES_PER_ELEM+j];
+                    const double occupied = cut ? created*a.occupied : pore*donors.water_saturation[donors.connectivity[old][j]];
+                    const double part = partition ? corner[i][j] : weight;
+                    auto &share = occupied == pore ? openings.corners[i].full : openings.corners[i].vented;
+                    share.volume += part*pore;
+                    share.occupied += part*occupied;
+                    share.water += part*(cut ? created*a.water : a.water_at[j]);
+                    share.heat += part*(cut ? created*a.heat : a.heat_at[j]);
+                    host_water = cut ? water : std::max(0.,host_water-a.water_at[j]);
+                    heat -= a.heat_at[j];
+                }
+                auto overlap_inventory = cell_overlap_inventory[e];
+                overlap_inventory[overlap_water_mass] += weight*host_water;
+                overlap_inventory[overlap_solid_mass] += weight*donor[solid_mass_index*NODES_PER_ELEM+j];
+                overlap_inventory[overlap_solid_heat_capacity] += weight*donor[solid_heat_capacity_index*NODES_PER_ELEM+j];
+                overlap_inventory[overlap_sensible_heat] += weight*heat;
+                auto node_target = projected[nodes[i]];
+                node_target[buffer_mass_index] += weight*donor[buffer_mass_index*NODES_PER_ELEM+j];
+                node_target[previous_temperature_index] += weight*donor[previous_temperature_index*NODES_PER_ELEM+j];
+                node_target[buffer_heat_index] += weight*donor[buffer_heat_index*NODES_PER_ELEM+j];
+            }
+        }
+}
+
+void ContentRemap::project_open_pores(Variables &var, int e, double volume, uint constrained, CellPores &openings)
+{
+    auto *corners = openings.corners.data();
+    bool sharpen = openings.sharpen;
+    const auto nodes = (*var.connectivity)[e];
+    const double lump = volume/NODES_PER_ELEM;
+    // Leave reconstructed material cuts and imposed reservoir
+    // exchanges on their geometric supports.
+    if (sharpen && constrained)
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            if ((*var.bcflag)[nodes[i]] & constrained) sharpen = false;
+    if (sharpen) separate_front(corners, var, e);
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = nodes[i];
+        const auto &a = corners[i].vented, &b = corners[i].full;
+        (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] = (a.volume+b.volume)/lump;
+        mapped_capacity[n] += a.volume+b.volume;
+        (*var.water_saturation_in_new_pores)[n] += a.occupied+b.occupied;
+        projected[n][water_mass_index] += a.water+b.water;
+        projected[n][sensible_heat_index] += a.heat+b.heat;
+    }
+}
+
+static void check_uncovered_weights(const Variables &var, int e, double volume, int repeated, shapefn &outside)
+{
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        if (outside[e][j] < -1e-9*volume) {
+            std::fprintf(stderr,"Error: remap element %d, node %d has excess donor weight %.17g of volume %.17g.\n",
+                         e,j,-outside[e][j],volume);
+            const auto coordinate = var.coord->view_const((*var.connectivity)[e]);
+            for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                for (int d = 0; d < NDIMS; ++d) std::fprintf(stderr," %.17g",coordinate[i][d]);
+                std::fputc('\n',stderr);
+            }
+            die(EXIT_MESH_QUALITY,"Overlapping donor cells in fluid remapping.");
+        }
+        if (std::fabs(outside[e][j]) < 1e-12*volume || repeated >= 0) outside[e][j] = 0;
+    }
+}
+
+void ContentRemap::project_cell(const Param &param, Variables &var, DonorFields &donors, const CellTransfer &transfer_cells,
+                                int e, const std::vector<CellOverlap> &overlaps, double covered_volume, std::vector<PoreOverlap> &pores)
+{
+    const bool hydraulic = fluid || nonlinear;
+    const bool transfer_heat = !heat_density.empty();
+    const bool transfer_plastic = var.plastic_pore_content != nullptr;
+    const bool transfer_matrix_fluid = !old_dual_porosity_matrix_content.empty();
+    const bool transfer_porosity = !donors.porosity.empty();
+    pores.clear();
+    const double volume = (*var.volume)[e];
+    if ((transfer_porosity || transfer_cells || transfer_heat || transfer_plastic) && covered_volume - volume > 1e-9 * volume)
+        die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
+                                                : "Overlapping donor cells in field remapping.");
+    const double uncovered = std::max(volume - covered_volume, 0.0);
+    if (transfer_matrix_fluid) dual_porosity_overlap[e].uncovered_volume = uncovered;
+    const auto porosity = project_porosity(param, var, donors, transfer_cells, e, overlaps, covered_volume, uncovered, pores);
+    if (!hydraulic && !transfer_heat && !transfer_plastic) return;
+
+    if (hydraulic)
+        for (int j = 0; j < NODES_PER_ELEM; ++j) outside[e][j] = volume/NODES_PER_ELEM;
+    const bool porous = fluid && (!donors.mixed || (var.material_fractions ?
+        initial_porosity(param.ic, (*var.material_fractions)[e]) :
+        initial_porosity(param.ic, (*var.elemmarkers)[e])) > 0);
+    const bool transfer_element_strain = !old_volumetric_strain.empty() && porous;
+    const double strain = transfer_element_strain ? trace((*var.strain)[e]) : 0;
+    double strain_adjustment = 0;
+    // A cell that one old cell covers takes that cell's dilatation alone.
+    const int whole = covering_donor(overlaps, volume);
+    double plastic_content = 0, pending_plastic_content = 0;
+    const auto nodes = (*var.connectivity)[e];
+    int match[NODES_PER_ELEM];
+    const int repeated = hydraulic ? matching_cell_donor(overlaps,var.coord->view_const(nodes),
+        donors.coordinates,donors.connectivity,nonlinear ? match : nullptr) : -1;
+    if (fluid) budget[e].changed = repeated < 0;
+    const bool linear_pores = fluid && var.pore_strain && repeated < 0;
+    if (linear_pores) {
+        // The material projection includes inlet pores. Without it, only
+        // the uncovered part enters at the marker reference porosity.
+        overlap_pore_and_bulk_volume[e][1] = volume;
+        if (porosity) overlap_pore_and_bulk_volume[e][0] = volume * *porosity;
+        else if (uncovered > 0.)
+            overlap_pore_and_bulk_volume[e][0] = uncovered * initial_porosity(param.ic, (*var.elemmarkers)[e]);
+    }
+    const bool rebuilt_inventory = nonlinear && repeated < 0;
+    if (rebuilt_inventory) overlap_pore_and_bulk_volume[e][1] = covered_volume;
+    if (nonlinear && repeated >= 0) copy_cell_inventory(var, donors, e, repeated, match, volume);
+
+    CellPores openings;
+    const bool remap_openings = rebuilt_inventory && var.new_porosity_at_vertex;
+    if (remap_openings) openings.corners = {};
+    openings.sharpen = remap_openings;
+    for (std::size_t o = 0; o < overlaps.size(); ++o) {
+        const int old = overlaps[o].donor;
+        const auto &overlap = overlaps[o].intersection;
+        if (transfer_heat) mapped_heat[e] += overlap.volume*heat_density[old];
+        if (transfer_matrix_fluid)
+            dual_porosity_overlap[e].matrix_fluid_volume +=
+                overlap.volume*old_dual_porosity_matrix_content[old];
+        if (transfer_plastic) {
+            plastic_content += overlap.volume * donors.plastic_content[old];
+            pending_plastic_content += overlap.volume * donors.pending_plastic_content[old];
+        }
+        if (!hydraulic) continue;
+        if (transfer_element_strain && (whole < 0 || old == whole))
+            strain_adjustment += overlap.volume * (old_volumetric_strain[old] - strain);
+        const auto *cut_pores = rebuilt_inventory && !pores.empty() ? &pores[o] : nullptr;
+        project_donor(var, donors, e, overlaps[o], cut_pores, porous, linear_pores && !porosity,
+                      rebuilt_inventory, openings);
+    }
+    if (remap_openings) project_open_pores(var, e, volume, donors.constrained, openings);
+    if (transfer_plastic) {
+        const double weight = covered_volume + uncovered;
+        (*var.plastic_pore_content)[e] = plastic_content / weight;
+        (*var.pending_plastic_pore_content)[e] = pending_plastic_content / weight;
+    }
+    if (!hydraulic) return;
+    // New material outside the donor mesh contributes zero dilatation.
+    if (whole < 0) strain_adjustment -= uncovered * strain;
+    if (strain_adjustment != 0) {
+        const double shift = strain_adjustment / (std::max(volume, covered_volume) * NDIMS);
+        for (int d = 0; d < NDIMS; ++d) (*var.strain)[e][d] += shift;
+    }
+    check_uncovered_weights(var, e, volume, repeated, outside);
+}
+
+void ContentRemap::transfer_content_to_porous_cells(const DonorFields &donors)
+{
+    if (old_porous.empty()) return;
+    std::vector<DonorFields::Receiver> porous_support(donors.coordinates.size());
+    for (int e = 0; e < static_cast<int>(donors.donor_budget.size()); ++e) {
+        const auto receiver = donors.donor_budget[e].porous;
+        if (receiver.cell < 0) continue;
+        const auto conn = donors.connectivity[e];
+        for (int j = 0; j < NODES_PER_ELEM; ++j)
+            if (receiver.volume > porous_support[conn[j]].volume)
+                porous_support[conn[j]] = receiver;
+    }
+    for (int e = 0; e < static_cast<int>(donors.donor_budget.size()); ++e) {
+        const auto &donor = donors.donor_budget[e];
+        if (donor.dry.cell < 0) continue;
+        auto receiver = donor.porous;
+        if (receiver.cell < 0) {
+            // A donor with no porous receiver can use the adjacent donor's
+            // overlap through nodes of the hydraulic support.
+            const auto conn = donors.connectivity[e];
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                if (porous_support[conn[j]].volume > receiver.volume)
+                    receiver = porous_support[conn[j]];
+        }
+        auto &cell = budget[receiver.cell >= 0 ? receiver.cell : donor.dry.cell];
+        for (int k = 0; k < 2; ++k) {
+            cell.target[k] += donor.content[k];
+            cell.magnitude[k] += donor.magnitude[k];
+        }
+    }
+}
 
 void ContentRemap::transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                             const conn_t &old_connectivity, bool integrate_first_moments,
                             const CellTransfer &transfer_cells)
 {
-    Projection projection(*this, param, var, old_coordinate, old_connectivity, transfer_cells);
-    if (!projection.prepare()) return;
+    DonorFields donors{old_coordinate, old_connectivity};
+    if (!prepare_overlap_transfer(param, var, transfer_cells, donors)) return;
+    std::vector<PoreOverlap> pores;
 
     visit_cell_overlaps(old_coordinate, old_connectivity, *var.coord, *var.connectivity,
-                        projection.hydraulic, integrate_first_moments,
+                        fluid || nonlinear, integrate_first_moments,
                         [&](int e, const std::vector<CellOverlap> &overlaps, double covered_volume) {
-        projection.project_cell(e, overlaps, covered_volume);
+        project_cell(param, var, donors, transfer_cells, e, overlaps, covered_volume, pores);
     });
-    projection.transfer_content_to_porous_cells();
+    transfer_content_to_porous_cells(donors);
     for (const auto &cell : budget) mapped += cell.target[0];
     old_content.resize(0,false);
     double_vec().swap(old_dual_porosity_matrix_content);
@@ -7430,250 +7445,269 @@ void ContentRemap::prepare_inlet(Variables &var, double_vec &inlet_pressure) con
     }
 }
 
-// Scratch shared by the connected patches of one linear content remap.
-struct ContentRemap::LinearRestore {
-    ContentRemap &remap;
-    const Param &param;
-    Variables &var;
-    double_vec &pressure_change;
-    double_vec &pressure = *var.ppressure;
-    double_vec &increment = *var.pending_pressure_drop;
-    const bool lagged = !hydraulic_strain_form(param);
-    const bool partial = var.mat->has_partial_saturation;
-    const bool feedback = param.control.has_poroelastic_pressure_feedback;
-    const double roundoff = 128*std::numeric_limits<double>::epsilon();
-    uchar_vec free, adjustable, participates, visited_cell, visited_node;
-    int_vec cells, nodes;
+namespace {
+
+constexpr double remap_roundoff = 128*std::numeric_limits<double>::epsilon();
+
+struct PressurePatch {
+    double difference[2] = {}, magnitude[2] = {}, capacity[2] = {}, fixed_capacity[2] = {};
+    double reaction[2] = {};
+};
+
+struct PressureSupport {
+    uchar_vec participating_cell, adjustable_node;
+};
+
+struct PressureRemapBalance {
     double imported = 0, frozen_dilatation = 0;
     double reaction = 0, shifted[2] = {}, physical_capacity = 0, max_residual[2] = {};
     int patches = 0;
+};
 
-    LinearRestore(ContentRemap &r, const Param &p, Variables &v, double_vec &change)
-        : remap(r), param(p), var(v), pressure_change(change),
-          free(v.nnode), adjustable(v.nnode), participates(v.nelem), visited_cell(v.nelem), visited_node(v.nnode)
-    {}
-
-    void prescribe_boundaries(const PressureFaces &faces, const uint *porous_tags)
-    {
-        pressure_change.assign(var.nnode, 0);
-        const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
-        for (int n = 0; n < var.nnode; ++n) {
-            if (var.mat->has_nonporous_material && (*var.nodal_pressure_storage)[n] == 0) continue;
-            const int side = pressure_boundary(n, var, faces, porous_tags);
-            free[n] = side < 0;
-            const double before = pressure[n];
-            if (prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], pressure[n])) {
-                if (!std::isfinite(pressure[n])) die(EXIT_RUNTIME_NAN,"Invalid remapped hydrostatic face pressure.");
-                const double change = pressure[n] - before;
-                // Enforce the current boundary value while preserving p + dp.
-                if (lagged) {
-                    if (change != 0) increment[n] -= change;
-                } else pressure_change[n] = change;
-            }
+void prescribe_remap_pressure(const Param &param, Variables &var, const PressureFaces &faces, const uint *porous_tags,
+                              uchar_vec &free_node, double_vec &pressure_change)
+{
+    auto &pressure = *var.ppressure;
+    auto &increment = *var.pending_pressure_drop;
+    const bool lagged = !hydraulic_strain_form(param);
+    pressure_change.assign(var.nnode, 0);
+    const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
+    for (int n = 0; n < var.nnode; ++n) {
+        if (var.mat->has_nonporous_material && (*var.nodal_pressure_storage)[n] == 0) continue;
+        const int side = pressure_boundary(n, var, faces, porous_tags);
+        free_node[n] = side < 0;
+        const double before = pressure[n];
+        if (prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], pressure[n])) {
+            if (!std::isfinite(pressure[n])) die(EXIT_RUNTIME_NAN,"Invalid remapped hydrostatic face pressure.");
+            const double change = pressure[n] - before;
+            // Enforce the current boundary value while preserving p + dp.
+            if (lagged) {
+                if (change != 0) increment[n] -= change;
+            } else pressure_change[n] = change;
         }
     }
+}
 
-    void measure_cell_deficits(const double_vec &inlet_pressure)
-    {
-        for (int e = 0; e < var.nelem; ++e) {
-            auto &cell = remap.budget[e];
-            const double lump = (*var.volume)[e]/NODES_PER_ELEM;
-            const auto coef = remap_coefficients(param,var,e);
-            const auto conn = (*var.connectivity)[e];
-            double current[2] = {};
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                double value[2], dilatation;
-                const int n = conn[j];
-                const double pressure_content = remap_content(param,var,e,n,pressure[n],coef,feedback,value,&dilatation);
-                cell.dilatation += lump*dilatation;
-                double inlet_content = pressure_content;
-                if (remap.outside[e][j] != 0 && !inlet_pressure.empty() && std::isfinite(inlet_pressure[n]) &&
-                    inlet_pressure[n] != pressure[n]) {
-                    double inlet_value[2];
-                    inlet_content = remap_content(param,var,e,n,inlet_pressure[n],coef,feedback,inlet_value);
-                }
-                const double added = remap.outside[e][j]*inlet_content;
-                imported += added;
-                cell.target[0] += added;
-                cell.target[1] += remap.outside[e][j]*value[1];
-                for (int k = 0; k < 2; ++k) {
-                    current[k] += lump*value[k];
-                    cell.magnitude[k] += lump*std::fabs(value[k]);
-                }
+void measure_cell_deficits(const Param &param, const Variables &var, const double_vec &inlet_pressure,
+                           const shapefn &outside, const uchar_vec &free_node, std::vector<ContentRemap::CellBudget> &budget,
+                           PressureSupport &support, PressureRemapBalance &balance)
+{
+    const auto &pressure = *var.ppressure;
+    const bool feedback = param.control.has_poroelastic_pressure_feedback;
+    for (int e = 0; e < var.nelem; ++e) {
+        auto &cell = budget[e];
+        const double lump = (*var.volume)[e]/NODES_PER_ELEM;
+        const auto coef = remap_coefficients(param,var,e);
+        const auto conn = (*var.connectivity)[e];
+        double current[2] = {};
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            double value[2], dilatation;
+            const int n = conn[j];
+            const double pressure_content = remap_content(param,var,e,n,pressure[n],coef,feedback,value,&dilatation);
+            cell.dilatation += lump*dilatation;
+            double inlet_content = pressure_content;
+            if (outside[e][j] != 0 && !inlet_pressure.empty() && std::isfinite(inlet_pressure[n]) &&
+                inlet_pressure[n] != pressure[n]) {
+                double inlet_value[2];
+                inlet_content = remap_content(param,var,e,n,inlet_pressure[n],coef,feedback,inlet_value);
             }
-            frozen_dilatation += cell.dilatation;
-            bool mismatch = false;
+            const double added = outside[e][j]*inlet_content;
+            balance.imported += added;
+            cell.target[0] += added;
+            cell.target[1] += outside[e][j]*value[1];
             for (int k = 0; k < 2; ++k) {
-                cell.difference[k] = cell.target[k] - current[k];
-                mismatch = mismatch || std::fabs(cell.difference[k]) > 1e-12*cell.magnitude[k];
-            }
-            // A change in composition or fixed pressure can change a coincident cell's inventory.
-            cell.changed = cell.changed || mismatch;
-            participates[e] = hydraulic_element(*var.mat,e) || mismatch;
-            if (cell.changed && participates[e])
-                for (int j = 0; j < NODES_PER_ELEM; ++j)
-                    adjustable[conn[j]] = free[conn[j]];
-        }
-        remap.outside.resize(0,false);
-    }
-
-    struct Patch {
-        double difference[2] = {}, magnitude[2] = {}, capacity[2] = {}, fixed_capacity[2] = {};
-        double reaction[2] = {};
-    };
-
-    void collect_patch(int seed, const PressureFaces &faces, const uint *porous_tags, Patch &patch)
-    {
-        cells.assign(1,seed);
-        nodes.clear();
-        visited_cell[seed] = 1;
-        ++patches;
-        for (std::size_t i = 0; i < cells.size(); ++i) {
-            const int e = cells[i];
-            const auto &cell = remap.budget[e];
-            const auto coef = remap_coefficients(param,var,e);
-            const double lump = (*var.volume)[e]/NODES_PER_ELEM;
-            const auto conn = (*var.connectivity)[e];
-            for (int k = 0; k < 2; ++k) {
-                patch.difference[k] += cell.difference[k];
-                patch.magnitude[k] += cell.magnitude[k];
-            }
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const int n = conn[j];
-                if (!adjustable[n]) {
-                    if (pressure_boundary(n,var,faces,porous_tags) >= 0) {
-                        patch.fixed_capacity[0] += lump*coef.storage;
-                        patch.fixed_capacity[1] += lump*coef.fixed_stress_storage_coefficient;
-                    }
-                    continue;
-                }
-                patch.capacity[0] += lump*coef.storage;
-                patch.capacity[1] += lump*coef.fixed_stress_storage_coefficient;
-                if (visited_node[n]) continue;
-                visited_node[n] = 1;
-                nodes.push_back(n);
-                // Include all storage affected by this node, even in a surviving cell.
-                const int *support = var.support.patch(n);
-                for (int k = 0; k < var.support.size(n); ++k) {
-                    const int neighbor = support[k];
-                    if (visited_cell[neighbor] || !participates[neighbor]) continue;
-                    visited_cell[neighbor] = 1;
-                    cells.push_back(neighbor);
-                }
+                current[k] += lump*value[k];
+                cell.magnitude[k] += lump*std::fabs(value[k]);
             }
         }
-    }
-
-    void correct_pressure(Patch &patch)
-    {
-        double correction[2] = {};
+        balance.frozen_dilatation += cell.dilatation;
+        bool mismatch = false;
         for (int k = 0; k < 2; ++k) {
-            const double tolerance = roundoff*std::max(patch.magnitude[k],1e-30);
-            if (std::fabs(patch.difference[k]) <= tolerance) continue;
-            if (patch.capacity[k] <= 0) {
-                if (patch.fixed_capacity[k] > 0) patch.reaction[k] = -patch.difference[k];
-            } else if (k == 0 && partial)
-                correction[k] = unsaturated_remap_offset(var,cells,adjustable,patch.difference[k],patch.capacity[k],tolerance);
-            else correction[k] = patch.difference[k]/patch.capacity[k];
-            if (!std::isfinite(correction[k])) die(EXIT_RUNTIME_NAN,"Invalid fluid remap correction.");
+            cell.difference[k] = cell.target[k] - current[k];
+            mismatch = mismatch || std::fabs(cell.difference[k]) > 1e-12*cell.magnitude[k];
         }
-        reaction += patch.reaction[0];
-        physical_capacity += patch.capacity[0];
-        for (int k = 0; k < 2; ++k) shifted[k] += patch.capacity[k]*correction[k];
-        for (int n : nodes) {
-            const double before = pressure[n] + (lagged ? increment[n] : 0);
-            if (correction[0] != 0) pressure[n] += correction[0];
-            // The fixed-stress buffer is -L*pending_pressure_drop, separate from the mobile inventory.
-            if (correction[1] != 0) increment[n] -= correction[1];
-            pressure_change[n] = pressure[n] + (lagged ? increment[n] : 0) - before;
-        }
+        // A change in composition or fixed pressure can change a coincident cell's inventory.
+        cell.changed = cell.changed || mismatch;
+        support.participating_cell[e] = hydraulic_element(*var.mat,e) || mismatch;
+        if (cell.changed && support.participating_cell[e])
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                support.adjustable_node[conn[j]] = free_node[conn[j]];
     }
+}
 
-    void check_residual(int seed, const Patch &patch)
-    {
-        double residual[2] = {patch.reaction[0], patch.reaction[1]};
-        for (int e : cells) {
-            const auto &cell = remap.budget[e];
-            const double lump = (*var.volume)[e]/NODES_PER_ELEM;
-            const auto coef = remap_coefficients(param,var,e);
-            if (partial) residual[0] -= cell.dilatation;
-            for (int k = 0; k < 2; ++k) residual[k] += cell.target[k];
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                double value[2];
-                const int n = (*var.connectivity)[e][j];
-                const double content = remap_content(param,var,e,n,pressure[n],coef,feedback,value);
-                residual[0] -= lump*(partial ? content : value[0]);
-                residual[1] -= lump*value[1];
-            }
-        }
+// Reuse the traversal storage across patches without joining disconnected cells.
+struct PatchSearch {
+    uchar_vec visited_cell, visited_node;
+    int_vec cells, nodes;
+};
+
+void collect_pressure_patch(const Param &param, const Variables &var, const PressureFaces &faces, const uint *porous_tags,
+                            const std::vector<ContentRemap::CellBudget> &budget, const PressureSupport &support,
+                            int seed, PatchSearch &search, PressurePatch &patch)
+{
+    auto &cells = search.cells;
+    auto &nodes = search.nodes;
+    cells.assign(1,seed);
+    nodes.clear();
+    search.visited_cell[seed] = 1;
+    for (std::size_t i = 0; i < cells.size(); ++i) {
+        const int e = cells[i];
+        const auto &cell = budget[e];
+        const auto coef = remap_coefficients(param,var,e);
+        const double lump = (*var.volume)[e]/NODES_PER_ELEM;
+        const auto conn = (*var.connectivity)[e];
         for (int k = 0; k < 2; ++k) {
-            if (!std::isfinite(residual[k])) die(EXIT_RUNTIME_NAN,"Invalid fluid remap residual.");
-            max_residual[k] = std::max(max_residual[k],std::fabs(residual[k]));
-            if (std::fabs(residual[k]) > 1e-10*std::max(patch.magnitude[k],1e-30))
-                std::fprintf(stderr,"Fluid remap patch at cell %d: %s residual %.17g m^%d.\n",
-                             seed,k == 0 ? "mobile content" : "fixed-stress buffer",residual[k],NDIMS);
+            patch.difference[k] += cell.difference[k];
+            patch.magnitude[k] += cell.magnitude[k];
         }
-    }
-
-    void restore_patches(const PressureFaces &faces, const uint *porous_tags)
-    {
-        for (int seed = 0; seed < var.nelem; ++seed) {
-            if (!remap.budget[seed].changed || !participates[seed] || visited_cell[seed]) continue;
-            Patch patch;
-            collect_patch(seed, faces, porous_tags, patch);
-            correct_pressure(patch);
-            check_residual(seed, patch);
-        }
-    }
-
-    void restore_stress_and_report() const
-    {
-        const bool viscous = param.mat.rheol_type == MatProps::rh_viscous;
-        for (int e = 0; e < var.nelem; ++e)
-            restore_remapped_stress(var,e,viscous,lagged,remap.budget[e].changed,pressure_change);
-        // The reported pressure shift is the capacity-weighted mean over the patches.
-        const double mean_pressure_correction = physical_capacity > 0 ? shifted[0]/physical_capacity : 0;
-        std::printf("    %s content remap: removed/added/Dirichlet [m^%d] = %.17g %.17g %.17g; "
-                    "dp [Pa] = %.17g; buffer correction [m^%d] = %.17g\n",
-                    partial ? "Unsaturated" : "Biot",NDIMS,remap.total-remap.mapped,imported,reaction,
-                    mean_pressure_correction,NDIMS,shifted[1]);
-        std::printf("    Fluid remap patches: %d; maximum mobile/buffer residual [m^%d] = %.17g %.17g\n",
-                    patches,NDIMS,max_residual[0],max_residual[1]);
-        if (partial)
-            std::printf("    Unsaturated remap frozen dilatation [m^%d] = %.17g\n",NDIMS,frozen_dilatation);
-    }
-
-    void restore_dual_porosity_matrix_pressure() const
-    {
-        double mapped_matrix_fluid_volume = 0, added = 0, unresolved = 0, max_unresolved = 0;
-        for (int e = 0; e < var.nelem; ++e) {
-            const auto &overlap = remap.dual_porosity_overlap[e];
-            double &p = (*var.matrix_pressure)[e];
-            const double capacity = var.mat->matrix_capacity(e);
-            const double inlet = overlap.uncovered_volume*capacity*p;
-            const double target = overlap.matrix_fluid_volume+inlet;
-            mapped_matrix_fluid_volume += overlap.matrix_fluid_volume;
-            added += inlet;
-            // The immobile reservoir is a cell average, with V*C*p in m^NDIMS.
-            // A cell without receiving storage leaves its inventory unresolved.
-            if (capacity == 0) {
-                unresolved += target;
-                max_unresolved = std::max(max_unresolved,std::fabs(target));
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const int n = conn[j];
+            if (!support.adjustable_node[n]) {
+                if (pressure_boundary(n,var,faces,porous_tags) >= 0) {
+                    patch.fixed_capacity[0] += lump*coef.storage;
+                    patch.fixed_capacity[1] += lump*coef.fixed_stress_storage_coefficient;
+                }
                 continue;
             }
-            const double storage = (*var.volume)[e]*capacity;
-            const double current = storage*p;
-            const double tolerance = roundoff*(std::fabs(overlap.matrix_fluid_volume)+std::fabs(inlet)+std::fabs(current));
-            if (std::fabs(target-current) > tolerance) p = target/storage;
-            if (!std::isfinite(p)) die(EXIT_RUNTIME_NAN,"Invalid remapped matrix pressure.");
+            patch.capacity[0] += lump*coef.storage;
+            patch.capacity[1] += lump*coef.fixed_stress_storage_coefficient;
+            if (search.visited_node[n]) continue;
+            search.visited_node[n] = 1;
+            nodes.push_back(n);
+            // Include all storage affected by this node, even in a surviving cell.
+            const int *neighbors = var.support.patch(n);
+            for (int k = 0; k < var.support.size(n); ++k) {
+                const int neighbor = neighbors[k];
+                if (search.visited_cell[neighbor] || !support.participating_cell[neighbor]) continue;
+                search.visited_cell[neighbor] = 1;
+                cells.push_back(neighbor);
+            }
         }
-        std::printf("    Matrix content remap: removed/added [m^%d] = %.17g %.17g\n",
-                    NDIMS,remap.total_matrix_fluid_volume-mapped_matrix_fluid_volume,added);
-        if (max_unresolved > 0)
-            std::fprintf(stderr,"Matrix content remap: unresolved/max cell [m^%d] = %.17g %.17g\n",
-                         NDIMS,unresolved,max_unresolved);
     }
-};
+}
+
+void correct_patch_pressure(Variables &var, bool lagged, const uchar_vec &adjustable, const PatchSearch &search,
+                            PressurePatch &patch, double_vec &pressure_change, PressureRemapBalance &balance)
+{
+    auto &pressure = *var.ppressure;
+    auto &increment = *var.pending_pressure_drop;
+    const bool partial = var.mat->has_partial_saturation;
+    double correction[2] = {};
+    for (int k = 0; k < 2; ++k) {
+        const double tolerance = remap_roundoff*std::max(patch.magnitude[k],1e-30);
+        if (std::fabs(patch.difference[k]) <= tolerance) continue;
+        if (patch.capacity[k] <= 0) {
+            if (patch.fixed_capacity[k] > 0) patch.reaction[k] = -patch.difference[k];
+        } else if (k == 0 && partial)
+            correction[k] = unsaturated_remap_offset(var,search.cells,adjustable,patch.difference[k],patch.capacity[k],tolerance);
+        else correction[k] = patch.difference[k]/patch.capacity[k];
+        if (!std::isfinite(correction[k])) die(EXIT_RUNTIME_NAN,"Invalid fluid remap correction.");
+    }
+    balance.reaction += patch.reaction[0];
+    balance.physical_capacity += patch.capacity[0];
+    for (int k = 0; k < 2; ++k) balance.shifted[k] += patch.capacity[k]*correction[k];
+    for (int n : search.nodes) {
+        const double before = pressure[n] + (lagged ? increment[n] : 0);
+        if (correction[0] != 0) pressure[n] += correction[0];
+        // The fixed-stress buffer is -L*pending_pressure_drop, separate from the mobile inventory.
+        if (correction[1] != 0) increment[n] -= correction[1];
+        pressure_change[n] = pressure[n] + (lagged ? increment[n] : 0) - before;
+    }
+}
+
+void check_patch_residual(const Param &param, const Variables &var, const std::vector<ContentRemap::CellBudget> &budget,
+                          int seed, const int_vec &cells, const PressurePatch &patch, PressureRemapBalance &balance)
+{
+    const auto &pressure = *var.ppressure;
+    const bool partial = var.mat->has_partial_saturation;
+    const bool feedback = param.control.has_poroelastic_pressure_feedback;
+    double residual[2] = {patch.reaction[0], patch.reaction[1]};
+    for (int e : cells) {
+        const auto &cell = budget[e];
+        const double lump = (*var.volume)[e]/NODES_PER_ELEM;
+        const auto coef = remap_coefficients(param,var,e);
+        if (partial) residual[0] -= cell.dilatation;
+        for (int k = 0; k < 2; ++k) residual[k] += cell.target[k];
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            double value[2];
+            const int n = (*var.connectivity)[e][j];
+            const double content = remap_content(param,var,e,n,pressure[n],coef,feedback,value);
+            residual[0] -= lump*(partial ? content : value[0]);
+            residual[1] -= lump*value[1];
+        }
+    }
+    for (int k = 0; k < 2; ++k) {
+        if (!std::isfinite(residual[k])) die(EXIT_RUNTIME_NAN,"Invalid fluid remap residual.");
+        balance.max_residual[k] = std::max(balance.max_residual[k],std::fabs(residual[k]));
+        if (std::fabs(residual[k]) > 1e-10*std::max(patch.magnitude[k],1e-30))
+            std::fprintf(stderr,"Fluid remap patch at cell %d: %s residual %.17g m^%d.\n",
+                         seed,k == 0 ? "mobile content" : "fixed-stress buffer",residual[k],NDIMS);
+    }
+}
+
+void restore_pressure_patches(const Param &param, Variables &var, const PressureFaces &faces, const uint *porous_tags,
+                              const std::vector<ContentRemap::CellBudget> &budget, const PressureSupport &support,
+                              double_vec &pressure_change, PressureRemapBalance &balance)
+{
+    PatchSearch search{uchar_vec(var.nelem), uchar_vec(var.nnode), {}, {}};
+    const bool lagged = !hydraulic_strain_form(param);
+    for (int seed = 0; seed < var.nelem; ++seed) {
+        if (!budget[seed].changed || !support.participating_cell[seed] || search.visited_cell[seed]) continue;
+        PressurePatch patch;
+        collect_pressure_patch(param, var, faces, porous_tags, budget, support, seed, search, patch);
+        correct_patch_pressure(var, lagged, support.adjustable_node, search, patch, pressure_change, balance);
+        check_patch_residual(param, var, budget, seed, search.cells, patch, balance);
+        ++balance.patches;
+    }
+}
+
+void report_pressure_remap(const PressureRemapBalance &balance, bool partial, double removed)
+{
+    // The reported pressure shift is the capacity-weighted mean over the patches.
+    const double mean_pressure_correction = balance.physical_capacity > 0 ? balance.shifted[0]/balance.physical_capacity : 0;
+    std::printf("    %s content remap: removed/added/Dirichlet [m^%d] = %.17g %.17g %.17g; "
+                "dp [Pa] = %.17g; buffer correction [m^%d] = %.17g\n",
+                partial ? "Unsaturated" : "Biot",NDIMS,removed,balance.imported,balance.reaction,
+                mean_pressure_correction,NDIMS,balance.shifted[1]);
+    std::printf("    Fluid remap patches: %d; maximum mobile/buffer residual [m^%d] = %.17g %.17g\n",
+                balance.patches,NDIMS,balance.max_residual[0],balance.max_residual[1]);
+    if (partial)
+        std::printf("    Unsaturated remap frozen dilatation [m^%d] = %.17g\n",NDIMS,balance.frozen_dilatation);
+}
+
+void restore_dual_porosity_matrix_pressure(Variables &var, const std::vector<ContentRemap::DualPorosityOverlap> &dual_porosity_overlap,
+                                           double total_matrix_fluid_volume)
+{
+    double mapped_matrix_fluid_volume = 0, added = 0, unresolved = 0, max_unresolved = 0;
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto &overlap = dual_porosity_overlap[e];
+        double &p = (*var.matrix_pressure)[e];
+        const double capacity = var.mat->matrix_capacity(e);
+        const double inlet = overlap.uncovered_volume*capacity*p;
+        const double target = overlap.matrix_fluid_volume+inlet;
+        mapped_matrix_fluid_volume += overlap.matrix_fluid_volume;
+        added += inlet;
+        // The immobile reservoir is a cell average, with V*C*p in m^NDIMS.
+        // A cell without receiving storage leaves its inventory unresolved.
+        if (capacity == 0) {
+            unresolved += target;
+            max_unresolved = std::max(max_unresolved,std::fabs(target));
+            continue;
+        }
+        const double storage = (*var.volume)[e]*capacity;
+        const double current = storage*p;
+        const double tolerance = remap_roundoff*(std::fabs(overlap.matrix_fluid_volume)+std::fabs(inlet)+std::fabs(current));
+        if (std::fabs(target-current) > tolerance) p = target/storage;
+        if (!std::isfinite(p)) die(EXIT_RUNTIME_NAN,"Invalid remapped matrix pressure.");
+    }
+    std::printf("    Matrix content remap: removed/added [m^%d] = %.17g %.17g\n",
+                NDIMS,total_matrix_fluid_volume-mapped_matrix_fluid_volume,added);
+    if (max_unresolved > 0)
+        std::fprintf(stderr,"Matrix content remap: unresolved/max cell [m^%d] = %.17g %.17g\n",
+                     NDIMS,unresolved,max_unresolved);
+}
+
+} // namespace
 
 void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure)
 {
@@ -7690,12 +7724,21 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
-    LinearRestore state(*this, param, var, pressure_change);
-    state.prescribe_boundaries(faces, porous_tags);
-    state.measure_cell_deficits(inlet_pressure);
-    state.restore_patches(faces, porous_tags);
-    state.restore_stress_and_report();
-    if (!dual_porosity_overlap.empty()) state.restore_dual_porosity_matrix_pressure();
+    PressureRemapBalance balance;
+    uchar_vec free_node(var.nnode);
+    PressureSupport support{uchar_vec(var.nelem), uchar_vec(var.nnode)};
+    prescribe_remap_pressure(param, var, faces, porous_tags, free_node, pressure_change);
+    measure_cell_deficits(param, var, inlet_pressure, outside, free_node, budget, support, balance);
+    outside.resize(0,false);
+    restore_pressure_patches(param, var, faces, porous_tags, budget, support, pressure_change, balance);
+
+    const bool viscous = param.mat.rheol_type == MatProps::rh_viscous;
+    const bool lagged = !hydraulic_strain_form(param);
+    for (int e = 0; e < var.nelem; ++e)
+        restore_remapped_stress(var,e,viscous,lagged,budget[e].changed,pressure_change);
+    report_pressure_remap(balance, var.mat->has_partial_saturation, total-mapped);
+    if (!dual_porosity_overlap.empty())
+        restore_dual_porosity_matrix_pressure(var, dual_porosity_overlap, total_matrix_fluid_volume);
 }
 
 void ContentRemap::restore_pore_volume(const Variables &var) const
@@ -7818,249 +7861,254 @@ void restore_checkpoint_water_mass(const Param &param, Variables &var, const dou
                 recovered,max_change);
 }
 
-// Unlike the linear pressure correction, each nodal inventory closes
-// independently. Hold the interpolated pressure until the balances pass.
-struct ContentRemap::InventoryRestore {
-    // Match the overlap field order. Heat is weighted by capacity in a separate pass.
+struct ContentRemap::InventoryBalance {
+    CompensatedSum imported[inventory_channels], mapped_inventory[inventory_channels];
+    CompensatedSum boundary, carried, reaction, numerical_reset, buffer_heat_reset;
+    CompensatedSum remaining_mass, remaining_heat;
+    double max_pressure_correction = 0., max_temperature_correction = 0.;
+    int recovered_nodes = 0;
+};
+
+struct ContentRemap::RecoveredFields {
+    double_vec pressure, temperature_correction;
+    uint_vec pressure_is_unknown, temperature_is_unknown;
+};
+
+void ContentRemap::project_cell_inventory(const Param &param, const Variables &var, const double_vec &inlet_pressure,
+                                          NodalInventory &target, InventoryBalance &balance) const
+{
+    // Heat follows the transferred capacity in a separate pass.
     static constexpr std::array<int,overlap_sensible_heat> mass_and_capacity_indices = {
         water_mass_index, solid_mass_index, solid_heat_capacity_index
     };
-    const ContentRemap &remap;
-    const Param &param;
-    Variables &var;
-    Array2D<double,inventory_channels> target;
-    const double_vec volume;
     const double cf = var.mat->cp_fluid(0);
-    const bool thermal = has_temperature_transport(param);
-    CompensatedSum imported[inventory_channels], mapped_inventory[inventory_channels];
-    const double roundoff = 512*std::numeric_limits<double>::epsilon();
-    double_vec recovered_pressure, temperature_correction;
-    uint_vec pressure_is_unknown, temperature_is_unknown;
-    double max_pressure_correction = 0., max_temperature_correction = 0.;
-    int recovered_nodes = 0;
-    CompensatedSum boundary, carried, reaction, numerical_reset, buffer_heat_reset;
-    CompensatedSum remaining_mass, remaining_heat;
-
-    InventoryRestore(const ContentRemap &r, const Param &p, Variables &v)
-        : remap(r), param(p), var(v), target(r.projected), volume(lumped_volume(v)),
-          recovered_pressure(*v.ppressure), temperature_correction(v.nnode,0.), pressure_is_unknown(v.nnode), temperature_is_unknown(v.nnode)
-    {}
-
-    void project_cell_inventory(const double_vec &inlet_pressure)
-    {
-        for (int e = 0; e < var.nelem; ++e) {
-            const auto overlap_inventory = remap.cell_overlap_inventory[e];
-            // An overlap of porous solid has positive solid mass.
-            const bool distribute = overlap_inventory[overlap_solid_mass] > 0.;
-            std::array<double,mass_and_capacity_indices.size()> shares[NODES_PER_ELEM]{}, totals{};
-            std::array<double,NODES_PER_ELEM> covered{};
-            double covered_volume = 0.;
-            double p, t; fluid_means(var,e,p,t);
-            const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const double inlet = remap.outside[e][j];
-                if (!distribute && inlet == 0.) continue;
-                const int n = (*var.connectivity)[e][j];
-                const double pressure = !inlet_pressure.empty() && std::isfinite(inlet_pressure[n])
-                                          ? inlet_pressure[n] : (*var.ppressure)[n];
-                const auto state = remap_fluid_state(var,e,n,pressure,p,t);
-                const double fluid = ratio*state.density*state.water_fraction;
-                const double solid = ratio*(1-state.porosity)*var.mat->rho(e);
-                const double capacity = solid*var.mat->cp(e);
-                // Only host water is redistributed here. New material entering
-                // from outside the old mesh has no prior opening history.
-                const double host = fluid-ratio*state.density*state.opened_water;
-                const double values[inventory_channels] = {host,0,solid,capacity,
-                    (capacity+cf*host)*(*var.temperature)[n],(*var.temperature)[n],0.};
-                for (int k = 0; k < inventory_channels; ++k) {
-                    const double value = inlet*values[k];
-                    target[n][k] += value;
-                    imported[k].add(value);
-                }
-                if (!distribute) continue;
-                covered[j] = std::max((*var.volume)[e]/NODES_PER_ELEM-inlet,0.);
-                covered_volume += covered[j];
-                for (std::size_t k = 0; k < mass_and_capacity_indices.size(); ++k) {
-                    shares[j][k] = covered[j]*values[mass_and_capacity_indices[k]];
-                    totals[k] += shares[j][k];
-                }
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto overlap_inventory = cell_overlap_inventory[e];
+        // An overlap of porous solid has positive solid mass.
+        const bool distribute = overlap_inventory[overlap_solid_mass] > 0.;
+        std::array<double,mass_and_capacity_indices.size()> shares[NODES_PER_ELEM]{}, totals{};
+        std::array<double,NODES_PER_ELEM> covered{};
+        double covered_volume = 0.;
+        double p, t; fluid_means(var,e,p,t);
+        const double ratio = effective_fluid_volume(param,var,e)/(*var.volume)[e];
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            const double inlet = outside[e][j];
+            if (!distribute && inlet == 0.) continue;
+            const int n = (*var.connectivity)[e][j];
+            const double pressure = !inlet_pressure.empty() && std::isfinite(inlet_pressure[n])
+                                      ? inlet_pressure[n] : (*var.ppressure)[n];
+            const auto state = remap_fluid_state(var,e,n,pressure,p,t);
+            const double fluid = ratio*state.density*state.water_fraction;
+            const double solid = ratio*(1-state.porosity)*var.mat->rho(e);
+            const double capacity = solid*var.mat->cp(e);
+            // Only host water is redistributed here. New material entering
+            // from outside the old mesh has no prior opening history.
+            const double host = fluid-ratio*state.density*state.opened_water;
+            const double values[inventory_channels] = {host,0,solid,capacity,
+                (capacity+cf*host)*(*var.temperature)[n],(*var.temperature)[n],0.};
+            for (int k = 0; k < inventory_channels; ++k) {
+                const double value = inlet*values[k];
+                target[n][k] += value;
+                balance.imported[k].add(value);
             }
             if (!distribute) continue;
-            if (!(covered_volume > 0.))
-                die(EXIT_INTERNAL_ASSERT,"Retained fluid inventory requires cell overlap.");
-            // Normalize the receiving cell's inventory profile over its covered volume.
-            // This preserves the overlap total without imposing a donor profile on its nodes.
-            std::array<double,NODES_PER_ELEM> heat{};
+            covered[j] = std::max((*var.volume)[e]/NODES_PER_ELEM-inlet,0.);
+            covered_volume += covered[j];
             for (std::size_t k = 0; k < mass_and_capacity_indices.size(); ++k) {
-                const int channel = mass_and_capacity_indices[k];
-                mapped_inventory[channel].add(overlap_inventory[k]);
-                if (overlap_inventory[k] == 0.) continue;
-                for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                    const double share = totals[k] > 0. ? shares[j][k]/totals[k] : covered[j]/covered_volume;
-                    const double amount = overlap_inventory[k]*share;
-                    target[(*var.connectivity)[e][j]][channel] += amount;
-                    if (channel == water_mass_index) heat[j] += cf*amount;
-                    if (channel == solid_heat_capacity_index) heat[j] += amount;
-                }
+                shares[j][k] = covered[j]*values[mass_and_capacity_indices[k]];
+                totals[k] += shares[j][k];
             }
-            // Weight heat by the transferred capacity so a uniform temperature
-            // remains uniform even when donor and receiving capacities differ.
-            double trial_energy = 0.;
+        }
+        if (!distribute) continue;
+        if (!(covered_volume > 0.))
+            die(EXIT_INTERNAL_ASSERT,"Retained fluid inventory requires cell overlap.");
+        // Normalize the receiving cell's inventory profile over its covered volume.
+        // This preserves the overlap total without imposing a donor profile on its nodes.
+        std::array<double,NODES_PER_ELEM> heat{};
+        for (std::size_t k = 0; k < mass_and_capacity_indices.size(); ++k) {
+            const int channel = mass_and_capacity_indices[k];
+            balance.mapped_inventory[channel].add(overlap_inventory[k]);
+            if (overlap_inventory[k] == 0.) continue;
             for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                heat[j] *= (*var.temperature)[(*var.connectivity)[e][j]];
-                trial_energy += heat[j];
+                const double share = totals[k] > 0. ? shares[j][k]/totals[k] : covered[j]/covered_volume;
+                const double amount = overlap_inventory[k]*share;
+                target[(*var.connectivity)[e][j]][channel] += amount;
+                if (channel == water_mass_index) heat[j] += cf*amount;
+                if (channel == solid_heat_capacity_index) heat[j] += amount;
             }
-            mapped_inventory[sensible_heat_index].add(overlap_inventory[overlap_sensible_heat]);
-            if (overlap_inventory[overlap_sensible_heat] > 0. && trial_energy > 0.)
-                for (int j = 0; j < NODES_PER_ELEM; ++j)
-                    target[(*var.connectivity)[e][j]][sensible_heat_index] += overlap_inventory[overlap_sensible_heat]*(heat[j]/trial_energy);
         }
-    }
-
-    void apply_boundary_values()
-    {
-        // Keep the interpolated pressure as the constitutive reference while
-        // reconstructing the inventory against the actual face pressure.
-        const auto faces = pressure_faces(param.bc);
-        const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
-        const uint *porous_tags = tags.empty() ? nullptr : tags.data();
-        const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
-        for (int n = 0; n < var.nnode; ++n) {
-            const int side = pressure_boundary(n, var, faces, porous_tags);
-            pressure_is_unknown[n] = side < 0;
-            prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], recovered_pressure[n]);
-            if (!std::isfinite(recovered_pressure[n])) die(EXIT_RUNTIME_NAN,"Invalid remapped hydrostatic face pressure.");
-            double fixed;
-            temperature_is_unknown[n] = thermal && !prescribed_temperature(param,var,n,fixed);
-            if (!(target[n][water_mass_index] >= 0 && target[n][solid_mass_index] > 0 && target[n][solid_heat_capacity_index] >= 0 &&
-                  target[n][sensible_heat_index] > 0 && volume[n] > 0))
-                die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive physical inventory.");
-            (*var.solid_mass)[n] = target[n][solid_mass_index];
-            (*var.solid_capacity)[n] = target[n][solid_heat_capacity_index];
-            for (int k = 0; k < inventory_channels; ++k) mapped_inventory[k].add(remap.projected[n][k]);
+        // Weight heat by the transferred capacity so a uniform temperature
+        // remains uniform even when donor and receiving capacities differ.
+        double trial_energy = 0.;
+        for (int j = 0; j < NODES_PER_ELEM; ++j) {
+            heat[j] *= (*var.temperature)[(*var.connectivity)[e][j]];
+            trial_energy += heat[j];
         }
+        balance.mapped_inventory[sensible_heat_index].add(overlap_inventory[overlap_sensible_heat]);
+        if (overlap_inventory[overlap_sensible_heat] > 0. && trial_energy > 0.)
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                target[(*var.connectivity)[e][j]][sensible_heat_index] += overlap_inventory[overlap_sensible_heat]*(heat[j]/trial_energy);
     }
+}
 
-    void recover_pressure_and_temperature()
-    {
-        // Each projected inventory already contains the contributions from the
-        // full nodal support. Closing it independently prevents a common patch
-        // offset from transferring heat or water between distant rebuilt cells.
-        const CurrentReference reference{param,var};
-        for (int n = 0; n < var.nnode; ++n) {
-            const double target_mass = target[n][water_mass_index];
-            const double initial_temperature = (*var.temperature)[n];
-            double temperature = initial_temperature;
-            if (temperature_is_unknown[n]) {
-                // Boundary exchange and buffer resets carry heat at the recovered
-                // temperature, leaving the projected capacity in this equation.
-                const double capacity = target[n][solid_heat_capacity_index]+cf*(target_mass+target[n][buffer_mass_index]);
-                const double heat = target[n][sensible_heat_index]+target[n][buffer_heat_index];
-                if (!(capacity > 0. && heat > 0.))
-                    die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive augmented heat inventory.");
-                const double energy = capacity*temperature;
-                if (std::fabs(energy-heat) > roundoff*std::max(energy,heat))
-                    temperature = heat/capacity;
-            }
-            double mp, mt;
-            const double pressure = recovered_pressure[n];
-            const bool opened = !remap.mapped_capacity.empty() && remap.mapped_capacity[n] > 0;
-            if (opened && !pressure_is_unknown[n] && (*var.water_saturation_in_new_pores)[n] < 1)
-                (*var.water_saturation_in_new_pores)[n] = pressure >= 0 ? 1. : 0.;
-            const double mass = current_fluid_content(param,var,n,pressure,temperature,mp,mt);
-            const bool valid_mass = std::isfinite(mass);
-            if (pressure_is_unknown[n] &&
-                (!valid_mass || std::fabs(mass-target_mass) > roundoff*std::max(mass,target_mass) ||
-                 (opened && (*var.water_saturation_in_new_pores)[n] < 1 && pressure != 0))) {
-                double fill = 1.;
-                recovered_pressure[n] = invert_patch_fluid_mass(var,reference,n,0.,target_mass,pressure,
-                                                                temperature,pressure,valid_mass ? mass : target_mass,
-                                                                0.,nullptr,fill);
-                if (opened) (*var.water_saturation_in_new_pores)[n] = fill;
-            }
-            if (!(temperature > 0.) || !std::isfinite(temperature) || (!pressure_is_unknown[n] && !valid_mass) ||
-                !std::isfinite(recovered_pressure[n]))
-                die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
-            temperature_correction[n] = temperature-initial_temperature;
-            const double dp = recovered_pressure[n]-(*var.ppressure)[n];
-            recovered_nodes += dp != 0. || temperature_correction[n] != 0.;
-            max_pressure_correction = std::max(max_pressure_correction,std::fabs(dp));
-            max_temperature_correction = std::max(max_temperature_correction,std::fabs(temperature_correction[n]));
+void ContentRemap::apply_inventory_boundaries(const Param &param, Variables &var, const NodalInventory &target,
+                                              const double_vec &volume, RecoveredFields &recovered, InventoryBalance &balance) const
+{
+    const bool thermal = has_temperature_transport(param);
+    // Keep the interpolated pressure as the constitutive reference while
+    // reconstructing the inventory against the actual face pressure.
+    const auto faces = pressure_faces(param.bc);
+    const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
+    const uint *porous_tags = tags.empty() ? nullptr : tags.data();
+    const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
+    for (int n = 0; n < var.nnode; ++n) {
+        const int side = pressure_boundary(n, var, faces, porous_tags);
+        recovered.pressure_is_unknown[n] = side < 0;
+        prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], recovered.pressure[n]);
+        if (!std::isfinite(recovered.pressure[n])) die(EXIT_RUNTIME_NAN,"Invalid remapped hydrostatic face pressure.");
+        double fixed;
+        recovered.temperature_is_unknown[n] = thermal && !prescribed_temperature(param,var,n,fixed);
+        if (!(target[n][water_mass_index] >= 0 && target[n][solid_mass_index] > 0 && target[n][solid_heat_capacity_index] >= 0 &&
+              target[n][sensible_heat_index] > 0 && volume[n] > 0))
+            die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive physical inventory.");
+        (*var.solid_mass)[n] = target[n][solid_mass_index];
+        (*var.solid_capacity)[n] = target[n][solid_heat_capacity_index];
+        for (int k = 0; k < inventory_channels; ++k) balance.mapped_inventory[k].add(projected[n][k]);
+    }
+}
+
+void ContentRemap::recover_pressure_and_temperature(const Param &param, Variables &var, const NodalInventory &target,
+                                                    RecoveredFields &recovered, InventoryBalance &balance) const
+{
+    const double cf = var.mat->cp_fluid(0);
+    const double roundoff = 512*std::numeric_limits<double>::epsilon();
+    // Each projected inventory already contains the contributions from the
+    // full nodal support. Closing it independently prevents a common patch
+    // offset from transferring heat or water between distant rebuilt cells.
+    const CurrentReference reference{param,var};
+    for (int n = 0; n < var.nnode; ++n) {
+        const double target_mass = target[n][water_mass_index];
+        const double initial_temperature = (*var.temperature)[n];
+        double temperature = initial_temperature;
+        if (recovered.temperature_is_unknown[n]) {
+            // Boundary exchange and buffer resets carry heat at the recovered
+            // temperature, leaving the projected capacity in this equation.
+            const double capacity = target[n][solid_heat_capacity_index]+cf*(target_mass+target[n][buffer_mass_index]);
+            const double heat = target[n][sensible_heat_index]+target[n][buffer_heat_index];
+            if (!(capacity > 0. && heat > 0.))
+                die(EXIT_RUNTIME_NAN,"Fluid remap has nonpositive augmented heat inventory.");
+            const double energy = capacity*temperature;
+            if (std::fabs(energy-heat) > roundoff*std::max(energy,heat))
+                temperature = heat/capacity;
         }
-    }
-
-    double check_remap_conservation()
-    {
-        for (int n = 0; n < var.nnode; ++n) {
-            double mp, mt;
-            const double t = (*var.temperature)[n]+temperature_correction[n];
-            const double mass = current_fluid_content(param,var,n,recovered_pressure[n],t,mp,mt);
-            const double water_reaction = pressure_is_unknown[n] ? 0 : mass-target[n][water_mass_index];
-            const double heat_reaction = cf*t*water_reaction;
-            const double split = pressure_is_unknown[n] ? target[n][buffer_mass_index] : 0.;
-            const double energy = (target[n][solid_heat_capacity_index]+cf*(mass+(thermal ? split : 0.)))*t;
-            const double heat_reset = thermal ? cf*t*(split-target[n][buffer_mass_index]) : 0.;
-            boundary.add(water_reaction); carried.add(heat_reaction);
-            buffer_heat_reset.add(heat_reset);
-            if (!temperature_is_unknown[n])
-                reaction.add(energy-target[n][sensible_heat_index]-target[n][buffer_heat_index]-heat_reaction-heat_reset);
-            if (!pressure_is_unknown[n]) numerical_reset.add(-target[n][buffer_mass_index]);
-            remaining_mass.add(mass); remaining_heat.add(energy);
+        double mp, mt;
+        const double pressure = recovered.pressure[n];
+        const bool opened = !mapped_capacity.empty() && mapped_capacity[n] > 0;
+        if (opened && !recovered.pressure_is_unknown[n] && (*var.water_saturation_in_new_pores)[n] < 1)
+            (*var.water_saturation_in_new_pores)[n] = pressure >= 0 ? 1. : 0.;
+        const double mass = current_fluid_content(param,var,n,pressure,temperature,mp,mt);
+        const bool valid_mass = std::isfinite(mass);
+        if (recovered.pressure_is_unknown[n] &&
+            (!valid_mass || std::fabs(mass-target_mass) > roundoff*std::max(mass,target_mass) ||
+             (opened && (*var.water_saturation_in_new_pores)[n] < 1 && pressure != 0))) {
+            double fill = 1.;
+            recovered.pressure[n] = invert_patch_fluid_mass(var,reference,n,0.,target_mass,pressure,
+                                                            temperature,pressure,valid_mass ? mass : target_mass,
+                                                            0.,nullptr,fill);
+            if (opened) (*var.water_saturation_in_new_pores)[n] = fill;
         }
-        const double mass_scale = mapped_inventory[water_mass_index].sum + imported[water_mass_index].sum;
-        const double sensible_heat = mapped_inventory[sensible_heat_index].sum + imported[sensible_heat_index].sum;
-        const double heat_scale = sensible_heat + mapped_inventory[buffer_heat_index].sum;
-        const double mass_tolerance = roundoff*mass_scale;
-        const double heat_tolerance = roundoff*(sensible_heat+std::fabs(mapped_inventory[buffer_heat_index].sum));
-        if (std::fabs(remaining_mass.sum-mass_scale-boundary.sum) > 2*mass_tolerance ||
-            std::fabs(remaining_heat.sum-heat_scale-carried.sum-reaction.sum-buffer_heat_reset.sum) > 2*heat_tolerance)
-            die(EXIT_INTERNAL_ASSERT,"Fluid remap fails its physical inventory constraints.");
-        return mass_tolerance;
+        if (!(temperature > 0.) || !std::isfinite(temperature) || (!recovered.pressure_is_unknown[n] && !valid_mass) ||
+            !std::isfinite(recovered.pressure[n]))
+            die(EXIT_RUNTIME_NAN,"Fluid remap cannot reconstruct positive mass and sensible energy.");
+        recovered.temperature_correction[n] = temperature-initial_temperature;
+        const double dp = recovered.pressure[n]-(*var.ppressure)[n];
+        balance.recovered_nodes += dp != 0. || recovered.temperature_correction[n] != 0.;
+        balance.max_pressure_correction = std::max(balance.max_pressure_correction,std::fabs(dp));
+        balance.max_temperature_correction = std::max(balance.max_temperature_correction,std::fabs(recovered.temperature_correction[n]));
     }
+}
 
-    void commit_inventory(double mass_tolerance)
-    {
-        update_pore_strain_after_recovery(var, recovered_pressure, &temperature_correction);
-        for (int n = 0; n < var.nnode; ++n) {
-            restore_pressure_reference(var, n, recovered_pressure[n]);
-            if (temperature_correction[n] != 0) (*var.temperature)[n] += temperature_correction[n];
-            (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][previous_temperature_index]/volume[n];
-            (*var.fixed_stress_buffer)[n] = pressure_is_unknown[n] ? target[n][buffer_mass_index] : 0;
-        }
-        CompensatedSum actual;
-        for (int n = 0; n < var.nnode; ++n) actual.add(nodal_fluid_mass(param,var,n));
-        if (std::fabs(actual.sum-remaining_mass.sum) > 2*mass_tolerance)
-            die(EXIT_INTERNAL_ASSERT,"Fluid remap reconstruction changes its anchored mass.");
+double ContentRemap::check_remap_conservation(const Param &param, const Variables &var, const NodalInventory &target,
+                                              const RecoveredFields &recovered, InventoryBalance &balance)
+{
+    const double cf = var.mat->cp_fluid(0);
+    const bool thermal = has_temperature_transport(param);
+    const double roundoff = 512*std::numeric_limits<double>::epsilon();
+    for (int n = 0; n < var.nnode; ++n) {
+        double mp, mt;
+        const double t = (*var.temperature)[n]+recovered.temperature_correction[n];
+        const double mass = current_fluid_content(param,var,n,recovered.pressure[n],t,mp,mt);
+        const double water_reaction = recovered.pressure_is_unknown[n] ? 0 : mass-target[n][water_mass_index];
+        const double heat_reaction = cf*t*water_reaction;
+        const double split = recovered.pressure_is_unknown[n] ? target[n][buffer_mass_index] : 0.;
+        const double energy = (target[n][solid_heat_capacity_index]+cf*(mass+(thermal ? split : 0.)))*t;
+        const double heat_reset = thermal ? cf*t*(split-target[n][buffer_mass_index]) : 0.;
+        balance.boundary.add(water_reaction); balance.carried.add(heat_reaction);
+        balance.buffer_heat_reset.add(heat_reset);
+        if (!recovered.temperature_is_unknown[n])
+            balance.reaction.add(energy-target[n][sensible_heat_index]-target[n][buffer_heat_index]-heat_reaction-heat_reset);
+        if (!recovered.pressure_is_unknown[n]) balance.numerical_reset.add(-target[n][buffer_mass_index]);
+        balance.remaining_mass.add(mass); balance.remaining_heat.add(energy);
     }
+    const double mass_scale = balance.mapped_inventory[water_mass_index].sum + balance.imported[water_mass_index].sum;
+    const double sensible_heat = balance.mapped_inventory[sensible_heat_index].sum + balance.imported[sensible_heat_index].sum;
+    const double heat_scale = sensible_heat + balance.mapped_inventory[buffer_heat_index].sum;
+    const double mass_tolerance = roundoff*mass_scale;
+    const double heat_tolerance = roundoff*(sensible_heat+std::fabs(balance.mapped_inventory[buffer_heat_index].sum));
+    if (std::fabs(balance.remaining_mass.sum-mass_scale-balance.boundary.sum) > 2*mass_tolerance ||
+        std::fabs(balance.remaining_heat.sum-heat_scale-balance.carried.sum-balance.reaction.sum-balance.buffer_heat_reset.sum) > 2*heat_tolerance)
+        die(EXIT_INTERNAL_ASSERT,"Fluid remap fails its physical inventory constraints.");
+    return mass_tolerance;
+}
 
-    void report_remap_balance() const
-    {
-        const auto removed = [&](NodeInventory channel) {
-            return remap.inventory_total[channel]-mapped_inventory[channel].sum;
-        };
-        std::printf("    Fluid mass remap: removed/added/boundary [kg] = %.17g %.17g %.17g; numerical reset [kg] = %.17g\n",
-                    removed(water_mass_index),imported[water_mass_index].sum,boundary.sum,numerical_reset.sum);
-        std::printf("    Sensible heat remap: removed/added/carried/reaction [J] = %.17g %.17g %.17g %.17g;\n",
-                    removed(sensible_heat_index),imported[sensible_heat_index].sum,carried.sum,reaction.sum);
-        std::printf("    Finite-density remap nodes: %d; maximum |dp| [Pa] / |dT| [K] = %.17g %.17g\n",
-                    recovered_nodes,max_pressure_correction,max_temperature_correction);
-        std::printf("    Solid remap: removed/added mass [kg] = %.17g %.17g; capacity [J/K] = %.17g %.17g\n",
-                    removed(solid_mass_index),imported[solid_mass_index].sum,
-                    removed(solid_heat_capacity_index),imported[solid_heat_capacity_index].sum);
-        std::printf("    Numerical buffer remap: removed/added/reset [kg] = %.17g %.17g %.17g\n",
-                    removed(buffer_mass_index),imported[buffer_mass_index].sum,numerical_reset.sum);
-        std::printf("    Numerical buffer heat remap: removed/reset [J] = %.17g %.17g\n",
-                    removed(buffer_heat_index),buffer_heat_reset.sum);
+void ContentRemap::commit_inventory(const Param &param, Variables &var, const NodalInventory &target,
+                                    const double_vec &volume, const RecoveredFields &recovered,
+                                    double remaining_mass, double mass_tolerance)
+{
+    update_pore_strain_after_recovery(var, recovered.pressure, &recovered.temperature_correction);
+    for (int n = 0; n < var.nnode; ++n) {
+        restore_pressure_reference(var, n, recovered.pressure[n]);
+        if (recovered.temperature_correction[n] != 0) (*var.temperature)[n] += recovered.temperature_correction[n];
+        (*var.pending_temperature)[n] = (*var.temperature)[n]-target[n][previous_temperature_index]/volume[n];
+        (*var.fixed_stress_buffer)[n] = recovered.pressure_is_unknown[n] ? target[n][buffer_mass_index] : 0;
     }
-};
+    CompensatedSum actual;
+    for (int n = 0; n < var.nnode; ++n) actual.add(nodal_fluid_mass(param,var,n));
+    if (std::fabs(actual.sum-remaining_mass) > 2*mass_tolerance)
+        die(EXIT_INTERNAL_ASSERT,"Fluid remap reconstruction changes its anchored mass.");
+}
+
+void ContentRemap::report_remap_balance(const InventoryBalance &balance) const
+{
+    const auto removed = [&](NodeInventory channel) {
+        return inventory_total[channel]-balance.mapped_inventory[channel].sum;
+    };
+    std::printf("    Fluid mass remap: removed/added/boundary [kg] = %.17g %.17g %.17g; numerical reset [kg] = %.17g\n",
+                removed(water_mass_index),balance.imported[water_mass_index].sum,balance.boundary.sum,balance.numerical_reset.sum);
+    std::printf("    Sensible heat remap: removed/added/carried/reaction [J] = %.17g %.17g %.17g %.17g;\n",
+                removed(sensible_heat_index),balance.imported[sensible_heat_index].sum,balance.carried.sum,balance.reaction.sum);
+    std::printf("    Finite-density remap nodes: %d; maximum |dp| [Pa] / |dT| [K] = %.17g %.17g\n",
+                balance.recovered_nodes,balance.max_pressure_correction,balance.max_temperature_correction);
+    std::printf("    Solid remap: removed/added mass [kg] = %.17g %.17g; capacity [J/K] = %.17g %.17g\n",
+                removed(solid_mass_index),balance.imported[solid_mass_index].sum,
+                removed(solid_heat_capacity_index),balance.imported[solid_heat_capacity_index].sum);
+    std::printf("    Numerical buffer remap: removed/added/reset [kg] = %.17g %.17g %.17g\n",
+                removed(buffer_mass_index),balance.imported[buffer_mass_index].sum,balance.numerical_reset.sum);
+    std::printf("    Numerical buffer heat remap: removed/reset [J] = %.17g %.17g\n",
+                removed(buffer_heat_index),balance.buffer_heat_reset.sum);
+}
 
 void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
 {
-    InventoryRestore state(*this, param, var);
-    state.project_cell_inventory(inlet_pressure);
-    state.apply_boundary_values();
-    state.recover_pressure_and_temperature();
-    const double mass_tolerance = state.check_remap_conservation();
-    state.commit_inventory(mass_tolerance);
-    state.report_remap_balance();
+    // Close each node independently. Keep its interpolated pressure until the balances pass.
+    NodalInventory target(projected);
+    const auto volume = lumped_volume(var);
+    RecoveredFields recovered{*var.ppressure, double_vec(var.nnode,0.), uint_vec(var.nnode), uint_vec(var.nnode)};
+    InventoryBalance balance;
+    project_cell_inventory(param, var, inlet_pressure, target, balance);
+    apply_inventory_boundaries(param, var, target, volume, recovered, balance);
+    recover_pressure_and_temperature(param, var, target, recovered, balance);
+    const double mass_tolerance = check_remap_conservation(param, var, target, recovered, balance);
+    commit_inventory(param, var, target, volume, recovered, balance.remaining_mass.sum, mass_tolerance);
+    report_remap_balance(balance);
 }

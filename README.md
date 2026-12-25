@@ -1,15 +1,9 @@
 <!-- Citation & License -->
 [![DOI](https://img.shields.io/badge/DOI-10.5281/zenodo.20293557-blue.svg)](https://doi.org/10.5281/zenodo.20293557)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-<br> <!-- Core Platforms & Compilers -->
-[![Basic build](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/basic-build.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/basic-build.yml)
-[![macOS build](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/macos-build.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/macos-build.yml)
-[![nvc build](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/nvc-build.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/nvc-build.yml)
-[![OMP g++ matrix](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/omp-gcc-matrix.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/omp-gcc-matrix.yml)
-[![Functional tests](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/functional-tests.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/functional-tests.yml)
-<br> <!-- External Modules & Integrations -->
-[![Exodus build](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/exodus-build.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/exodus-build.yml)
-[![GoSPL build](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/gospl-build.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/gospl-build.yml)
+<br> <!-- CI on master -->
+[![Nightly](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/nightly.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/nightly.yml)
+[![Docker](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/docker.yml/badge.svg)](https://github.com/GeoFLAC/DynEarthSol/actions/workflows/docker.yml)
 
 # Overview
 
@@ -236,7 +230,7 @@ defaults are not what you want.
     prints both. The executable records the library's directory, so no
     `LD_LIBRARY_PATH` is needed.
   * CI tests GWB at the commit pinned by `GWB_SHA` in
-    `.github/workflows/gwb-build.yml`; to build the same one, run
+    `.github/workflows/features.yml`; to build the same one, run
     `git -C WorldBuilder checkout <GWB_SHA>` before `cmake`.
   * GWB's `gwb-dat`, which prints a world's temperature and compositions at
     given points, is not installed: it stays in `WorldBuilder/build/bin/`. It

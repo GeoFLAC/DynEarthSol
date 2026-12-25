@@ -14,8 +14,9 @@ permissions:
 
 on:
   workflow_run:
-    # Glob patterns: a literal `+` needs a `\`, or GitHub cannot start the workflow.
-    workflows: ['macOS build', 'OMP g\+\+ matrix', 'C\+\+20 compatibility']
+    # Not Nightly: its next night runs again after a failure. These are glob
+    # patterns: a literal `+` needs a `\`, or GitHub cannot start the workflow.
+    workflows: ['macOS build', 'Compile']
     types: [completed]
 
 jobs:
