@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that a build that loses a field stops with the field's name.
+"""Check that a build that loses a field stops with the field's name (doc/field-table.md).
 
 Usage: check_broken_builds.py OUTPUT_DIRECTORY [--make "ndims=2 fieldcheck=1"] [--jobs N]
 

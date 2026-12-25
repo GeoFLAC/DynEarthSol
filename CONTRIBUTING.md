@@ -66,7 +66,7 @@ Philosophy of Software Design*.
 `python3 tests/functional/run_tests.py 2` (or `3`) runs the functional tests that
 CI runs; `--jobs N` runs N at a time and `--only TEXT` picks some. Build with
 `make ndims=2 fieldcheck=1` first, as CI does: a run then also stops if it loses a
-field. A new test is a row in that file.
+field ([doc/field-table.md](doc/field-table.md)). A new test is a row in that file.
 
 Regression tests live in `benchmarks-cores/`. All targets run from inside that
 directory; see the comment block at the top of `benchmarks-cores/Makefile` for

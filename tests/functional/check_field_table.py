@@ -182,7 +182,7 @@ def main():
         print(mistake)
     if missing or repeated or unlisted or undefined or mistakes:
         print("Name each dataset in a row. Give each member one row, in an MPI_ section if a "
-              "distributed kernel reads it.")
+              "distributed kernel reads it (doc/field-table.md).")
         return 1
     print(f"{len(expected)} members of Variables and SurfaceInfo, each with one row; "
           f"{len(rows) - len(expected)} rows for other data; no dataset without a row")

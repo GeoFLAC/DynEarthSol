@@ -20,14 +20,23 @@ you cannot infer from the tree.
   and classes. Read "Code comments" before you write a comment or doc text, and
   "Source files and classes" before you add a file or a class. Check a change
   you review against both.
-- A new member of `Variables` gets a row in `field_table.hpp`. A per-node or
+- A new member of `Variables` gets a row in `field_table.hpp`: follow "Add a
+  field" in `doc/field-table.md`. A function that `init()`, every step, slow
+  step or remesh must call gets a row in `UPDATE_CALLS` and has a
+  `MARK_CALL()`. The rows are in the order of the calls, and the row of a field
+  gives the steps in which it can change and the calls that change it. Build
+  with `fieldcheck=1`, as CI does: such a run stops if a call or a field is
+  missing or out of order, if a field changes in another step or call than those
+  of its row, or if a derived field is out of date. If the main loop calls it,
+  it also gets its line in `doc/time-step.md` (see below). An input of a derived
+  field gets a row in `INPUTS`: no check reminds you of it. A per-node or
   per-element field that a distributed kernel reads goes in an `MPI_` section,
   or MPI runs never distribute it: it stays `nullptr` on every rank and is never
   gathered back for output, checkpoints or remeshing.
   `tests/functional/check_field_table.py` finds a missing row; compare results
-  with `tests/functional/mpi/run_mpi.py`. A new value of an option read inside a
-  distributed kernel goes into `check_mpi_support()` in `input.cxx` only once it
-  works under MPI.
+  with `tests/functional/mpi/run_mpi.py`.
+  A new value of an option read inside a distributed kernel goes into
+  `check_mpi_support()` in `input.cxx` only once it works under MPI.
 - An OpenACC loop that can also run on root's management mesh (code that a
   management operation calls, such as remeshing, phase changes or output) needs
   `if(des_acc_offload_enabled())`: in a GPU MPI build that mesh stays on the
