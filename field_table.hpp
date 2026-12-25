@@ -229,7 +229,7 @@ constexpr int slow_updates_interval = 10;
  F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
- F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT).holds(GAP), ALWAYS,                                     "viscosity") \
+ F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT),            ALWAYS,                                     "viscosity") \
  F(old_mean_stress,                  scratch(STEP, RESET),                                                           param.control.has_hydraulic_diffusion,      "") \
  F(radiogenic_source,                state(INIT|REMESH, FRAME, NEAREST),                                             ALWAYS,                                     "radiogenic source") \
  F(dyn_fric_coeff,                   derived("refresh_rsf_friction", STEP, "run_physical_step_pt, update_stress", NEAREST).saved_in(FRAME).holds(GAP), \
@@ -631,6 +631,7 @@ constexpr bool names_members(const FieldList& list)
  F(initial_weak_zone,         INIT,           true) \
  F(initial_friction_coeff,    INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
  F(initial_state_variable,    INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
+ F(update_viscosity,          INIT,           true) \
  F(compute_dt,                INIT,           true) \
  F(update_temperature,        STEP,           has_temperature_transport(param) && param.control.fluid_mass_option == 0) \
  F(HydraulicStep::begin,      STEP,           var.fixed_stress_buffer || var.recoverable_dilation) \
@@ -681,6 +682,7 @@ constexpr bool names_members(const FieldList& list)
  F(restore_side_fields,       REMESH,         param.mesh.remeshing_option == 13) \
  F(compute_dt,                REMESH,         true) \
  F(update_strain_rate,        REMESH,         param.sim.has_output_during_remeshing) \
+ F(update_viscosity,          REMESH,         param.sim.has_output_during_remeshing && (param.mat.rheol_type & MatProps::rh_viscous)) \
  F(update_force,              REMESH,         param.sim.has_output_during_remeshing && !param.mesh.force_balanced_stress_remap)
 
 // The fields that compute_mass() computes.

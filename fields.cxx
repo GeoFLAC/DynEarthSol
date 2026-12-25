@@ -814,6 +814,17 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
 }
 
 
+void update_viscosity(const Variables& var, double_vec& viscosity)
+{
+    MARK_CALL(var);
+    // A host loop: it runs only at the start of a run and for the frame after a remesh.
+    #pragma acc wait
+    #pragma omp parallel for default(none) shared(var, viscosity)
+    for (int e=0; e<var.nelem; ++e)
+        viscosity[e] = var.mat->visc(e);
+}
+
+
 void apply_damping(const Param& param, const Variables& var, array_t& force)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);

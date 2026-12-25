@@ -226,10 +226,7 @@ void init(const Param& param, Variables& var)
     }
     gwb_release();   // the initial fields are set: nothing queries the world after this
 
-    // init viscosity
-    #pragma omp parallel for default(none) shared(var)
-    for (int e=0; e<var.nelem; ++e)
-        (*var.viscosity)[e] = var.mat->visc(e);
+    update_viscosity(var, *var.viscosity);
 
     initialize_fluid_content(param,var);
     place_sources(param, var);

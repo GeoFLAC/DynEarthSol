@@ -314,7 +314,7 @@ the row, and the check then protects the field.
 
 - an input of a derived field without a row in `INPUTS`;
 - a saved field that no step updates although it should, such as an assignment that is missing beside
-  the calls, or `viscosity` in the frame after a remesh;
+  the calls;
 - in a distributed MPI run, an input that changed after its derived fields were computed, except the
   markers and the material fractions: rank 0 does not hold the other present fields. Runs without MPI, or
   on one CPU rank, check the same main loop;
