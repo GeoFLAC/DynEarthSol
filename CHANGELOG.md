@@ -776,6 +776,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Small tetrahedra inside larger donors no longer trigger a false excess-volume
+  error from face tolerances during conservative remapping. Overlapping donors
+  still produce an error with the coordinates of the affected cells.
+
 - After remeshing, DES checks unresolved markers and interior nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 

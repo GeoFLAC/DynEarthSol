@@ -2867,7 +2867,8 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
 static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayIndirectAccessor target,
                                 const Bounds &source_bounds, const Bounds &target_bounds,
                                 const HalfSpace *half_spaces, int half_space_count,
-                                bool integrate_shape_products, bool integrate_first_moments)
+                                bool integrate_shape_products, bool integrate_first_moments,
+                                [[maybe_unused]] bool pad_faces = true)
 {
     SimplexOverlap result;
     Real scale = 0;
@@ -2898,13 +2899,13 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     Real margin[NDIMS];
     for (int d = 0; d < NDIMS; ++d) margin[d] = eps*(span[d]/scale);
     Plane planes[MAX_PLANE];
-    Real tolerance[MAX_PLANE];
+    Real tolerance[MAX_PLANE] = {};
     int plane_count = 0;
     for (int p = 0; p < N; ++p, ++plane_count)
         std::copy_n(current_shape.coefficient[p], N, planes[plane_count].begin());
     for (int h = 0; h < half_space_count; ++h, ++plane_count)
         planes[plane_count] = scaled_plane(half_spaces[h], source, scale);
-    for (int p = 0; p < plane_count; ++p) {
+    for (int p = 0; pad_faces && p < plane_count; ++p) {
         tolerance[p] = eps;
         for (int d = 0; d < NDIMS; ++d)
             tolerance[p] += margin[d]*std::fabs(planes[p][d+1]);
@@ -3139,18 +3140,28 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
             return a.second < b.second || (a.second == b.second && a.first < b.first);
         });
 
-        overlaps.clear();
-        double covered_volume = 0;
-        for (const auto &candidate : candidates) {
-            const int old = candidate.first;
-            const auto intersection = overlap::intersect(old_coordinate.view_const(old_connectivity[old]),
-                                                         coordinate, bounds[old], target_bounds, nullptr, 0,
-                                                         integrate_shape_products, integrate_first_moments);
-            if (intersection.volume > 0) {
-                overlaps.push_back({old, intersection});
-                covered_volume += intersection.volume;
+        const auto integrate = [&](bool pad_faces) {
+            overlaps.clear();
+            double covered = 0;
+            for (const auto &candidate : candidates) {
+                const int old = candidate.first;
+                const auto source = old_coordinate.view_const(old_connectivity[old]);
+                const auto intersection = overlap::intersect(source, coordinate, bounds[old], target_bounds,
+                    nullptr, 0, integrate_shape_products, integrate_first_moments, pad_faces);
+                if (intersection.volume > 0) {
+                    overlaps.push_back({old, intersection});
+                    covered += intersection.volume;
+                }
             }
-        }
+            return covered;
+        };
+        double covered_volume = integrate(true);
+#ifdef THREED
+        // Padding measured on a large donor can overfill a small receiver.
+        // Recompute all moments on the same exact faces before testing for overlap.
+        if (overlap_exceeds_cell_volume(covered_volume, std::fabs(compute_volume(coordinate))))
+            covered_volume = integrate(false);
+#endif
         visit(e, overlaps, covered_volume);
     }
 }
