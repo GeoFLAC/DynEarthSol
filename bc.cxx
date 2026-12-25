@@ -1444,6 +1444,11 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 }
 
+// OpenMP: a loop over fewer boundary nodes or elements than this runs on one thread, because
+// starting and joining the threads costs more than the loop. From timings of the 2D surface step
+// with 6 threads: 256 is slower than threading every loop at 150 top nodes with g++.
+static const int min_threaded_loop = 128;
+
 namespace {
 
     void simple_diffusion(const Variables& var)
@@ -1454,7 +1459,7 @@ namespace {
          */
 
 #ifndef ACC
-        #pragma omp parallel default(none) shared(var,NODE_OF_FACET)
+        #pragma omp parallel default(none) shared(var,NODE_OF_FACET) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
         {
             const array_t& coord = *var.coord;
@@ -1475,16 +1480,16 @@ namespace {
             double_vec& total_slope = *var.surfinfo.total_slope;
             double_vec& dh = *var.surfinfo.dh;
 
-            // loops over all top facets
 #ifndef ACC
             #pragma omp for
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-            for (int i=0; i<var.nnode; i++) {
-                total_dx[i] = 0.;
-                total_slope[i] = 0.;
+            for (int i=0; i<ntop; i++) {
+                total_dx[top_nodes[i]] = 0.;
+                total_slope[top_nodes[i]] = 0.;
             }
 
+            // loops over all top facets
 #ifndef ACC
             #pragma omp for
 #endif
@@ -2168,7 +2173,7 @@ void save_boundary_volumes(const Variables& var, const int_vec& elems, double_ve
 {
     const int n = elems.size();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n)
+    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i = 0; i < n; ++i) {
@@ -2184,7 +2189,7 @@ void restore_boundary_volumes(const Variables& var, const int_vec& elems, double
 {
     const int n = elems.size();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n)
+    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0; i<n; i++) {
@@ -2262,7 +2267,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
     const int n = elems.size();
 #ifndef ACC
-    #pragma omp parallel for default(none) \
+    #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
         shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
         firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
@@ -2357,7 +2362,7 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
 void compute_surface_dh(const Param& param, const Variables& var)
 {
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var)
+    #pragma omp parallel for default(none) shared(var) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0;i<var.surfinfo.ntop;i++)
@@ -2403,7 +2408,7 @@ void compute_surface_dh(const Param& param, const Variables& var)
 void correct_boundary_nodes(const Variables& var, array_t& coord)
 {
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var, coord)
+    #pragma omp parallel default(none) shared(var, coord) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
     {
 #ifndef ACC
@@ -2448,7 +2453,7 @@ void update_max_surface_speed(const Param& param, const Variables& var, SurfaceI
 
     double maxdh = 0.;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(max:maxdh)
+    #pragma omp parallel for default(none) shared(var) reduction(max:maxdh) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:maxdh) async
     for (int i=0; i<var.surfinfo.ntop; ++i) {
@@ -2491,7 +2496,7 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
                                          edvacc, elemmarkers, markers_in_elem);
     if (move_markers) {
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var)
+        #pragma omp parallel for default(none) shared(var) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
         for (int i=0;i<var.surfinfo.ntop;i++)
