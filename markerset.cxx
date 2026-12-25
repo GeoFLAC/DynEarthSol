@@ -430,8 +430,6 @@ void MarkerSet::remap_marker(const Variables &var, const double *m_coord, \
 {
     const double *coord[NODES_PER_ELEM];
     double eta[NODES_PER_ELEM];
-    int_vec searched(var.nelem,0);
-    searched[e]=1;
     ConstConnAccessor conn = (*var.connectivity)[e];
 
 //    std::cout << "Try to remap in ";
@@ -441,8 +439,7 @@ void MarkerSet::remap_marker(const Variables &var, const double *m_coord, \
         const int* patch = var.support.patch(n);
         for (int pi = 0; pi < npatch; ++pi) {
             const int ee_v = patch[pi];
-            if (searched[ee_v]) continue;
-            searched[ee_v]=1;
+            if (ee_v == e) continue;
 
             ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[ee_v]);
 
