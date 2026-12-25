@@ -29,12 +29,16 @@ on:
       - '3x3-C/Makefile'
       - 'utils/gen_*'
       - 'tests/functional/mpi/**'
-      # run_mpi.py and run_pt_mpi.py import the test helpers and run these cfgs
+      # What run_mpi.py and run_pt_mpi.py import, run and read
       - 'tests/functional/pt_*'
       - 'tests/functional/des_test_utils.py'
       - 'tests/functional/hydromechanics/**'
+      - 'tests/functional/bc/cut-corner-*.poly'
       - 'examples/*.cfg'
       - 'examples/*.poly'
+      - 'benchmarks/poromechanics/1d-consolidation-des2d_traction.cfg'
+      - 'benchmarks-cores/compare.py'
+      - 'Dynearthsol.py'
       - '.github/workflows/mpi-tests.yml'
       - '.github/workflows/scripts/parse-check.sh'
       - '.github/workflows/ci-image-resolve.yml'
