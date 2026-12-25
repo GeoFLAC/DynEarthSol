@@ -979,7 +979,7 @@ void update_porosity(const Param &param, const Variables &var)
     if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
-void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& stress,
+void update_old_mean_stress(const Param& param, const Variables& var, const tensor_t& stress,
                    double_vec& old_mean_stress)
 {
 #ifdef USEMPI
@@ -1414,7 +1414,7 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
 
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &p, double_vec &dp, double_vec &rate,
-                         elem_cache &work, tensor_t &stress, double_vec &old_stress)
+                         elem_cache &work, const tensor_t &stress, const double_vec &old_stress)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PorePressure, var, 0.0)) return;
