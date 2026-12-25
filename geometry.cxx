@@ -2034,7 +2034,7 @@ double compute_dt(const Param& param, Variables& var)
         dt_advection = 0.5 * minl / global_max_vem;
         dt_elastic = (param.control.is_quasi_static) ?
         0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
-        0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
+        0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
         dt_elastic = std::max(dt_elastic, global_dt_min);
     }
     else

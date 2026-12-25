@@ -760,6 +760,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A restart with another `mesh.quality_check_step_interval` keeps the markers
   in the rock. Before, a remesh at the restarted step could leave them off by
   the surface change since the last mesh check ([#241]).
+- In dynamic runs with `control.use_global_velocity_scaling`, the elastic time
+  step uses the bulk sound speed of `mat.mattype_ref`, as it does without
+  global velocity scaling, instead of material 0. Runs with the default
+  `mat.mattype_ref = 0` do not change ([#239]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only
@@ -1502,3 +1506,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
+[#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
