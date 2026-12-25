@@ -3,13 +3,20 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>   // For realpath, std::free
+#include <cstring>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <random>    // For std::random_device
+#include <set>
+#include <sstream>
+#include <utility>   // For std::declval
 
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
@@ -321,6 +328,126 @@ bool has_side_profiles(const Variables& var)
 }
 
 } // anonymous namespace
+
+namespace field_table {
+namespace {
+
+struct Row {
+    const char *name;
+    Kind kind;
+    bool (*held)(const Param& param, const Variables& var);
+    const char *held_text, *datasets;
+};
+
+#define OTHER_ROW(name, kind, held, datasets) \
+    {name, kind, [](const Param& param, const Variables& var) -> bool { return held; }, #held, datasets},
+// sizeof stops a row that names no member.
+#define MEMBER_ROW(name, ...) \
+    OTHER_ROW((static_cast<void>(sizeof(std::declval<Variables&>().name)), #name), __VA_ARGS__)
+
+constexpr Row member_rows[] = {MEMBER_FIELDS(MEMBER_ROW)};
+constexpr Row other_rows[] = {OTHER_DATA(OTHER_ROW)};
+
+// The table's own rule: a field needed to continue is saved or a known gap.
+template <std::size_t N>
+constexpr bool every_state_is_restored(const Row (&rows)[N])
+{
+    for (const Row& row : rows)
+        if (row.kind.role == STATE && !row.kind.where && row.kind.restart != LOST &&
+            row.kind.at_frame != WINDOW) return false;
+    return true;
+}
+static_assert(every_state_is_restored(member_rows) && every_state_is_restored(other_rows),
+              "a state() row of field_table.hpp is neither saved nor a known gap");
+
+} // anonymous namespace
+} // namespace field_table
+
+
+namespace {
+
+// The names of the bits set in flags, from the lowest.
+template <std::size_t N>
+std::string flag_names(unsigned flags, const char* const (&names)[N])
+{
+    std::string set;
+    for (std::size_t i = 0; i < N; ++i)
+        if (flags & (1u << i)) set += (set.empty() ? "" : ", ") + std::string(names[i]);
+    return set.empty() ? "-" : set;
+}
+
+const char* const cadences[] = {"init", "remesh", "check", "slow", "step", "frame", "new dt", "surface"};
+
+// The condition of a row, without the names of the structs.
+std::string condition(std::string text)
+{
+    if (text == "ALWAYS" || text == "true") return "always";
+    for (const char *name : {"param.", "var.", "MatProps::"})
+        for (std::size_t at; (at = text.find(name)) != std::string::npos; )
+            text.erase(at, std::strlen(name));
+    for (std::size_t at = 0; (at = text.find('|', at)) != std::string::npos; at += 2)
+        text.insert(at, 1, '\\');   // a bare | ends a markdown cell
+    return text;
+}
+
+void print_section(std::ostream& out, const char *title, std::initializer_list<field_table::Row> rows)
+{
+    static const char* const roles[] = {"state", "derived", "output", "scratch", "unused"};
+    static const char* const places[] = {"frame", "checkpoint", "markers"};
+    static const char* const values[] = {"-", "current", "lag", "pending", "window", "known gap"};
+    static const char* const transfers[] = {"kept", "meshed", "nearest", "linear", "integral",
+                                            "recovered", "relocated", "rebuilt", "reset"};
+    static_assert(std::size(roles) == field_table::UNUSED + 1 &&
+                  1u << (std::size(cadences) - 1) == field_table::SURFACE &&
+                  1u << (std::size(places) - 1) == field_table::MARKER &&
+                  std::size(values) == field_table::GAP + 1 &&
+                  std::size(transfers) == field_table::RESET + 1, "one name per enumerator");
+
+    out << "\n## " << title << "\n\n"
+           "| field | role | can change at | changed by | saved in | restart | in the frame | at a remesh | held when | datasets |\n"
+           "|---|---|---|---|---|---|---|---|---|---|\n";
+    for (const field_table::Row& row : rows) {
+        const field_table::Kind& kind = row.kind;
+        out << "| " << row.name << " | " << roles[kind.role]
+            << " | " << flag_names(kind.cadence, cadences) << " | " << (*kind.calls ? kind.calls : "-")
+            << " | " << flag_names(kind.where, places) << " | " << kind.restart << " | " << values[kind.at_frame] << " | " << transfers[kind.at_remesh]
+            << " | " << condition(row.held_text)
+            << " | " << (*row.datasets ? row.datasets : "-") << " |\n";
+    }
+}
+
+} // anonymous namespace
+
+
+void print_field_table(std::ostream& out)
+{
+    using namespace field_table;
+    out << "The fields of a run, from field_table.hpp.\n\n"
+           "- role: state is needed to continue the run, derived is rebuilt from the state, output is\n"
+           "  for the user, scratch holds nothing between its uses, and no code reads an unused field.\n"
+           "- can change at: step, any step; slow, every " << slow_updates_interval << " steps; check, each step with a mesh\n"
+           "  check; frame, each step that writes one; new dt, each step that chooses a new dt; surface, each\n"
+           "  step of a run with a surface process. init and remesh are not steps.\n"
+           "- changed by: the calls of a step that change the field, in their order. main is the time loop\n"
+           "  itself. A derived field without them changes only in the functions of the column restart.\n"
+           "- saved in: the frame, its /Checkpoint group or the marker file; - for none.\n"
+           "- restart: read from the frame, the functions that allocate or compute the field (the first one\n"
+           "  does so at a restart), not restored (a known gap), or - if a restart does not need it.\n"
+           "- in the frame: how current the saved or rebuilt value is.\n"
+           "- at a remesh: how the field gets onto the new mesh.\n"
+           "- held when: the condition for the run to hold the field.\n"
+           "- datasets: the names in the file. ? is in some frames only, * starts several names.\n";
+    print_section(out, "Nodal scalars", {MPI_NODE_VECTORS(MEMBER_ROW)});
+    print_section(out, "Nodal vectors", {MPI_NODE_ARRAYS(MEMBER_ROW)});
+    print_section(out, "Element scalars", {MPI_ELEMENT_VECTORS(MEMBER_ROW)});
+    print_section(out, "Element tensors", {MPI_ELEMENT_ARRAYS(MEMBER_ROW)});
+    print_section(out, "Element corners and material fractions",
+                  {MPI_ELEMENT_CORNERS(MEMBER_ROW) MPI_IMMUTABLE_ELEMENT_TABLES(MEMBER_ROW)});
+    print_section(out, "Run state, boundaries, sums and scratch", {EVERY_RANK_FIELDS(MEMBER_ROW)});
+    print_section(out, "Mesh management, markers, output and surface", {RANK_ZERO_FIELDS(MEMBER_ROW)});
+    print_section(out, "Unused members", {UNUSED_FIELDS(MEMBER_ROW)});
+    print_section(out, "Other data and computed datasets", {OTHER_DATA(OTHER_ROW)});
+}
 
 
 std::string frame_filename(const std::string& modelname, const char *kind, int frame)

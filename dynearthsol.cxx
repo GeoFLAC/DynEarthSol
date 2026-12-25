@@ -19,6 +19,7 @@
 #include "bc.hpp"
 #include "binaryio.hpp"
 #include "earthquake_state.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "gwb.hpp"
@@ -1479,6 +1480,7 @@ int main(int argc, const char* argv[])
     if (argc != 2) {
         std::cout << "Usage: " << argv[0] << " config_file\n";
         std::cout << "       " << argv[0] << " -h or --help\n";
+        std::cout << "       " << argv[0] << " --list-fields\n";
         return -1;
     }
 
@@ -1775,9 +1777,6 @@ int main(int argc, const char* argv[])
         if (!finite_density)
             update_porosity(param,var);
 
-        // The functions of a slow step are expensive and their inputs change
-        // slowly, so they run every slow_updates_interval steps.
-        const int slow_updates_interval = 10;
         const bool slow_step = var.steps % slow_updates_interval == 0;
         // phase_changes() converts nothing with one material or option 0.
         const bool phase_change_step = slow_step && param.mat.nmat > 1 &&

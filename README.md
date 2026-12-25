@@ -439,6 +439,8 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
   [doc/provenance.md](doc/provenance.md).
+* **Fields**: `dynearthsol2d --list-fields` prints every field with the file that saves it
+  and how a restart gets it back.
 * **Restart from the checkpoint of an earlier frame revision** (a `.save`/`.chkpt` pair,
   des-binary or `.vtkhdf`, or a frame whose `revision` and `restart_revision` attributes are
   below this build's, where no `restart_revision` counts as 0; DES stops such a restart with
