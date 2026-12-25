@@ -2157,7 +2157,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
     // the solid. Preserve its corner supports: projecting a single P1
     // filling fraction onto a straddling patch would mix isolated water.
     // Leave collapsed, flattened and undersized cells available for repair.
-    if (!var.created_pores || std::find(param.mat.hydraulic_perm.begin(),
+    if (!var.new_porosity_at_vertex || std::find(param.mat.hydraulic_perm.begin(),
             param.mat.hydraulic_perm.end(),0.) == param.mat.hydraulic_perm.end()) return;
     const double floor = refine_floors(param.mesh).smallest_vol;
     for (int e = 0; e < melem; ++e) {
@@ -2168,8 +2168,8 @@ void mark_quiet_required(const Param &param, const Variables &var,
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             const int n = mconn[e*NODES_PER_ELEM+i];
             if (remap && (*remap->new_to_old_node)[n] != conn[i]) intact = false;
-            if ((*var.created_pores)[old*NODES_PER_ELEM+i] == 0) continue;
-            if ((*var.pore_fill)[conn[i]] > 0) wet = true;
+            if ((*var.new_porosity_at_vertex)[old*NODES_PER_ELEM+i] == 0) continue;
+            if ((*var.water_saturation_in_new_pores)[conn[i]] > 0) wet = true;
             else dry = true;
         }
         if (!intact || !wet || !dry) continue;
@@ -5030,7 +5030,7 @@ double checked_heat_capacity(const MatProps &mat, int e)
 }
 
 struct TemperatureCell {
-    long double retained_heat = 0;
+    long double overlap_sensible_heat = 0;
     double lower = std::numeric_limits<double>::infinity();
     double upper = -std::numeric_limits<double>::infinity();
     SimplexValues exterior{};
@@ -5051,7 +5051,7 @@ void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &
         const long double weight = static_cast<long double>(old_capacity[old]) *
                                    compute_volume(vertices) / NODES_PER_ELEM;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
-            cell.retained_heat += weight * (old_temperature[conn[i]] - sensible_heat_reference);
+            cell.overlap_sensible_heat += weight * (old_temperature[conn[i]] - sensible_heat_reference);
         return;
     }
 
@@ -5061,7 +5061,7 @@ void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
             cell.exterior[j] -= intersection.target_moment[j];
             const double t = old_temperature[old_connectivity[old][j]];
-            cell.retained_heat += static_cast<long double>(intersection.donor_moment[j]) *
+            cell.overlap_sensible_heat += static_cast<long double>(intersection.donor_moment[j]) *
                                   old_capacity[old] * (t - sensible_heat_reference);
             cell.lower = std::min(cell.lower, t);
             cell.upper = std::max(cell.upper, t);
@@ -5082,7 +5082,7 @@ long double temperature_cell_target(const Param &param, const Variables &var, in
     const auto conn = (*var.connectivity)[e];
     const auto &temperature = *var.temperature;
     const double volume = (*var.volume)[e];
-    long double target = cell.retained_heat;
+    long double target = cell.overlap_sensible_heat;
     for (int i = 0; i < NODES_PER_ELEM; ++i) {
         const int n = conn[i];
         lower_bound[n] = std::min(lower_bound[n], cell.lower);
@@ -5256,7 +5256,7 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
     for (int e = 0; e < var.nelem; ++e) {
         const auto conn = (*var.connectivity)[e];
         if (!cell_heat[e].changed) {
-            target[e] = cell_heat[e].retained_heat;
+            target[e] = cell_heat[e].overlap_sensible_heat;
             continue;
         }
         for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -6860,6 +6860,44 @@ static void center_averaged_stress(const Variables &var, const RemeshScratch &rs
 }
 
 
+static void record_basal_saturation(const Param &param, const Variables &var, RemeshScratch &rs)
+{
+    if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+        param.control.has_hydraulic_diffusion && param.control.gravity > 0 && var.mat->has_partial_saturation) {
+        using Donor = RemeshScratch::BasalDonor;
+        rs.basal_donor.assign(var.nnode, Donor::none);
+        for (const auto &face : *var.bfacets[iboundz0]) {
+            const int e = face.first;
+            if (!hydraulic_element(*var.mat, e)) continue;
+            const auto conn = (*var.connectivity)[e];
+            for (int j = 0; j < NODES_PER_FACET; ++j) {
+                const int n = conn[NODE_OF_FACET[face.second][j]];
+                auto &donor = rs.basal_donor[n];
+                if (element_effective_saturation(*var.mat,e,(*var.ppressure)[n]) < 1)
+                    donor = Donor::unsaturated;
+                else if (donor == Donor::none)
+                    donor = Donor::saturated;
+            }
+        }
+    }
+}
+
+static void report_material_remap(const Variables &var)
+{
+    double total = 0., different = 0.;
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto &fractions = (*var.material_fractions)[e];
+        const auto &markers = (*var.elemmarkers)[e];
+        const auto fraction_material = std::max_element(fractions.begin(),fractions.end()) - fractions.begin();
+        const auto marker_material = std::max_element(markers.begin(),markers.end()) - markers.begin();
+        const double volume = (*var.volume)[e];
+        total += volume;
+        if (fraction_material != marker_material) different += volume;
+    }
+    std::cout << "    Material remap: marker and fraction dominant materials differ in "
+              << 100.*different/total << "% of the domain volume\n";
+}
+
 void remesh(const Param &param, Variables &var, int bad_quality)
 {
     ScopedTimer timer(var.func_time.remesh_time);
@@ -6878,7 +6916,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     if (var.fluid_pressure_consumed) {
         #pragma acc wait
-        std::fill(var.dppressure->begin(),var.dppressure->end(),0.0);
+        std::fill(var.pending_pressure_drop->begin(),var.pending_pressure_drop->end(),0.0);
         var.fluid_pressure_consumed = false;
     }
     ContentRemap fluid_remap(param,var);
@@ -7024,24 +7062,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
                 add_marker_fractions((*var.elemmarkers)[e], 1., seed_fractions[e]);
         }
         const bool saturated_heat = var.mat->use_saturated_heat_capacity;
-        if ((param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
-            param.control.has_hydraulic_diffusion && param.control.gravity > 0 && var.mat->has_partial_saturation) {
-            using Donor = RemeshScratch::BasalDonor;
-            rs.basal_donor.assign(var.nnode, Donor::none);
-            for (const auto &face : *var.bfacets[iboundz0]) {
-                const int e = face.first;
-                if (!hydraulic_element(*var.mat, e)) continue;
-                const auto conn = (*var.connectivity)[e];
-                for (int j = 0; j < NODES_PER_FACET; ++j) {
-                    const int n = conn[NODE_OF_FACET[face.second][j]];
-                    auto &donor = rs.basal_donor[n];
-                    if (element_effective_saturation(*var.mat,e,(*var.ppressure)[n]) < 1)
-                        donor = Donor::unsaturated;
-                    else if (donor == Donor::none)
-                        donor = Donor::saturated;
-                }
-            }
-        }
+        record_basal_saturation(param, var, rs);
         double_vec old_radiogenic_power;
         if (param.mesh.conservative_radiogenic_remap) {
             old_radiogenic_power.resize(var.nelem);
@@ -7223,7 +7244,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
             var.material_fractions = new double_vec2D(var.nelem, double_vec(param.mat.nmat, 0.));
         }
         const auto &donors = old_fractions ? *old_fractions : seed_fractions;
-        const double_vec2D bulk = remap_material && var.created_pores
+        const double_vec2D bulk = remap_material && var.new_porosity_at_vertex
             ? fluid_remap.bulk_fractions(param,donors) : double_vec2D{};
         const FractionInterfaces interfaces = remap_material
             ? fraction_interfaces(old.coord, old.connectivity, bulk.empty() ? donors : bulk,
@@ -7309,20 +7330,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         }
         fluid_remap.transfer(param, var, old.coord, old.connectivity,
                              remap_temperature, transfer_cells);
-        if (remap_material) {
-            double total = 0., different = 0.;
-            for (int e = 0; e < var.nelem; ++e) {
-                const auto &fractions = (*var.material_fractions)[e];
-                const auto &markers = (*var.elemmarkers)[e];
-                const auto fraction_material = std::max_element(fractions.begin(),fractions.end()) - fractions.begin();
-                const auto marker_material = std::max_element(markers.begin(),markers.end()) - markers.begin();
-                const double volume = (*var.volume)[e];
-                total += volume;
-                if (fraction_material != marker_material) different += volume;
-            }
-            std::cout << "    Material remap: marker and fraction dominant materials differ in "
-                      << 100.*different/total << "% of the domain volume\n";
-        }
+        if (remap_material) report_material_remap(var);
         rs.old_plstrain.reset();
         rs.old_centered_stress.reset();
         rs.old_centered_stressyy.reset();
@@ -7466,11 +7474,11 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
-    if (var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
+    if (var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
     var.dt = compute_dt(param, var);
-    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.hmass, *var.ymass, *var.tmp_result);
+    compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
 
-    if (!var.fluid_split) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
+    if (!var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
 
     if (remap_stress)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,stress_rebuilt,

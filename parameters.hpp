@@ -597,11 +597,11 @@ struct DrainedFrame {
 };
 
 struct FrameCurve {
-    double ks = 0, gs = 0, limit = 0;
+    double grain_bulk_modulus = 0, grain_shear_modulus = 0, porosity_at_zero_stiffness = 0;
     #pragma acc routine seq
     DrainedFrame at(double phi) const;
     #pragma acc routine seq
-    bool quadratic() const { return gs == .75*ks; }
+    bool quadratic() const { return grain_shear_modulus == .75*grain_bulk_modulus; }
 };
 
 struct Mat {
@@ -1189,7 +1189,7 @@ struct Variables {
 
     double_vec *volume = nullptr, *volume_old = nullptr, *volume_n = nullptr;
     double_vec *mass = nullptr, *tmass = nullptr;
-    double_vec *hmass = nullptr;
+    double_vec *nodal_pressure_storage = nullptr; // lumped dV/dp in the linear pressure solve
     double_vec *ymass = nullptr; // Young's modulus for nodes
     double_vec *edvoldt = nullptr;
     double_vec *temperature = nullptr, *plstrain = nullptr, *delta_plstrain = nullptr;
@@ -1219,23 +1219,25 @@ struct Variables {
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element
     double_vec *ppressure = nullptr; // pore pressure
-    double_vec *dppressure = nullptr; // delta pore pressure
+    double_vec *pending_pressure_drop = nullptr; // previous minus current pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
     double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step
     double_vec *matrix_pressure = nullptr; // immobile reservoir pressure per element
     double_vec *old_temperature = nullptr; // physical-step baseline, never a PT history
     double_vec *shear_heating_rate = nullptr; // accepted nonelastic power density (W/m^3)
     double_vec *pending_shear_heat = nullptr; // undeposited physical energy per element (J; J/m in 2D)
-    double_vec *plastic_porosity = nullptr; // structural porosity at fixed elastic strain
-    double_vec *created_pores = nullptr; // pore volume / bulk volume at each simplex corner
-    double_vec *pore_fill = nullptr; // nodal liquid fraction of newly formed pore space
+    double_vec *structural_porosity = nullptr; // structural porosity at fixed elastic strain
+    // New pore volume / bulk volume at local vertex i of element e.
+    // Adjacent elements can have different values at the same mesh node.
+    double_vec *new_porosity_at_vertex = nullptr;
+    double_vec *water_saturation_in_new_pores = nullptr; // water volume / new pore volume at a node
     double_vec *pore_strain = nullptr; // porosity history; physical steps only
-    double_vec *pore_dilation = nullptr; // remaining recoverable plastic volume strain
+    double_vec *recoverable_dilation = nullptr; // remaining recoverable plastic volume strain
     // Signed plastic volume strain for opening and recovery. Phase transfer
     // changes the solid and fluid masses without adding plastic strain.
-    double_vec *pore_plastic_increment = nullptr;
-    double_vec *pore_recovery = nullptr; // frozen closure strain for this physical step
-    double_vec *fluid_split = nullptr; // extensive numerical fixed-stress buffer, never water
+    double_vec *plastic_volume_strain_increment = nullptr;
+    double_vec *pore_closure_strain = nullptr; // frozen closure strain for this physical step
+    double_vec *fixed_stress_buffer = nullptr; // extensive numerical fixed-stress buffer, never water
     bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress
     double_vec *solid_mass = nullptr; // material mass carried by nodes (kg; kg/m in 2D)
     double_vec *solid_capacity = nullptr; // material heat capacity carried by nodes (J/K; J/m/K)

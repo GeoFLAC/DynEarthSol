@@ -190,10 +190,10 @@ inline double pressure_of_effective_saturation(const SaturationLaw &r, double se
 }
 
 // A node's lumped content is
-//     M(p) = hmass*p + sum_k w_k*S_k(p) - sum_k f_k*(1 - S_k(p))*p.
+//     M(p) = linear_storage*p + sum_k w_k*S_k(p) - sum_k f_k*(1 - S_k(p))*p.
 // Entry k is one (patch element, material) pair: w_k = f*V*phi/NODES_PER_ELEM
 // with f the material's share of the element's pores, and S_k is that
-// material's law. f_k = f*V*phi0/(K_f*NODES_PER_ELEM) is the part of hmass
+// material's law. f_k = f*V*phi0/(K_f*NODES_PER_ELEM) is the part of linear_storage
 // that stores the fluid compressibility of those pores; it is nonzero only
 // when that storage is weighted by S (pore_saturation_storage_option = 1),
 // and M stays increasing while p > -K_f*phi/phi0. Patch provides size(),
@@ -253,25 +253,25 @@ inline double patch_p_sat(const Patch &patch)
 // Content change M(x) - M(p), for the fluid balance.
 #pragma acc routine seq
 template <class Patch>
-inline double content_change(const Patch &patch, double hmass, double p, double x)
+inline double content_change(const Patch &patch, double linear_storage, double p, double x)
 {
-    return hmass * (x - p) + (pore_content(patch, x) - pore_content(patch, p));
+    return linear_storage * (x - p) + (pore_content(patch, x) - pore_content(patch, p));
 }
 
-// Pressure x with M(x) - M(p) = dm (hmass > 0), with p_sat = patch_p_sat(patch).
-// If p and trial = p + dm/hmass are saturated, return trial. Otherwise the
-// slope of M is at least hmass less the fluid storage f_k*(1 - Sr_k) of the
+// Pressure x with M(x) - M(p) = dm (linear_storage > 0), with p_sat = patch_p_sat(patch).
+// If p and trial = p + dm/linear_storage are saturated, return trial. Otherwise the
+// slope of M is at least linear_storage less the fluid storage f_k*(1 - Sr_k) of the
 // pores empty at residual saturation, so p and p + dm over that floor
 // bracket the root, which safeguarded Newton finds with bisection as
 // fallback. Sets (never clears) invalid for nonfinite input, a floor that is
 // not positive, or a residual that does not reach round-off.
 #pragma acc routine seq
 template <class Patch>
-inline double advance_content(const Patch &patch, double hmass, double p, double dm, int &invalid,
+inline double advance_content(const Patch &patch, double linear_storage, double p, double dm, int &invalid,
                               double p_sat)
 {
-    const double trial = p + dm / hmass;
-    if (!(hmass > 0 && std::isfinite(hmass) && std::isfinite(p) && std::isfinite(trial))) {
+    const double trial = p + dm / linear_storage;
+    if (!(linear_storage > 0 && std::isfinite(linear_storage) && std::isfinite(p) && std::isfinite(trial))) {
         invalid = 1;
         return p;
     }
@@ -288,7 +288,7 @@ inline double advance_content(const Patch &patch, double hmass, double p, double
         empty_storage += patch.fluid(k) * (1 - r.sr);
         if (w > widest) { widest = w; guide = k; }
     }
-    const double floor = hmass - empty_storage;
+    const double floor = linear_storage - empty_storage;
     const double reach = empty_storage == 0 ? trial : p + dm / floor;
     if (!(floor > 0 && std::isfinite(reach))) {
         invalid = 1;
@@ -309,12 +309,12 @@ inline double advance_content(const Patch &patch, double hmass, double p, double
     }
     for (int it = 0; it < 100; ++it) {
         double slope;
-        const double g = hmass * (x - p) + (pore_content(patch, x, &slope) - c0) - dm;
+        const double g = linear_storage * (x - p) + (pore_content(patch, x, &slope) - c0) - dm;
         if (!std::isfinite(g)) {
             invalid = 1;
             return x;
         }
-        double next = x - g / (hmass + slope);
+        double next = x - g / (linear_storage + slope);
         // At the floor, the free Newton correction removes the one-sided
         // residual that would otherwise accumulate in the fluid balance.
         if (std::fabs(g) <= tol) return std::min(std::max(next, lo), hi);
@@ -323,10 +323,10 @@ inline double advance_content(const Patch &patch, double hmass, double p, double
             next = 0.5*lo + 0.5*hi;
             if (next == lo || next == hi) {
                 const double other = x == lo ? hi : lo;
-                const double residual = hmass * (other - p) + (pore_content(patch, other) - c0) - dm;
+                const double residual = linear_storage * (other - p) + (pore_content(patch, other) - c0) - dm;
                 const bool take_other = std::fabs(residual) < std::fabs(g);
                 // The bracket end can round just inside the true bound.
-                const double resolution = DBL_EPSILON * std::fabs(reach) * hmass;
+                const double resolution = DBL_EPSILON * std::fabs(reach) * linear_storage;
                 if (!std::isfinite(residual) ||
                     ((g < 0) == (residual < 0) && std::fabs(take_other ? residual : g) > tol + resolution))
                     invalid = 1;

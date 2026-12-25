@@ -653,6 +653,33 @@ void MatProps::refresh_anisotropy(int nelem)
     }
 }
 
+void MatProps::prepare_fluid_storage(const Param &p)
+{
+    // Finite-density transport requires one common fluid. Keep uniform
+    // coefficients scalar across interfaces as well as in pure elements.
+    if (finite_density && nmat > 1) {
+        for (auto *v : {&fluid_rho0, &fluid_alpha, &fluid_visc, &fluid_heat_capacity,
+                        &fluid_bulk_modulus, &grain_compressibility}) {
+            if (v->size() > 1 && std::all_of(v->begin()+1,v->end(),[v](double x){return x==v->front();}))
+                v->resize(1);
+        }
+    }
+    // An empty list (a Param not built by the input reader) means saturated.
+    for (int m = 0; m < nmat; ++m)
+        saturation_laws.push_back(p.mat.pore_saturation_option.empty()
+            ? SaturationLaw{saturation_full, 0, 0, 0}
+            : SaturationLaw{p.mat.pore_saturation_option[m], p.mat.pore_saturation_alpha[m],
+                        p.mat.pore_saturation_n[m], p.mat.pore_saturation_residual[m]});
+    if (finite_density && has_partial_saturation) {
+        for (int m = 0; m < nmat; ++m) {
+            const auto &law = saturation_laws[m];
+            if (law.model != saturation_van_genuchten || law.n == 2) continue;
+            if (retention_integrals.empty()) retention_integrals.resize(nmat);
+            retention_integrals[m].initialize(law.n);
+        }
+    }
+}
+
 MatProps::MatProps(const Param& p, const Variables& var) :
   rheol_type(p.mat.rheol_type),
   nmat(p.mat.nmat),
@@ -683,7 +710,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   tan_table(table_or_empty(var.tan_table)),
   sin_table(table_or_empty(var.sin_table)),
   porosity(var.porosity),
-  pore_strain(var.pore_strain), plastic_porosity(var.plastic_porosity), created_pores(var.created_pores)
+  pore_strain(var.pore_strain), structural_porosity(var.structural_porosity), new_porosity_at_vertex(var.new_porosity_at_vertex)
 {
     rho0 = p.mat.rho0;
     alpha = p.mat.alpha;
@@ -746,29 +773,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     biot_coeff = p.mat.biot_coeff;
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
     grain_compressibility = p.mat.grain_compressibility;
-    // Finite-density transport requires one common fluid. Keep uniform
-    // coefficients scalar across interfaces as well as in pure elements.
-    if (finite_density && nmat > 1) {
-        for (auto *v : {&fluid_rho0, &fluid_alpha, &fluid_visc, &fluid_heat_capacity,
-                        &fluid_bulk_modulus, &grain_compressibility}) {
-            if (v->size() > 1 && std::all_of(v->begin()+1,v->end(),[v](double x){return x==v->front();}))
-                v->resize(1);
-        }
-    }
-    // An empty list (a Param not built by the input reader) means saturated.
-    for (int m = 0; m < nmat; ++m)
-        saturation_laws.push_back(p.mat.pore_saturation_option.empty()
-            ? SaturationLaw{saturation_full, 0, 0, 0}
-            : SaturationLaw{p.mat.pore_saturation_option[m], p.mat.pore_saturation_alpha[m],
-                        p.mat.pore_saturation_n[m], p.mat.pore_saturation_residual[m]});
-    if (finite_density && has_partial_saturation) {
-        for (int m = 0; m < nmat; ++m) {
-            const auto &law = saturation_laws[m];
-            if (law.model != saturation_van_genuchten || law.n == 2) continue;
-            if (retention_integrals.empty()) retention_integrals.resize(nmat);
-            retention_integrals[m].initialize(law.n);
-        }
-    }
+    prepare_fluid_storage(p);
+
     // Rate-and-state friction parameters
     direct_a = p.mat.direct_a;
     evolution_b = p.mat.evolution_b;
@@ -886,7 +892,7 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
     if (int(cache_props.size()) != nelem * MP_STRIDE) {
         elements = nullptr;
         cache_props.resize(std::size_t(nelem) * MP_STRIDE);
-        if (created_pores) pore_frames.resize(nelem);
+        if (new_porosity_at_vertex) pore_frames.resize(nelem);
         if (finite_density && nmat > 1) sole_material.resize(nelem);
         if (material_fractions)
             cache_fractions.assign(std::size_t(nelem) * nmat, -1.);
@@ -932,16 +938,16 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
         c[MPC_BULKM]      = harmonic_property(bulk_modulus, e);
         c[MPC_SHEARM]     = harmonic_property(shear_modulus, e);
         c[MPC_PHI0]      = arithmetic_property(porosity0, e);
-        if (created_pores) pore_frames[e] = intact_frame(e);
+        if (new_porosity_at_vertex) pore_frames[e] = intact_frame(e);
         c[MPC_ALPHA_BIOT] = arithmetic_property(biot_coeff, e);
         c[MPC_FAILURE_PRESSURE] = arithmetic_property(failure_pressure_coefficients, e);
         c[MPC_CP]         = arithmetic_property(heat_capacity, e);
-        c[MPC_K]          = arithmetic_property(therm_cond, e);
+        c[MPC_THERMAL_CONDUCTIVITY]          = arithmetic_property(therm_cond, e);
         // Stored as the compressibility, so beta_fluid() is a plain load like the others.
         c[MPC_BETA_FLUID] = 1.0 / harmonic_property(fluid_bulk_modulus, e,
             has_nonporous_material ? &porosity0 : nullptr);
     }
-    if (changed && created_pores)
+    if (changed && new_porosity_at_vertex)
         has_opening_material = std::any_of(pore_frames.begin(), pore_frames.end(),
                                             [](const PoreFrame &f) { return f.weight > 0; });
     if (changed && has_partial_saturation) {
@@ -980,6 +986,8 @@ MatProps::~MatProps()
 
 DrainedFrame FrameCurve::at(double phi) const
 {
+    const double ks = grain_bulk_modulus, gs = grain_shear_modulus;
+    const double limit = porosity_at_zero_stiffness;
     if (phi == 0) return {ks,gs,0};
     if (phi >= limit) return {0,0,1};
     const double bs = gs/ks, B = .75;
@@ -1013,24 +1021,25 @@ void MatProps::prepare_storage()
     offsets.push_back(0);
     for (int m = 0; m < nmat; ++m) {
         const auto &c = frames[m];
-        const double ref = porosity0[m] > 0 ? porosity0[m] : c.limit/2;
-        if (c.limit > 0 && !c.quadratic()) {
+        const double phi_max = c.porosity_at_zero_stiffness;
+        const double ref = porosity0[m] > 0 ? porosity0[m] : phi_max/2;
+        if (phi_max > 0 && !c.quadratic()) {
             auto sample = [&](double phi, double x) {
                 const auto f = c.at(phi);
                 const double slope = f.biot-phi;
-                const double derivative = f.bulk/c.ks*(1+.75*f.bulk/f.shear)/(c.limit-phi);
+                const double derivative = f.bulk/c.grain_bulk_modulus*(1+.75*f.bulk/f.shear)/(phi_max-phi);
                 return PoreSample{x,phi,slope,slope*(derivative-1),f.bulk,f.shear};
             };
             const auto origin = sample(ref,0);
             auto extend = [&](int sign) {
                 auto last = origin;
-                const double scale = c.limit*std::min(1.,c.gs/c.ks);
-                while (sign < 0 ? last.phi > 1e-13*scale : last.phi < c.limit) {
-                    const double distance = c.limit-last.phi;
-                    const double step = .008*std::min(last.phi, c.limit == 1 ? distance :
-                                                     std::max(distance,.001*c.limit));
+                const double scale = phi_max*std::min(1.,c.grain_shear_modulus/c.grain_bulk_modulus);
+                while (sign < 0 ? last.phi > 1e-13*scale : last.phi < phi_max) {
+                    const double distance = phi_max-last.phi;
+                    const double step = .008*std::min(last.phi, phi_max == 1 ? distance :
+                                                     std::max(distance,.001*phi_max));
                     const double phi = sign < 0 ? last.phi-step :
-                        std::min(last.phi+step,std::nextafter(c.limit,0.));
+                        std::min(last.phi+step,std::nextafter(phi_max,0.));
                     if (phi == last.phi) break;
                     const double h = (phi-last.phi)/2;
                     auto integrand = [&](double z) {
@@ -1072,7 +1081,7 @@ MatProps::StoragePoint MatProps::material_state(int m, double x) const
     const double ref = porosity0[m];
     if (ref == 0) return {0,0};
     if (x == 0) return {ref,biot_coeff[m]};
-    if (c.limit == 0) {
+    if (c.porosity_at_zero_stiffness == 0) {
         const double a = biot_coeff[m], p = advance_porosity(ref,a,ref,x);
         return {p,pore_coupling(ref,a,p)};
     }
@@ -1083,9 +1092,9 @@ MatProps::StoragePoint MatProps::material_state(int m, double x) const
 #pragma acc routine seq
 static inline MatProps::StoragePoint quadratic_storage(const FrameCurve &c, double ref, double x)
 {
-    const double cap = c.limit*(2-c.limit);
-    const double p = cap/(1+((cap-ref)/ref)*std::exp(-(2/c.limit-1)*x));
-    const double fraction = p/c.limit;
+    const double cap = c.porosity_at_zero_stiffness*(2-c.porosity_at_zero_stiffness);
+    const double p = cap/(1+((cap-ref)/ref)*std::exp(-(2/c.porosity_at_zero_stiffness-1)*x));
+    const double fraction = p/c.porosity_at_zero_stiffness;
     return {p,fraction*(2-fraction)};
 }
 
@@ -1116,9 +1125,9 @@ MatProps::StoragePoint MatProps::curve_state(int m, double x, int *interval) con
         const auto &last = samples[hi];
         // With unit critical porosity the DEM frame has alpha = 1 to
         // working precision here. Integrate dphi/dx = 1-phi to infinity.
-        if (c.limit == 1) return {1-(1-last.phi)*std::exp(last.x-x),1};
+        if (c.porosity_at_zero_stiffness == 1) return {1-(1-last.phi)*std::exp(last.x-x),1};
         if (x == last.x) return {last.phi,last.phi+last.slope};
-        return {c.limit,1};
+        return {c.porosity_at_zero_stiffness,1};
     }
     // The inverse starts in a known interval. Keep the same half-open knot
     // convention when a Newton iterate or the elastic shift crosses its edge.
@@ -1160,8 +1169,8 @@ double MatProps::curve_coordinate(int m, double phi, int *interval) const
 {
     const auto &c = frames[m];
     if (c.quadratic()) {
-        const double cap = c.limit*(2-c.limit), ref = porosity0[m];
-        return std::log((phi/ref)*((cap-ref)/(cap-phi)))/(2/c.limit-1);
+        const double cap = c.porosity_at_zero_stiffness*(2-c.porosity_at_zero_stiffness), ref = porosity0[m];
+        return std::log((phi/ref)*((cap-ref)/(cap-phi)))/(2/c.porosity_at_zero_stiffness-1);
     }
     int lo = offsets[m], hi = offsets[m+1]-1;
     const auto &first = samples[lo];
@@ -1181,7 +1190,7 @@ double MatProps::curve_coordinate(int m, double phi, int *interval) const
     // Only the final knot can be the right endpoint of the lookup.
     // Invert the upper tail directly, avoiding a zero Newton tangent.
     if (phi >= b.phi)
-        return c.limit == 1 ? b.x+std::log((1-b.phi)/(1-phi)) : b.x;
+        return c.porosity_at_zero_stiffness == 1 ? b.x+std::log((1-b.phi)/(1-phi)) : b.x;
     // Cubic Hermite interpolation of x(phi) using dx/dphi = 1/(alpha-phi).
     const double h = b.x-a.x, d = b.phi-a.phi, t = (phi-a.phi)/d;
     const double z = t*(1-t)*((1-t)*(d/a.slope-h)-t*(d/b.slope-h));
@@ -1207,7 +1216,7 @@ double MatProps::pore_coordinate(int e, double phi) const
     if (frames.empty()) return biot_pore_strain(phi0(e),existing_biot(e),phi);
     if (phi == phi0(e)) return 0;
     const int m = nmat == 1 ? 0 : sole_material[e];
-    if (m >= 0 && frames[m].limit > 0 && phi > 0 && phi < frames[m].limit)
+    if (m >= 0 && frames[m].porosity_at_zero_stiffness > 0 && phi > 0 && phi < frames[m].porosity_at_zero_stiffness)
         return curve_coordinate(m,phi);
     double lo = -1, hi = 1;
     while (host_state(e,lo).phi > phi && lo > -1024) lo *= 2;
@@ -1257,7 +1266,7 @@ MatProps::StoragePoint MatProps::opened_state(int e, double pore, double dx, Ope
         total += w;
         if (!w || porosity0[m] > 0) continue;
         const auto &c = frames[m];
-        if (ref >= c.limit) return {std::numeric_limits<double>::quiet_NaN(),0};
+        if (ref >= c.porosity_at_zero_stiffness) return {std::numeric_limits<double>::quiet_NaN(),0};
         StoragePoint s;
         if (c.quadratic()) {
             s = quadratic_storage(c,ref,dx);
@@ -1298,14 +1307,14 @@ bool MatProps::frame_valid(int e) const
     const int only = nmat == 1 ? 0 : sole_material[e];
     for (int m = only < 0 ? 0 : only; m < (only < 0 ? nmat : only+1); ++m) {
         const auto &c = frames[m];
-        if (!c.limit || (only < 0 && !material_weight(e,m))) continue;
+        if (!c.porosity_at_zero_stiffness || (only < 0 && !material_weight(e,m))) continue;
         if (porosity0[m] > 0) {
             const double p = material_state(m,strain_at(e)).phi;
-            if (!(p > 0 && p < c.limit)) return false;
+            if (!(p > 0 && p < c.porosity_at_zero_stiffness)) return false;
         } else {
-            const double bound = pore_frame(e).weight*c.limit;
+            const double bound = pore_frame(e).weight*c.porosity_at_zero_stiffness;
             for (int j = 0; j < NODES_PER_ELEM; ++j)
-                if (!((*created_pores)[e*NODES_PER_ELEM+j] < bound)) return false;
+                if (!((*new_porosity_at_vertex)[e*NODES_PER_ELEM+j] < bound)) return false;
         }
     }
     return true;
@@ -1329,8 +1338,8 @@ DrainedFrame MatProps::sample_frame(int m, int interval, const StoragePoint &s) 
     const auto &c = frames[m];
     const auto &a = samples[interval], &b = samples[interval+1];
     // Inside the final, uniformly spaced tail, use the analytic curve.
-    if (c.limit-a.phi < .001*c.limit) return c.at(s.phi);
-    const double h = b.phi-a.phi, ha = h/(c.limit-a.phi), hb = h/(c.limit-b.phi);
+    if (c.porosity_at_zero_stiffness-a.phi < .001*c.porosity_at_zero_stiffness) return c.at(s.phi);
+    const double h = b.phi-a.phi, ha = h/(c.porosity_at_zero_stiffness-a.phi), hb = h/(c.porosity_at_zero_stiffness-b.phi);
     const double ra = a.bulk/a.shear, rb = b.bulk/b.shear;
     const double t = (s.phi-a.phi)/h;
     const double va = 1/(9*ra+8), vb = 1/(9*rb+8);
@@ -1364,21 +1373,21 @@ MatProps::ElasticFrame MatProps::elastic_frame(int e, double x, double opened, b
         const double w = only < 0 ? material_weight(e,m) : 1;
         if (w == 0) continue;
         int interval = -1;
-        const auto s = x != 0 && porosity0[m] > 0 && frames[m].limit > 0 ?
+        const auto s = x != 0 && porosity0[m] > 0 && frames[m].porosity_at_zero_stiffness > 0 ?
             curve_state(m,x,&interval) : material_state(m,x);
         const double phi = porosity0[m] ? s.phi : open;
         DrainedFrame f = {bulk_modulus[m],shear_modulus[m],biot_coeff[m]};
         if (phi != porosity0[m]) {
-            if (frames[m].limit > 0) f = interval >= 0 ? sample_frame(m,interval,s) : frames[m].at(phi);
+            if (frames[m].porosity_at_zero_stiffness > 0) f = interval >= 0 ? sample_frame(m,interval,s) : frames[m].at(phi);
             else if (s.coupling != f.biot && f.biot < 1) {
                 f.bulk *= (1-s.coupling)/(1-f.biot);
                 f.biot = s.coupling;
             }
         }
         double slope = 0;
-        if (derivative && phi > 0 && phi < frames[m].limit) {
+        if (derivative && phi > 0 && phi < frames[m].porosity_at_zero_stiffness) {
             const double q = 5*(3*f.bulk+4*f.shear)/(9*f.bulk+8*f.shear);
-            slope = -f.shear*q/(frames[m].limit-phi);
+            slope = -f.shear*q/(frames[m].porosity_at_zero_stiffness-phi);
         }
         if (only >= 0) return {f.bulk,f.shear,slope,f.biot,phi};
         k += w/f.bulk;
@@ -1745,38 +1754,38 @@ MatProps::AngleFactors MatProps::piece_factors(const StrengthPiece& piece, doubl
 void MatProps::rsf_terms(int e, double slip_rate, double state_variable, int state_model,
                          double terms[2]) const
 {
-    double d_a_avg = 0.0;
-    double e_b_avg = 0.0;
-    double c_v_avg = 0.0;
-    double d_c_avg = 0.0;
-    double n = 0.;
+    double mean_direct_a = 0.0;
+    double mean_evolution_b = 0.0;
+    double mean_reference_velocity = 0.0;
+    double mean_critical_slip_distance = 0.0;
+    double total_weight = 0.;
     for (int m = 0; m < nmat; ++m) {
-        const double k = material_weight(e, m);
-        if (k == 0) continue;
-        n += k;
-        d_a_avg += param_at(direct_a, m) * k;
-        e_b_avg += param_at(evolution_b, m) * k;
-        c_v_avg += param_at(characteristic_velocity, m) * k;
-        d_c_avg += param_at(characteristic_distance, m) * k;
+        const double weight = material_weight(e, m);
+        if (weight == 0) continue;
+        total_weight += weight;
+        mean_direct_a += param_at(direct_a, m) * weight;
+        mean_evolution_b += param_at(evolution_b, m) * weight;
+        mean_reference_velocity += param_at(characteristic_velocity, m) * weight;
+        mean_critical_slip_distance += param_at(characteristic_distance, m) * weight;
     }
-    d_a_avg /= n;
-    e_b_avg /= n;
-    c_v_avg /= n;
-    d_c_avg /= n;
+    mean_direct_a /= total_weight;
+    mean_evolution_b /= total_weight;
+    mean_reference_velocity /= total_weight;
+    mean_critical_slip_distance /= total_weight;
 
     const double v_eff = rsf_slip_rate_eff(slip_rate);
-    const double cv_eff = std::max(c_v_avg, 1e-30);
-    const double dc_eff = std::max(d_c_avg, 1e-30);
+    const double reference_velocity = std::max(mean_reference_velocity, 1e-30);
+    const double critical_slip_distance = std::max(mean_critical_slip_distance, 1e-30);
     const double theta_eff = std::max(state_variable, 1e-30);
 
     if (state_model == 0) {
-        terms[0] = (d_a_avg - e_b_avg) * std::log(v_eff / cv_eff);
+        terms[0] = (mean_direct_a - mean_evolution_b) * std::log(v_eff / reference_velocity);
         terms[1] = 0;
     } else {
-        const double log_v = std::log(v_eff / cv_eff);
-        const double log_theta = std::log((cv_eff * theta_eff) / dc_eff);
-        terms[0] = d_a_avg * log_v;
-        terms[1] = e_b_avg * log_theta;
+        const double log_v = std::log(v_eff / reference_velocity);
+        const double log_theta = std::log((reference_velocity * theta_eff) / critical_slip_distance);
+        terms[0] = mean_direct_a * log_v;
+        terms[1] = mean_evolution_b * log_theta;
     }
 }
 
@@ -1916,21 +1925,21 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
     case 0:
         // Steady-state model: keep theta fixed.
         break;
-    case 1:
+    case 1: // Aging law
         {
-            double d = 0.0;
-            double n = 0.;
+            double critical_slip_distance = 0.0;
+            double total_weight = 0.;
             for (int m = 0; m < nmat; ++m) {
-                const double k = material_weight(e, m);
-                if (k == 0) continue;
-                d += param_at(characteristic_distance, m) * k;
-                n += k;
+                const double weight = material_weight(e, m);
+                if (weight == 0) continue;
+                critical_slip_distance += param_at(characteristic_distance, m) * weight;
+                total_weight += weight;
             }
-            d = (n > 0) ? (d / n) : 0.0;
-            if (d < 1e-12) return;
+            critical_slip_distance = (total_weight > 0) ? (critical_slip_distance / total_weight) : 0.0;
+            if (critical_slip_distance < 1e-12) return;
 
             const double slip_rate_eff = rsf_slip_rate_eff(slip_rate);
-            const double dtheta = (1.0 - (slip_rate_eff * state_variable / d)) * dt;
+            const double dtheta = (1.0 - (slip_rate_eff * state_variable / critical_slip_distance)) * dt;
             if (!std::isfinite(dtheta)) return;
 
             double new_theta = state_variable + dtheta;
@@ -1939,23 +1948,23 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
             state_variable = new_theta;
         }
         break;
-    case 2:
+    case 2: // Slip law
         {
             if (slip_rate == 0.0 || dt == 0.0) return;
 
-            double d = 0.0;
-            double n = 0.;
+            double critical_slip_distance = 0.0;
+            double total_weight = 0.;
             for (int m = 0; m < nmat; ++m) {
-                const double k = material_weight(e, m);
-                if (k == 0) continue;
-                d += param_at(characteristic_distance, m) * k;
-                n += k;
+                const double weight = material_weight(e, m);
+                if (weight == 0) continue;
+                critical_slip_distance += param_at(characteristic_distance, m) * weight;
+                total_weight += weight;
             }
-            d = (n > 0) ? (d / n) : 0.0;
-            if (d < 1e-12) return;
+            critical_slip_distance = (total_weight > 0) ? (critical_slip_distance / total_weight) : 0.0;
+            if (critical_slip_distance < 1e-12) return;
 
             const double theta = std::clamp(state_variable, theta_min, theta_max);
-            const double rate = slip_rate / d;
+            const double rate = slip_rate / critical_slip_distance;
             const double ratio = rate * theta;
             constexpr double min_normal = std::numeric_limits<double>::min();
             constexpr double max_finite = std::numeric_limits<double>::max();
@@ -1967,7 +1976,7 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
                 log_ratio = std::log(ratio);
                 scaled_dt = rate * dt;
             } else {
-                const double log_rate = std::log(slip_rate) - std::log(d);
+                const double log_rate = std::log(slip_rate) - std::log(critical_slip_distance);
                 log_ratio = log_rate + std::log(theta);
                 scaled_dt = normal_rate ? rate * dt : std::exp(log_rate + std::log(dt));
             }
@@ -1985,7 +1994,7 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
 double MatProps::dilation_factor(int e) const
 {
     const double ref = phi0(e);
-    const double pore = std::max(phi(e), (*plastic_porosity)[e]);
+    const double pore = std::max(phi(e), (*structural_porosity)[e]);
     if (pore <= ref) return 1;
     const double limit = arithmetic_property(critical_state_porosity,e);
     return pore >= limit ? 0 : (limit-pore)/(limit-ref);
@@ -1996,7 +2005,7 @@ double MatProps::dilation_factor(int e) const
 double MatProps::dilation_capacity(int e, double trial) const
 {
     if (critical_state_porosity.empty() || trial <= 0) return trial;
-    const double pore = (*plastic_porosity)[e];
+    const double pore = (*structural_porosity)[e];
     const double gap = arithmetic_property(critical_state_porosity,e)-pore;
     const double slope = failure_pressure_coeff(e)-pore;
     if (gap <= 0) return 0;
@@ -2085,7 +2094,7 @@ double MatProps::cp(int e) const
 
 double MatProps::k(int e) const
 {
-    return cache_props[std::size_t(e) * MP_STRIDE + MPC_K];
+    return cache_props[std::size_t(e) * MP_STRIDE + MPC_THERMAL_CONDUCTIVITY];
 }
 
 // hydraulic parameters
@@ -2114,7 +2123,7 @@ double MatProps::created_porosity(int e) const
     if (!can_open(e)) return 0;
     double pore = 0;
     for (int j = 0; j < NODES_PER_ELEM; ++j)
-        pore += (*created_pores)[e*NODES_PER_ELEM+j];
+        pore += (*new_porosity_at_vertex)[e*NODES_PER_ELEM+j];
     return pore/NODES_PER_ELEM;
 }
 
@@ -2133,7 +2142,7 @@ double MatProps::phi(int e) const
 
 double MatProps::transport_porosity(int e) const
 {
-    return plastic_transport ? (*plastic_porosity)[e] : phi(e);
+    return plastic_transport ? (*structural_porosity)[e] : phi(e);
 }
 
 double MatProps::material_permeability(int m, double pore) const

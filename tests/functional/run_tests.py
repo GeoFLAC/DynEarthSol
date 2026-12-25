@@ -52,6 +52,8 @@ TESTS = [
     *(('23', f'mass: {case}', MASS + case) for case in (
         'unsaturated-remap', 'long-substeps', 'pore-cycle', 'mass', 'biot-limit', 'opening-heat', 'opening',
         'unsaturated', 'relaxed-opening', 'unsaturated-flux')),
+    ('2', 'coupled RSF shear heat and pore pressure',
+     'python3 hydromechanics/check_heat_restart.py {exe} {out} --study --coupled'),
     ('2', 'hydraulic input', 'python3 hydromechanics/check_hydraulic_input.py {exe}'),
 
     # Duvaut-Lions leaves the stress above the yield limits for a time tau, and shear heating counts

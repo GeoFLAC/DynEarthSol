@@ -509,7 +509,7 @@ private:
     // Density and viscosity also depend on evolving fields.
     static constexpr int MP_STRIDE = 8;  // One 64-byte stride per element.
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
-                           MPC_CP, MPC_K, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
+                           MPC_CP, MPC_THERMAL_CONDUCTIVITY, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
     double_vec cache_props;
     std::vector<PoreFrame> pore_frames;
     std::vector<FrameCurve> frames;
@@ -519,6 +519,7 @@ private:
     };
     std::vector<PoreSample> samples;
     int_vec offsets;
+    void prepare_fluid_storage(const Param &p);
     void prepare_storage();
     #pragma acc routine seq
     StoragePoint curve_state(int m, double strain, int *interval=nullptr) const;
@@ -556,7 +557,7 @@ private:
     double_vec dual_porosity_storage, dual_porosity_exchange;
     double_vec permeability_exponent, permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
-    const double_vec *pore_strain, *plastic_porosity, *created_pores;
+    const double_vec *pore_strain, *structural_porosity, *new_porosity_at_vertex;
     double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;

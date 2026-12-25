@@ -43,6 +43,215 @@ def reference_volume(a, b):
     return ConvexHull(vertices).volume
 
 
+def build_driver(output, dimension):
+    exe = output/f'overlap{dimension}d'
+    command = [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2',
+               '-ffunction-sections', '-fdata-sections', '-Wno-unknown-pragmas',
+               '-DGPP1X', '-DSOA', '-I'+str(ROOT), '-I'+str(ROOT/'nanoflann/include')]
+    if dimension == 3:
+        command.append('-DTHREED')
+    command.extend([str(ROOT/'tests/functional/hydromechanics/overlap_driver.cxx'),
+                    str(ROOT/'geometry.cxx'), str(ROOT/'utils.cxx'),
+                    # Unused sections, which refer to the rest of DES, are dropped.
+                    '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections',
+                    '-o', str(exe)])
+    run_solver(command, log=output / f'build-{dimension}d.log', check=True, timeout=120)
+    return exe
+
+
+def check_corner_volumes(dimension, exe, unit):
+    # A nearly unchanged cell can put successive median-dual cuts
+    # on the same face. Every donor corner must still be used once.
+    # The smaller simplex is contained in the receiving one.
+    donor = []
+    for shrink in (0., 2.**-40, 2.**-24, 2.**-16, .03):
+        for i in range(1, dimension+1):
+            small = unit.copy()
+            small[i] *= 1-shrink
+            donor.append((small, unit))
+    if dimension == 3:
+        # A shifted, compressed boundary tetrahedron from the PT
+        # opening test. Its top face moves only in the x direction.
+        top = -0.024199999999999965
+        cell = np.array([[0., .5, top], [0., 1., top], [.5, .5, top], [0., .5, -.5121]])
+        small = cell.copy()
+        small[2, 0] = .49999996530564833
+        donor.append((small, cell))
+    n = dimension+1
+    pieces = overlap_output(exe, donor, '--corners').reshape(-1, n, n)
+    opposite = overlap_output(exe, [(y, x) for x, y in donor], '--corners').reshape(-1, n, n)
+    share = np.array([abs(np.linalg.det(x[1:]-x[0]))/math.factorial(n) for x, _ in donor])
+    np.testing.assert_allclose(pieces.sum(axis=1), np.repeat(share[:, None], n, axis=1), rtol=3e-11)
+    np.testing.assert_allclose(pieces, opposite.swapaxes(1, 2), atol=2e-12, rtol=3e-11)
+    if dimension == 2:
+        # A stationary endpoint may move by one ULP in global coordinates.
+        # The median duals touch at the base midpoint. Moving the right
+        # endpoint by d in local units opens a wedge of area d²/(2+4d).
+        triangle = unit + [8., 0.]
+        delta = 2.**-20
+        for scale in (2.**-10, 1., 2.**10):
+            contact = []
+            for shift in (0., np.spacing(triangle[1, 0]), delta):
+                moved = triangle.copy()
+                moved[1, 0] += shift
+                moved[2, 0] -= .25
+                contact.append((triangle*scale, moved*scale))
+            wedge = overlap_output(exe, contact, '--corners').reshape(-1, n, n)[:, 0, 1]
+            np.testing.assert_array_equal(wedge[:2], 0.)
+            np.testing.assert_allclose(wedge[2], scale**2 * delta**2 / (2+4*delta), rtol=2e-9)
+
+
+def check_overlap_moments(dimension, exe, unit, pairs, expected):
+    volume, product = calculate(exe, pairs)
+    reverse, transpose = calculate(exe, [(b, a) for a, b in pairs])
+    np.testing.assert_allclose(volume, expected, rtol=2e-10, atol=2e-12)
+    np.testing.assert_allclose(volume, reverse, rtol=2e-10, atol=2e-12)
+    np.testing.assert_allclose(product.sum(axis=(1, 2)), volume, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(product, transpose.swapaxes(1, 2), rtol=1e-9, atol=2e-12)
+    first = overlap_output(exe, pairs, '--first-moments')
+    both = overlap_output(exe, pairs, '--both')
+    n = dimension+1
+    np.testing.assert_array_equal(first[:, 0], volume)
+    np.testing.assert_array_equal(both[:, :1+n*n], np.column_stack((volume, product.reshape(-1, n*n))))
+    np.testing.assert_array_equal(both[:, 1+n*n:], first[:, 1:])
+    np.testing.assert_allclose(first[:, 1:1+n], product.sum(axis=1), rtol=1e-11, atol=1e-14)
+    np.testing.assert_allclose(first[:, 1+n:], product.sum(axis=2), rtol=1e-11, atol=1e-14)
+    assert product.min() > -1e-12
+    n = dimension+1
+    np.testing.assert_allclose(product[0], (np.ones((n, n))+np.eye(n))/
+                               (n*(n+1)*math.factorial(dimension)), rtol=1e-12, atol=1e-14)
+    for shift in (np.zeros(dimension), np.full(dimension, 1e6)):
+        for scale in (1e-3, 1., 1e3):
+            v, _ = calculate(exe, [(unit*scale+shift, unit*.5*scale+shift)])
+            np.testing.assert_allclose(v, scale**dimension/2**dimension/math.factorial(dimension),
+                                      rtol=2e-6 if shift.any() else 1e-12)
+    # The cap x >= 1/2 is a simplex scaled by 1/2 toward the x vertex.
+    clipped = overlap_output(exe, [(unit, unit), (unit, unit+[2.]*dimension)],
+                             '--clipped-donor-moments')
+    cap = .5**dimension/math.factorial(dimension)
+    moments = np.full(n, cap/(2*n))
+    x_vertex = np.argmax(unit[:, 0])
+    moments[x_vertex] += .5*cap
+    np.testing.assert_allclose(clipped[0], np.r_[cap, moments], rtol=1e-12, atol=1e-14)
+    np.testing.assert_array_equal(clipped[1], np.zeros(n+1))
+    return volume
+
+
+def check_shared_edge(dimension, exe):
+    if dimension == 2:
+        # Two adjacent triangles whose shared endpoint differs by four ULPs.
+        # Exact rational clipping of the binary coordinates gives the area below.
+        a = np.array([float.fromhex(v) for v in (
+            '0x1.c1c6f6d91db99p+18', '-0x1.2a32870af1dc4p+14',
+            '0x1.c680f2cf4b161p+18', '-0x1.78639ae0fa36cp+14',
+            '0x1.c6fd39a94c1acp+18', '-0x1.2d35ce698955cp+14')]).reshape(3, 2)
+        b = np.array([float.fromhex(v) for v in (
+            '0x1.c1c6f6d91db99p+18', '-0x1.2a32870af1dc8p+14',
+            '0x1.c6fd39a94c1acp+18', '-0x1.2d35ce698955cp+14',
+            '0x1.c52f2293547c4p+18', '-0x1.c589063bbf28p+13')]).reshape(3, 2)
+        v, m = calculate(exe, [(a, b), (b, a)])
+        tol = 4*np.finfo(float).eps*np.ptp(a, axis=0).max()**2
+        np.testing.assert_allclose(v, 3.8832105611583745e-8, rtol=0, atol=tol)
+        np.testing.assert_allclose(m.sum(axis=(1, 2)), v, rtol=1e-12, atol=0)
+
+
+def overlap_cases(rng, dimension):
+    unit = np.r_[np.zeros((1, dimension)), np.eye(dimension)]
+    pairs = [(unit, unit), (unit, unit+2), (unit, unit*.5),
+             (unit, unit+np.eye(dimension)[0])]
+    expected = [1/math.factorial(dimension), 0,
+                1/math.factorial(dimension)/2**dimension, 0]
+    for _ in range(120):
+        a, b = rng.normal(size=(2, dimension+1, dimension))
+        b += .2
+        if min(abs(np.linalg.det(x[1:]-x[0])) for x in (a, b)) < .01:
+            continue
+        pairs.append((a, b))
+        expected.append(reference_volume(a, b))
+    if dimension == 3:
+        # Shared edges and nearly coincident faces from an actual TetGen remesh.
+        a = np.array([[.5000000000022637, 1., -10.],
+                      [.4999999999998543, 1., -9.489696420935509],
+                      [0., .5000000000007558, -10.],
+                      [.4999999999998609, 0., -9.489696420894388]])
+        b = np.array([[.5000000000022637, 1., -10.],
+                      [0., .5000000000007558, -10.],
+                      [.5000000000001494, 0., -10.],
+                      [.4999999999999998, .499999999999999, -9.489723737369077]])
+        pairs.append((a, b))
+        expected.append(reference_volume(a, b))
+        a = np.array([[0., .5000000252446245, -7.815959578308086],
+                      [0., .49999998222831776, -7.191948591508043],
+                      [.5000000534656855, 1., -7.191948802780597],
+                      [0., 1., -7.503954127483875]])
+        b = np.array([[0., .49999998222831776, -7.191948591508043],
+                      [.50000000966533, 1., -7.815959615957586],
+                      [0., .5000000252446245, -7.815959578308086],
+                      [0., 1., -7.503954127483875]])
+        pairs.append((a, b))
+        expected.append(reference_volume(a, b))
+        # A tetrahedron that an MMG remesh kept, against its copy in the new mesh,
+        # whose coordinates differ in the last place.
+        a = np.array([[.74999998381665256, .7500000118555008, -10.],
+                      [.50000001072470324, 1., -10.],
+                      [.50000000223933372, .50000003478627963, -10.],
+                      [.48439412002364574, .7498564414702279, -9.8441598611665153]])
+        b = np.array([[.74999998381665267, .7500000118555008, -10.],
+                      [.50000001072470324, 1., -10.],
+                      [.50000000223933383, .50000003478627975, -10.],
+                      [.48439412002364579, .74985644147022801, -9.8441598611665153]])
+        pairs.append((a, b))
+        expected.append(abs(np.linalg.det(a[1:]-a[0]))/6)
+        # A central mid-edge child and its parent at a large coordinate
+        # offset. The child occupies one eighth of the parent.
+        child = np.array([[1999.7593987985317, -999.81903938273945, -199.95953675301132],
+                          [2000.3303128945452, -999.77435369599243, -200.0272204664073],
+                          [2000.1234576705351, -999.68059688444134, -200.42272172842314],
+                          [1999.92305903944, -999.76920272397729, -199.97951914350364]])
+        parent = np.array([[1999.5590001674364, -999.90764522227539, -199.51633416809182],
+                           [1999.9597974296271, -999.73043354320339, -200.4027393379308],
+                           [2000.3735078776469, -999.91794716630545, -199.61173681389909],
+                           [2000.2871179114434, -999.6307602256793, -200.44270411891549]])
+        pairs.append((child, parent))
+        expected.append(abs(np.linalg.det(parent[1:]-parent[0]))/48)
+        # Repeat the perturbation far from the origin, where a coordinate ulp
+        # can move a vertex across the clipping tolerance of its local face.
+        for origin, ulps in (([0., 0., -10.], 4), ([600., -300., -60.], 2)):
+            for _ in range(40):
+                a = rng.normal(size=(4, 3))*.3+origin
+                det = abs(np.linalg.det(a[1:]-a[0]))
+                if det < 1e-3:
+                    continue
+                b = a.copy()
+                for index, steps in np.ndenumerate(rng.integers(-ulps, ulps+1, size=a.shape)):
+                    for _ in range(abs(steps)):
+                        b[index] = np.nextafter(b[index], np.sign(steps)*np.inf)
+                pairs.append((a, b))
+                expected.append(det/6)
+        # A sliver 1e-9 thick in x against itself, and unit tetrahedra 1e-6 apart
+        # in x: neither overlap may change with the depth z.
+        sliver = np.array([[0., 0., 0.], [1e-9, 0., 0.], [0., 1., 0.], [0., 0., 1.]])
+        for depth in (0., -1e6, -6.4e6):
+            shift = np.array([0., 0., depth])
+            pairs.append((sliver+shift, sliver+shift))
+            expected.append(1e-9/6)
+            pairs.append((unit+shift, unit+shift+[1e-6, 0., 0.]))
+            expected.append((1-1e-6)**3/6)
+        # A dyadic width stays exactly representable after translating
+        # along the same axis as the thin or separated region.
+        width = 2.**-29
+        sliver[1, 0] = width
+        for origin in (0., 2.**20):
+            shift = np.array([origin, 0., 0.])
+            thin = sliver + shift
+            a = unit + shift
+            b = a + [width, 0., 0.]
+            assert thin[1, 0] - thin[0, 0] == width and np.all(b[:, 0] - a[:, 0] == width)
+            pairs.extend(((thin, thin), (a, b)))
+            expected.extend((width/6, (1-width)**3/6))
+    return unit, pairs, expected
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
@@ -52,197 +261,11 @@ def main():
     rng = np.random.default_rng(20261109)
     records = []
     for dimension in (2, 3):
-        exe = output/f'overlap{dimension}d'
-        command = [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2',
-                   '-ffunction-sections', '-fdata-sections', '-Wno-unknown-pragmas',
-                   '-DGPP1X', '-DSOA', '-I'+str(ROOT), '-I'+str(ROOT/'nanoflann/include')]
-        if dimension == 3:
-            command.append('-DTHREED')
-        command.extend([str(ROOT/'tests/functional/hydromechanics/overlap_driver.cxx'),
-                        str(ROOT/'geometry.cxx'), str(ROOT/'utils.cxx'),
-                        # Unused sections, which refer to the rest of DES, are dropped.
-                        '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections',
-                        '-o', str(exe)])
-        run_solver(command, log=output / f'build-{dimension}d.log', check=True, timeout=120)
-        if dimension == 2:
-            # Two adjacent triangles whose shared endpoint differs by four ULPs.
-            # Exact rational clipping of the binary coordinates gives the area below.
-            a = np.array([float.fromhex(v) for v in (
-                '0x1.c1c6f6d91db99p+18', '-0x1.2a32870af1dc4p+14',
-                '0x1.c680f2cf4b161p+18', '-0x1.78639ae0fa36cp+14',
-                '0x1.c6fd39a94c1acp+18', '-0x1.2d35ce698955cp+14')]).reshape(3, 2)
-            b = np.array([float.fromhex(v) for v in (
-                '0x1.c1c6f6d91db99p+18', '-0x1.2a32870af1dc8p+14',
-                '0x1.c6fd39a94c1acp+18', '-0x1.2d35ce698955cp+14',
-                '0x1.c52f2293547c4p+18', '-0x1.c589063bbf28p+13')]).reshape(3, 2)
-            v, m = calculate(exe, [(a, b), (b, a)])
-            tol = 4*np.finfo(float).eps*np.ptp(a, axis=0).max()**2
-            np.testing.assert_allclose(v, 3.8832105611583745e-8, rtol=0, atol=tol)
-            np.testing.assert_allclose(m.sum(axis=(1, 2)), v, rtol=1e-12, atol=0)
-        unit = np.r_[np.zeros((1, dimension)), np.eye(dimension)]
-        pairs = [(unit, unit), (unit, unit+2), (unit, unit*.5),
-                 (unit, unit+np.eye(dimension)[0])]
-        expected = [1/math.factorial(dimension), 0,
-                    1/math.factorial(dimension)/2**dimension, 0]
-        for _ in range(120):
-            a, b = rng.normal(size=(2, dimension+1, dimension))
-            b += .2
-            if min(abs(np.linalg.det(x[1:]-x[0])) for x in (a, b)) < .01:
-                continue
-            pairs.append((a, b))
-            expected.append(reference_volume(a, b))
-        if dimension == 3:
-            # Shared edges and nearly coincident faces from an actual TetGen remesh.
-            a = np.array([[.5000000000022637, 1., -10.],
-                          [.4999999999998543, 1., -9.489696420935509],
-                          [0., .5000000000007558, -10.],
-                          [.4999999999998609, 0., -9.489696420894388]])
-            b = np.array([[.5000000000022637, 1., -10.],
-                          [0., .5000000000007558, -10.],
-                          [.5000000000001494, 0., -10.],
-                          [.4999999999999998, .499999999999999, -9.489723737369077]])
-            pairs.append((a, b))
-            expected.append(reference_volume(a, b))
-            a = np.array([[0., .5000000252446245, -7.815959578308086],
-                          [0., .49999998222831776, -7.191948591508043],
-                          [.5000000534656855, 1., -7.191948802780597],
-                          [0., 1., -7.503954127483875]])
-            b = np.array([[0., .49999998222831776, -7.191948591508043],
-                          [.50000000966533, 1., -7.815959615957586],
-                          [0., .5000000252446245, -7.815959578308086],
-                          [0., 1., -7.503954127483875]])
-            pairs.append((a, b))
-            expected.append(reference_volume(a, b))
-            # A tetrahedron that an MMG remesh kept, against its copy in the new mesh,
-            # whose coordinates differ in the last place.
-            a = np.array([[.74999998381665256, .7500000118555008, -10.],
-                          [.50000001072470324, 1., -10.],
-                          [.50000000223933372, .50000003478627963, -10.],
-                          [.48439412002364574, .7498564414702279, -9.8441598611665153]])
-            b = np.array([[.74999998381665267, .7500000118555008, -10.],
-                          [.50000001072470324, 1., -10.],
-                          [.50000000223933383, .50000003478627975, -10.],
-                          [.48439412002364579, .74985644147022801, -9.8441598611665153]])
-            pairs.append((a, b))
-            expected.append(abs(np.linalg.det(a[1:]-a[0]))/6)
-            # A central mid-edge child and its parent at a large coordinate
-            # offset. The child occupies one eighth of the parent.
-            child = np.array([[1999.7593987985317, -999.81903938273945, -199.95953675301132],
-                              [2000.3303128945452, -999.77435369599243, -200.0272204664073],
-                              [2000.1234576705351, -999.68059688444134, -200.42272172842314],
-                              [1999.92305903944, -999.76920272397729, -199.97951914350364]])
-            parent = np.array([[1999.5590001674364, -999.90764522227539, -199.51633416809182],
-                               [1999.9597974296271, -999.73043354320339, -200.4027393379308],
-                               [2000.3735078776469, -999.91794716630545, -199.61173681389909],
-                               [2000.2871179114434, -999.6307602256793, -200.44270411891549]])
-            pairs.append((child, parent))
-            expected.append(abs(np.linalg.det(parent[1:]-parent[0]))/48)
-            # Repeat the perturbation far from the origin, where a coordinate ulp
-            # can move a vertex across the clipping tolerance of its local face.
-            for origin, ulps in (([0., 0., -10.], 4), ([600., -300., -60.], 2)):
-                for _ in range(40):
-                    a = rng.normal(size=(4, 3))*.3+origin
-                    det = abs(np.linalg.det(a[1:]-a[0]))
-                    if det < 1e-3:
-                        continue
-                    b = a.copy()
-                    for index, steps in np.ndenumerate(rng.integers(-ulps, ulps+1, size=a.shape)):
-                        for _ in range(abs(steps)):
-                            b[index] = np.nextafter(b[index], np.sign(steps)*np.inf)
-                    pairs.append((a, b))
-                    expected.append(det/6)
-            # A sliver 1e-9 thick in x against itself, and unit tetrahedra 1e-6 apart
-            # in x: neither overlap may change with the depth z.
-            sliver = np.array([[0., 0., 0.], [1e-9, 0., 0.], [0., 1., 0.], [0., 0., 1.]])
-            for depth in (0., -1e6, -6.4e6):
-                shift = np.array([0., 0., depth])
-                pairs.append((sliver+shift, sliver+shift))
-                expected.append(1e-9/6)
-                pairs.append((unit+shift, unit+shift+[1e-6, 0., 0.]))
-                expected.append((1-1e-6)**3/6)
-            # A dyadic width stays exactly representable after translating
-            # along the same axis as the thin or separated region.
-            width = 2.**-29
-            sliver[1, 0] = width
-            for origin in (0., 2.**20):
-                shift = np.array([origin, 0., 0.])
-                thin = sliver + shift
-                a = unit + shift
-                b = a + [width, 0., 0.]
-                assert thin[1, 0] - thin[0, 0] == width and np.all(b[:, 0] - a[:, 0] == width)
-                pairs.extend(((thin, thin), (a, b)))
-                expected.extend((width/6, (1-width)**3/6))
-        # A nearly unchanged cell can put successive median-dual cuts
-        # on the same face. Every donor corner must still be used once.
-        # The smaller simplex is contained in the receiving one.
-        donor = []
-        for shrink in (0., 2.**-40, 2.**-24, 2.**-16, .03):
-            for i in range(1, dimension+1):
-                small = unit.copy()
-                small[i] *= 1-shrink
-                donor.append((small, unit))
-        if dimension == 3:
-            # A shifted, compressed boundary tetrahedron from the PT
-            # opening test. Its top face moves only in the x direction.
-            top = -0.024199999999999965
-            cell = np.array([[0., .5, top], [0., 1., top], [.5, .5, top], [0., .5, -.5121]])
-            small = cell.copy()
-            small[2, 0] = .49999996530564833
-            donor.append((small, cell))
-        n = dimension+1
-        pieces = overlap_output(exe, donor, '--corners').reshape(-1, n, n)
-        opposite = overlap_output(exe, [(y, x) for x, y in donor], '--corners').reshape(-1, n, n)
-        share = np.array([abs(np.linalg.det(x[1:]-x[0]))/math.factorial(n) for x, _ in donor])
-        np.testing.assert_allclose(pieces.sum(axis=1), np.repeat(share[:, None], n, axis=1), rtol=3e-11)
-        np.testing.assert_allclose(pieces, opposite.swapaxes(1, 2), atol=2e-12, rtol=3e-11)
-        if dimension == 2:
-            # A stationary endpoint may move by one ULP in global coordinates.
-            # The median duals touch at the base midpoint. Moving the right
-            # endpoint by d in local units opens a wedge of area d²/(2+4d).
-            triangle = unit + [8., 0.]
-            delta = 2.**-20
-            for scale in (2.**-10, 1., 2.**10):
-                contact = []
-                for shift in (0., np.spacing(triangle[1, 0]), delta):
-                    moved = triangle.copy()
-                    moved[1, 0] += shift
-                    moved[2, 0] -= .25
-                    contact.append((triangle*scale, moved*scale))
-                wedge = overlap_output(exe, contact, '--corners').reshape(-1, n, n)[:, 0, 1]
-                np.testing.assert_array_equal(wedge[:2], 0.)
-                np.testing.assert_allclose(wedge[2], scale**2 * delta**2 / (2+4*delta), rtol=2e-9)
-        volume, product = calculate(exe, pairs)
-        reverse, transpose = calculate(exe, [(b, a) for a, b in pairs])
-        np.testing.assert_allclose(volume, expected, rtol=2e-10, atol=2e-12)
-        np.testing.assert_allclose(volume, reverse, rtol=2e-10, atol=2e-12)
-        np.testing.assert_allclose(product.sum(axis=(1, 2)), volume, rtol=1e-12, atol=1e-14)
-        np.testing.assert_allclose(product, transpose.swapaxes(1, 2), rtol=1e-9, atol=2e-12)
-        first = overlap_output(exe, pairs, '--first-moments')
-        both = overlap_output(exe, pairs, '--both')
-        n = dimension+1
-        np.testing.assert_array_equal(first[:, 0], volume)
-        np.testing.assert_array_equal(both[:, :1+n*n], np.column_stack((volume, product.reshape(-1, n*n))))
-        np.testing.assert_array_equal(both[:, 1+n*n:], first[:, 1:])
-        np.testing.assert_allclose(first[:, 1:1+n], product.sum(axis=1), rtol=1e-11, atol=1e-14)
-        np.testing.assert_allclose(first[:, 1+n:], product.sum(axis=2), rtol=1e-11, atol=1e-14)
-        assert product.min() > -1e-12
-        n = dimension+1
-        np.testing.assert_allclose(product[0], (np.ones((n, n))+np.eye(n))/
-                                   (n*(n+1)*math.factorial(dimension)), rtol=1e-12, atol=1e-14)
-        for shift in (np.zeros(dimension), np.full(dimension, 1e6)):
-            for scale in (1e-3, 1., 1e3):
-                v, _ = calculate(exe, [(unit*scale+shift, unit*.5*scale+shift)])
-                np.testing.assert_allclose(v, scale**dimension/2**dimension/math.factorial(dimension),
-                                          rtol=2e-6 if shift.any() else 1e-12)
-        # The cap x >= 1/2 is a simplex scaled by 1/2 toward the x vertex.
-        clipped = overlap_output(exe, [(unit, unit), (unit, unit+[2.]*dimension)],
-                                 '--clipped-donor-moments')
-        cap = .5**dimension/math.factorial(dimension)
-        moments = np.full(n, cap/(2*n))
-        x_vertex = np.argmax(unit[:, 0])
-        moments[x_vertex] += .5*cap
-        np.testing.assert_allclose(clipped[0], np.r_[cap, moments], rtol=1e-12, atol=1e-14)
-        np.testing.assert_array_equal(clipped[1], np.zeros(n+1))
+        exe = build_driver(output, dimension)
+        check_shared_edge(dimension, exe)
+        unit, pairs, expected = overlap_cases(rng, dimension)
+        check_corner_volumes(dimension, exe, unit)
+        volume = check_overlap_moments(dimension, exe, unit, pairs, expected)
         records.append(dict(dimension=dimension, pairs=len(pairs),
                             max_volume_error=float(np.max(np.abs(volume-expected))),
                             executable_sha256=digest(exe)))

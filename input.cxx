@@ -2529,6 +2529,384 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
     }
 }
 
+static void read_pressure_boundaries(const opt::Registry &vm, Param &p)
+{
+    if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 2 ||
+        !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
+        die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
+    if (p.ic.pore_pressure_option == 1 &&
+        (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
+         p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))
+        die(EXIT_CONFIG_VALUE, "Linear initial pressure needs prescribed pressures on x0 and x1.");
+    for (int i = 0; i < nbdrytypes_hydro; ++i) {
+        if (p.bc.hbc_type[i] < hbc_no_flow || p.bc.hbc_type[i] > hbc_outward_flux)
+            die(EXIT_CONFIG_VALUE, "Hydraulic boundary types must be 0, 1, 2 or 3.");
+        const std::string side = side_name[i];
+        parse_period(vm, p.bc.num_hbc_period[i], "bc.num_hbc_period_" + side,
+                     "bc.hbc_period_" + side, p.bc.hbc_period_time[i],
+                     p.bc.hbc_period_ratio[i], YEAR2SEC);
+        if (!std::isfinite(p.bc.hbc_val[i]))
+            die(EXIT_CONFIG_VALUE, "Hydraulic face values must be finite.");
+        if (!vm.defaulted("bc.hbc_reference_depth_" + side)) {
+            if (p.bc.hbc_type[i] != hbc_prescribed_pressure || !std::isfinite(p.bc.hbc_reference_depth[i]))
+                die(EXIT_CONFIG_VALUE, "A hydraulic reference depth requires boundary type 2 and a finite depth.");
+            p.bc.hbc_hydrostatic |= 1U << i;
+        }
+        require_finite({&p.bc.hbc_period_time[i], &p.bc.hbc_period_ratio[i]},
+                       "Hydraulic period data must be finite.");
+    }
+}
+
+static void read_wells(const opt::Registry &vm, Param &p)
+{
+    if (p.bc.num_wells == 0) return;
+    if (! p.control.has_hydraulic_diffusion) {
+        die(EXIT_CONFIG_VALUE, "fluid_source.num_wells > 0 requires control.has_hydraulic_diffusion.");
+    }
+    const char *nw = "fluid_source.num_wells";
+    get_numbers(vm, "fluid_source.well_x", p.bc.well_x, p.bc.num_wells, nw);
+#ifdef THREED
+    get_numbers(vm, "fluid_source.well_y", p.bc.well_y, p.bc.num_wells, nw);
+#endif
+    get_numbers(vm, "fluid_source.well_screen_top", p.bc.well_z_top, p.bc.num_wells, nw);
+    get_numbers(vm, "fluid_source.well_screen_bottom", p.bc.well_z_bottom, p.bc.num_wells, nw);
+    get_numbers(vm, "fluid_source.well_rate", p.bc.well_rate, p.bc.num_wells, nw);
+    for (int w = 0; w < p.bc.num_wells; ++w) {
+        if (! (p.bc.well_z_bottom[w] < p.bc.well_z_top[w]) ||
+            ! std::isfinite(p.bc.well_z_top[w] - p.bc.well_z_bottom[w]) ||
+            ! std::isfinite(p.bc.well_rate[w])) {
+            std::cerr << "Error: well " << w << " needs well_screen_bottom < well_screen_top and a finite well_rate.\n";
+            die(EXIT_CONFIG_VALUE);
+        }
+    }
+    parse_period(vm, p.bc.num_well_period, "fluid_source.num_well_period",
+                 "fluid_source.well_period", p.bc.well_period_time,
+                 p.bc.well_period_ratio, YEAR2SEC);
+    require_finite({&p.bc.well_x, &p.bc.well_y, &p.bc.well_z_top,
+                    &p.bc.well_z_bottom, &p.bc.well_rate,
+                    &p.bc.well_period_time, &p.bc.well_period_ratio},
+                   "Well coordinates, rates and period table entries must be finite.");
+}
+
+static bool read_reference_porosity(const opt::Registry &vm, Param &p, const char *nmat_key)
+{
+    const bool legacy_porosity = !vm.defaulted("mat.porosity");
+    if (vm.as<int>("ic.porosity_option") != 0)
+        die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type).");
+    if (legacy_porosity && !vm.defaulted("ic.porosity_by_mattype"))
+        die(EXIT_CONFIG_VALUE, "Specify only ic.porosity_by_mattype or mat.porosity.");
+    auto &reference = p.mat.permeability_reference_porosity;
+    const bool has_reference_porosity = read_numbers(vm.str("mat.reference_porosity"), reference, 0) != 0;
+    const bool has_legacy_permeability_reference = read_numbers(vm.str("mat.permeability_reference_porosity"), reference, 0) != 0;
+    if (has_reference_porosity && has_legacy_permeability_reference)
+        die(EXIT_CONFIG_VALUE, "Specify only mat.reference_porosity or mat.permeability_reference_porosity.");
+    if (has_reference_porosity || has_legacy_permeability_reference)
+        get_numbers(vm, has_reference_porosity ? "mat.reference_porosity" : "mat.permeability_reference_porosity",
+                    reference, p.mat.nmat, nmat_key, true);
+    if (has_reference_porosity && !legacy_porosity && vm.defaulted("ic.porosity_by_mattype"))
+        p.ic.porosity = reference;
+    else
+        get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity_by_mattype",
+                    p.ic.porosity, p.mat.nmat, nmat_key, true);
+    if (reference.empty()) reference = p.ic.porosity;
+    if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
+                     [](double phi) { return phi >= 0 && phi <= 1; }))
+        die(EXIT_CONFIG_VALUE, "Initial porosity must be between 0 and 1.");
+    if (p.control.has_hydraulic_diffusion)
+        check_phase_transition_porosity(p);
+    return has_reference_porosity;
+}
+
+static void read_pore_properties(const opt::Registry &vm, Param &p, const char *nmat_key)
+{
+    get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.pore_recovery_energy", p.mat.pore_recovery_energy, p.mat.nmat, nmat_key, true);
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const double tau = p.mat.pore_recovery_time[m], t0 = p.mat.pore_recovery_temperature[m];
+        const double energy = p.mat.pore_recovery_energy[m];
+        if (!(tau >= 0 && std::isfinite(tau) && t0 > 0 && std::isfinite(t0) &&
+              energy >= 0 && std::isfinite(energy)))
+            die(EXIT_CONFIG_VALUE, "Pore recovery requires finite nonnegative time/activation energy and positive reference temperature.");
+        if (tau > 0 && (p.control.porosity_evolution_option != 1 ||
+                        !(p.mat.rheol_type & MatProps::rh_plastic) ||
+                        !p.control.has_poroelastic_pressure_feedback))
+            die(EXIT_CONFIG_VALUE, "Pore recovery requires porosity_evolution_option=1, plastic rheology and coupled pressure feedback.");
+    }
+    for (double exponent : p.mat.permeability_exponent)
+        if (!(exponent > 0 && std::isfinite(exponent)))
+            die(EXIT_CONFIG_VALUE, "mat.permeability_exponent must be positive and finite.");
+    get_numbers(vm, "mat.dual_porosity_storage", p.mat.dual_porosity_storage, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.dual_porosity_exchange", p.mat.dual_porosity_exchange, p.mat.nmat, nmat_key, true);
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const double c = p.mat.dual_porosity_storage[m], h = p.mat.dual_porosity_exchange[m];
+        if (!(std::isfinite(c) && c >= 0 && std::isfinite(h) && h >= 0) ||
+            (h > 0 && !(c > 0 && p.control.has_hydraulic_diffusion)))
+            die(EXIT_CONFIG_VALUE, "Matrix exchange requires positive storage and active hydraulic transport.");
+    }
+}
+
+static void read_strength_coupling(const opt::Registry &vm, Param &p, const char *nmat_key)
+{
+    get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
+    if (vm.count("mat.critical_porosity") && !vm.defaulted("mat.critical_state_porosity"))
+        die(EXIT_CONFIG_VALUE, "Specify only mat.critical_state_porosity or mat.critical_porosity.");
+    get_numbers(vm, vm.count("mat.critical_porosity") ? "mat.critical_porosity" : "mat.critical_state_porosity",
+                p.mat.critical_state_porosity, p.mat.nmat, nmat_key, true);
+    resolve_dilation_limits(p);
+}
+
+static void check_hydraulic_coupling(const Param &p)
+{
+    for (int m = 0; m < p.mat.nmat; ++m)
+        if (p.control.has_thermal_pressurization &&
+            !(std::isfinite(p.mat.alpha[m]) && std::isfinite(p.mat.fluid_alpha[m])))
+            die(EXIT_CONFIG_VALUE, "Thermal expansivities must be finite.");
+    if (p.control.has_thermal_pressurization && !(p.mat.rheol_type & MatProps::rh_elastic))
+        die(EXIT_CONFIG_VALUE, "Thermal pressurization requires a rheology with elastic bulk response.");
+    if (p.control.has_darcy_heat_advection && !p.control.has_hydraulic_diffusion)
+        die(EXIT_CONFIG_VALUE, "Darcy heat advection requires has_hydraulic_diffusion=true.");
+    if (p.control.has_darcy_thermal_buoyancy) {
+        if (!p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires has_hydraulic_diffusion=true.");
+        for (int m = 0; m < p.mat.nmat; ++m)
+            if (!std::isfinite(p.mat.fluid_alpha[m]))
+                die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires finite mat.fluid_alpha.");
+    }
+    if (p.control.has_thermal_pressurization &&
+        !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
+        die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
+    if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 2 ||
+        p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 2)
+        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1 or 2; mat.permeability_evolution_option must be 0, 1 or 2.");
+    if (p.mat.permeability_evolution_option && !p.control.porosity_evolution_option)
+        die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");
+    if (p.control.porosity_evolution_option == 2 && !(p.mat.rheol_type & MatProps::rh_plastic))
+        std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";
+    if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
+        die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
+    if (p.control.fluid_mass_option == 1) {
+        if (p.mesh.conservative_temperature_remap)
+            die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "
+                "Set mesh.conservative_temperature_remap=false to use the finite-density heat budget.");
+        if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
+              p.control.is_quasi_static && p.control.porosity_evolution_option != 0 &&
+              (p.mat.rheol_type & MatProps::rh_elastic)))
+            die(EXIT_CONFIG_VALUE,"Finite-density content requires coupled quasistatic hydraulics, evolving porosity and elastic bulk response.");
+        if (has_temperature_transport(p) &&
+            !(p.control.has_thermal_pressurization && p.control.has_darcy_heat_advection))
+            die(EXIT_CONFIG_VALUE,"Finite-density heat transport requires thermal pressurization and fluid thermal advection.");
+        if (p.control.surface_process_option != 0 ||
+            (p.mat.nmat > 1 && p.mat.phase_change_option != 0) ||
+            std::any_of(p.mat.dual_porosity_exchange.begin(),p.mat.dual_porosity_exchange.end(),[](double h) { return h > 0; }))
+            die(EXIT_CONFIG_VALUE,"Finite-density content does not yet support surface processes, phase conversion or matrix exchange.");
+        for (int m = 0; m < p.mat.nmat; ++m) {
+            if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
+                  p.mat.alpha[m] >= 0 && std::isfinite(p.mat.alpha[m]) &&
+                  p.mat.fluid_alpha[m] >= 0 && std::isfinite(p.mat.fluid_alpha[m]) &&
+                  p.mat.heat_capacity[m] >= 0 && std::isfinite(p.mat.heat_capacity[m]) &&
+                  p.mat.fluid_heat_capacity[m] > 0 && std::isfinite(p.mat.fluid_heat_capacity[m])))
+                die(EXIT_CONFIG_VALUE,"Finite-density content requires positive solid density/fluid heat capacity and nonnegative solid heat capacity.");
+            if (p.mat.fluid_rho0[m] != p.mat.fluid_rho0[0] ||
+                p.mat.fluid_bulk_modulus[m] != p.mat.fluid_bulk_modulus[0] ||
+                p.mat.fluid_alpha[m] != p.mat.fluid_alpha[0] ||
+                p.mat.fluid_heat_capacity[m] != p.mat.fluid_heat_capacity[0] ||
+                p.mat.fluid_visc[m] != p.mat.fluid_visc[0])
+                die(EXIT_CONFIG_VALUE,"Finite-density content requires one common fluid across solid materials.");
+        }
+    }
+    if (p.control.porosity_evolution_option && !p.control.has_hydraulic_diffusion)
+        die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require has_hydraulic_diffusion=true.");
+}
+
+static void resolve_biot_storage(const opt::Registry &vm, Param &p,
+                                 const double_vec &grain_bulk, bool has_grain_bulk, bool has_biot)
+{
+    const auto positive = [](double x) { return x > 0 && std::isfinite(x); };
+    p.mat.grain_compressibility.resize(p.mat.nmat);
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const double phi = p.ic.porosity[m];
+        const double kd = p.mat.bulk_modulus[m];
+        const double failure_coeff = p.mat.failure_pressure_coeff[m];
+        const double ref = p.mat.permeability_reference_porosity[m];
+        if (p.control.porosity_evolution_option && !(phi >= 0 && phi < 1))
+            die_error(EXIT_CONFIG_VALUE, "Evolving porosity requires 0 <= ic.porosity_by_mattype < 1. "
+                      "Material ", m, " has porosity ", phi, ".");
+        if (p.mat.permeability_evolution_option &&
+            (!(ref >= 0 && ref < 1) || (ref == 0 && p.mat.hydraulic_perm[m] > 0)))
+            die(EXIT_CONFIG_VALUE, "Evolving positive permeability requires 0 < mat.reference_porosity < 1.");
+        if (!positive(kd) ||
+            !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
+            !positive(p.mat.fluid_bulk_modulus[m]) ||
+            !positive(p.mat.fluid_visc[m]) ||
+            !positive(p.mat.fluid_rho0[m]) ||
+            !(p.mat.hydraulic_perm[m] >= 0 && std::isfinite(p.mat.hydraulic_perm[m])) ||
+            !(failure_coeff >= 0 && std::isfinite(failure_coeff))) {
+            std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
+            die(EXIT_CONFIG_VALUE,
+                "Hydraulics requires nonnegative finite failure_pressure_coeff, "
+                "positive finite bulk moduli, fluid_visc and fluid_rho0, "
+                "and nonnegative finite shear_modulus and hydraulic_perm.");
+        }
+        double &alpha = p.mat.biot_coeff[m];
+        if (phi == 0 && p.control.porosity_evolution_option) {
+            if (!p.control.fluid_mass_option || !p.mat.ti_stiffness.empty() || !(p.mat.shear_modulus[m] > 0))
+                die_error(EXIT_CONFIG_VALUE,"Material ", m, " has porosity 0. Pore creation requires finite-density flow "
+                    "and isotropic stiffness with positive shear modulus.");
+            if (p.control.has_moving_mesh && p.mat.nmat > 1 && !p.mesh.conservative_material_remap) {
+                if (!vm.defaulted("mesh.conservative_material_remap"))
+                    die(EXIT_CONFIG_VALUE,"Remapping created pores across materials requires mesh.conservative_material_remap=true.");
+                p.mesh.conservative_material_remap = true;
+                std::cout << "Enabling conservative material remapping for initially intact solids.\n";
+            }
+            if (p.mat.pore_recovery_time[m] > 0)
+                die(EXIT_CONFIG_VALUE,"Pore recovery requires pre-existing porosity in that material.");
+            if ((has_biot && alpha != 0) || (has_grain_bulk && grain_bulk[m] != kd))
+                die(EXIT_CONFIG_VALUE,"An intact zero-porosity material requires biot_coeff=0 and Kd=Ks.");
+            alpha = 0;
+            p.mat.grain_compressibility[m] = 1/kd;
+            // Without a porous measurement, ordinary spherical DEM
+            // is the unscaled member of the same family.
+            if (p.mat.frames.empty()) p.mat.frames.resize(p.mat.nmat);
+            auto &curve = p.mat.frames[m];
+            if (!curve.porosity_at_zero_stiffness) curve = FrameCurve{kd,p.mat.shear_modulus[m],1.};
+            continue;
+        }
+        if (phi == 0) {
+            alpha = 0;
+            p.mat.failure_pressure_coeff[m] = 0;
+            p.mat.hydraulic_perm[m] = 0;
+            p.mat.dual_porosity_storage[m] = p.mat.dual_porosity_exchange[m] = 0;
+            continue;
+        }
+        // A TI skeleton has the Biot tensor alpha_ij = delta_ij - C_ijkk / (3 K_s)
+        // (Cheng, 1997), which is the scalar delta_ij only for incompressible grains.
+        if (!p.mat.ti_stiffness.empty() && (has_grain_bulk || alpha != 1))
+            die(EXIT_CONFIG_VALUE, "TI stiffness with hydraulics requires incompressible grains: "
+                                   "biot_coeff = 1 and no bulk_modulus_s.");
+        double &beta_s = p.mat.grain_compressibility[m];
+        if (has_grain_bulk) {
+            const double ks = grain_bulk[m];
+            alpha = checked_biot(m, kd, ks, has_biot, alpha);
+            beta_s = 1 / ks;
+        } else {
+            beta_s = (1 - alpha) / kd;
+        }
+        if (!(phi <= alpha && alpha <= 1 && std::isfinite(beta_s))) {
+            std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
+            die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < porosity <= biot_coeff <= 1 and finite grain compressibility.");
+        }
+    }
+}
+
+static void check_heat_capacity(const Param &p, bool has_retention)
+{
+    if (!has_retention && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
+        for (int m = 0; m < p.mat.nmat; ++m) {
+            const double phi = p.ic.porosity[m];
+            const double cs = p.mat.heat_capacity[m], cf = p.mat.fluid_heat_capacity[m];
+            const double solid = p.mat.rho0[m] * cs;
+            const double capacity = phi > 0 ? (1-phi)*solid + phi*p.mat.fluid_rho0[m]*cf : solid;
+            if (!(cs >= 0 && std::isfinite(cs) &&
+                  (phi == 0 || (cf > 0 && std::isfinite(cf))) &&
+                  capacity > 0 && std::isfinite(capacity) &&
+                  p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
+                die(EXIT_CONFIG_VALUE, "Saturated heat transport requires nonnegative solid capacity and conductivity, positive fluid capacity in porous material, and positive bulk capacity.");
+        }
+    } else if (p.heat_point_sources.enabled) {
+        for (int m = 0; m < p.mat.nmat; ++m)
+            if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
+                  p.mat.heat_capacity[m] > 0 && std::isfinite(p.mat.heat_capacity[m]) &&
+                  p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
+                die(EXIT_CONFIG_VALUE, "Heat sources require positive finite solid density/capacity and nonnegative conductivity.");
+    }
+}
+
+static bool read_saturation_laws(const opt::Registry &vm, Param &p, const char *nmat_key)
+{
+    get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.pore_saturation_alpha", p.mat.pore_saturation_alpha, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.pore_saturation_n", p.mat.pore_saturation_n, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.pore_saturation_residual", p.mat.pore_saturation_residual, p.mat.nmat, nmat_key, true);
+    bool active = false;
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const int model = p.mat.pore_saturation_option[m];
+        if (model < 0 || model > 3)
+            die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option must be 0, 1, 2 or 3.");
+        if (model == 0) continue;
+        active = true;
+        const double a = p.mat.pore_saturation_alpha[m], n = p.mat.pore_saturation_n[m];
+        const double sr = p.mat.pore_saturation_residual[m];
+        if (!(a > 0 && std::isfinite(a)) || !(sr >= 0 && sr < 1) ||
+            (model == 1 && !(n > 1 && std::isfinite(n))) ||
+            (model == 2 && !(n > 0 && std::isfinite(n))) ||
+            !(p.ic.porosity[m] > 0)) {
+            std::cerr << "Invalid pore saturation properties for material " << m << ".\n";
+            die(EXIT_CONFIG_VALUE,
+                "Pore saturation laws require finite alpha > 0, 0 <= pore_saturation_residual < 1, "
+                "porosity > 0, and pore_saturation_n > 1 (van Genuchten) or > 0 (Brooks-Corey).");
+        }
+    }
+    if (active && !p.control.has_hydraulic_diffusion)
+        die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
+    if (active && (!p.mat.ti_stiffness.empty() || !p.mat.ti_viscosity_ratios.empty() ||
+                   !p.mat.permeability_shapes.empty()))
+        die(EXIT_CONFIG_VALUE,
+            "TI rheology and permeability tensors require fully saturated pores.");
+    const int storage = p.mat.pore_saturation_storage_option;
+    if (storage != 0 && storage != 1)
+        die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
+    // With option 1 the content slope of a node at residual saturation
+    // keeps this storage, which must stay positive.
+    for (int m = 0; active && storage == 1 && p.control.fluid_mass_option == 0 && m < p.mat.nmat; ++m) {
+        if (p.mat.pore_saturation_option[m] == 0) continue;
+        const double phi = p.ic.porosity[m];
+        const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
+                             phi * p.mat.pore_saturation_residual[m] / p.mat.fluid_bulk_modulus[m];
+        if (!(floor > 0)) {
+            std::cerr << "Invalid pore saturation storage for material " << m << ".\n";
+            die(EXIT_CONFIG_VALUE,
+                "mat.pore_saturation_storage_option = 1 requires (biot_coeff - porosity)/bulk_modulus_s "
+                "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
+        }
+    }
+    const bool exchange = std::any_of(p.mat.dual_porosity_exchange.begin(), p.mat.dual_porosity_exchange.end(),
+                                      [](double h) { return h > 0; });
+    if (active && p.control.porosity_evolution_option && p.control.fluid_mass_option == 0)
+        die(EXIT_CONFIG_VALUE, "Evolving porosity with retention requires control.fluid_mass_option=1.");
+    if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
+        die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling or matrix exchange.");
+    return active;
+}
+
+static void resolve_hydraulic_materials(const opt::Registry &vm, Param &p, const char *nmat_key, bool has_reference_porosity)
+{
+    const auto &reference = p.mat.permeability_reference_porosity;
+    const bool has_grain_bulk = vm.count("mat.bulk_modulus_s") != 0;
+    const bool has_biot = !vm.defaulted("mat.biot_coeff");
+    double_vec grain_bulk;
+    if (has_grain_bulk)
+        get_numbers(vm, "mat.bulk_modulus_s", grain_bulk, p.mat.nmat, nmat_key, true);
+    for (int m = 0; m < p.mat.nmat; ++m) {
+        const double phi = p.ic.porosity[m];
+        const double a = has_grain_bulk ? 1-p.mat.bulk_modulus[m]/grain_bulk[m] : p.mat.biot_coeff[m];
+        if (has_reference_porosity && reference[m] != phi) {
+            initialize_reference_material(p,m,reference[m],has_biot,grain_bulk);
+        } else if (p.control.fluid_mass_option == 1 && phi > 0 && phi < a && a < 1 &&
+                   p.mat.shear_modulus[m] > 0 && p.mat.ti_stiffness.empty()) {
+            // A permeability-only measurement cannot set the frame calibration.
+            initialize_reference_material(p,m,phi,has_biot,grain_bulk);
+        }
+    }
+
+    check_hydraulic_coupling(p);
+    if (p.control.has_hydraulic_diffusion)
+        resolve_biot_storage(vm, p, grain_bulk, has_grain_bulk, has_biot);
+    const bool has_retention = read_saturation_laws(vm, p, nmat_key);
+    check_heat_capacity(p, has_retention);
+}
+
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
@@ -3450,60 +3828,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (p.bc.num_wells < 0) {
             die(EXIT_CONFIG_VALUE, "fluid_source.num_wells must be >= 0.");
         }
-        {
-            if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 2 ||
-                !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
-                die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
-            if (p.ic.pore_pressure_option == 1 &&
-                (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
-                 p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))
-                die(EXIT_CONFIG_VALUE, "Linear initial pressure needs prescribed pressures on x0 and x1.");
-        }
-        for (int i = 0; i < nbdrytypes_hydro; ++i) {
-            if (p.bc.hbc_type[i] < hbc_no_flow || p.bc.hbc_type[i] > hbc_outward_flux)
-                die(EXIT_CONFIG_VALUE, "Hydraulic boundary types must be 0, 1, 2 or 3.");
-            const std::string side = side_name[i];
-            parse_period(vm, p.bc.num_hbc_period[i], "bc.num_hbc_period_" + side,
-                         "bc.hbc_period_" + side, p.bc.hbc_period_time[i],
-                         p.bc.hbc_period_ratio[i], YEAR2SEC);
-            if (!std::isfinite(p.bc.hbc_val[i]))
-                die(EXIT_CONFIG_VALUE, "Hydraulic face values must be finite.");
-            if (!vm.defaulted("bc.hbc_reference_depth_" + side)) {
-                if (p.bc.hbc_type[i] != hbc_prescribed_pressure || !std::isfinite(p.bc.hbc_reference_depth[i]))
-                    die(EXIT_CONFIG_VALUE, "A hydraulic reference depth requires boundary type 2 and a finite depth.");
-                p.bc.hbc_hydrostatic |= 1U << i;
-            }
-            require_finite({&p.bc.hbc_period_time[i], &p.bc.hbc_period_ratio[i]},
-                           "Hydraulic period data must be finite.");
-        }
-        if (p.bc.num_wells > 0) {
-            if (! p.control.has_hydraulic_diffusion) {
-                die(EXIT_CONFIG_VALUE, "fluid_source.num_wells > 0 requires control.has_hydraulic_diffusion.");
-            }
-            const char *nw = "fluid_source.num_wells";
-            get_numbers(vm, "fluid_source.well_x", p.bc.well_x, p.bc.num_wells, nw);
-#ifdef THREED
-            get_numbers(vm, "fluid_source.well_y", p.bc.well_y, p.bc.num_wells, nw);
-#endif
-            get_numbers(vm, "fluid_source.well_screen_top", p.bc.well_z_top, p.bc.num_wells, nw);
-            get_numbers(vm, "fluid_source.well_screen_bottom", p.bc.well_z_bottom, p.bc.num_wells, nw);
-            get_numbers(vm, "fluid_source.well_rate", p.bc.well_rate, p.bc.num_wells, nw);
-            for (int w = 0; w < p.bc.num_wells; ++w) {
-                if (! (p.bc.well_z_bottom[w] < p.bc.well_z_top[w]) ||
-                    ! std::isfinite(p.bc.well_z_top[w] - p.bc.well_z_bottom[w]) ||
-                    ! std::isfinite(p.bc.well_rate[w])) {
-                    std::cerr << "Error: well " << w << " needs well_screen_bottom < well_screen_top and a finite well_rate.\n";
-                    die(EXIT_CONFIG_VALUE);
-                }
-            }
-            parse_period(vm, p.bc.num_well_period, "fluid_source.num_well_period",
-                         "fluid_source.well_period", p.bc.well_period_time,
-                         p.bc.well_period_ratio, YEAR2SEC);
-            require_finite({&p.bc.well_x, &p.bc.well_y, &p.bc.well_z_top,
-                            &p.bc.well_z_bottom, &p.bc.well_rate,
-                            &p.bc.well_period_time, &p.bc.well_period_ratio},
-                           "Well coordinates, rates and period table entries must be finite.");
-        }
+        read_pressure_boundaries(vm, p);
+        read_wells(vm, p);
 
         if (p.ic.nhlayer < 0) {
             die(EXIT_CONFIG_VALUE, "ic.num_radiogenic_heat_layer must be >= 0.");
@@ -3587,295 +3913,18 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     "overstress at each remesh; use it only with mat.duvaut_lions_time = 0.");
         }
 
-        // Hydraulic parameters
-        const bool legacy_porosity = !vm.defaulted("mat.porosity");
-        if (vm.as<int>("ic.porosity_option") != 0)
-            die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type).");
-        if (legacy_porosity && !vm.defaulted("ic.porosity_by_mattype"))
-            die(EXIT_CONFIG_VALUE, "Specify only ic.porosity_by_mattype or mat.porosity.");
-        auto &reference = p.mat.permeability_reference_porosity;
-        const bool common = read_numbers(vm.str("mat.reference_porosity"), reference, 0) != 0;
-        const bool perm_only = read_numbers(vm.str("mat.permeability_reference_porosity"), reference, 0) != 0;
-        if (common && perm_only)
-            die(EXIT_CONFIG_VALUE, "Specify only mat.reference_porosity or mat.permeability_reference_porosity.");
-        if (common || perm_only)
-            get_numbers(vm, common ? "mat.reference_porosity" : "mat.permeability_reference_porosity",
-                        reference, p.mat.nmat, nmat_key, true);
-        if (common && !legacy_porosity && vm.defaulted("ic.porosity_by_mattype"))
-            p.ic.porosity = reference;
-        else
-            get_numbers(vm, legacy_porosity ? "mat.porosity" : "ic.porosity_by_mattype",
-                        p.ic.porosity, p.mat.nmat, nmat_key, true);
-        if (reference.empty()) reference = p.ic.porosity;
-        if (!std::all_of(p.ic.porosity.begin(), p.ic.porosity.end(),
-                         [](double phi) { return phi >= 0 && phi <= 1; }))
-            die(EXIT_CONFIG_VALUE, "Initial porosity must be between 0 and 1.");
-        if (p.control.has_hydraulic_diffusion)
-            check_phase_transition_porosity(p);
+        const bool has_reference_porosity = read_reference_porosity(vm, p, nmat_key);
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.pore_recovery_time", p.mat.pore_recovery_time, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.pore_recovery_temperature", p.mat.pore_recovery_temperature, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.pore_recovery_energy", p.mat.pore_recovery_energy, p.mat.nmat, nmat_key, true);
-        for (int m = 0; m < p.mat.nmat; ++m) {
-            const double tau = p.mat.pore_recovery_time[m], t0 = p.mat.pore_recovery_temperature[m];
-            const double energy = p.mat.pore_recovery_energy[m];
-            if (!(tau >= 0 && std::isfinite(tau) && t0 > 0 && std::isfinite(t0) &&
-                  energy >= 0 && std::isfinite(energy)))
-                die(EXIT_CONFIG_VALUE, "Pore recovery requires finite nonnegative time/activation energy and positive reference temperature.");
-            if (tau > 0 && (p.control.porosity_evolution_option != 1 ||
-                            !(p.mat.rheol_type & MatProps::rh_plastic) ||
-                            !p.control.has_poroelastic_pressure_feedback))
-                die(EXIT_CONFIG_VALUE, "Pore recovery requires porosity_evolution_option=1, plastic rheology and coupled pressure feedback.");
-        }
-        for (double exponent : p.mat.permeability_exponent)
-            if (!(exponent > 0 && std::isfinite(exponent)))
-                die(EXIT_CONFIG_VALUE, "mat.permeability_exponent must be positive and finite.");
-        get_numbers(vm, "mat.dual_porosity_storage", p.mat.dual_porosity_storage, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.dual_porosity_exchange", p.mat.dual_porosity_exchange, p.mat.nmat, nmat_key, true);
-        for (int m = 0; m < p.mat.nmat; ++m) {
-            const double c = p.mat.dual_porosity_storage[m], h = p.mat.dual_porosity_exchange[m];
-            if (!(std::isfinite(c) && c >= 0 && std::isfinite(h) && h >= 0) ||
-                (h > 0 && !(c > 0 && p.control.has_hydraulic_diffusion)))
-                die(EXIT_CONFIG_VALUE, "Matrix exchange requires positive storage and active hydraulic transport.");
-        }
+        read_pore_properties(vm, p, nmat_key);
         get_numbers(vm, "mat.fluid_rho0", p.mat.fluid_rho0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_heat_capacity", p.mat.fluid_heat_capacity, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_alpha", p.mat.fluid_alpha, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_bulk_modulus", p.mat.fluid_bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.fluid_visc", p.mat.fluid_visc, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
-        if (vm.count("mat.critical_porosity") && !vm.defaulted("mat.critical_state_porosity"))
-            die(EXIT_CONFIG_VALUE, "Specify only mat.critical_state_porosity or mat.critical_porosity.");
-        get_numbers(vm, vm.count("mat.critical_porosity") ? "mat.critical_porosity" : "mat.critical_state_porosity",
-                    p.mat.critical_state_porosity, p.mat.nmat, nmat_key, true);
-        resolve_dilation_limits(p);
-        const bool has_grain_bulk = vm.count("mat.bulk_modulus_s") != 0;
-        const bool has_biot = !vm.defaulted("mat.biot_coeff");
-        double_vec grain_bulk;
-        if (has_grain_bulk)
-            get_numbers(vm, "mat.bulk_modulus_s", grain_bulk, p.mat.nmat, nmat_key, true);
-        for (int m = 0; m < p.mat.nmat; ++m) {
-            const double phi = p.ic.porosity[m];
-            const double a = has_grain_bulk ? 1-p.mat.bulk_modulus[m]/grain_bulk[m] : p.mat.biot_coeff[m];
-            if (common && reference[m] != phi) {
-                initialize_reference_material(p,m,reference[m],has_biot,grain_bulk);
-            } else if (p.control.fluid_mass_option == 1 && phi > 0 && phi < a && a < 1 &&
-                       p.mat.shear_modulus[m] > 0 && p.mat.ti_stiffness.empty()) {
-                // A permeability-only measurement cannot set the frame calibration.
-                initialize_reference_material(p,m,phi,has_biot,grain_bulk);
-            }
-        }
-        for (int m = 0; m < p.mat.nmat; ++m)
-            if (p.control.has_thermal_pressurization &&
-                !(std::isfinite(p.mat.alpha[m]) && std::isfinite(p.mat.fluid_alpha[m])))
-                die(EXIT_CONFIG_VALUE, "Thermal expansivities must be finite.");
-        if (p.control.has_thermal_pressurization && !(p.mat.rheol_type & MatProps::rh_elastic))
-            die(EXIT_CONFIG_VALUE, "Thermal pressurization requires a rheology with elastic bulk response.");
-        if (p.control.has_darcy_heat_advection && !p.control.has_hydraulic_diffusion)
-            die(EXIT_CONFIG_VALUE, "Darcy heat advection requires has_hydraulic_diffusion=true.");
-        if (p.control.has_darcy_thermal_buoyancy) {
-            if (!p.control.has_hydraulic_diffusion)
-                die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires has_hydraulic_diffusion=true.");
-            for (int m = 0; m < p.mat.nmat; ++m)
-                if (!std::isfinite(p.mat.fluid_alpha[m]))
-                    die(EXIT_CONFIG_VALUE, "Darcy thermal buoyancy requires finite mat.fluid_alpha.");
-        }
-        if (p.control.has_thermal_pressurization &&
-            !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
-            die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
-        if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 2 ||
-            p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 2)
-            die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1 or 2; mat.permeability_evolution_option must be 0, 1 or 2.");
-        if (p.mat.permeability_evolution_option && !p.control.porosity_evolution_option)
-            die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");
-        if (p.control.porosity_evolution_option == 2 && !(p.mat.rheol_type & MatProps::rh_plastic))
-            std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";
-        if (p.control.fluid_mass_option < 0 || p.control.fluid_mass_option > 1)
-            die(EXIT_CONFIG_VALUE,"control.fluid_mass_option must be 0 or 1.");
-        if (p.control.fluid_mass_option == 1) {
-            if (p.mesh.conservative_temperature_remap)
-                die(EXIT_CONFIG_VALUE, "Finite-density remapping already restores sensible heat. "
-                    "Set mesh.conservative_temperature_remap=false to use the finite-density heat budget.");
-            if (!(p.control.has_hydraulic_diffusion && p.control.has_poroelastic_pressure_feedback &&
-                  p.control.is_quasi_static && p.control.porosity_evolution_option != 0 &&
-                  (p.mat.rheol_type & MatProps::rh_elastic)))
-                die(EXIT_CONFIG_VALUE,"Finite-density content requires coupled quasistatic hydraulics, evolving porosity and elastic bulk response.");
-            if (has_temperature_transport(p) &&
-                !(p.control.has_thermal_pressurization && p.control.has_darcy_heat_advection))
-                die(EXIT_CONFIG_VALUE,"Finite-density heat transport requires thermal pressurization and fluid thermal advection.");
-            if (p.control.surface_process_option != 0 ||
-                (p.mat.nmat > 1 && p.mat.phase_change_option != 0) ||
-                std::any_of(p.mat.dual_porosity_exchange.begin(),p.mat.dual_porosity_exchange.end(),[](double h) { return h > 0; }))
-                die(EXIT_CONFIG_VALUE,"Finite-density content does not yet support surface processes, phase conversion or matrix exchange.");
-            for (int m = 0; m < p.mat.nmat; ++m) {
-                if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
-                      p.mat.alpha[m] >= 0 && std::isfinite(p.mat.alpha[m]) &&
-                      p.mat.fluid_alpha[m] >= 0 && std::isfinite(p.mat.fluid_alpha[m]) &&
-                      p.mat.heat_capacity[m] >= 0 && std::isfinite(p.mat.heat_capacity[m]) &&
-                      p.mat.fluid_heat_capacity[m] > 0 && std::isfinite(p.mat.fluid_heat_capacity[m])))
-                    die(EXIT_CONFIG_VALUE,"Finite-density content requires positive solid density/fluid heat capacity and nonnegative solid heat capacity.");
-                if (p.mat.fluid_rho0[m] != p.mat.fluid_rho0[0] ||
-                    p.mat.fluid_bulk_modulus[m] != p.mat.fluid_bulk_modulus[0] ||
-                    p.mat.fluid_alpha[m] != p.mat.fluid_alpha[0] ||
-                    p.mat.fluid_heat_capacity[m] != p.mat.fluid_heat_capacity[0] ||
-                    p.mat.fluid_visc[m] != p.mat.fluid_visc[0])
-                    die(EXIT_CONFIG_VALUE,"Finite-density content requires one common fluid across solid materials.");
-            }
-        }
-        if (p.control.porosity_evolution_option && !p.control.has_hydraulic_diffusion)
-            die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require has_hydraulic_diffusion=true.");
-        if (p.control.has_hydraulic_diffusion) {
-            const auto positive = [](double x) { return x > 0 && std::isfinite(x); };
-            p.mat.grain_compressibility.resize(p.mat.nmat);
-            for (int m = 0; m < p.mat.nmat; ++m) {
-                const double phi = p.ic.porosity[m];
-                const double kd = p.mat.bulk_modulus[m];
-                const double failure_coeff = p.mat.failure_pressure_coeff[m];
-                const double ref = p.mat.permeability_reference_porosity[m];
-                if (p.control.porosity_evolution_option && !(phi >= 0 && phi < 1))
-                    die_error(EXIT_CONFIG_VALUE, "Evolving porosity requires 0 <= ic.porosity_by_mattype < 1. "
-                              "Material ", m, " has porosity ", phi, ".");
-                if (p.mat.permeability_evolution_option &&
-                    (!(ref >= 0 && ref < 1) || (ref == 0 && p.mat.hydraulic_perm[m] > 0)))
-                    die(EXIT_CONFIG_VALUE, "Evolving positive permeability requires 0 < mat.reference_porosity < 1.");
-                if (!positive(kd) ||
-                    !(p.mat.shear_modulus[m] >= 0 && std::isfinite(p.mat.shear_modulus[m])) ||
-                    !positive(p.mat.fluid_bulk_modulus[m]) ||
-                    !positive(p.mat.fluid_visc[m]) ||
-                    !positive(p.mat.fluid_rho0[m]) ||
-                    !(p.mat.hydraulic_perm[m] >= 0 && std::isfinite(p.mat.hydraulic_perm[m])) ||
-                    !(failure_coeff >= 0 && std::isfinite(failure_coeff))) {
-                    std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
-                    die(EXIT_CONFIG_VALUE,
-                        "Hydraulics requires nonnegative finite failure_pressure_coeff, "
-                        "positive finite bulk moduli, fluid_visc and fluid_rho0, "
-                        "and nonnegative finite shear_modulus and hydraulic_perm.");
-                }
-                double &alpha = p.mat.biot_coeff[m];
-                if (phi == 0 && p.control.porosity_evolution_option) {
-                    if (!p.control.fluid_mass_option || !p.mat.ti_stiffness.empty() || !(p.mat.shear_modulus[m] > 0))
-                        die_error(EXIT_CONFIG_VALUE,"Material ", m, " has porosity 0. Pore creation requires finite-density flow "
-                            "and isotropic stiffness with positive shear modulus.");
-                    if (p.control.has_moving_mesh && p.mat.nmat > 1 && !p.mesh.conservative_material_remap) {
-                        if (!vm.defaulted("mesh.conservative_material_remap"))
-                            die(EXIT_CONFIG_VALUE,"Remapping created pores across materials requires mesh.conservative_material_remap=true.");
-                        p.mesh.conservative_material_remap = true;
-                        std::cout << "Enabling conservative material remapping for initially intact solids.\n";
-                    }
-                    if (p.mat.pore_recovery_time[m] > 0)
-                        die(EXIT_CONFIG_VALUE,"Pore recovery requires pre-existing porosity in that material.");
-                    if ((has_biot && alpha != 0) || (has_grain_bulk && grain_bulk[m] != kd))
-                        die(EXIT_CONFIG_VALUE,"An intact zero-porosity material requires biot_coeff=0 and Kd=Ks.");
-                    alpha = 0;
-                    p.mat.grain_compressibility[m] = 1/kd;
-                    // Without a porous measurement, ordinary spherical DEM
-                    // is the unscaled member of the same family.
-                    if (p.mat.frames.empty()) p.mat.frames.resize(p.mat.nmat);
-                    auto &curve = p.mat.frames[m];
-                    if (!curve.limit) curve = FrameCurve{kd,p.mat.shear_modulus[m],1.};
-                    continue;
-                }
-                if (phi == 0) {
-                    alpha = 0;
-                    p.mat.failure_pressure_coeff[m] = 0;
-                    p.mat.hydraulic_perm[m] = 0;
-                    p.mat.dual_porosity_storage[m] = p.mat.dual_porosity_exchange[m] = 0;
-                    continue;
-                }
-                // A TI skeleton has the Biot tensor alpha_ij = delta_ij - C_ijkk / (3 K_s)
-                // (Cheng, 1997), which is the scalar delta_ij only for incompressible grains.
-                if (!p.mat.ti_stiffness.empty() && (has_grain_bulk || alpha != 1))
-                    die(EXIT_CONFIG_VALUE, "TI stiffness with hydraulics requires incompressible grains: "
-                                           "biot_coeff = 1 and no bulk_modulus_s.");
-                double &beta_s = p.mat.grain_compressibility[m];
-                if (has_grain_bulk) {
-                    const double ks = grain_bulk[m];
-                    alpha = checked_biot(m, kd, ks, has_biot, alpha);
-                    beta_s = 1 / ks;
-                } else {
-                    beta_s = (1 - alpha) / kd;
-                }
-                if (!(phi <= alpha && alpha <= 1 && std::isfinite(beta_s))) {
-                    std::cerr << "Invalid hydraulic properties for material " << m << ".\n";
-                    die(EXIT_CONFIG_VALUE, "Hydraulics requires 0 < porosity <= biot_coeff <= 1 and finite grain compressibility.");
-                }
-            }
-        }
-        get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.pore_saturation_alpha", p.mat.pore_saturation_alpha, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.pore_saturation_n", p.mat.pore_saturation_n, p.mat.nmat, nmat_key, true);
-        get_numbers(vm, "mat.pore_saturation_residual", p.mat.pore_saturation_residual, p.mat.nmat, nmat_key, true);
-        {
-            bool active = false;
-            for (int m = 0; m < p.mat.nmat; ++m) {
-                const int model = p.mat.pore_saturation_option[m];
-                if (model < 0 || model > 3)
-                    die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option must be 0, 1, 2 or 3.");
-                if (model == 0) continue;
-                active = true;
-                const double a = p.mat.pore_saturation_alpha[m], n = p.mat.pore_saturation_n[m];
-                const double sr = p.mat.pore_saturation_residual[m];
-                if (!(a > 0 && std::isfinite(a)) || !(sr >= 0 && sr < 1) ||
-                    (model == 1 && !(n > 1 && std::isfinite(n))) ||
-                    (model == 2 && !(n > 0 && std::isfinite(n))) ||
-                    !(p.ic.porosity[m] > 0)) {
-                    std::cerr << "Invalid pore saturation properties for material " << m << ".\n";
-                    die(EXIT_CONFIG_VALUE,
-                        "Pore saturation laws require finite alpha > 0, 0 <= pore_saturation_residual < 1, "
-                        "porosity > 0, and pore_saturation_n > 1 (van Genuchten) or > 0 (Brooks-Corey).");
-                }
-            }
-            if (active && !p.control.has_hydraulic_diffusion)
-                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 requires has_hydraulic_diffusion=true.");
-            if (active && (!p.mat.ti_stiffness.empty() || !p.mat.ti_viscosity_ratios.empty() ||
-                           !p.mat.permeability_shapes.empty()))
-                die(EXIT_CONFIG_VALUE,
-                    "TI rheology and permeability tensors require fully saturated pores.");
-            const int storage = p.mat.pore_saturation_storage_option;
-            if (storage != 0 && storage != 1)
-                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_storage_option must be 0 or 1.");
-            // With option 1 the content slope of a node at residual saturation
-            // keeps this storage, which must stay positive.
-            for (int m = 0; active && storage == 1 && p.control.fluid_mass_option == 0 && m < p.mat.nmat; ++m) {
-                if (p.mat.pore_saturation_option[m] == 0) continue;
-                const double phi = p.ic.porosity[m];
-                const double floor = (p.mat.biot_coeff[m] - phi) * p.mat.grain_compressibility[m] +
-                                     phi * p.mat.pore_saturation_residual[m] / p.mat.fluid_bulk_modulus[m];
-                if (!(floor > 0)) {
-                    std::cerr << "Invalid pore saturation storage for material " << m << ".\n";
-                    die(EXIT_CONFIG_VALUE,
-                        "mat.pore_saturation_storage_option = 1 requires (biot_coeff - porosity)/bulk_modulus_s "
-                        "+ porosity*pore_saturation_residual/fluid_bulk_modulus > 0 for unsaturated materials.");
-                }
-            }
-            const bool exchange = std::any_of(p.mat.dual_porosity_exchange.begin(), p.mat.dual_porosity_exchange.end(),
-                                              [](double h) { return h > 0; });
-            if (active && p.control.porosity_evolution_option && p.control.fluid_mass_option == 0)
-                die(EXIT_CONFIG_VALUE, "Evolving porosity with retention requires control.fluid_mass_option=1.");
-            if (active && (p.control.has_thermal_pressurization || p.control.has_darcy_heat_advection || exchange))
-                die(EXIT_CONFIG_VALUE, "mat.pore_saturation_option > 0 does not yet support thermal coupling or matrix exchange.");
-            if (!active && p.control.has_hydraulic_diffusion && has_temperature_transport(p)) {
-                for (int m = 0; m < p.mat.nmat; ++m) {
-                    const double phi = p.ic.porosity[m];
-                    const double cs = p.mat.heat_capacity[m], cf = p.mat.fluid_heat_capacity[m];
-                    const double solid = p.mat.rho0[m] * cs;
-                    const double capacity = phi > 0 ? (1-phi)*solid + phi*p.mat.fluid_rho0[m]*cf : solid;
-                    if (!(cs >= 0 && std::isfinite(cs) &&
-                          (phi == 0 || (cf > 0 && std::isfinite(cf))) &&
-                          capacity > 0 && std::isfinite(capacity) &&
-                          p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
-                        die(EXIT_CONFIG_VALUE, "Saturated heat transport requires nonnegative solid capacity and conductivity, positive fluid capacity in porous material, and positive bulk capacity.");
-                }
-            } else if (p.heat_point_sources.enabled) {
-                for (int m = 0; m < p.mat.nmat; ++m)
-                    if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
-                          p.mat.heat_capacity[m] > 0 && std::isfinite(p.mat.heat_capacity[m]) &&
-                          p.mat.therm_cond[m] >= 0 && std::isfinite(p.mat.therm_cond[m])))
-                        die(EXIT_CONFIG_VALUE, "Heat sources require positive finite solid density/capacity and nonnegative conductivity.");
-            }
-        }
+        read_strength_coupling(vm, p, nmat_key);
+        resolve_hydraulic_materials(vm, p, nmat_key, has_reference_porosity);
+
         // Rate-and-state friction parameters
         get_numbers(vm, "mat.direct_a", p.mat.direct_a, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.evolution_b", p.mat.evolution_b, p.mat.nmat, nmat_key, true);
