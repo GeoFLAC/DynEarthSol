@@ -420,6 +420,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   temperature per node, a file has no nodes or elements, a node number is out
   of range, a node is in no element or an element has no area or volume, and
   with exit 20 when a file does not open ([#167]).
+- `--list-fields` prints every field with the steps in which it can change, the
+  calls that change it, which file saves it and how a restart gets it back, and
+  the functions that a run must call.
+  `doc/field-table.md` says how to add a field ([#242]).
+- `make fieldcheck=1`, off by default and on in CI, stops a run with exit code 60
+  if a frame, a restart or a remesh loses a field, a call is missing or out of
+  order, a field changes in another step or call than those of its row, or a
+  derived field is out of date. Every build warns if a restart meets a known gap
+  ([#242]).
 
 ### Changed
 
@@ -1514,3 +1523,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
+[#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
