@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Run the functional tests of CI, several at a time.
+"""Run the functional tests of CI.
 
     run_tests.py 2|3 [--jobs N] [--only TEXT] [--list]
 
 Needs dynearthsol2d or dynearthsol3d in the repository root. To add a test, add a row to TESTS.
-A row starts when a core is free, in the order of the table: put a long test near the top. A test
+The rows start in the order of the table, --jobs at a time: put a long test near the top. A test
 runs in tests/functional on one thread, and writes only to a temporary folder or to {out}, a path
 of its own that does not exist yet. A test that needs more threads or another build is a step in
 .github/workflows/functional-tests.yml.
@@ -25,7 +25,7 @@ HERE = Path(__file__).resolve().parent
 MASS = 'python3 hydromechanics/check_mass.py {exe} {out} --cases '
 RESTART_2D = 'python3 restart_every_frame.py {exe} 2d-ep-irregular.cfg {out} --set sim.has_output_during_remeshing=yes '
 
-# Dimensions, name, command. {exe} is the executable, {nd} the dimension.
+# Dimensions, name, command. {exe} is the executable, {nd} the dimension, {two} is 2, or 1 with --jobs 1.
 TESTS = [
     # One run, restarted from each frame, also those before and after a remesh; it also checks the
     # Python readers. The geotherm and thermal expansion make the remesh's bottom-temperature reset
@@ -35,7 +35,7 @@ TESTS = [
     # viscous law gives about 1e20-1e22 Pa s, inside the limits, so the resumed remesh's viscosity
     # reads the step's strain rate; it then fails if the frame holds only the averaged one.
     ('2', 'restart from every frame, with averaged output, viscosity, monitor points and a geotherm', RESTART_2D + '''
-        --jobs 2 --set sim.is_outputting_averaged_fields=yes
+        --jobs {two} --set sim.is_outputting_averaged_fields=yes
         --set monitor.enabled=yes --set monitor.num_points=2 --set 'monitor.points_x=[30e3, 50e3]'
         --set 'monitor.points_z=[-2e3, -5e3]' --set monitor.remesh_output=both
         --set monitor.step_interval=500 --set monitor.output_stress=yes
@@ -145,8 +145,7 @@ def run(command):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('ndims', choices=('2', '3'))
-    parser.add_argument('--jobs', type=int, default=min(6, os.cpu_count() or 1),
-                        help='Tests that run at a time (default: the cores, at most 6)')
+    parser.add_argument('--jobs', type=int, default=1, help='Tests that run at a time (default: 1)')
     parser.add_argument('--only', default='', metavar='TEXT', help='Only the tests with TEXT in their name')
     parser.add_argument('--list', action='store_true', help='Print the names, run nothing')
     args = parser.parse_args()
@@ -162,7 +161,8 @@ def main():
     work = Path(tempfile.mkdtemp(prefix='des-tests-'))
     start, failed = time.time(), []
     with ThreadPoolExecutor(args.jobs) as pool:
-        runs = {pool.submit(run, ' '.join(command.split()).format(exe=exe, nd=args.ndims, out=work / str(i))): name
+        runs = {pool.submit(run, ' '.join(command.split()).format(
+                    exe=exe, nd=args.ndims, out=work / str(i), two=min(2, args.jobs))): name
                 for i, (name, command) in enumerate(tests)}
         for future in as_completed(runs):
             code, output, seconds = future.result()

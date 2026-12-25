@@ -56,7 +56,7 @@ jobs:
       run: make -j ndims=2 opt=2 openmp=1
 
     - name: run the 2D tests
-      run: python3 run_tests.py 2
+      run: python3 run_tests.py 2 --jobs 4
 
     # compare.py tolerates reduction round-off (<1e-8) but fails on race-sized divergence or
     # NaN. Two runs with 4 threads: races are schedule-dependent and one clean pass is weak
@@ -98,7 +98,7 @@ jobs:
       run: make -j ndims=3 opt=2 openmp=1
 
     - name: run the 3D tests
-      run: python3 run_tests.py 3
+      run: python3 run_tests.py 3 --jobs 4
 
     # Last: it deletes the build that the tests above run.
     - name: make 3d opt=-1
