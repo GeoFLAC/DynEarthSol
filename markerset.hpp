@@ -37,6 +37,10 @@ public:
                                  int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
                             int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    // Markers for the rock that entered through the restored bottom since the last mesh check, whose
+    // thickness is -DHACC at the bottom nodes. Goes after correct_boundary_marker().
+    void add_inflow_markers(const Variables& var, const double_vec& volume, const double_vec& dhacc,
+                            int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void remap_marker(const Variables &var, const double *m_coord, const int e, int &new_elem, double *new_eta, int &inc);
     void append_random_marker_in_elem( int el, int mt, int genesis, int seed);
     void append_random_marker_in_elem( int el, int mt, double time, int genesis);
@@ -140,9 +144,9 @@ private:
     double_vec *_slope;
     // origin of markers:
     // 0: IC,
-    // 1: remeshing replenishment,
+    // 1: remeshing replenishment, or inflow through a restored bottom,
     // 2: depositon,
-    // 3: erosional replenishment with nn,
+    // 3: replenishment with nn after erosion, or after outflow through a restored bottom,
     // 4: erosional replenishment with interpolation
     int_vec *_genesis;
     // temporary storage

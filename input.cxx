@@ -930,8 +930,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
         ("bc.has_winkler_bottom_restore", opt::value<bool>(&p.bc.has_winkler_bottom_restore)->default_value(false),
          "Put the bottom nodes back on z = -mesh.zlength in each step? Rock then crosses the bottom, where "
-         "without this the bottom moves until a remesh restores it. The rock that enters takes the material "
-         "and the deviatoric stress of its element, and no plastic strain; markers follow "
+         "without this the bottom moves until a remesh restores it. The rock that enters takes the material, "
+         "the deviatoric stress and the marker density of its element, and no plastic strain; markers follow "
          "every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
          "each step the temperature that a remesh gives it (see mesh.remeshing_option). Needs mesh.remeshing_option 1 or "
          "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "

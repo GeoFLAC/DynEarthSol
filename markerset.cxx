@@ -1801,6 +1801,75 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
 }
 
 
+void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volume, const double_vec& dhacc,
+                                   int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    AMD_vec added;
+    for (const auto &[e, f] : *var.bfacets[iboundz0]) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        int nodes[NODES_PER_FACET];
+        double rise = 0;
+        for (int k = 0; k < NODES_PER_FACET; ++k) {
+            nodes[k] = conn[NODE_OF_FACET[f][k]];
+            rise -= dhacc[nodes[k]] / NODES_PER_FACET;
+        }
+        if (rise <= 0) continue;
+        ConstArrayIndirectAccessor facet = var.coord->view_const(nodes);
+        const double entered = rise * compute_area_facet(facet);
+        const double share = entered / (NDIMS * volume[e]);     // of the element's height
+        if (!(share < 1))
+            die_error(EXIT_MESH_QUALITY, "Since the last mesh check, the rock that entered through the bottom "
+                      "filled the whole height of element ", e, ". Lower mesh.quality_check_step_interval or "
+                      "ic.isostasy_adjustment_time_in_yr.");
+
+        // The element narrows upward, and its markers fill the part above the new rock, which gets the
+        // same density. Part of the new rock is in the elements beside this one. The fraction of a
+        // marker becomes one with that probability, so no volume is carried over.
+        const double expected = markers_in_elem[e].size() * entered / (volume[e] * std::pow(1 - share, NDIMS));
+        std::mt19937 generator(e + var.steps);
+        std::uniform_real_distribution<double> uniform(0., 1.);
+        int count = static_cast<int>(expected);
+        if (uniform(generator) < expected - count) ++count;
+
+        const Barycentric_transformation bary(var.coord->view_const(conn), volume[e]);
+        for (int i = 0; i < count; ++i) {
+            // Uniform on the facet (normalized exponential weights) and over the thickness.
+            double weight[NODES_PER_FACET], sum = 0, point[NDIMS] = {}, eta[NDIMS];
+            for (double &w : weight) sum += w = -std::log(1. - uniform(generator));
+            for (int k = 0; k < NODES_PER_FACET; ++k)
+                for (int d = 0; d < NDIMS; ++d) point[d] += facet[k][d] * weight[k] / sum;
+            const double height = uniform(generator) * rise;
+            point[NDIMS-1] += height;
+
+            AppendMarkerData marker;
+            marker.elem = e;
+            bary.transform(point, 0, eta);
+            int found = bary.is_inside(eta);
+            if (!found) remap_marker(var, point, e, marker.elem, eta, found);
+            if (!found) {   // beyond a leaning side wall: back down to the facet
+                point[NDIMS-1] -= height;
+                bary.transform(point, 0, eta);
+            }
+            marker.eta[NDIMS] = 1;
+            for (int d = 0; d < NDIMS; ++d) {
+                marker.eta[d] = eta[d];
+                marker.eta[NDIMS] -= eta[d];
+            }
+            marker.mattype = dominant_material(elemmarkers[e]);
+            marker.genesis = 1;
+            added.push_back(marker);
+        }
+    }
+    append_markers(added);
+    const int first = _nmarkers - added.size();
+    for (std::size_t i = 0; i < added.size(); ++i) {
+        ++elemmarkers[added[i].elem][added[i].mattype];
+        markers_in_elem[added[i].elem].push_back(first + i);
+    }
+}
+
+
 void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
                    const conn_t &old_connectivity, const SplitParents &split)
 {

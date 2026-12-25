@@ -2620,8 +2620,9 @@ static bool boundary_moves_pending(const Variables& var)
 }
 
 // At a mesh check or before a remesh: puts the markers of the boundary elements back at their places
-// in the rock, from the moves that dhacc accumulates, deletes those left outside, and adds sediment
-// markers for the deposited volume, which edvacc_surf accumulates.
+// in the rock, from the moves that dhacc accumulates, deletes those left outside, and adds markers for
+// the new rock: sediment for the deposited volume, which edvacc_surf accumulates, and the inflow at
+// the bottom.
 static void correct_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
                                      const double_vec& volume, std::vector<MarkerSet*> &markersets,
                                      int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
@@ -2643,6 +2644,8 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
     if (deposit_markers)
         markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                          edvacc, elemmarkers, markers_in_elem);
+    if (param.bc.has_winkler_bottom_restore)
+        markersets[0]->add_inflow_markers(var, volume, dhacc, elemmarkers, markers_in_elem);
     if (move_markers) {
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, dhacc) if(var.nnode >= min_threaded_loop)
