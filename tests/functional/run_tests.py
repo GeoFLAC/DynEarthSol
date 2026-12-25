@@ -100,7 +100,7 @@ TESTS = [
     ('3', 'stress remapping: hinge modes',
      'python3 check_stress_remap.py {exe} {exe} {out} --ndims 3 --case all-free --resolution .26'),
     ('2', 'linear Biot content through remeshing', 'python3 hydromechanics/check_fluid_remap.py {exe} {out}'),
-    ('2', 'exact simplex overlap moments', 'python3 hydromechanics/check_overlap.py overlap'),
+    ('2', 'exact simplex overlap moments', 'python3 hydromechanics/check_overlap.py {out}'),
 
     ('23', 'hydraulic subcycling', 'python3 hydromechanics/check_hydraulic_multirate.py {exe} {out} {nd}'),
     ('23', 'Darcy flux output', 'python3 hydromechanics/check_darcy_flux.py {exe}'),
