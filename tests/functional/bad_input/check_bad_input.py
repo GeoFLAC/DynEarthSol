@@ -35,6 +35,7 @@ BASE_CFG = HERE.parent / "plane_strain_elastic" / "plane_strain_elastic.cfg"
 EXIT_CONFIG = 10
 EXIT_CONFIG_VALUE = 11
 EXIT_CONFIG_DATA = 12
+EXIT_MESH_QUALITY = 42
 
 # Part of the message for a key or section name that is not letters, digits and _
 NAME_RULE = "letters, digits and _"
@@ -320,8 +321,37 @@ REJECTED += [
      EXIT_CONFIG_VALUE, "Thermal pressurization requires isotropic elastic stiffness"),
 ]
 
+def bottom_restore(*changes):
+    """A box on a restored Winkler bottom, which the solver accepts, with (old, new) lines changed."""
+    lines = {"gravity = 0": "gravity = 10", "remeshing_option = 0": "remeshing_option = 1",
+             "has_moving_mesh = no": "has_moving_mesh = yes",
+             "has_winkler_foundation = no": "has_winkler_foundation = yes\nhas_winkler_bottom_restore = yes",
+             **dict(changes)}
+    return chain(*(replace(old, new) for old, new in lines.items()))
+
+
+REJECTED += [
+    (f"bc.has_winkler_bottom_restore with {new.strip()}".replace("\n", ", "), bottom_restore((old, new)),
+     EXIT_CONFIG_VALUE, "bc.has_winkler_bottom_restore needs " + needs)
+    for old, new, needs in (
+        ("gravity = 0", "gravity = 0 ", "bc.has_winkler_foundation = yes and gravity"),
+        ("has_winkler_foundation = no", "has_winkler_foundation = no\nhas_winkler_bottom_restore = yes",
+         "bc.has_winkler_foundation = yes and gravity"),
+        ("has_moving_mesh = no", "has_moving_mesh = no ", "control.has_moving_mesh = yes"),
+        ("remeshing_option = 0", "remeshing_option = 12", "mesh.remeshing_option 1 or 13"),
+        ("has_water_loading = no", "has_water_loading = no\nwinkler_delta_rho = 10", "bc.winkler_delta_rho = 0"),
+        ("has_elastic_foundation = no", "has_elastic_foundation = yes", "bc.has_elastic_foundation = no"),
+        ("resolution = 0.25", "resolution = 0.25\nremesh_bottom_material = 0", "mesh.remesh_bottom_material = -1"),
+        ("rheology_type = elastic", "rheology_type = viscous", "another mat.rheology_type than viscous"),
+        ("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = yes", "control.has_hydraulic_diffusion = no"),
+    )]
+REJECTED.append(("bc.has_winkler_bottom_restore with one layer of elements",
+                 bottom_restore(("resolution = 0.25", "resolution = 1")),
+                 EXIT_MESH_QUALITY, "touches the top and the bottom"))
+
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
+    ("bc.has_winkler_bottom_restore", bottom_restore(), None),
     ("unchanged config", lambda t: t, None),
     ("mesh.smallest_size = 0 on a fixed Triangle mesh", mesh_options(smallest_size="0"), None),
     ("comment after a value and after a list",
