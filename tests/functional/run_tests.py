@@ -6,8 +6,8 @@
 Needs dynearthsol2d or dynearthsol3d in the repository root. To add a test, add a row to TESTS.
 The rows start in the order of the table, --jobs at a time: put a long test near the top. A test
 runs in tests/functional on one thread, and writes only to a temporary folder or to {out}, a path
-of its own that does not exist yet. A test that needs more threads or another build is a step in
-.github/workflows/functional-tests.yml.
+of its own that does not exist yet. A test that needs more threads or other make variables is a
+step in .github/workflows/functional-tests.yml.
 
 A failure does not stop the other tests. Its output is printed, and the exit code is 1.
 """
@@ -121,7 +121,7 @@ TESTS = [
      'python3 plane_strain_elastic/run_plane_strain_viscous.py {exe}'),
     ('2', 'plane-strain phase changes read the mean of the three normal stresses',
      'python3 plane_strain_elastic/run_plane_strain_phase_pressure.py {exe}'),
-    ('2', 'stress of surface elements follows their volume change and growth',
+    ('2', 'stress of surface elements follows their volume change and growth, markers under option 101',
      'python3 surface_volume/check_surface_volume.py {exe}'),
     ('2', 'homogeneous initial stress', 'python3 initial_stress/check_initial_stress.py --exe {exe}'),
     ('23', 'reference pressure and initial stress under relief and water loading',

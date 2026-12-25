@@ -164,12 +164,16 @@ jobs:
           gospl_driver/examples/gaussian-weakzone-3d-with-gospl.cfg > runs/t.cfg
         grep -qx 'max_steps = 400' runs/t.cfg
         grep -q '^gospl_coupling_frequency = 200\b' runs/t.cfg
+        # A mesh check would clear dhacc, which the test below reads.
+        grep -q '^quality_check_step_interval = 2000\b' runs/t.cfg
         cp gospl_driver/examples/gospl_config_gaussian_weakzone_3D.yml runs/
         docker run --rm --network none -v "$PWD/runs":/home/human/DynEarthSol/runs des-test bash -lc '
           set -e
           cd runs
           ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
+          # The last frame still holds the change by GoSPL that a mesh check gives to the markers.
+          python -c "import h5py; f = h5py.File(\"gaussian-weakzone-3d.save.000001.vtkhdf\"); assert abs(f[\"dhacc\"][...]).max() > 0, \"dhacc is zero: the change by GoSPL does not reach the markers\""
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;
