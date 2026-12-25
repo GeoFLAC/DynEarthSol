@@ -126,6 +126,8 @@ TESTS = [
     ('2', 'markers after a restart with another mesh check interval',
      'python3 surface_volume/check_restart_markers.py {exe} {out}'),
     ('23', "markers under a surface process of the user's own", 'python3 surface_volume/check_own_process.py --ndims {nd}'),
+    ('23', 'exact flow through a restored Winkler bottom',
+     'python3 bottom_restore/check_bottom_restore.py {exe} {out} --ndims {nd}'),
     ('2', 'homogeneous initial stress', 'python3 initial_stress/check_initial_stress.py --exe {exe}'),
     ('23', 'reference pressure and initial stress under relief and water loading',
      'python3 initial_stress/check_topo_ref_pressure.py --exe {exe} --ndims {nd}'),
