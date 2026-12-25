@@ -403,11 +403,9 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
-def check_remesh_viscosity(exe, out):
-    # Without activation energy or volume, the creep law needs only the strain rate, so the frame
-    # before the remesh and the one after it must both follow the law with their own strain rate.
-    # No element reaches a viscosity limit here.
-    exponent, coefficient = 3., 6e-20
+def creeping_remesh(exponent=3., coefficient=6e-20):
+    """A viscous run with one remesh, at its last step. The creep law has no activation energy or
+    volume, so it needs only the strain rate. No element reaches a viscosity limit."""
     cfg = read_config(ROOT/'tests/functional/2d-ep-irregular.cfg')
     cfg['sim'].update(modelname='creep', max_steps='200', output_step_interval='200',
                       has_output_during_remeshing='yes')
@@ -416,7 +414,13 @@ def check_remesh_viscosity(exe, out):
     cfg['mat'].update(rheology_type='elasto-visco-plastic', visc_exponent=f'[{exponent}]',
                       visc_coefficient=f'[{coefficient}]', visc_activation_energy='[0]',
                       visc_activation_volume='[0]', min_viscosity='1e18', max_viscosity='1e24')
-    run_des(exe, out, 'input', cfg)
+    return cfg
+
+
+def check_remesh_viscosity(exe, out):
+    # The frame before the remesh and the one after it follow the law with their own strain rate.
+    exponent, coefficient = 3., 6e-20
+    run_des(exe, out, 'input', creeping_remesh(exponent, coefficient))
     model = Dynearthsol(str(out/'creep'))
     for row in check_remesh_frames(out/'creep')[1:]:
         rate = model.read_field(row['frame'], 'strain-rate')
@@ -424,6 +428,22 @@ def check_remesh_viscosity(exe, out):
         law = .25e6 * (.75*coefficient)**(-1/exponent) * rate**(1/exponent - 1)
         np.testing.assert_allclose(model.read_field(row['frame'], 'viscosity').ravel(), law,
                                    rtol=1e-9, err_msg=f"viscosity of frame {row['frame']}")
+
+
+def check_monitor_after_remesh(exe, out):
+    # The monitor's row after a remesh does not depend on whether the run also writes a frame there.
+    rows = {}
+    for frames in ('yes', 'no'):
+        cfg = creeping_remesh()
+        cfg['sim']['has_output_during_remeshing'] = frames
+        cfg['monitor'] = dict(enabled='yes', num_points='1', points_x='[30e3]', points_z='[-5e3]',
+                              step_interval='200', remesh_output='both', output_force='yes',
+                              output_strain_rate='yes', output_viscosity='yes')
+        run_des(exe, out/frames, 'input', cfg)
+        files = sorted((out/frames).glob('*.csv'))
+        assert files, 'No monitor file'
+        rows[frames] = [file.read_text() for file in files]
+    assert rows['yes'] == rows['no'], 'The monitor row after a remesh needs frames around the remesh'
 
 
 def main():
@@ -449,6 +469,7 @@ def main():
     cases = 'explicit/GVS'
     if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.
         check_remesh_viscosity(exe, out/'remesh-viscosity')
+        check_monitor_after_remesh(exe, out/'remesh-monitor')
         check_regular_rows(exe, out/'regular-rows')
         check_surface_plastic_strain(exe, out/'surface-strain')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
