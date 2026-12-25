@@ -332,12 +332,14 @@ def main():
     case = parser.add_mutually_exclusive_group()
     case.add_argument('--study', action='store_true', help='Run only the prescribed RSF shear-cell study.')
     case.add_argument('--ti-maxwell', action='store_true', help='Run the CPU TI Maxwell relaxation and restart check.')
-    parser.add_argument('--coupled', action='store_true', help='Include sealed porosity and fluid thermal expansion.')
+    parser.add_argument('--coupled', action='store_true', help='With --study, include sealed porosity and fluid thermal expansion.')
     parser.add_argument('--dt', type=float, default=.005)
     parser.add_argument('--steps', type=int, default=12)
     parser.add_argument('--legacy-executable', type=Path,
                         help='Version 1 executable for wet conduction and nonzero-step restart.')
     args = parser.parse_args()
+    if args.coupled and not args.study:
+        parser.error('--coupled requires --study')
     exe, folder = args.executable.resolve(), args.output.resolve()
     if args.ti_maxwell:
         folder.mkdir(parents=True, exist_ok=False)
