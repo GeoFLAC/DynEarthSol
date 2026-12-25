@@ -43,23 +43,19 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 // Intersecting supports must leave the top nodes' vertical motion free.
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel);
 void apply_platen_force(const Param& param, const Variables& var, array_t& force);
-// save_surface_element_volumes(var, *var.volume_old) goes before the surface move and
-// restore_top_volumes after correct_surface_element, which reads the saved volumes:
-// surface_processes and the MPI surface steps.
-void save_surface_element_volumes(const Variables& var, double_vec& volume);
-void restore_top_volumes(const Variables& var, double_vec& volume);
+// save_boundary_volumes(var, elems, *var.volume_old) goes before a boundary moves and
+// restore_boundary_volumes after correct_boundary_elements, which reads the saved volumes:
+// correct_boundaries and the MPI surface steps.
+void save_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume);
+void restore_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume);
 void restore_surface_porosity(const Variables& var, const double_vec& surface_pores);
-void correct_surface_element(const Param& param, const Variables& var, double_vec& volume,
-                             tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
-                             double *pore_volume_fractions = nullptr);
-// Moves the top nodes by this step's surface process and accumulates what the
-// mesh-check marker update reads; part of surface_processes(). It is
-// compute_surface_dh(), this step's change of each top node (surfinfo.dh), then
-// apply_surface_dh(), which moves the top nodes and accumulates.
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
-                               SurfaceInfo& surfinfo);
+void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
+                               tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
+                               double *pore_volume_fractions = nullptr);
+// This step's change of each top node by the surface process (surfinfo.dh).
 void compute_surface_dh(const Param& param, const Variables& var);
-void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
+// Moves the top nodes by surfinfo.dh and accumulates what the marker correction reads.
+void correct_boundary_nodes(const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \
