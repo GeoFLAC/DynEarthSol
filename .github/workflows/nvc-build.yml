@@ -4,38 +4,40 @@ permissions:
   contents: read
   packages: read
 
-# The build jobs run in nvhpc-build-env:<tag> (nvc++ 25.7) and
-# nvhpc26-build-env:<tag> (nvc++ 26.5), where <tag> is a hash of the files the
+# Does the GPU build pass? The build jobs run in nvhpc-build-env:<tag> (nvc++ 25.7)
+# and nvhpc26-build-env:<tag> (nvc++ 26.5), where <tag> is a hash of the files the
 # image is built from (jobs ci-image and ci-image-26; ci-image-build.yml builds
 # them when a push to master or a pull request changes them). A pull request that
 # changes them runs its own tag, and the tag of every other branch stays as it
 # was. A manual run tests a branch that has no pull request.
 on:
-  push:
-    branches: [ "master" ]
-    paths-ignore:
-      - '**/README.md'
-      - 'LICENSE'
-      - '.zenodo.json'
-      - 'CITATION.cff'
-      - '*.md'
-      - '*.py'
-
   pull_request:
-    branches:
-      - "master"
-    paths-ignore:
-      - '**/README.md'
-      - 'LICENSE'
-      - '.zenodo.json'
-      - 'CITATION.cff'
-      - '*.md'
-      - '*.py'
-
+    branches: [ "master" ]
+    paths:
+      - '**.cxx'
+      - '**.hpp'
+      - '**.cpp'
+      - '**.c'
+      - '**.h'
+      - 'Makefile'
+      - '.gitmodules'
+      - 'mmg'
+      - 'nanoflann'
+      - 'knn-bvh'
+      - '3x3-C/Makefile'
+      - 'utils/gen_*'
+      - 'local-symbols.map'
+      - '.github/workflows/nvc-build.yml'
+      - '.github/workflows/scripts/nvhpc-hostptr-scan.sh'
+      - '.github/workflows/ci-image-resolve.yml'
+      - 'docker/Dockerfile.cuda'
+      - 'docker/nvcc_check.cu'
+      - '.github/actions/**'
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.head_ref || github.ref_name }}
+  group: nvc-build-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -84,9 +86,6 @@ jobs:
     - uses: actions/checkout@v4
       with:
         submodules: recursive
-
-    - name: Fix git safe directory
-      run: git config --global --add safe.directory '*'
 
     # With CXX = nvc++, the Makefile builds MMG with gcc: the action's default.
     - uses: ./.github/actions/mmg-cache

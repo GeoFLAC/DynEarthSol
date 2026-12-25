@@ -1346,6 +1346,11 @@ void isostasy_adjustment(const Param &param, Variables &var)
             *var.strain_rate,
             *var.ppressure, *var.pending_pressure_drop, *var.vel,
             *var.dyn_fric_coeff, *var.state_variable);
+
+        // Nodal Mixed Discretization For Stress
+        if (param.control.is_using_mixed_stress)
+            NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
+                       param.mat.is_plane_strain ? var.stressyy : nullptr);
         var.last_step_dt = var.dt;
 
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
