@@ -736,7 +736,7 @@ void initial_state_variable(const Param &param, const Variables &var,
 
 
 void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, double_vec &temperature,
-                                 double_vec &radiogenic_source, MarkerSet &ms, int_vec2D &elemmarkers, int_vec2D& markers_in_elem)
+                                 double_vec &radiogenic_source, MarkerSet &ms, int_vec2D &elemmarkers, const int_vec2D& markers_in_elem)
 {
     // Continental geotherm
     // After HasterokChapman 2011
@@ -857,7 +857,7 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
 
 void initial_temperature(const Param &param, const Variables &var,
                          double_vec &temperature, double_vec &radiogenic_source,
-                         double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, int_vec2D& markers_in_elem)
+                         double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, const int_vec2D& markers_in_elem)
 {
     switch(param.ic.temperature_option) {
     case 0:
