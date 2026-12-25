@@ -25,6 +25,7 @@
 // each frame, remesh and restart with the table; tests/functional/check_field_table.py finds a member
 // or a dataset without a row, a function that a row names and that does not exist or has no
 // MARK_CALL(), and a call of the time loop without a row.
+// doc/field-table.md says how to add a field.
 namespace field_table {
 
 // Whether a run is checked against the tables. Without make fieldcheck=1, which CI sets, there are no
@@ -944,7 +945,8 @@ inline void check_order(const Variables& var, int row)
     for (int i = 0; i < row; ++i)
         if ((*var.stale_fields)[member_count + i] && call_cadences[i] != EVENT)
             die_error(EXIT_INTERNAL_ASSERT, "The run calls ", call_names[row], "() before ", call_names[i],
-                      "(), whose row in UPDATE_CALLS comes first, at step ", var.steps, ".");
+                      "(), whose row in UPDATE_CALLS comes first, at step ", var.steps,
+                      ". See Messages in doc/field-table.md.");
 }
 
 // For MARK_CALL(): a function of UPDATE_CALLS is called. row: its first one. The first of its rows that
@@ -978,7 +980,7 @@ public:
             watch_->call = row >= 0 ? field_table::call_names[row] : function;
             if (watch_->in_step && row >= 0 && !watch_->may_run[row])
                 die_error(EXIT_INTERNAL_ASSERT, "The run calls ", watch_->call, "() in step ", var.steps,
-                          ", which is not a step of its rows in UPDATE_CALLS.");
+                          ", which is not a step of its rows in UPDATE_CALLS. See Messages in doc/field-table.md.");
         }
         if (row >= 0) mark_call(var, row);
         if (computes_fields) mark_computed(var, function, left_out);
@@ -1031,7 +1033,7 @@ inline bool refresh_materials(const Variables& var, const int_vec *elements = nu
     const bool changed = var.mat->refresh_elem_cache(elements);
     if (elements && has_marks(var) && var.mat->refresh_elem_cache())
         die_error(EXIT_INTERNAL_ASSERT, "refresh_materials() got a list that lacks an element whose "
-                  "materials changed, at step ", var.steps, ".");
+                  "materials changed, at step ", var.steps, ". See Messages in doc/field-table.md.");
     return changed;
 }
 

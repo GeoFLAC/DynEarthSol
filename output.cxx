@@ -348,7 +348,7 @@ struct Row {
 template <class... Args>
 [[noreturn]] void stop(const Args&... args)
 {
-    die_error(EXIT_INTERNAL_ASSERT, args...);
+    die_error(EXIT_INTERNAL_ASSERT, args..., " See Messages in doc/field-table.md.");
 }
 
 template <class Array>
@@ -925,7 +925,8 @@ void print_field_table(std::ostream& out)
            "- in the frame: how current the saved or rebuilt value is.\n"
            "- at a remesh: how the field gets onto the new mesh.\n"
            "- held when: the condition for the run to hold the field.\n"
-           "- datasets: the names in the file. ? is in some frames only, * starts several names.\n";
+           "- datasets: the names in the file. ? is in some frames only, * starts several names.\n\n"
+           "doc/field-table.md says how to add a field or a function.\n";
     print_section(out, "Nodal scalars", {MPI_NODE_VECTORS(MEMBER_ROW)});
     print_section(out, "Nodal vectors", {MPI_NODE_ARRAYS(MEMBER_ROW)});
     print_section(out, "Element scalars", {MPI_ELEMENT_VECTORS(MEMBER_ROW)});

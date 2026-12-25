@@ -294,8 +294,8 @@ changes any field must therefore not be on the list; one that only reads
 fields or computes scalars may be added to it.
 
 **6. Fields and offload.** A new per-node or per-element field of `Variables`
-that a distributed kernel reads goes into an `MPI_` section of `field_table.hpp`,
-or compact meshes never get it.
+that a distributed kernel reads goes into an `MPI_` section of `field_table.hpp`
+([field-table.md](field-table.md)), or compact meshes never get it.
 `tests/functional/check_field_table.py` fails for a member of `Variables`
 without a row there, but it cannot tell whether the section is the right one.
 An OpenACC loop that can also run on rank 0's management mesh needs
