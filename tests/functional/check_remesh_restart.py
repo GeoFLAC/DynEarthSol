@@ -330,8 +330,7 @@ def check_gvs_isostasy(exe, out):
 def check_mixed_stress_isostasy(exe, out):
     """Mixed stress in the adjustment averages each trace increment over the nodes.
 
-    The first of the two steps starts from rest, so it leaves the same velocity with
-    mixed stress on or off, and only the second changes the trace."""
+    One step is enough: the x0 velocity set at initialization strains the box."""
     cfg = read_config(ROOT/'tests/functional/displacement_output/displacement_output.cfg')
     cfg['sim']['modelname'] = 'iso'
     cfg['mesh']['resolution'] = '.15'
@@ -344,13 +343,13 @@ def check_mixed_stress_isostasy(exe, out):
         case['control']['is_using_mixed_stress'] = mixed_stress
         case['ic']['isostasy_adjustment_time_in_yr'] = repr(steps * 1e-6 / YEAR2SEC)
         result = run_des(exe, out/name, 'input', case)
-        assert steps == 0 or 'Adjusted isostasy for 2 steps.' in result.stdout
+        assert steps == 0 or 'Adjusted isostasy for 1 steps.' in result.stdout
         model = Dynearthsol(str(out/name/'iso'))
         return model, model.read_field(0, 'stress')[:, :model.ndims].sum(axis=1)
 
     _, initial = trace('initial', 'no', 0)
-    model, unmixed = trace('unmixed', 'no', 2.25)
-    _, mixed = trace('mixed', 'yes', 2.25)
+    model, unmixed = trace('unmixed', 'no', 1.25)
+    _, mixed = trace('mixed', 'yes', 1.25)
     x, conn = model.read_field(0, 'coordinate'), model.read_field(0, 'connectivity')
     volume = simplex_volumes(x, conn)
     increment = unmixed - initial
