@@ -350,6 +350,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   runs' `.manifest`, and links the earlier frames under the model's name; the
   new `-hdf` writes updated `.vtkhdf` copies, and `-u` and `-hdf` list the
   frames in a `.vtkhdf.series` for ParaView ([#97]).
+- With `mesh.mmg_remesh_pin_surface = false`, MMG can redistribute nodes
+  on the top and bottom away from side walls and recover element sizes at
+  the top. Existing boundary constraints remain the default.
 - Conservative MMG remeshing (`usemmg=1`) in 2D and 3D: a remesh keeps most
   quiet elements (not yielding, distorted or tiny) as they are, so it no longer
   diffuses the far field, and a yielding band keeps its plastic strain ([#95]).

@@ -236,6 +236,31 @@ def check_regular_rows(exe, out):
     np.testing.assert_allclose(x, np.linspace(x[0], x[-1], len(x)), rtol=0, atol=1e-14)
 
 
+def check_surface_pinning(exe, out):
+    # A small shift of the floor triggers a remesh without freeing the lid
+    # and floor nodes through the low-quality element repair rule.
+    cfg = configuration()
+    cfg['mesh'].update(resolution='.125', remeshing_option='1', min_quality='.35')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='.001', vbc_val_z1='0')
+    for pin in (True, False):
+        if not pin:
+            cfg['mesh']['mmg_remesh_pin_surface'] = 'false'
+        folder = out/('default' if pin else 'redistribute')
+        run_des(exe, folder, 'input', cfg)
+        model = Dynearthsol(str(folder/'reset'))
+        before, after = check_remesh_frames(folder/'reset')[-2:]
+        for side, height in ((16, -1.), (32, 0.)):
+            xy = []
+            for row in (before, after):
+                x = model.read_field(row['frame'], 'coordinate')
+                flags = model.read_field(row['frame'], 'bcflag').ravel()
+                xy.append(x[flags == side, :-1])
+            np.testing.assert_allclose(x[flags & side != 0, -1], height, atol=1e-12, rtol=0)
+            # Renumbering and new vertices are allowed even when the old nodes are pinned.
+            distance = np.linalg.norm(xy[0][:, None] - xy[1], axis=2).min(axis=1)
+            assert bool(np.all(distance < 1e-12)) == pin, (side, pin, distance)
+
+
 def check_flattened_bottom(exe, out):
     cfg = configuration()
     cfg['sim']['modelname'] = 'floor'
@@ -430,6 +455,7 @@ def main():
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))
         cases += '/surface'
     check_flattened_bottom(exe, out/'flattened-bottom')
+    check_surface_pinning(exe, out/'surface-pinning')
     check_curved_surface(exe, out/'curved-surface', ndims)
     (out/'summary.json').write_text(json.dumps(dict(passed=True,
         exact_restart_payloads=matched, surface_displacement_bounds=True),indent=2)+'\n')
