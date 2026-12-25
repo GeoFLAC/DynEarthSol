@@ -5142,6 +5142,7 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
                            const PrescribedInlet &side, const PrescribedInlet &bottom,
                            const std::vector<SimplexValues> &swept_bottom)
 {
+    mark_carried(var, {FIELD(temperature)});
     const bool restore_floor = legacy_bottom_temperature(param);
     const bool expands = any_thermal_expansion(param);
     auto &temperature = *var.temperature;
@@ -6669,6 +6670,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                              const std::vector<char> &rebuilt, double platen_acceleration)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    mark_carried(var, {FIELD(stress), FIELD(stressyy)});
     if (std::none_of(rebuilt.begin(), rebuilt.end(), [](char cell) { return cell != 0; })) return;
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
     StressRemapSolver solver(param, var, acceleration, rebuilt, platen_acceleration);
@@ -7021,6 +7023,7 @@ void rebuild_mesh_topology(const Param &param, Variables &var, RemeshScratch &rs
         renumbering_mesh(param, *var.coord, *var.connectivity, *var.segment, nullptr);
     }
 
+    mark_remesh_fields_stale(var);
     create_boundary_flags(var);
     for (int i=0; i<nbdrytypes; ++i)
         var.bfacets[i]->clear();
@@ -7196,6 +7199,7 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
     }
     fluid_remap.transfer(param, var, old.coord, old.connectivity,
                          param.mesh.conservative_temperature_remap, transfer_cells);
+    mark_carried(var, {FIELD(plstrain), FIELD(material_fractions)});
     if (remap_material) report_material_remap(var);
 }
 
@@ -7269,6 +7273,7 @@ void restore_interpolated_volumes(Variables &var)
     for (int i=0; i<var.surfinfo.etop; i++) {
         (*var.surfinfo.edvacc_surf)[i] *= surface_area[i];
     }
+    mark_carried(var, {FIELD(surfinfo.edvacc_surf)});
 
     // convert dv back to actual old volume using the new mesh volumes.
 #ifndef ACC
@@ -7277,6 +7282,7 @@ void restore_interpolated_volumes(Variables &var)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
+    mark_carried(var, {FIELD(volume_old)});
 
     #pragma acc wait
 }
@@ -7386,6 +7392,7 @@ void restore_radiogenic_source(Variables &var, const RemapTargets &target)
             source = target.radiogenic_power[e] / density + target.uncovered_fraction[e] * source;
         }
     }
+    mark_carried(var, {FIELD(radiogenic_source)});
 }
 
 } // anonymous namespace

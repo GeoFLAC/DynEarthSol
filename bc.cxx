@@ -2531,7 +2531,7 @@ void correct_pending_markers(const Param& param, Variables& var)
             mix_surface_sediment(var, i, (*var.top_elems)[i], 1., pores.data(), false, 0., false, 0, 0, true);
     correct_boundary_markers(param, var, *var.top_elems, *var.volume, var.markersets, *var.elemmarkers,
                              *var.markers_in_elem);
-    var.mat->refresh_elem_cache();
+    refresh_materials(var);
     if (var.pore_strain) restore_surface_porosity(var, pores);
 }
 

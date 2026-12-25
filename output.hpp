@@ -24,11 +24,12 @@ void check_allocated(const Param& param, const Variables& var);
 // Stops if a function of UPDATE_CALLS is still due. where: the start of the message.
 void check_calls(const Variables& var, const char *where);
 
-// At the end of remesh(): stops if it skipped a function of UPDATE_CALLS, or if a nodal or element
-// array does not have the length of the new mesh.
+// At the end of remesh(): stops if it skipped a function of UPDATE_CALLS, if a field was not
+// carried onto or rebuilt on the new mesh (a known gap of the mass only warns), or if a nodal or
+// element array does not have its length.
 void check_remesh(const Param& param, const Variables& var);
 
-// At the end of restart(): stops if a field that the table says is read was not, or if one was
+// At the end of restart(): stops if a field that the table says is read or rebuilt was not, or was
 // rebuilt to another value than the frame's. Warns, in every build, of a known gap that makes the run
 // continue in another way.
 // markers: the file the markers came from.
@@ -83,14 +84,15 @@ private:
     // The window buffers above stay as they are, so two frames of one step write the same.
     AveragedFields held_;
     int held_step_;
+    int_vec warned_gaps_;   // the members whose known gap a frame already warned of
 
     void write_info(const Variables& var, double dt);
     // is_checkpoint: the frame holds the arrays a restart needs; false only for the frame
     // written at a fatal error.
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
                 CheckpointStage stage=checkpoint_regular);
-    // Stops if a frame's datasets are not those of field_table.hpp or in another group, or if the run
-    // skipped a function of UPDATE_CALLS.
+    // Stops if a frame's datasets are not those of field_table.hpp or in another group, if the run
+    // skipped a function of UPDATE_CALLS, or if a derived field is stale.
     // checkpoint_names: the names of its /Checkpoint group.
     void check_frame(const Variables& var, const std::set<std::string>& names,
                      const std::set<std::string>& checkpoint_names);

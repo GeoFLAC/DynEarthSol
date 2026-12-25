@@ -408,11 +408,191 @@ const char* const cadences[] = {"init", "remesh", "event", "check", "slow", "ste
 } // anonymous namespace
 
 
+// Whether the check build can compare a field: numbers, and arrays of numbers.
+template <class T> struct is_summable : std::is_arithmetic<T> {};
+template <class T> struct is_summable<T*> : is_summable<typename std::remove_const<T>::type> {};
+template <class T> struct is_summable<std::vector<T>> : is_summable<T> {};
+template <class T, int N> struct is_summable<Array2D<T,N>> : is_summable<T> {};
+template <> struct is_summable<MatProps> : std::true_type {};
+
+template <class T> static std::uint64_t sum_of(const T& field)
+{
+    field_table::Checksum checksum;
+    if constexpr (is_summable<T>::value) checksum.add(field);
+    return checksum.sum;
+}
+
+template <class T, std::size_t N> static std::uint64_t sum_of(const T (&fields)[N])
+{
+    field_table::Checksum checksum;
+    if constexpr (is_summable<T>::value) for (const T& field : fields) checksum.add(field);
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(const std::vector<MarkerSet*>& markersets)
+{
+    field_table::Checksum checksum;
+    for (const MarkerSet *markers : markersets)
+        for (int m = 0; m < markers->get_nmarkers(); ++m) {
+            checksum.add(markers->get_id(m));
+            checksum.add(markers->get_elem(m));
+            checksum.add(markers->get_mattype(m));
+            for (int k = 0; k < NODES_PER_ELEM; ++k) checksum.add(markers->get_eta(m)[k]);
+        }
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(const SideProfile (&profiles)[NSIDEWALL])
+{
+    field_table::Checksum checksum;
+    for (const SideProfile& profile : profiles) {
+        checksum.add(profile.node_reldepth);
+        checksum.add(profile.wall_shift);
+        checksum.add(profile.top_rise);
+    }
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(VirtualTopology *const& grid)
+{
+    field_table::Checksum checksum;
+    if (grid) {
+        int_vec ints;
+        double_vec doubles;
+        grid->serialize(ints, doubles);
+        checksum.add(ints);
+        checksum.add(doubles);
+    }
+    return checksum.sum;
+}
+
+// Gives each change since the last look to the call that runs, whose name the field's row must hold.
+static void look_at_fields(const Variables& var)
+{
+    using namespace field_table;
+    FieldWatch& watch = *var.field_watch;
+    if (!watch.on) return;
+    #pragma acc wait
+    const char *call = watch.call ? watch.call : "main";
+    int i = 0;
+#define LOOK(name, ...) { \
+        const Kind& kind = member_kinds[i]; \
+        if (kind.role != SCRATCH && kind.role != UNUSED) { \
+            const std::uint64_t sum = sum_of(var.name); \
+            if (sum != watch.sums[i] && !holds_name(kind.calls, call) && !computes(call, kind)) \
+                stop(watch.call ? call : "The time loop", watch.call ? "()" : "", " changes " #name " in step ", var.steps, \
+                     ", but the row of " #name " does not name ", call, "."); \
+            watch.sums[i] = sum; \
+        } \
+    } ++i;
+    MEMBER_FIELDS(LOOK)
+#undef LOOK
+}
+
+// Whether a field or a call with this cadence can come in a step. For WRITE, ask after the step's frame.
+static bool is_step_of(unsigned cadence, const Param& param, const Variables& var, int step)
+{
+    using namespace field_table;
+    return (cadence & STEP) ||
+        ((cadence & SLOW) && step % slow_updates_interval == 0) ||
+        ((cadence & CHECK) && step % param.mesh.quality_check_step_interval == 0) ||
+        ((cadence & SURFACE) && param.control.surface_process_option != 0 && param.control.has_moving_mesh) ||
+        ((cadence & NEW_DT) && can_choose_dt(param, var, step)) ||
+        ((cadence & WRITE) && var.output->last_frame_step() == step);
+}
+
+// Whether the check of the steps can see a field: in a distributed run, root holds its own fields and a
+// few others.
+static bool is_seen(const Variables& var, int field)
+{
+    using namespace field_table;
+    const Role role = member_kinds[field].role;
+    return role != SCRATCH && role != UNUSED &&
+        (holds_input(var, field) || (field >= rank_zero_begin && field < rank_zero_end));
+}
+
+// When the check of the steps looks.
+enum class Look { STEP_ENDS, FRAME, REMESH_STARTS, REMESH_ENDS };
+
+// Stops if a field changed in a step that is not one of its row's. A field rests from the end of a step
+// that can change it to the start of the next such step, a remesh or a frame, and must then have the
+// same checksum. So every step is checked, and most cost nothing. In a remesh, a KEPT field rests
+// whose row does not say REMESH; after it, each field that the rest of the step cannot change.
+static void check_steps(Look look, const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    FieldWatch& watch = *var.field_watch;
+    if ((look == Look::FRAME || look == Look::REMESH_STARTS) && !watch.in_step) return;
+    const int step = var.steps;
+    const auto check = [&](int i, const char *name, const auto& field) {
+        const unsigned cadence = member_kinds[i].cadence;
+        int& since = watch.rest_step[i];
+        const bool can_change_now = is_step_of(cadence, param, var, step);
+        if (look == Look::REMESH_ENDS) {
+            if (since >= 0 && sum_of(field) != watch.rest[i])
+                stop("The remesh changes ", name, ", but its row does not say REMESH.");
+            const bool rests = !can_change_now && !(cadence & WRITE);
+            since = rests ? step - 1 : -1;
+            if (rests) watch.rest[i] = sum_of(field);
+            return;
+        }
+        if (!(cadence & STEP)) {
+            const bool can_change_next = look == Look::STEP_ENDS && is_step_of(cadence, param, var, step + 1);
+            if (since >= 0 && !can_change_now) {
+                // Only the end of the step tells whether it writes a frame.
+                const bool is_time = cadence & WRITE ? look != Look::FRAME : look != Look::STEP_ENDS || can_change_next;
+                if (is_time && sum_of(field) != watch.rest[i])
+                    stop(name, " changed in step ", since + 1 == step ? "" : std::to_string(since + 1) + " to ", step,
+                         ", but its row lets it change only at: ", flag_names(cadence, cadences), ".");
+                if (is_time) since = look == Look::STEP_ENDS ? step : step - 1;
+            } else if (look == Look::STEP_ENDS) {
+                since = can_change_next ? -1 : step;
+                if (!can_change_next) watch.rest[i] = sum_of(field);
+            }
+        }
+        if (look == Look::REMESH_STARTS) {
+            const bool rests = member_kinds[i].at_remesh == KEPT && !(cadence & REMESH);
+            since = rests ? step : -1;
+            if (rests) watch.rest[i] = sum_of(field);
+        }
+    };
+    #pragma acc wait
+    int i = 0;
+#define CHECK_STEPS(name, ...) if (is_seen(var, i)) check(i, #name, var.name); ++i;
+    MEMBER_FIELDS(CHECK_STEPS)
+#undef CHECK_STEPS
+}
+
+// Looks at each call take time, so a run does so in six steps at most: the first three, the first slow
+// one, the first with a mesh check and the one after it, perhaps on a new mesh. Not in a remesh, which
+// changes most fields, nor in a distributed run, in whose steps root does not hold the fields.
+static void watch_calls(field_table::Cadence cadence, const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    FieldWatch& watch = *var.field_watch;
+    look_at_fields(var);
+    const int step = var.steps + 1;     // mark_due() comes before the count
+    const int since_check = step - param.mesh.quality_check_step_interval;
+    watch.on = cadence == STEP && holds_input(var, FIELD(coord)) &&
+        (step <= 3 || step == slow_updates_interval || since_check == 0 || since_check == 1);
+    if (!watch.on) return;
+    #pragma acc wait
+    watch.sums.clear();
+#define SUM(name, ...) watch.sums.push_back(sum_of(var.name));
+    MEMBER_FIELDS(SUM)
+#undef SUM
+}
+
+
 void create_marks(Variables& var)
 {
     if (!field_table::field_check) return;
     var.field_watch = new FieldWatch;
+    var.field_watch->look = look_at_fields;
+    var.field_watch->rest.resize(field_table::member_count);
+    var.field_watch->rest_step.assign(field_table::member_count, -1);
     var.stale_fields = new int_vec(field_table::mark_count, 0);
+    var.input_sums = new std::vector<std::uint64_t>(field_table::input_count*field_table::FieldList::max_count, 0);
 }
 
 
@@ -421,10 +601,14 @@ void mark_due(field_table::Cadence cadence, const Param& param, const Variables&
     using namespace field_table;
     if (!field_check) return;
     FieldWatch& watch = *var.field_watch;
-    if (cadence == STEP || cadence == REMESH) watch.in_step = cadence == STEP;
+    if (cadence == STEP || cadence == REMESH) {
+        check_steps(cadence == STEP ? Look::STEP_ENDS : Look::REMESH_STARTS, param, var);
+        watch_calls(cadence, param, var);
+        watch.in_step = cadence == STEP;
+    }
 
     // The cadences of UPDATE_CALLS that begin now.
-    const unsigned now = cadence == STEP && (var.steps + 1) % slow_updates_interval == 0 ? STEP|SLOW : cadence;
+    const unsigned now = cadence == STEP && is_step_of(SLOW, param, var, var.steps + 1) ? STEP|SLOW : cadence;
     // A function may run in a step if a row says so, or if no row of a step applies to this run.
     char applies[call_count] = {}, runs[call_count] = {}, has_step[call_count] = {};
     int row = 0;
@@ -452,6 +636,25 @@ void check_calls(const Variables& var, const char *where)
     for (int i = member_count; i < mark_count; ++i)
         if ((*var.stale_fields)[i])
             stop(where, call_names[i - member_count], "(), at step ", var.steps, ".");
+}
+
+
+// The derived fields of an input that changed since they were computed are stale.
+static void compare_inputs(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    #pragma acc wait
+    int row = 0;
+#define COMPARE(input_field, derived_fields, when) \
+    if ((when) && holds_input(var, input_rows[row].input)) { \
+        const std::uint64_t sum = input_sum(var, row); \
+        const FieldList& derived = input_rows[row].derived; \
+        for (int k = 0; k < derived.count; ++k) \
+            if ((*var.input_sums)[row*FieldList::max_count + k] != sum) mark_stale(var, {derived.field[k]}); \
+    } \
+    ++row;
+    INPUTS(COMPARE)
+#undef COMPARE
 }
 
 
@@ -500,7 +703,21 @@ void Output::check_frame(const Variables& var, const std::set<std::string>& name
         stop("Output: the frame holds '", *unlisted.begin(), "', which field_table.hpp does not list "
              "for this run.");
 
-    check_calls(var, "Output: before this frame, the run skipped ");
+    check_calls(var, "Output: before this frame, the run skipped ");   // first: it names the cause
+    check_steps(Look::FRAME, param_, var);
+    compare_inputs(param_, var);
+    warned_gaps_.resize(member_count, 0);
+    for (int i = 0; i < member_count; ++i) {
+        const Row& row = member_rows[i];
+        if (!(*var.stale_fields)[i] || !row.held(param_, var)) continue;
+        const char *effect = " can be out of date, and a restart from this frame rebuilds it";
+        if (!is_known_gap(param_, i))
+            stop("Output: ", row.name, effect, ", at step ", var.steps, ".");
+        if (!warned_gaps_[i])
+            std::cerr << "Warning: " << row.name << effect << ", at step " << var.steps
+                      << " (known gap; further frames do not warn).\n";
+        warned_gaps_[i] = 1;
+    }
 }
 
 
@@ -509,6 +726,20 @@ void check_remesh(const Param& param, const Variables& var)
     using namespace field_table;
     if (!field_check) return;
     check_calls(var, "The remesh skipped ");
+    check_steps(Look::REMESH_ENDS, param, var);
+    compare_inputs(param, var);
+    bool old_mass = false;
+    for (int i = 0; i < member_count; ++i) {
+        if (!(*var.stale_fields)[i] || !member_rows[i].held(param, var)) continue;
+        if (is_carried(member_kinds[i].at_remesh)) stop("The remesh did not carry ", member_names[i], ".");
+        // remesh() computes the mass before it restores the pore pressure; the next step computes
+        // it again.
+        old_mass = i == FIELD(mass) && !param.control.is_quasi_static && any_partial_saturation(param);
+        if (!old_mass) stop("The remesh did not rebuild ", member_names[i], ".");
+        std::cerr << "Warning: the remesh leaves mass out of date until the next step, and a restart from "
+                     "its frame rebuilds it (known gap).\n";
+    }
+    if (old_mass) mark_computed(var, "compute_mass");   // no further warning for it
     check_allocated(param, var);
 
     const std::size_t nn = var.nnode, ne = var.nelem;
@@ -586,6 +817,10 @@ void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
     };
     for (const Row& row : member_rows) check(row);
     for (const Row& row : other_rows) check(row);
+    compare_inputs(param, var);
+    for (int i = 0; i < member_count; ++i)
+        if ((*var.stale_fields)[i] && member_rows[i].held(param, var))
+            stop("The restart did not rebuild ", member_names[i], ".");
     // A saved and rebuilt field. max_vbc_val is not here: a restart can change the speed.
     check_rebuilt_value<int>(bin, FIELD(bcflag), "bcflag", *var.bcflag);
 }
@@ -678,7 +913,7 @@ void print_field_table(std::ostream& out)
            "init is once, in init(), slow every " << slow_updates_interval << " steps, and isostasy every step of the isostasy\n"
            "adjustment. A function that is called at several places has a row for each, and event is a call\n"
            "without a fixed place. changes: the fields that the call can change in a step, without scratch.\n"
-           "Not here: the time loop itself, main above, and compute_mass() and refresh_elem_cache(), which\n"
+           "Not here: the time loop itself, main above, and compute_mass() and refresh_materials(), which\n"
            "only a changed input needs.\n\n"
            "| function | called in each | when | changes |\n|---|---|---|---|\n";
 #define PRINT_CALL(name, cadence, when) \
@@ -686,6 +921,14 @@ void print_field_table(std::ostream& out)
         << ((cadence) & (STEP|SLOW|EVENT) ? changed_by(#name) : "-") << " |\n";
     UPDATE_CALLS(PRINT_CALL)
 #undef PRINT_CALL
+
+    out << "\n## What must follow an update\n\n"
+           "After an update of the input, the run must compute the derived fields again.\n\n"
+           "| input | derived fields | when |\n|---|---|---|\n";
+#define PRINT_INPUT(input, derived, when) \
+    out << "| " #input " | " << derived << " | " << condition(#when) << " |\n";
+    INPUTS(PRINT_INPUT)
+#undef PRINT_INPUT
 }
 
 

@@ -12,7 +12,8 @@ Every dataset name that is a string in a write or read call must be in a row too
 the code puts together, such as the side_prof_ ones, is not seen here. And every function that a
 derived() row says rebuilds the field must be defined.
 
-Each function of UPDATE_CALLS must have a MARK_CALL() or a MARK_CALL_IF().
+Each function of UPDATE_CALLS, and each one that a REBUILT row names, must have a MARK_CALL(), or one of
+its forms MARK_CALL_IF() and MARK_CALL_BUT().
 
 Each function that the time loop, the explicit step, update_mesh() or the isostasy adjustment calls must
 have a row in UPDATE_CALLS or a line in WITHOUT_ROW. A call inside such a function is not seen here.
@@ -27,8 +28,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 ROW = re.compile(r'\bF\(\s*(?:"([^"]+)"|([\w.]+))\s*,')
 # The tables that hold no rows of fields.
-OTHER_TABLES = re.compile(r"#define (UPDATE_CALLS)\b.*?\n\n", re.S)
-DERIVED = re.compile(r'\bF\(\s*("[^"]+"|[\w.]+)\s*,\s*derived\("([^"]+)"')
+OTHER_TABLES = re.compile(r"#define (UPDATE_CALLS|MASS_FIELDS|INPUTS)\b.*?\n\n", re.S)
+DERIVED = re.compile(r'\bF\(\s*("[^"]+"|[\w.]+)\s*,\s*derived\("([^"]+)", [^",]*, (?:"[^"]*", )?(\w+)\)')
 
 # The parts of dynearthsol.cxx that advance the run, each up to its opening brace.
 LOOPS = {
@@ -39,10 +40,10 @@ LOOPS = {
     "the isostasy adjustment": r"for \(int n=0; n<iso_steps; n\+\+\) {",
 }
 # The functions that they call without a row in UPDATE_CALLS. First those whose fields or calls the run
-# checks or that need no row, then those that only report or write, then those that change no field.
+# checks in another way, then those that only report or write, then those that change no field.
 WITHOUT_ROW = set("""
     run_physical_step_explicit update_explicit_motion update_mesh remesh_if_needed
-    compute_mass refresh_elem_cache build_serpentinization_grid
+    compute_mass refresh_materials build_serpentinization_grid
 
     calculate_residual_force monitor_write_if_due update_earthquake_tracking handle_ats_output write
     regular_output_is_due last_frame_step warn print_time_ns get_nanoseconds
@@ -105,18 +106,20 @@ def dataset_names(text):
 
 def marked_functions(text):
     """The name of each function with a MARK_CALL(), without its class."""
-    for match in re.finditer(r"\bMARK_CALL(?:_IF)?\(.*var\);", text):
+    for match in re.finditer(r"\bMARK_CALL(?:_IF|_BUT)?\(.*var\);", text):
         head = re.compile(r"^\w[\w:<>,&* ]*?(\w+)\s*\([^;{]*\)\s*(?:const)?\s*{", re.M)
         yield [m[1] for m in head.finditer(text, 0, match.start())][-1]
 
 
-def check_marks(table, code):
-    """The functions of UPDATE_CALLS that have no MARK_CALL()."""
+def check_marks(table, code, derived):
+    """The functions that a row names and that have no MARK_CALL()."""
     rows = next(match[0] for match in OTHER_TABLES.finditer(table) if match[1] == "UPDATE_CALLS")
+    listed = [(name, "UPDATE_CALLS lists") for name in re.findall(r"^ F\(([\w:]+),", rows, re.M)]
+    listed += [(name, f"the row of {field} names") for field, name, at_remesh in derived if at_remesh == "REBUILT"]
     marked = set(marked_functions(code))
-    for name in dict.fromkeys(re.findall(r"^ F\(([\w:]+),", rows, re.M)):
+    for name, by in dict(listed).items():
         if name.split("::")[-1] not in marked:
-            yield f"{name}(), which UPDATE_CALLS lists, has no MARK_CALL()"
+            yield f"{name}(), which {by}, has no MARK_CALL()"
 
 
 def check_loops(table, main, code):
@@ -161,9 +164,10 @@ def main():
 
     headers = "\n".join(without_comments(header.read_text()) for header in sorted(root.glob("*.hpp")))
     code = "\n".join(sources.values()) + headers
-    undefined = [(name, function) for name, functions in DERIVED.findall(table)
-                 for function in functions.split(", ") if not is_defined(function, code)]
-    mistakes = [*check_marks(table, code), *check_loops(table, sources["dynearthsol.cxx"], code)]
+    derived = [(name, function, at_remesh) for name, functions, at_remesh in DERIVED.findall(table)
+               for function in functions.split(", ")]
+    undefined = [(name, function) for name, function, _ in derived if not is_defined(function, code)]
+    mistakes = [*check_marks(table, code, derived), *check_loops(table, sources["dynearthsol.cxx"], code)]
     missing = [m for m in expected if not rows[m]]
     repeated = [name for name, count in rows.items() if count > 1]
     for name in missing:

@@ -448,6 +448,7 @@ public:
     // Refresh the property means before reading changed material weights. A supplied
     // element list must contain every element whose weights could have changed.
     bool refresh_elem_cache(const int_vec *elements = nullptr);
+    const double_vec& element_means() const { return cache_props; }
 
     const bool finite_density;
     const bool plastic_transport;
