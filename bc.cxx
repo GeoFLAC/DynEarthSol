@@ -2400,7 +2400,7 @@ void compute_surface_dh(const Param& param, const Variables& var)
     }
 }
 
-void correct_boundary_nodes(const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void correct_boundary_nodes(const Variables& var, array_t& coord)
 {
 #ifndef ACC
     #pragma omp parallel default(none) shared(var, coord)
@@ -2436,8 +2436,16 @@ void correct_boundary_nodes(const Variables& var, array_t& coord, SurfaceInfo& s
             (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
         }
     }
+}
 
-    // find max surface velocity
+void update_max_surface_speed(const Param& param, const Variables& var, SurfaceInfo& surfinfo)
+{
+    if (param.control.surface_process_option == 0) {
+        #pragma acc wait
+        surfinfo.max_surf_vel = 0;
+        return;
+    }
+
     double maxdh = 0.;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) reduction(max:maxdh)
@@ -2495,7 +2503,7 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
 // elements that touch it every step, their markers at a mesh check.
 static void correct_boundaries(const Param& param, const Variables& var, array_t& coord, tensor_t& stress,
                                tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
-                               double_vec& volume, SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets,
+                               double_vec& volume, std::vector<MarkerSet*> &markersets,
                                int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                                double *pore_volume_fractions)
 {
@@ -2507,7 +2515,7 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     // the volume at the present coordinates in volume for the marker updates.
     const bool correct = nodes_move || marker_step;
     if (correct) save_boundary_volumes(var, elems, *var.volume_old);
-    if (nodes_move) correct_boundary_nodes(var, coord, surfinfo);
+    if (nodes_move) correct_boundary_nodes(var, coord);
     if (correct)
         correct_boundary_elements(param, var, elems, volume, stress, strain, strain_rate, plstrain,
                                   pore_volume_fractions);
@@ -2517,6 +2525,21 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     // Last: the marker updates read the volume after the move.
     if (correct) restore_boundary_volumes(var, elems, volume);
 }
+
+#ifndef THREED
+static void report_terrigenous_rates(const Variables& var)
+{
+    double max_dh = 0., min_dh = 0.;
+    for (int i=0;i<var.surfinfo.ntop;i++) {
+        max_dh = std::max(max_dh, (*var.surfinfo.dh)[i]);
+        min_dh = std::min(min_dh, (*var.surfinfo.dh)[i]);
+    }
+
+    std::cout << "\tMax erosion / sedimentation rate (mm/yr):  "
+                << std::fixed << std::setprecision(3) << min_dh / var.dt * 1000. * YEAR2SEC << " / "
+                << std::fixed << std::setprecision(3) << max_dh / var.dt * 1000. * YEAR2SEC << '\n';
+}
+#endif
 
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
@@ -2531,31 +2554,16 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
     compute_surface_dh(param, var);
-    if (param.control.surface_process_option == 0) {
-        #pragma acc wait
-        surfinfo.max_surf_vel = 0;
-    }
-    correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume, surfinfo,
+    correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume,
                        markersets, elemmarkers, markers_in_elem, pore_volume_fractions);
     // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as
     // compute_dt and the remesh take dh / dt for the speed of the surface.
-    if (param.control.surface_process_option == 11) {
+    if (param.control.surface_process_option == 11)
         std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
-        surfinfo.max_surf_vel = 0;
-    }
+    update_max_surface_speed(param, var, surfinfo);
 #ifndef THREED
-    if ( param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 &&  var.steps != 0  ) {
-        double max_dh = 0., min_dh = 0.;
-        for (int i=0;i<var.surfinfo.ntop;i++) {
-            max_dh = std::max(max_dh, (*var.surfinfo.dh)[i]);
-            min_dh = std::min(min_dh, (*var.surfinfo.dh)[i]);
-        }
-
-        std::cout << "\tMax erosion / sedimentation rate (mm/yr):  "
-                    << std::fixed << std::setprecision(3) << min_dh / var.dt * 1000. * YEAR2SEC << " / "
-                    << std::fixed << std::setprecision(3) << max_dh / var.dt * 1000. * YEAR2SEC << '\n';
-
-    }
+    if (param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 && var.steps != 0)
+        report_terrigenous_rates(var);
 #endif
 }
 

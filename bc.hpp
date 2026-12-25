@@ -55,7 +55,9 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 // This step's change of each top node by the surface process (surfinfo.dh).
 void compute_surface_dh(const Param& param, const Variables& var);
 // Moves the top nodes by surfinfo.dh and accumulates what the marker correction reads.
-void correct_boundary_nodes(const Variables& var, array_t& coord, SurfaceInfo& surfinfo);
+void correct_boundary_nodes(const Variables& var, array_t& coord);
+// surfinfo.max_surf_vel, which compute_dt reads, from surfinfo.dh.
+void update_max_surface_speed(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
                        SurfaceInfo& surfinfo, std::vector<MarkerSet*> &markersets, \
