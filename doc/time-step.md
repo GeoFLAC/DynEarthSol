@@ -61,6 +61,12 @@ water, and only the saturated share of the water weight in partly saturated pore
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
 their boundary forces.
 
+A rigid top platen (`bc.vbc_z1 = 8`) shares a vertical acceleration
+$\sum_i F_{iz}/\sum_i m_i$ and a velocity $\sum_i m_i v_{iz}/\sum_i m_i$.
+The sums count each top node once on its owning rank. The initial velocity
+is projected before distribution. Each velocity update projects the owned
+nodes before exchanging the velocity halo.
+
 ### 2.1.1 Damping
 
 The default damping (`control.damping_option = 1`, `damping_factor` $c_d = 0.8$) is that of
@@ -577,6 +583,10 @@ shape-function weights over the overlaps, then corrects the nodal temperatures a
 the pore pressure from the transferred water. Markers keep their positions and are relocated in the new mesh; empty elements are
 refilled. With the experimental `mesh.force_balanced_stress_remap`, in a dry explicit run, the stress is
 instead transferred by overlap and then corrected toward force balance.
+The correction uses homogeneous velocity constraints. It projects both the
+force residual and the preconditioned search direction onto the admissible
+space, removes rigid modes and checks the remaining force against the
+relative tolerance and the roundoff scale of the applied loads.
 
 ## 2.10 Output
 

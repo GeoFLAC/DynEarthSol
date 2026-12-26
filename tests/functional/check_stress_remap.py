@@ -538,6 +538,27 @@ def check_rigid_platen(exe, reference, folder, dim):
     target -= removed
     error = rms(new_force - target)
     assert error < 1e-7 + 1e-8*rms(target), error
+    # On a fixed mesh, compute the common initial velocity and the next
+    # impulse independently, with a nonuniform top load across partitions.
+    cfg['control'].update(has_moving_mesh='false', is_using_mixed_stress='false')
+    cfg['sim']['modelname'] = 'motion'
+    cfg['mesh']['force_balanced_stress_remap'] = 'false'
+    initial = np.zeros_like(x)
+    initial[top, -1] = x[top, 0]**2
+    v0 = np.average(initial[top, -1], weights=mass[top])
+    initial[~top, -1] = v0  # rigid translation after the initial projection
+    stress = seed_stress(x, cells, 'all-free')
+    stress[:, dim-1] = 10000.*(1. + x[cells, 0].mean(axis=1))
+    edit_checkpoint(folder/'seed.save.000001', replace={'velocity': initial, 'stress': stress})
+    run_des(exe, folder, 'motion', cfg)
+    motion = Dynearthsol(str(folder/'motion'))
+    # Use the loading stress before the objective rotation at the end of the step.
+    load = stress_force(x, cells, simplex_volumes(x, cells), np.full(len(cells), RHO), stress, 0.)
+    v1 = v0 + DT * load[top, -1].sum()/mass[top].sum()
+    for frame, expected in ((1, v0), (2, v1)):
+        actual = motion.read_field(frame, 'velocity')[top, -1]
+        assert np.ptp(actual) == 0.
+        np.testing.assert_allclose(actual, expected, rtol=1.e-11, atol=1.e-13)
     return dict(target_force_rms=rms(target), target_force_error_rms=error)
 
 
