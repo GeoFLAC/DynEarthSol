@@ -804,11 +804,6 @@ void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
     };
     for (const Row& row : member_rows) warn(row);
     for (const Row& row : other_rows) warn(row);
-    // A run on a fixed mesh that chooses dt at every step also computes the masses at every step.
-    if (var.steps > 0 && is_known_gap(param, FIELD(tmass)) && !chooses_dt_every_step(param) &&
-        any_thermal_expansion(param) && has_temperature_transport(param))
-        std::cerr << "Warning: the restart rebuilds the masses from the present temperature; the run can "
-                     "have those of an earlier one (known gap).\n";
     if (!field_check) return;
 
     std::set<std::string> unread;

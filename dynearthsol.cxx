@@ -1297,6 +1297,16 @@ void end(Variables& var) {
 }
 
 
+// Whether a step on a fixed mesh changes the masses with the temperature or, in partly saturated pores,
+// with the pressure (INPUTS in field_table.hpp). The explicit step computes them after the pressure itself.
+static bool masses_follow_state(const Param& param)
+{
+    return (any_thermal_expansion(param) && has_temperature_transport(param)) ||
+        (param.control.has_PT && !param.control.is_quasi_static && param.control.has_hydraulic_diffusion &&
+         any_partial_saturation(param));
+}
+
+
 static bool update_mesh(const Param& param, Variables& var, bool assemble_mass = true)
 {
     PROFILE_RANGE(__FUNCTION__);
@@ -1858,20 +1868,18 @@ int main(int argc, const char* argv[])
             surface_material_changed = update_mesh(param, var, !finite_density);
             dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
         }
-        else if (!finite_density && update_inertia) {
-            // A fixed mesh still needs the accepted velocity's GVS mass and
-            // timestep together; changing only dt leaves stale inertia.
-            var.dt = compute_dt(param, var);
-            compute_mass(param, var, var.max_vbc_val, *var.volume_n,
-                         *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
-                         *var.tmp_result, phase_change_step || var.pore_strain);
-            dt_chosen = true;
-        }
-        else if (!finite_density && (phase_change_step || var.pore_strain)) {
-            // A fixed mesh has no update_mesh() to rebuild them.
-            compute_mass(param, var, var.max_vbc_val, *var.volume_n,
-                         *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
-                         *var.tmp_result);
+        else if (!finite_density) {
+            // A fixed mesh has no update_mesh() to rebuild the masses. compute_dt() comes first: it
+            // measures the velocity from which compute_mass() scales the GVS mass.
+            const bool pores_changed = phase_change_step || var.pore_strain;
+            if (update_inertia) {
+                var.dt = compute_dt(param, var);
+                dt_chosen = true;
+            }
+            if (update_inertia || pores_changed || masses_follow_state(param))
+                compute_mass(param, var, var.max_vbc_val, *var.volume_n,
+                             *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
+                             *var.tmp_result, pores_changed);
         }
         if (var.pore_strain && !finite_density && !dt_chosen) {
             var.dt = compute_dt(param, var);

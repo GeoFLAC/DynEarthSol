@@ -403,6 +403,35 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
+def check_fixed_mesh_heat(exe, out, inertia):
+    # On a fixed mesh too, the thermal mass and, with inertia, the mass follow the density at the present
+    # temperature: a restart computes them from the temperature of its frame, and must go on to the same bits.
+    cfg = configuration()
+    cfg['sim'].update(modelname='heat', max_steps='4', output_step_interval='2',
+                      has_output_during_remeshing='no')
+    cfg['control'].update(has_moving_mesh='no', use_global_velocity_scaling='no', fixed_dt='1',
+                          characteristic_speed='1e-3', has_thermal_diffusion='yes')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='0', vbc_val_z1='0',
+                     surface_temperature='273', mantle_temperature='1273')
+    cfg['ic'].update(temperature_option='0', oceanic_plate_age_in_yr='2e-3')   # a gradient over the unit block
+    cfg['mat']['alpha'] = '[1e-4]'
+    if inertia:     # an undamped block that sinks: the wave speed limits dt, so the heat must flow fast
+        cfg['mesh']['resolution'] = '.12'
+        cfg['control'].update(is_quasi_static='no', gravity='10', damping_factor='0', fixed_dt='1e-5')
+        cfg['bc']['vbc_z1'] = '0'
+        cfg['mat'].update(alpha='[1e-3]', therm_cond='[3e5]')
+        cfg['ic']['oceanic_plate_age_in_yr'] = '2e-8'     # the same gradient at this conductivity
+    run_des(exe, out/'fresh', 'input', cfg)
+    fresh = Dynearthsol(str(out/'fresh/heat'))
+    heat = [fresh.read_field(frame, 'temperature') for frame in fresh.frames]
+    assert .1 < np.abs(heat[2] - heat[1]).max() < 100, heat
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname=fresh.modelname, restarting_from_frame='1')
+    run_des(exe, out/'resumed', 'input', cfg)
+    resumed = Dynearthsol(str(out/'resumed/heat'))
+    for name in ('temperature', 'velocity', 'stress'):
+        np.testing.assert_array_equal(resumed.read_field(2, name), fresh.read_field(2, name), err_msg=name)
+
+
 def check_fixed_dt_speed(exe, out):
     # The frame of a slow step, which calls compute_dt(), holds the largest element-mean speed.
     cfg = configuration()
@@ -487,6 +516,8 @@ def main():
     check_mixed_stress_isostasy(exe, out/'mixed-stress-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
     check_fixed_dt_speed(exe, out/'fixed-dt-speed')
+    check_fixed_mesh_heat(exe, out/'fixed-mesh-heat', inertia=False)
+    check_fixed_mesh_heat(exe, out/'fixed-mesh-heat-inertia', inertia=True)
     cases = 'explicit/GVS'
     if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.
         check_remesh_viscosity(exe, out/'remesh-viscosity')

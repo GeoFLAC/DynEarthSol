@@ -50,7 +50,7 @@ WITHOUT_ROW = set("""
 
     mark_due check_calls require_pt_convergence check_saturation_phase_change
     has_temperature_transport hydraulic_strain_form hydraulic_mean_stress_source
-    uses_serpentinization_grid can_deposit sediment_limits_dt material_weight side_wall_top_z distributed collect boundary empty resize
+    uses_serpentinization_grid can_deposit sediment_limits_dt masses_follow_state material_weight side_wall_top_z distributed collect boundary empty resize
 """.split())
 
 

@@ -18,7 +18,9 @@ performs, in this order:
 4. every 10 steps, the phase changes (section 2.8);
 5. the velocity boundary conditions (explicit path), then, on a moving mesh, the mesh update:
    node positions, surface processes, element volumes and nodal masses (sections 2.1.2, 2.4,
-   2.8), and the next time step where it is chosen every step (section 2.1.3);
+   2.8), and the next time step where it is chosen every step (section 2.1.3). On a fixed mesh,
+   only the nodal masses, where the pores, the temperature or the velocity scale changes them,
+   and that time step;
 6. the objective rotation of stress and strain, for rheologies with an elastic part
    (section 2.3.6);
 7. monitor and frame output;

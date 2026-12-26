@@ -177,8 +177,8 @@ constexpr int slow_updates_interval = 10;
  /* field                          kind                                                    held when                              datasets */ \
  F(volume_n,                       derived("compute_mass", STEP, "HydraulicStep::advance, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
- F(mass,                           derived("compute_mass", STEP, REBUILT).holds(GAP),      ALWAYS,                                "") \
- F(tmass,                          derived("compute_mass", STEP, REBUILT).holds(GAP),      ALWAYS,                                "") \
+ F(mass,                           derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
+ F(tmass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
  F(nodal_pressure_storage,         derived("compute_mass", STEP, "HydraulicStep::begin, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
  F(ymass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
@@ -1047,14 +1047,11 @@ void create_marks(Variables& var);
 // due. At the end of a step, that no field changed out of its steps.
 void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var);
 
-// Whether a stale field is the known gap of its row, which only warns, and not a missing update.
+// Whether a stale field is the known gap of its row, which only warns, and not a missing update. Give a
+// gap that only some options have its condition here: if (field == FIELD(x)) return <those options>;
 inline bool is_known_gap(const Param& param, int field)
 {
-    if (field_table::member_kinds[field].at_frame != field_table::GAP) return false;
-    // On a fixed mesh the masses can keep the density of an earlier temperature or saturation.
-    if (field == FIELD(mass) || field == FIELD(tmass))
-        return !param.control.has_moving_mesh && !param.control.use_global_velocity_scaling;
-    return true;
+    return field_table::member_kinds[field].at_frame == field_table::GAP;
 }
 
 #endif
