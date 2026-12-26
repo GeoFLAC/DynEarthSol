@@ -10,10 +10,12 @@ CPPFLAGS += -I$(ROOT) -I$(ROOT)/nanoflann/include -DGPP1X -DSOA -D$(mode)
 ifeq ($(ndims),3)
 CPPFLAGS += -DTHREED
 endif
+include ../build_flags.mk
 CXXFLAGS += -std=c++17 -O0 -g -ffunction-sections -fdata-sections
-LDFLAGS += -Wl,--gc-sections
+LDFLAGS += $(GC_LDFLAGS)
 ifeq ($(backend),omp)
-CXXFLAGS += -fopenmp
+CXXFLAGS += $(OMP_CXXFLAGS)
+LDFLAGS += $(OMP_LDFLAGS)
 endif
 ifeq ($(backend),asan)
 CXXFLAGS += -fsanitize=address,undefined
@@ -42,4 +44,4 @@ check: $(TARGET)
 	sh check.sh ./$(TARGET)
 endif
 clean:
-	rm -f residual-2d-* residual-3d-* driver.*.o des-main.*.o
+	rm -rf residual-2d-* residual-3d-* driver.*.o des-main.*.o
