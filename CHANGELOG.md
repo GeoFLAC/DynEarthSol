@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.mmg_local_repair` can repair isolated defects before MMG while preserving connectivity and material boundaries.
+  The remesh summary reports `New mesh (local repair)` when this succeeds without MMG.
+
 - `mesh.conservative_mass_remap` lets dry mixtures conserve solid mass and sensible heat together during remeshing.
 
 - MMG can refine by temperature difference and bulk density contrast, alone

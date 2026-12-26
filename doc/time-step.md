@@ -536,6 +536,12 @@ differ by at least `mesh.mmg_min_density_contrast` times their mean. These targe
 recomputed from the current fields. Size recovery checks the projected contrast before
 coarsening. The criteria do not trigger a remesh.
 
+With `mesh.mmg_local_repair`, DES tries to restore quality using only free
+interior vertices when neither refinement nor coarsening is required.
+It projects quality and volume deficits onto admissible vertex directions
+and revisits the cells touching each moved vertex. On failure MMG starts
+from the original input. Either route transfers the fields once.
+
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of
