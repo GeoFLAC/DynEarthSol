@@ -114,7 +114,7 @@ def squeeze_vertex(x, cells, flags, center, threshold):
     raise AssertionError(f'Could not create a local defect near {center} with threshold {threshold}.')
 
 
-def check_dry_mass(exe, folder, dim, mixed=False):
+def check_dry_mass(exe, folder, dim, mixed=False, local=False):
     """Check independent mass and heat targets on the same closed box."""
     cfg = anomaly(dim)
     cfg['sim']['modelname'] = 'seed'
@@ -144,11 +144,17 @@ def check_dry_mass(exe, folder, dim, mixed=False):
     cfg['control']['has_moving_mesh'] = 'yes'
     cfg['mesh'].update(min_quality='.4' if mixed else '.48', smallest_size='.01')
 
+    if local:
+        cfg['mesh'].update(mmg_local_repair='yes', mmg_refinement_criteria='[plastic-strain]',
+                           mmg_remesh_size_recovery_ratio='0', min_quality='.4')
+
     def restart(label, mass, *, threads=1):
         cfg['sim']['modelname'] = label
         cfg['mesh']['conservative_mass_remap'] = mass
         log = run_des(exe, folder, label, cfg, threads=threads).stdout
         assert log.count('New mesh (MMG):') == 1, log
+        if local:
+            assert 'Local mesh repair:' in log, log
         if mass == 'yes':
             assert 'Temperature remap: heat residual' not in log, log
         model = Dynearthsol(str(folder/label))
@@ -737,6 +743,7 @@ if __name__ == '__main__':
     for mixed in (False, True):
         case = 'dry-mixture' if mixed else 'dry-single'
         results[case] = check_dry_mass(args.candidate, args.output/case, args.ndims, mixed)
+    results['local-mass'] = check_dry_mass(args.candidate, args.output/'local-mass', args.ndims, local=True)
     results['inlet-corner'] = check_inlet_corner(args.candidate, args.output/'inlet-corner', args.ndims)
     results['basal-locality'] = check_basal_locality(args.candidate, args.output/'basal-locality', args.ndims)
     results['fixed-temperature-profile'] = check_fixed_temperature_profile(

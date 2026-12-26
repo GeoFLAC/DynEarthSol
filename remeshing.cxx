@@ -1296,6 +1296,7 @@ struct FreezeCounts {
 };
 
 struct FreezeMask {
+    bool needs_adaptation = false;
     // MOVABLE (1) lets MMG move the node. PINNED (0) marks it required and
     // keeps its nodal fields verbatim through remapping.
     std::vector<char> node_movable;
@@ -1394,6 +1395,7 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
         const bool refine = (plastic && (*var.plstrain)[e] - (*var.plstrain_remesh)[e] > pls_thr)
                          || (!field_size.target.empty() &&
                              needs_field_split(coord, connectivity[e], field_size.target));
+        m.needs_adaptation |= refine;
         // Distortion can require node motion. SPLIT alone can leave those nodes
         // pinned and push the repair to the quality gate's wider unfreeze.
         m.elem_grade[e] = (low_q || tiny) ? ELEM_FREE
@@ -1810,6 +1812,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
                 if (elem_mat[patch[k]] != elem_mat[e]) { on_interface = true; break; }
         }
         if (on_interface) { ++n_mat_skipped; continue; }
+        m.needs_adaptation = true;
         if (m.elem_grade[e] != ELEM_FREE) { if (fossil_fine) ++n_freed; else ++n_oversized; }
         m.elem_grade[e] = ELEM_FREE;
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -1863,6 +1866,7 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
 
     rule_boundary_nodes(param, var, nnode, clamp_side_bits, m);          // R3
 
+    m.needs_adaptation |= strip_side_bits != 0;
     if (strip_side_bits)
         rule_side_strip(param, var, connectivity, nnode, nelem, sis, strip_side_bits, m);  // R4
     m.counts.n_r4_free = count_grade(ELEM_FREE) - m.counts.n_r1_free;
@@ -2064,7 +2068,7 @@ constexpr char sealed_front = 2;
 // The collapse path (remap non-null) renumbers the mesh: steps (1)-(4) below. R6 is needed
 // because flatten_* may squash elements after R1-R5 judged them. The collapse region carries the
 // init-size metric, so MMG re-refines it.
-void mark_quiet_required(const Param &param, const Variables &var,
+bool mark_quiet_required(const Param &param, const Variables &var,
                          const array_t &old_coord, const conn_t &old_connectivity,
                          int mnode, int melem,
                          const int *mconn,   // mnode/melem mesh, 0-based row-major (conn_t is SoA)
@@ -2154,7 +2158,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
     // filling fraction onto a straddling patch would mix isolated water.
     // Leave collapsed, flattened and undersized cells available for repair.
     if (!var.new_porosity_at_vertex || std::find(param.mat.hydraulic_perm.begin(),
-            param.mat.hydraulic_perm.end(),0.) == param.mat.hydraulic_perm.end()) return;
+            param.mat.hydraulic_perm.end(),0.) == param.mat.hydraulic_perm.end()) return m.needs_adaptation;
     const double floor = refine_floors(param.mesh).smallest_vol;
     for (int e = 0; e < melem; ++e) {
         const int old = remap ? (*remap->new_to_old_elem)[e] : e;
@@ -2183,6 +2187,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
             break;
         }
     }
+    return m.needs_adaptation;
 }
 
 
@@ -2425,6 +2430,357 @@ void plastic_size_targets(double coeff, const conn_t &connectivity, const double
             if (t < target[n]) target[n] = t;
         }
     }
+}
+
+// Only tetrahedra store the cube of the user's quality score.
+double to_internal_quality(double q)
+{
+    return NDIMS == 3 ? q*q*q : q;
+}
+
+double to_user_quality(double q)
+{
+    return NDIMS == 3 ? std::cbrt(q) : q;
+}
+
+
+struct RepairLimits {
+    double min_signed_measure, min_quality, target_quality;
+};
+
+RepairLimits repair_limits(const Mesh &mesh)
+{
+    const double measure = (NDIMS == 3 ? 6. : 2.) * refine_floors(mesh).smallest_vol;
+    const double quality = to_internal_quality(mesh.min_quality);
+    const double upper = to_internal_quality(std::min(1.,mesh.min_quality*mesh.mmg_remesh_defensive_quality_ratio));
+    return {measure,quality,std::sqrt(quality*upper)};
+}
+
+#ifdef THREED
+// Twice the area vector of the face opposite corner i. Multiplying by
+// the alternating orientation gives the gradient of six times the volume.
+void opposite_face_normal(const double *x, const int *c, int i, double *normal)
+{
+    const double *a = x + NDIMS*c[(i+1)%NODES_PER_ELEM];
+    const double *b = x + NDIMS*c[(i+2)%NODES_PER_ELEM];
+    const double *d = x + NDIMS*c[(i+3)%NODES_PER_ELEM];
+    for (int k=0; k<NDIMS; ++k) {
+        const int j = (k+1)%NDIMS, l = (k+2)%NDIMS;
+        normal[k] = (b[j]-a[j])*(d[l]-a[l]) - (b[l]-a[l])*(d[j]-a[j]);
+    }
+}
+
+// For a fixed base with inradius r and perimeter P, the least surface
+// area at height h is P*(r + hypot(r,h))/2, attained above the incentre.
+// V^2 / area^3 there is largest at h = sqrt(8)*r.
+void quality_apex(const double *x, const int *c, int i, double *trial)
+{
+    const double *a = x + NDIMS*c[(i+1)%NODES_PER_ELEM];
+    const double *b = x + NDIMS*c[(i+2)%NODES_PER_ELEM];
+    const double *d = x + NDIMS*c[(i+3)%NODES_PER_ELEM];
+    const auto length = [](const double *u, const double *v) {
+        double s = 0.;
+        for (int k=0; k<NDIMS; ++k) s += (u[k]-v[k])*(u[k]-v[k]);
+        return std::sqrt(s);
+    };
+    const double wa = length(b,d), wb = length(d,a), wd = length(a,b);
+    const double side = (i%2 ? 1. : -1.)*std::sqrt(8.);
+    double normal[NDIMS];
+    opposite_face_normal(x,c,i,normal);
+    for (int k=0; k<NDIMS; ++k)
+        trial[k] = (wa*a[k]+wb*b[k]+wd*d[k]+side*normal[k])/(wa+wb+wd);
+}
+
+// For Q proportional to V^(2/3)/S, the gradient of log(V) at a vertex
+// is the gradient of its shape function. Its projection onto a face
+// is the gradient of log(face area), zero on the opposite face.
+bool shape_direction(const double *x, const int *c, int i, double *g)
+{
+    double normal[NODES_PER_ELEM][NDIMS], area[NODES_PER_ELEM], sum = 0.;
+    for (int f=0; f<NODES_PER_ELEM; ++f) {
+        opposite_face_normal(x,c,f,normal[f]);
+        const double norm = std::inner_product(normal[f],normal[f]+NDIMS,normal[f],0.);
+        if (!(norm > 0.)) return false;
+        sum += area[f] = std::sqrt(norm);
+    }
+    for (int k=0; k<NDIMS; ++k) g[k] = -normal[i][k]/3.;
+    for (int f=0; f<NODES_PER_ELEM; ++f) {
+        double dot = 0.;
+        for (int k=0; k<NDIMS; ++k) dot += normal[i][k]*normal[f][k];
+        for (int k=0; k<NDIMS; ++k) g[k] += normal[f][k]*(dot/(area[f]*sum));
+    }
+    return true;
+}
+
+#endif
+void measure_gradient(const double *x, const int *c, int i, double *gradient)
+{
+#ifdef THREED
+    opposite_face_normal(x,c,i,gradient);
+    if (i%2 == 0)
+        for (int d=0; d<NDIMS; ++d) gradient[d] = -gradient[d];
+#else
+    const double *a = x+NDIMS*c[(i+1)%3];
+    const double *b = x+NDIMS*c[(i+2)%3];
+    gradient[0] = a[1]-b[1];
+    gradient[1] = b[0]-a[0];
+#endif
+}
+
+// A vertex on a material interface cannot be moved on the strength
+// of a geometric improvement alone. Include minority marker phases.
+bool single_material_star(const Variables &var, int n, int material = -1)
+{
+    const int *patch = var.support.patch(n);
+    for (int j=0; j<var.support.size(n); ++j) {
+        const int e = patch[j];
+        const auto &counts = (*var.elemmarkers)[e];
+        bool found = false;
+        for (int t=0; t<int(counts.size()); ++t) {
+            if (!counts[t] && !(var.material_fractions && (*var.material_fractions)[e][t] > 0.)) continue;
+            if (material >= 0 && t != material) return false;
+            material = t;
+            found = true;
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+bool log_quality_gradient(const double *x, const int *c, int i, double *gradient)
+{
+#ifdef THREED
+    if (!shape_direction(x,c,i,gradient)) return false;
+    const double sign = i%2 ? 1. : -1.;
+    const double scale = sign/signed_elem_measure(x,c);
+    for (int k=0; k<NDIMS; ++k) gradient[k] *= scale;
+#else
+    // Triangle quality is proportional to signed area / sum(edge length squared).
+    const double measure = signed_elem_measure(x,c);
+    const double sum = 2.*std::sqrt(3.)*measure/packed_elem_quality(x,c);
+    measure_gradient(x,c,i,gradient);
+    for (int d=0; d<NDIMS; ++d) {
+        const double laplace = 2*x[NDIMS*c[i]+d]-x[NDIMS*c[(i+1)%3]+d]-x[NDIMS*c[(i+2)%3]+d];
+        gradient[d] = gradient[d]/measure-2.*laplace/sum;
+    }
+#endif
+    return true;
+}
+
+// MMG renumbers vertices. Link each output corner to the other corners
+// at its vertex, so the next sweep only visits cells touched by a move.
+struct OutputStars {
+    std::vector<std::size_t> first, next;
+    std::vector<char> boundary;
+};
+
+OutputStars build_vertex_stars(const MMGOutput &out)
+{
+    OutputStars stars;
+    stars.boundary.assign(out.nnode,0);
+    for (std::size_t i=0; i<std::size_t(out.nseg)*NODES_PER_FACET; ++i)
+        stars.boundary[out.seg[i]] = 1;
+    stars.first.assign(out.nnode,out.conn.size());
+    stars.next.resize(out.conn.size());
+    for (std::size_t k=0; k<out.conn.size(); ++k) {
+        auto &head = stars.first[out.conn[k]];
+        stars.next[k] = head;
+        head = k;
+    }
+    return stars;
+}
+
+// A simplex measure is affine in one vertex. Retain at least half of
+// each incident altitude per step, including cells outside the patch.
+double limit_vertex_step(const MMGOutput &out, const OutputStars &stars, const double_vec &x,
+                         int n, const double *direction, double step)
+{
+    for (auto k=stars.first[n]; k<stars.next.size(); k=stars.next[k]) {
+        const int corner = k%NODES_PER_ELEM;
+        const int *c = out.conn.data()+k-corner;
+        double gradient[NDIMS];
+        measure_gradient(x.data(),c,corner,gradient);
+        const double slope = std::inner_product(gradient,gradient+NDIMS,direction,0.);
+        if (slope < 0.) step = std::min(step,-.5*signed_elem_measure(x.data(),c)/slope);
+    }
+    return step;
+}
+
+enum class CellConstraint { measure, quality };
+
+// Project the constraint onto the movable corners of this cell.
+bool project_cell(const MMGOutput &out, const OutputStars &stars, double_vec &x,
+                  const int *c, CellConstraint constraint, double deficit,
+                  int_vec &moved)
+{
+    double g[NODES_PER_ELEM][NDIMS] = {}, norm2 = 0.;
+    for (int i=0; i<NODES_PER_ELEM; ++i) {
+        if (stars.boundary[c[i]]) continue;
+        if (constraint == CellConstraint::quality) {
+            if (!log_quality_gradient(x.data(),c,i,g[i])) return false;
+        } else {
+            measure_gradient(x.data(),c,i,g[i]);
+        }
+        for (double v : g[i]) norm2 += v*v;
+    }
+    if (!(norm2 > 0.)) return false;
+    for (int i=0; i<NODES_PER_ELEM; ++i) {
+        if (std::all_of(g[i],g[i]+NDIMS,[](double v) { return v == 0.; })) continue;
+        const int n = c[i];
+        const double step = limit_vertex_step(out,stars,x,n,g[i],deficit/norm2);
+        for (int d=0; d<NDIMS; ++d) x[std::size_t(n)*NDIMS+d] += step*g[i][d];
+        moved.push_back(n);
+    }
+    return true;
+}
+
+void collect_moved_stars(const OutputStars &stars, const int_vec &moved,
+                         std::vector<char> &pending, int_vec &active)
+{
+    active.clear();
+    for (int n : moved)
+        for (auto k=stars.first[n]; k<stars.next.size(); k=stars.next[k]) {
+            const int e = k/NODES_PER_ELEM;
+            if (pending[e]) continue;
+            pending[e] = 1;
+            active.push_back(e);
+        }
+    for (int e : active) pending[e] = 0;
+}
+
+// With a single free apex, quality is maximal over the base incentre.
+// If the size floor requires more height, the optimum is on that floor.
+double fixed_face_quality_bound(const double *x, const int *c, int apex, double min_measure)
+{
+    double trial[NODES_PER_ELEM*NDIMS];
+    int nodes[NODES_PER_ELEM];
+    for (int i=0; i<NODES_PER_ELEM; ++i) {
+        nodes[i] = i;
+        std::copy_n(x+std::size_t(c[i])*NDIMS,NDIMS,trial+i*NDIMS);
+    }
+    double normal[NDIMS];
+    measure_gradient(trial,nodes,apex,normal);
+    const double norm2 = std::inner_product(normal,normal+NDIMS,normal,0.);
+    if (!(norm2 > 0.)) return 0.;
+    double *point = trial+apex*NDIMS;
+#ifdef THREED
+    quality_apex(trial,nodes,apex,point);
+#else
+    const double *a = trial+((apex+1)%3)*NDIMS, *b = trial+((apex+2)%3)*NDIMS;
+    for (int d=0; d<NDIMS; ++d) point[d] = .5*(a[d]+b[d]+std::sqrt(3.)*normal[d]);
+#endif
+    const double shift = std::max(0.,min_measure-signed_elem_measure(trial,nodes))/norm2;
+    for (int d=0; d<NDIMS; ++d) point[d] += shift*normal[d];
+    return packed_elem_quality(trial,nodes);
+}
+
+enum class ProjectionResult { success, fixed_boundary, stalled };
+
+ProjectionResult project_cell_constraints(const MMGOutput &out, const OutputStars &stars, double_vec &x,
+                                          const int *nodes, const RepairLimits &limits, double target_measure,
+                                          bool preventive, bool expand, int_vec &moved)
+{
+    const double measure = signed_elem_measure(x.data(),nodes);
+    if (!(measure > 0.)) return ProjectionResult::stalled;
+    double quality = packed_elem_quality(x.data(),nodes);
+    const bool too_small = measure < limits.min_signed_measure;
+    const bool required = too_small || quality < limits.min_quality;
+    const double goal = preventive ? limits.target_quality : limits.min_quality;
+    if (!required && (expand || !preventive || quality >= goal)) return ProjectionResult::success;
+
+    int interior = 0, apex = -1;
+    for (int i=0; i<NODES_PER_ELEM; ++i)
+        if (!stars.boundary[nodes[i]]) { ++interior; apex = i; }
+    if (!interior) return required ? ProjectionResult::fixed_boundary : ProjectionResult::success;
+    if (interior == 1 && required &&
+        fixed_face_quality_bound(x.data(),nodes,apex,limits.min_signed_measure) < limits.min_quality)
+        return ProjectionResult::fixed_boundary;
+
+    if (too_small) {
+        if (!project_cell(out,stars,x,nodes,CellConstraint::measure,target_measure-measure,moved))
+            return ProjectionResult::stalled;
+        quality = packed_elem_quality(x.data(),nodes);
+    }
+    if (!(quality > 0.)) return ProjectionResult::stalled;
+    if (quality < goal && !project_cell(out,stars,x,nodes,CellConstraint::quality,
+                                       to_user_quality(goal/quality)-1.,moved))
+        return ProjectionResult::stalled;
+    return ProjectionResult::success;
+}
+
+ProjectionResult project_patch_constraints(const MMGOutput &out, const OutputStars &stars, double_vec &x,
+                                           const int_vec &weak, const RepairLimits &limits,
+                                           double target_measure, bool preventive)
+{
+    int_vec active = weak, moved;
+    std::vector<char> pending(out.nelem,0);
+    for (int pass=0; pass<std::numeric_limits<double>::digits; ++pass) {
+        moved.clear();
+        for (int e : active) {
+            const int *nodes = out.conn.data()+std::size_t(e)*NODES_PER_ELEM;
+            const auto result = project_cell_constraints(out,stars,x,nodes,limits,target_measure,
+                                                         preventive,pass > 0,moved);
+            if (result != ProjectionResult::success) return result;
+        }
+        if (moved.empty()) return ProjectionResult::success;
+        collect_moved_stars(stars,moved,pending,active);
+    }
+    return ProjectionResult::stalled;
+}
+
+// Revisit the affected stars only. A rejected proposal never touches the input.
+bool repair_mesh_patches(const Mesh &mesh, MMGOutput &out, const int_vec &weak,
+                         const Variables *donor, const char *required)
+{
+    const auto limits = repair_limits(mesh);
+    auto stars = build_vertex_stars(out);
+    if (donor) {
+        for (int n=0; n<out.nnode; ++n)
+            if ((required && required[n]) || !single_material_star(*donor,n)) stars.boundary[n] = 1;
+    }
+    auto x = out.coord;
+    const double target = limits.min_signed_measure*std::sqrt(mesh.mmg_remesh_defensive_tiny_ratio);
+    auto result = project_patch_constraints(out,stars,x,weak,limits,target,true);
+    if (result != ProjectionResult::success) {
+        x = out.coord;
+        result = project_patch_constraints(out,stars,x,weak,limits,target,false);
+    }
+    if (result != ProjectionResult::success) return false;
+    out.coord.swap(x);
+    return true;
+}
+
+int_vec cells_below_mesh_limits(const Mesh &mesh, const double *x, const int *conn, int count)
+{
+    const auto limits = repair_limits(mesh);
+    int_vec weak;
+    for (int e=0; e<count; ++e) {
+        const int *c = conn+std::size_t(e)*NODES_PER_ELEM;
+        if (!(signed_elem_measure(x,c) >= limits.min_signed_measure &&
+              packed_elem_quality(x,c) >= limits.min_quality)) weak.push_back(e);
+    }
+    return weak;
+}
+
+bool try_local_mesh_repair(const Param &param, const Variables &var, const MMGInput &in, MMGOutput &out)
+{
+    if (in.metric_aniso || in.n_req_edges || in.elem_ref || in.corner_node ||
+        in.nnode != var.nnode || in.nelem != var.nelem) return false;
+    const auto weak = cells_below_mesh_limits(param.mesh,in.coord,in.conn,in.nelem);
+    if (weak.empty()) return false;
+    MMGOutput trial;
+    trial.nnode = in.nnode;
+    trial.nelem = in.nelem;
+    trial.nseg = in.nseg;
+    trial.coord.assign(in.coord,in.coord+std::size_t(in.nnode)*NDIMS);
+    trial.conn.assign(in.conn,in.conn+std::size_t(in.nelem)*NODES_PER_ELEM);
+    trial.seg.assign(in.seg,in.seg+std::size_t(in.nseg)*NODES_PER_FACET);
+    if (!repair_mesh_patches(param.mesh,trial,weak,&var,in.required_node)) return false;
+    trial.segflag.assign(in.segflag,in.segflag+in.nseg);
+    out = std::move(trial);
+    if (param.mesh.meshing_verbosity >= 0)
+        std::cout << "    Local mesh repair: " << weak.size() << " initial cells, same connectivity.\n";
+    return true;
 }
 
 // mmg_adapt under the post-output gate: while the output has an element that would re-trigger
@@ -3219,7 +3575,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
                               old_nnode, old_nelem, points_to_delete);
     std::vector<char> req_node, req_elem, split_node;
     CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
-    mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
+    const bool adapt = mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
                         field_size, flatten_broken, collapse_needed ? &remap : nullptr,
                         req_node, req_elem, split_node);
     const char *rn = req_node.data();
@@ -3238,7 +3594,9 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
 
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, nullptr, 0, split_node.data() };
     MMGOutput mmg_out;
-    mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
+    if (!param.mesh.mmg_local_repair || adapt || collapse_needed ||
+        !try_local_mesh_repair(param,var,mmg_in,mmg_out))
+        mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
 
     load_adapted_mesh(var, mmg_out);
 }
@@ -3475,7 +3833,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
                               old_nnode, old_nelem, points_to_delete);
     std::vector<char> req_node, req_elem, split_node;
     CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
-    mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
+    const bool adapt = mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
                         field_size, flatten_broken, collapse_needed ? &remap : nullptr,
                         req_node, req_elem, split_node);
     const char *rn = req_node.data();
@@ -3552,7 +3910,9 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
 
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data() };
     MMGOutput mmg_out;
-    mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
+    if (!param.mesh.mmg_local_repair || adapt || collapse_needed ||
+        !try_local_mesh_repair(param,var,mmg_in,mmg_out))
+        mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
     // Use the same fold test as check_mesh_tangle() before calling lift_to_unfold().
     auto out_measure = [&](int e, double &m, double &tol) {
         const double *x = mmg_out.coord.data();

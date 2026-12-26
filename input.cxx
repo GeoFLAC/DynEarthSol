@@ -416,6 +416,9 @@ static void declare_parameters(opt::Registry &cfg,
          "inherits the interpolated or restored source and the receiving cell density. "
          "Specific heating is recovered using the new density.\n")
 
+        ("mesh.mmg_local_repair", opt::value<bool>(&p.mesh.mmg_local_repair)->default_value(false),
+         "Try fixed-connectivity interior repair before MMG. Required size changes, protected interfaces "
+         "and failed repairs use normal adaptation.")
         ("mesh.conservative_mass_remap", opt::value<bool>(&p.mesh.conservative_mass_remap)->default_value(false),
          "Balance dry mass and sensible heat within temperature bounds. Requires conservative_temperature_remap "
          "and, for mixtures, conservative_material_remap. Default false.")
