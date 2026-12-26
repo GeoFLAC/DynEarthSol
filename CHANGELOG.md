@@ -17,6 +17,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.mmg_repair_output` checks shape and size after MMG on eligible dry, single-material, nonplastic meshes with an isotropic metric. Enable `mesh.mmg_recover_altitude` to also try to raise the minimum altitude.
+
 - `mesh.mmg_local_repair` can repair isolated defects before MMG while preserving connectivity and material boundaries.
 
 - `mesh.conservative_mass_remap` lets dry mixtures conserve solid mass and sensible heat together during remeshing.
