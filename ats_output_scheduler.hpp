@@ -1,7 +1,7 @@
 #ifndef DYNEARTHSOL3D_ATS_OUTPUT_SCHEDULER_HPP
 #define DYNEARTHSOL3D_ATS_OUTPUT_SCHEDULER_HPP
 
-#include "earthquake_state.hpp"
+#include "parameters.hpp"
 
 class Output;
 
@@ -17,7 +17,6 @@ bool regular_output_is_due(const Param& param, const Variables& var, int next_re
 void handle_ats_output(const Param& param,
                        Variables& var,
                        Output& output,
-                       EarthquakeState& state,
                        int& next_regular_frame);
 
 #endif

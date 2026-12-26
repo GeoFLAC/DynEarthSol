@@ -9,6 +9,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "barycentric-fn.hpp"
 #include "binaryio.hpp"
 #include "markerset.hpp"
@@ -468,13 +469,6 @@ void MarkerSet::append_random_marker_in_elem( int el, int mt, int genesis, int s
     double eta[NODES_PER_ELEM];
     random_eta_seed(eta, seed);
     append_marker(eta, el, mt, 0., 0., 0., 0., genesis);
-}
-
-void MarkerSet::append_random_marker_in_elem( int el, int mt, double time, int genesis)
-{
-    double eta[NODES_PER_ELEM];
-    random_eta(eta);
-    append_marker(eta, el, mt, time, 0., 0., 0., genesis);
 }
 
 void MarkerSet::random_markers( const Param& param, Variables &var, int genesis )
@@ -1154,9 +1148,12 @@ namespace {
             }
 
             while( num_marker_in_elem < param.markers.min_num_markers_in_element ) {
-                // Determine new marker's matttype based on cpdf
-                auto upper = std::upper_bound(cpdf.begin(), cpdf.end(), rand()/(double)RAND_MAX);
-                const int mt = upper - cpdf.begin();
+                // Determine new marker's matttype based on cpdf. The seed is of this step and marker,
+                // so that a restart draws the same; it differs from that of the marker's position.
+                std::seed_seq mattype_seed{int(param.markers.random_seed), var.steps, e, num_marker_in_elem};
+                std::mt19937 gen(mattype_seed);
+                const double draw = std::uniform_real_distribution<double>(0.0, 1.0)(gen);
+                const int mt = std::upper_bound(cpdf.begin(), cpdf.end(), draw) - cpdf.begin();
                 int seed = e + num_marker_in_elem + var.steps;
                 var.markersets[0]->append_random_marker_in_elem(e, mt, genesis, seed);
                 if (DEBUG) {
@@ -1812,6 +1809,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
     delete var.elemmarkers;
     delete var.markers_in_elem;
     create_elemmarkers( param, var );
+    mark_carried(var, {FIELD(markersets)});
 
     // Locating markers in new elements
     {

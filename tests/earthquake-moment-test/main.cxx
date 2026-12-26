@@ -50,30 +50,31 @@ int main()
     const double expected[elements] = {mat.shear_modulus[0]*fault_area[0]*slip[0],
                                       mat.shear_modulus[1]*fault_area[1]*slip[1]};
     EarthquakeState state;
+    var.earthquake=&state;
     // Uniform translation and the physical interval cannot change the moment
     // of a prescribed simple-shear plastic slip.
     for (double dt : {0.01,10.0}) for (double speed : {0.001,7.0}) {
         var.dt=dt;
         for (int n=0;n<nodes;++n) velocity[n][0]=speed;
         init_earthquake_state(param,state);
-        update_earthquake_tracking(param,var,state);
+        update_earthquake_tracking(param,var);
         for (int e=0;e<elements;++e) check(state.cumulative_moment_by_mat[e],expected[e]);
     }
     init_earthquake_state(param,state);
     for (double& increment : plastic_increment) increment/=4;
     for (int step=0;step<4;++step) {
         ++var.steps;
-        update_earthquake_tracking(param,var,state);
+        update_earthquake_tracking(param,var);
     }
     for (int e=0;e<elements;++e) check(state.cumulative_moment_by_mat[e],expected[e]);
     // An unyielding element in the same moving event releases no moment.
     plastic_increment[1]=0;
     init_earthquake_state(param,state);
-    update_earthquake_tracking(param,var,state);
+    update_earthquake_tracking(param,var);
     check(state.cumulative_moment_by_mat[0],expected[0]/4);
     check(state.cumulative_moment_by_mat[1],0);
     std::fill(plastic_increment.begin(),plastic_increment.end(),0.0);
-    update_earthquake_tracking(param,var,state);
+    update_earthquake_tracking(param,var);
     std::ifstream stream("seismic_moment_magnitude.txt");
     const std::string output((std::istreambuf_iterator<char>(stream)),{});
 #ifdef THREED

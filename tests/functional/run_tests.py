@@ -3,7 +3,8 @@
 
     run_tests.py 2|3 [--jobs N] [--only TEXT] [--list]
 
-Needs dynearthsol2d or dynearthsol3d in the repository root. To add a test, add a row to TESTS.
+Needs dynearthsol2d or dynearthsol3d in the repository root, built with fieldcheck=1 as in CI. To
+add a test, add a row to TESTS.
 The rows start in the order of the table, --jobs at a time: put a long test near the top. A test
 runs in tests/functional on one thread, and writes only to a temporary folder or to {out}, a path
 of its own that does not exist yet. A test that needs more threads or other make variables is a
@@ -108,6 +109,14 @@ TESTS = [
     ('23', 'Darcy flux output', 'python3 hydromechanics/check_darcy_flux.py {exe}'),
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
+    ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
+    # The remeshes leave many elements with too few markers. Where an element holds two materials, that
+    # of the new marker is drawn.
+    ('2', 'restart with new markers of a random material', RESTART_2D + '''
+        --jobs {two} --restarts-only --set sim.max_steps=300 --set sim.output_step_interval=93
+        --set mesh.quality_check_step_interval=100 --set mesh.min_quality=0.99
+        --set mat.num_materials=2 --set ic.mattype_option=1 --set markers.replenishment_option=1
+        --set markers.markers_per_element=4 --set markers.min_num_markers_in_element=6'''),
     ('2', 'prescribed-slip surface displacement', 'python3 check_slip_surface.py {exe} {out}'),
     # The Duvaut-Lions update against the Laghost simple-shear recursion, six relaxation times.
     ('2', 'Duvaut-Lions simple shear against Laghost',
@@ -161,7 +170,7 @@ def main():
         print('\n'.join(name for name, _ in tests))
         return 0
     exe = HERE.parents[1] / f'dynearthsol{args.ndims}d'
-    assert exe.is_file(), f'{exe} does not exist: build it with make ndims={args.ndims}'
+    assert exe.is_file(), f'{exe} does not exist: build it with make ndims={args.ndims} fieldcheck=1'
 
     work = Path(tempfile.mkdtemp(prefix='des-tests-'))
     start, failed = time.time(), []

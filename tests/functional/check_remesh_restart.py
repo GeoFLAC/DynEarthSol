@@ -403,6 +403,98 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
+def check_fixed_mesh_heat(exe, out, inertia):
+    # On a fixed mesh too, the thermal mass and, with inertia, the mass follow the density at the present
+    # temperature: a restart computes them from the temperature of its frame, and must go on to the same bits.
+    cfg = configuration()
+    cfg['sim'].update(modelname='heat', max_steps='4', output_step_interval='2',
+                      has_output_during_remeshing='no')
+    cfg['control'].update(has_moving_mesh='no', use_global_velocity_scaling='no', fixed_dt='1',
+                          characteristic_speed='1e-3', has_thermal_diffusion='yes')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='0', vbc_val_z1='0',
+                     surface_temperature='273', mantle_temperature='1273')
+    cfg['ic'].update(temperature_option='0', oceanic_plate_age_in_yr='2e-3')   # a gradient over the unit block
+    cfg['mat']['alpha'] = '[1e-4]'
+    if inertia:     # an undamped block that sinks: the wave speed limits dt, so the heat must flow fast
+        cfg['mesh']['resolution'] = '.12'
+        cfg['control'].update(is_quasi_static='no', gravity='10', damping_factor='0', fixed_dt='1e-5')
+        cfg['bc']['vbc_z1'] = '0'
+        cfg['mat'].update(alpha='[1e-3]', therm_cond='[3e5]')
+        cfg['ic']['oceanic_plate_age_in_yr'] = '2e-8'     # the same gradient at this conductivity
+    run_des(exe, out/'fresh', 'input', cfg)
+    fresh = Dynearthsol(str(out/'fresh/heat'))
+    heat = [fresh.read_field(frame, 'temperature') for frame in fresh.frames]
+    assert .1 < np.abs(heat[2] - heat[1]).max() < 100, heat
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname=fresh.modelname, restarting_from_frame='1')
+    run_des(exe, out/'resumed', 'input', cfg)
+    resumed = Dynearthsol(str(out/'resumed/heat'))
+    for name in ('temperature', 'velocity', 'stress'):
+        np.testing.assert_array_equal(resumed.read_field(2, name), fresh.read_field(2, name), err_msg=name)
+
+
+def check_fixed_dt_speed(exe, out):
+    # The frame of a slow step, which calls compute_dt(), holds the largest element-mean speed.
+    cfg = configuration()
+    cfg['sim'].update(modelname='speed', max_steps='10', output_step_interval='10',
+                      has_output_during_remeshing='no')
+    cfg['mesh']['quality_check_step_interval'] = '100'
+    floor = 1e-6
+    cfg['control'].update(use_global_velocity_scaling='no', characteristic_speed=str(floor))
+    assert float(cfg['control']['fixed_dt']) > 0
+    run_des(exe, out, 'input', cfg)
+    model = Dynearthsol(str(out/'speed'))
+    velocity = model.read_field(1, 'velocity')[model.read_field(1, 'connectivity')].mean(axis=1)
+    with h5py.File(out/'speed.save.000001.vtkhdf', 'r') as frame:
+        assert frame['steps'][()].item() == 10
+        speed = frame['max_global_vel_mag'][()].item()
+    expected = np.linalg.norm(velocity, axis=1).max()
+    assert expected > 100*floor     # the speed is not that of the floor
+    np.testing.assert_allclose(speed, expected, atol=0, rtol=1e-14)
+
+
+def creeping_remesh(exponent=3., coefficient=6e-20):
+    """A viscous run with one remesh, at its last step. The creep law has no activation energy or
+    volume, so it needs only the strain rate. No element reaches a viscosity limit."""
+    cfg = read_config(ROOT/'tests/functional/2d-ep-irregular.cfg')
+    cfg['sim'].update(modelname='creep', max_steps='200', output_step_interval='200',
+                      has_output_during_remeshing='yes')
+    cfg['mesh'].update(quality_check_step_interval='200', min_quality='.99')
+    cfg['control']['surface_process_option'] = '0'
+    cfg['mat'].update(rheology_type='elasto-visco-plastic', visc_exponent=f'[{exponent}]',
+                      visc_coefficient=f'[{coefficient}]', visc_activation_energy='[0]',
+                      visc_activation_volume='[0]', min_viscosity='1e18', max_viscosity='1e24')
+    return cfg
+
+
+def check_remesh_viscosity(exe, out):
+    # The frame before the remesh and the one after it follow the law with their own strain rate.
+    exponent, coefficient = 3., 6e-20
+    run_des(exe, out, 'input', creeping_remesh(exponent, coefficient))
+    model = Dynearthsol(str(out/'creep'))
+    for row in check_remesh_frames(out/'creep')[1:]:
+        rate = model.read_field(row['frame'], 'strain-rate')
+        rate = np.sqrt(.25*(rate[:, 0] - rate[:, 1])**2 + rate[:, 2]**2)
+        law = .25e6 * (.75*coefficient)**(-1/exponent) * rate**(1/exponent - 1)
+        np.testing.assert_allclose(model.read_field(row['frame'], 'viscosity').ravel(), law,
+                                   rtol=1e-9, err_msg=f"viscosity of frame {row['frame']}")
+
+
+def check_monitor_after_remesh(exe, out):
+    # The monitor's row after a remesh does not depend on whether the run also writes a frame there.
+    rows = {}
+    for frames in ('yes', 'no'):
+        cfg = creeping_remesh()
+        cfg['sim']['has_output_during_remeshing'] = frames
+        cfg['monitor'] = dict(enabled='yes', num_points='1', points_x='[30e3]', points_z='[-5e3]',
+                              step_interval='200', remesh_output='both', output_force='yes',
+                              output_strain_rate='yes', output_viscosity='yes')
+        run_des(exe, out/frames, 'input', cfg)
+        files = sorted((out/frames).glob('*.csv'))
+        assert files, 'No monitor file'
+        rows[frames] = [file.read_text() for file in files]
+    assert rows['yes'] == rows['no'], 'The monitor row after a remesh needs frames around the remesh'
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path); parser.add_argument('output', type=Path)
@@ -423,8 +515,13 @@ def main():
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_mixed_stress_isostasy(exe, out/'mixed-stress-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
+    check_fixed_dt_speed(exe, out/'fixed-dt-speed')
+    check_fixed_mesh_heat(exe, out/'fixed-mesh-heat', inertia=False)
+    check_fixed_mesh_heat(exe, out/'fixed-mesh-heat-inertia', inertia=True)
     cases = 'explicit/GVS'
     if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.
+        check_remesh_viscosity(exe, out/'remesh-viscosity')
+        check_monitor_after_remesh(exe, out/'remesh-monitor')
         check_regular_rows(exe, out/'regular-rows')
         check_surface_plastic_strain(exe, out/'surface-strain')
         matched += check_continuation(exe, out/'restart-surface', diffusing_surface(out/'peak.poly'))

@@ -7,6 +7,7 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "matprops.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "mpi_simulation.hpp"
@@ -141,6 +142,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     if (var.recoverable_dilation || var.structural_porosity || var.new_porosity_at_vertex)
         var.plastic_volume_strain_increment = new double_vec(e,0);
     var.mat = new MatProps(param, var);
+    MARK_CALL(var);
     allocate_plastic_content(param, var);
 
     var.tmp_result = new elem_cache(e);
@@ -212,6 +214,7 @@ void reallocate_variables(const Param& param, Variables& var)
     // It also binds strain_rate, recreated above. remesh() freed it (null) when the old
     // mesh was moved out.
     renew(var.mat, param, var);
+    MARK_CALL(var);
 
 }
 
@@ -630,6 +633,7 @@ int explicit_substeps(double dt, double limit, const char *message)
 void update_temperature(const Param &param, const Variables &var,
                         double_vec &temperature, elem_cache &work)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
@@ -682,6 +686,7 @@ void ShearHeatReport::warn(int step)
 
 void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
 {
+    MARK_CALL(var);
     if (!var.pending_shear_heat) return;
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::ShearHeat, var)) {
@@ -731,6 +736,7 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
 
 void update_strain_rate(const Variables& var, tensor_t& strain_rate)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::StrainRate, var, 0.0)) return;
 #endif
@@ -805,6 +811,17 @@ void update_strain_rate(const Variables& var, tensor_t& strain_rate)
             s[n] += 0.5 * (v[i][1] * shpdz[i] + v[i][2] * shpdy[i]);
 #endif
     }
+}
+
+
+void update_viscosity(const Variables& var, double_vec& viscosity)
+{
+    MARK_CALL(var);
+    // A host loop: it runs only at the start of a run and for output after a remesh.
+    #pragma acc wait
+    #pragma omp parallel for default(none) shared(var, viscosity)
+    for (int e=0; e<var.nelem; ++e)
+        viscosity[e] = var.mat->visc(e);
 }
 
 
@@ -930,6 +947,7 @@ static void apply_highpass_damping(const Variables& var, array_t& force)
 // after update_velocity.
 void update_highpass_mean(Variables& var)
 {
+    MARK_CALL(var);
     if (!var.vel_highpass_mean) return;
     const double w = -std::expm1(-var.dt / var.highpass_averaging_time);
     array_t& vm = *var.vel_highpass_mean;
@@ -1009,6 +1027,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                   elem_cache& tmp_result, array_t* force_undamped, double displacement_dt, bool damp_force,
                   array_t* node_force_magnitude)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Force, var, 0.0)) return;
 #endif
@@ -1172,6 +1191,7 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 
 void update_velocity(const Variables& var, array_t& vel)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Velocity, var, 0.0)) return;
 #endif
@@ -1192,6 +1212,7 @@ void update_velocity(const Variables& var, array_t& vel)
 
 void update_coordinate(const Variables& var, array_t& coord)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Coordinate, var, 0.0)) return;
 #endif
@@ -1260,6 +1281,7 @@ namespace {
 void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
                    double dt)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Rotation, var, dt)) return;
 #endif

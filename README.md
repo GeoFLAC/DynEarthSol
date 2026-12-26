@@ -123,9 +123,15 @@ defaults are not what you want.
   shell profile silently defeats a good package-manager install. `make config`
   shows which prefix was used.
 * `opt=2` is the default optimized build; `opt=3` adds `-march=native -O3`;
-  `opt=0` is for debugging; `opt=-1` adds `-fsanitize=address`, which reports
-  where a memory error occurs and where the memory was allocated without gdb or
-  valgrind, but cannot be combined with valgrind.
+  `opt=0` is for debugging, and overwrites scratch fields at each step to show a
+  stale read ([doc/field-table.md](doc/field-table.md)); `opt=-1` also adds
+  `-fsanitize=address`, which reports where a memory error occurs and where the
+  memory was allocated without gdb or valgrind, but cannot be combined with
+  valgrind.
+* `fieldcheck=1` stops a run that loses a field in a frame, a restart or a remesh, skips a call of a
+  step, changes a field in another step or call than those of its row, or leaves a derived field out of
+  date. It is off by default. CI sets it, and so should you while you change the code
+  ([doc/field-table.md](doc/field-table.md)).
 * `openmp=0` builds a single-threaded executable, which is what valgrind needs.
 
 ### Submodules
@@ -439,14 +445,19 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
   [doc/provenance.md](doc/provenance.md).
+* **Fields**: `dynearthsol2d --list-fields` prints every field with the file that saves it
+  and how a restart gets it back. To add a field, follow
+  [doc/field-table.md](doc/field-table.md).
 * **Restart from the checkpoint of an earlier frame revision** (a `.save`/`.chkpt` pair,
   des-binary or `.vtkhdf`, or a frame whose `revision` and `restart_revision` attributes are
   below this build's, where no `restart_revision` counts as 0; DES stops such a restart with
   exit 22 and names both revisions):
   `python utils/convert_checkpoint.py modelname FRAME -o DIR`
   (NumPy and h5py) writes a `.vtkhdf` checkpoint frame to `DIR` and prints the
-  `restarting_from_modelname` and `restarting_from_frame` to set. A frame of revision 5.1
-  restarts directly, without it, while no side wall has a free normal or the run has no gravity.
+  `restarting_from_modelname` and `restarting_from_frame` to set. A frame of revision 5.2
+  restarts directly, without it, if the rheology has no rate-and-state friction and the surface
+  process is not GoSPL. So does one of revision 5.1, if also no side wall has a free normal or
+  the run has no gravity.
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use
   the generated wrapper; in the Docker image the environment is already active.
   ```bash

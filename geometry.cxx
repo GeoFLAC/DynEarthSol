@@ -15,6 +15,7 @@
 #include "utils.hpp"
 #include "geometry.hpp"
 #include "remesh-scratch.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "hydraulics.hpp"
 #include "bc.hpp"
@@ -232,8 +233,15 @@ void barycentric_point(const Variables &var, int e, const double *w, double x[ND
     }
 }
 
+void update_volume(const Variables &var)
+{
+    MARK_CALL(var);
+    compute_volume(*var.coord, *var.connectivity, *var.volume);
+}
+
 void update_element_volumes(Variables &var)
 {
+    MARK_CALL(var);
     std::swap(var.volume, var.volume_old);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var)) return;
@@ -243,6 +251,7 @@ void update_element_volumes(Variables &var)
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Dvoldt, var, 0.0)) return;
 #endif
@@ -293,6 +302,7 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 void compute_edvoldt(const Variables &var, double_vec &dvoldt,
                      double_vec &edvoldt)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Edvoldt, var, 0.0)) return;
 #endif
@@ -327,6 +337,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
                 double_vec *stressyy)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 : 0)) return;
 #endif
@@ -1361,6 +1372,7 @@ void update_ref_pressure_e(const Param &param, const Variables &var, double_vec 
 void update_ref_pressure_e(const Param &param, const Variables &var,
                            const SurfaceReference &surface, double_vec &ref_pressure_e)
 {
+    MARK_CALL_IF(&ref_pressure_e == var.ref_pressure_e, var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // A host loop: it runs once per frame write, remesh or restart, so it needs no device copy of
     // the local surface.
@@ -1461,6 +1473,7 @@ static double remesh_pore_load(const Variables &var, const double_vec &excess, i
 void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceReference &surface, RemeshScratch &rs)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Transfer the stress relative to the reference pressure (rock and loading water) and excess
     // pore load.
@@ -1503,6 +1516,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
                       const tensor_t &stress, const double_vec *stressyy,
                       tensor_t *stress_n, double_vec *stressyy_n)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
     // the OLD mesh, after center_stress_to_ref removed the reference loads.
@@ -1685,6 +1699,9 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                              const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress, double_vec *stressyy, bool averaged)
 {
+    // With a force-balanced remap, correct_remapped_stress() finishes the stress.
+    if (!averaged && !rs.force_balanced_stress_remap)
+        mark_carried(var, {FIELD(stress), FIELD(stressyy)});
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Restore total stress using the reference loads of the receiving elements.
     // The window average already contains the pore load of each sample in time.
@@ -1742,10 +1759,31 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
+bool sediment_limits_dt(const Param& param)
+{
+    return param.control.fixed_dt == 0 && param.mat.rheol_type == MatProps::rh_maxwell &&
+        (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+}
+
+
+bool can_deposit(const Param& param, const Variables& var, int step)
+{
+    return (var.material_fractions && param.control.surface_process_option != 0) ||
+        step % param.mesh.quality_check_step_interval == 0;
+}
+
+
+bool can_choose_dt(const Param& param, const Variables& var, int step)
+{
+    return chooses_dt_every_step(param) || step % slow_updates_interval == 0 ||
+        (sediment_limits_dt(param) && param.control.has_moving_mesh && can_deposit(param, var, step));
+}
+
+
 double compute_dt(const Param& param, Variables& var)
 {
+    MARK_CALL(var);
     const bool fixed_step = param.control.fixed_dt != 0;
-    if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, 0.0)) {
@@ -1843,7 +1881,7 @@ double compute_dt(const Param& param, Variables& var)
         // limits -- count NaN here so a blow-up fails fast instead of spewing frames.
         nan_elem_count += (max_vem != max_vem);
 
-        // Fixed-time GVS still builds its mass from the accepted velocity scale.
+        // A fixed step needs only the velocity scale: for the output, and the mass of GVS.
         if (fixed_step) continue;
 
         ConstArrayAccessor a = (*var.coord)[n0];
@@ -2083,6 +2121,7 @@ void compute_mass(const Param &param, const Variables &var,
                   elem_cache &tmp_result, bool rebuild_hydraulics)
 
 {
+    MARK_CALL_BUT(rebuild_hydraulics ? -1 : FIELD(nodal_pressure_storage), var);
 #ifdef USEMPI
     const MpiOp op = rebuild_hydraulics ? MpiOp::Mass : MpiOp::MassFixedHydraulics;
     if (var.mpi && var.mpi->dispatch(op, var, max_vbc_val)) return;

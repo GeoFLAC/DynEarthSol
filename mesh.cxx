@@ -42,6 +42,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "sortindex.hpp"
 #include "utils.hpp"
 #include "mesh.hpp"
@@ -3182,6 +3183,7 @@ void create_boundary_flags2(uint_vec &bcflag, int nseg,
 
 void create_boundary_flags(Variables& var)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // allocate and init to 0
     if (var.bcflag) delete var.bcflag;
@@ -3194,6 +3196,7 @@ void create_boundary_flags(Variables& var)
 
 void create_boundary_nodes(Variables& var)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     /* var.bnodes[i] contains a list of nodes on the i-th boundary.
      * (See constants.hpp for the order of boundaries.)
@@ -3217,6 +3220,7 @@ void create_boundary_nodes(Variables& var)
 
 void create_top_elems(Variables& var)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const int top_bdry = iboundz1;
     const int_vec& top_tmp = *var.bnodes[top_bdry];
@@ -3297,7 +3301,7 @@ static void create_support_surf(SurfaceInfo& surfinfo, int ntop, size_t etop)
 
 void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
 {
-
+    MARK_CALL(var);
     const size_t etop = var.bfacets[iboundz1]->size();
     const size_t ntop = var.bnodes[iboundz1]->size();
 
@@ -3337,6 +3341,7 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
 
 void index_surface(const Variables& var, SurfaceInfo& surfinfo)
 {
+    MARK_CALL(var);
     const size_t etop = var.bfacets[iboundz1]->size();
     surfinfo.arctop_nodes.clear();
     for (int i=0; i<surfinfo.ntop; i++)
@@ -3357,6 +3362,7 @@ void index_surface(const Variables& var, SurfaceInfo& surfinfo)
 
 void create_surface_connectivity(Variables& var)
 {
+    MARK_CALL(var);
     int etop = var.bfacets[iboundz1]->size();
     // first call: allocate; after a remesh: replace the contents, keeping the object
     if (var.connectivity_surface)
@@ -3384,7 +3390,7 @@ void create_surface_connectivity(Variables& var)
 
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo)
 {
-
+    MARK_CALL(var);
     const size_t etop = var.bfacets[iboundz1]->size();
     const size_t ntop = var.bnodes[iboundz1]->size();
 
@@ -3440,6 +3446,7 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
 
 void create_boundary_facets(Variables& var)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     /* var.bfacets[i] contains a list of facets (or segments in 2D)
      * on the i-th boundary. (See constants.hpp for the order of boundaries.)
@@ -3545,6 +3552,7 @@ int_vec top_facet_ids(const Variables& var)
 
 void create_support(Variables& var)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // assign, not resize: pass 1 accumulates, so idx must start zeroed.
     var.support.idx_data.assign(var.nnode + 1, 0);
@@ -3680,6 +3688,7 @@ void create_neighbor(Variables& var)
 
 void create_elemmarkers(const Param& param, Variables& var)
 {
+    MARK_CALL(var);   // it allocates them; MarkerSet counts the markers
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     var.elemmarkers = new int_vec2D( var.nelem, int_vec(param.mat.nmat, 0) );
     var.markers_in_elem = new int_vec2D(var.nelem, int_vec(0));

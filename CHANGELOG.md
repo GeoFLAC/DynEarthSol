@@ -420,6 +420,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   temperature per node, a file has no nodes or elements, a node number is out
   of range, a node is in no element or an element has no area or volume, and
   with exit 20 when a file does not open ([#167]).
+- `--list-fields` prints every field with the steps in which it can change, the
+  calls that change it, which file saves it and how a restart gets it back, and
+  the functions that a run must call.
+  `doc/field-table.md` says how to add a field ([#242]).
+- `make fieldcheck=1`, off by default and on in CI, stops a run with exit code 60
+  if a frame, a restart or a remesh loses a field, a call is missing or out of
+  order, a field changes in another step or call than those of its row, or a
+  derived field is out of date. Every build warns if a restart meets a known gap
+  ([#242]).
 
 ### Changed
 
@@ -444,6 +453,10 @@ For a release, the full auto-generated list of merged pull requests is in its
   `utils/convert_checkpoint.py` (a direct restart stops with exit 22), and
   free-normal walls then take the support below that frame's surface, not the
   one its stress started from ([#210]).
+- **Breaking.** Frames of runs with rate-and-state friction hold the earthquake
+  in progress, those of runs with GoSPL the coupling interval, and the revision
+  of all frames is now 5.3. Earlier frames of such runs restart only after
+  `utils/convert_checkpoint.py` ([#259]).
 - **Breaking.** In 2D the root arrays `s1`, `s3` and `heat flux` hold two
   columns, as `velocity` does, and so do the 2D vectors that `2vtk.py -u`
   writes; ParaView's arrays keep three, the third a virtual 0 ([#204]).
@@ -760,6 +773,19 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A restart with another `mesh.quality_check_step_interval` keeps the markers
   in the rock. Before, a remesh at the restarted step could leave them off by
   the surface change since the last mesh check ([#241]).
+- With rate-and-state friction, a restart continues an earthquake in progress
+  and reads the friction coefficient of the frame. With GoSPL, it keeps the
+  coupling interval; GoSPL's own surface still starts again from the one of DES,
+  and the run warns of it ([#259]).
+- On a fixed mesh with nonzero `mat.alpha`, the nodal masses follow the
+  temperature. Results of such runs change slightly ([#259]).
+- With `markers.replenishment_option = 1` and two or more materials, a restart
+  draws the same materials for new markers. Results of such runs change
+  ([#259]).
+- After a remesh, the frame holds the current `viscosity` and `mass`, and the
+  monitor's row the current strain rate, force and viscosity. With
+  `control.fixed_dt`, the log and the frames report the largest speed instead of
+  0, and a NaN velocity stops the run ([#259]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only
@@ -1502,3 +1528,5 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
+[#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
+[#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
