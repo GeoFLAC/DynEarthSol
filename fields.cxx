@@ -1019,7 +1019,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
+    #pragma omp parallel default(none) shared(var,param,force,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
 #endif
     {
 #ifndef ACC
@@ -1090,8 +1090,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 double magnitude[NDIMS] = {};
                 ArrayAccessor f = force[n];
                 f = 0;
-                ArrayAccessor f_residual = force_residual[n];
-                f_residual = 0;
                 const int npatch = var.support.size(n);
                 const int* patch = var.support.patch(n);
                 const int* lpatch = var.support.local(n);
@@ -1102,7 +1100,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                     {
                         if (node_force_magnitude) magnitude[j] += std::abs(tr[i+NODES_PER_ELEM*j]);
                         f[j] -= tr[i+NODES_PER_ELEM*j];
-                        f_residual[j] = tr[i+NODES_PER_ELEM*j];
                     }
                 }
                 if (node_force_magnitude)
@@ -1115,7 +1112,14 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 
     if (!param.ic.has_body_force_adjustment) apply_stress_bcs_neumann(param, var, force);
     apply_platen_force(param, var, force);
-    apply_platen_force(param, var, force_residual);
+    // The residual is the undamped force, as the PT solver also reports it.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(force, force_residual) firstprivate(mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ne)
+    for (int n=0; n<mpi_ne; ++n)
+        for (int d=0; d<NDIMS; ++d)
+            force_residual[n][d] = force[n][d];
     if (force_undamped) {
         // Same accelerator queue as assembly and damping; the wait below makes
         // both outputs visible to the caller. Constraint projection is separate.

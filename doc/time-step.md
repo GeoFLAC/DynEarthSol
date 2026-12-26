@@ -59,7 +59,7 @@ as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $
 today. With pore fluid, the body force of an element uses the bulk density of its solid and
 water, and only the saturated share of the water weight in partly saturated pores. An elastic
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
-their boundary forces.
+their boundary forces. The force before damping is kept as the residual force.
 
 ### 2.1.1 Damping
 
@@ -128,7 +128,8 @@ $$
 
 with $h_{\min}$ the smallest element height. The terms are the scaled elastic wave (in
 dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat.mattype_ref`,
-or of material 0 under global velocity scaling; with transversely isotropic elasticity, also the
+capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
+stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
 time, thermal diffusion, the hydraulic diffusion and wave limits (the diffusion limit times
 `control.hydraulic_dt_multiplier` when the pressure is subcycled), the change of the

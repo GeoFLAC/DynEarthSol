@@ -217,6 +217,9 @@ void restore_stress_from_ref(const Param& param, const Variables& var,
 constexpr int dt_controls_version = 2;
 constexpr int dt_controls_v1_size = 11;
 double_vec dt_controls(const Param& param);
+// The inputs that set an automatic dynamic step through the P-wave cap and the reference
+// material: mat.mattype_ref, then K, G, rho0 and alpha of each material.
+double_vec dynamic_step_inputs(const Param& param);
 
 double compute_dt(const Param& param, Variables& var);
 
