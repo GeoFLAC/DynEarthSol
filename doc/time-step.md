@@ -579,6 +579,12 @@ a frozen, linear system with no damping.
 Other stability limits still apply. Rebuild the selection after remeshing
 or restart. Step counters advance once per common interval.
 
+On fixed meshes the same partition can resolve the aging law. Compare
+$H$ with each element's state limit. In fast elements only, take two
+half increments of state and stress at the same slip rate. Apply the
+Duvaut–Lions weight with the duration of each return. Sum the two
+dissipated energies before dividing by the outer interval.
+
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of

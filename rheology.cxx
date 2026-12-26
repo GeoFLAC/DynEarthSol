@@ -2803,6 +2803,41 @@ static void store_rsf_friction(const StrengthLaw& law, double pls, double depls,
                                          dyn_fric_coeff, law.state_model);
 }
 
+// One history increment. The Maxwell trial and the plastic return
+// start from the same stress and use the same updated friction.
+#pragma acc routine seq
+static bool update_rsf_stress(const Param &param, const Variables &var, const StrengthLaw &law,
+                            double bulk, double shear, double viscosity, double dt,
+                            const double *de, TensorAccessor s, double &syy, bool coupled,
+                            double &dpp, double &predicted_rate, double &dilation,
+                            double &depls, int &rejection, double w)
+{
+    const bool plane = var.mat->is_plane_strain;
+    const bool viscous = param.mat.rheol_type == MatProps::rh_evp_rsf;
+    double trial[NSTR], trial_yy = syy;
+    if (viscous) {
+        for (int i=0; i<NSTR; ++i) trial[i] = s[i];
+        maxwell(bulk, shear, viscosity, dt, de, trial, plane ? &trial_yy : nullptr, dpp);
+    }
+    int failure_mode;
+    plastic_candidate(plane, w, bulk, shear, de, depls, s, syy, failure_mode,
+                      coupled, dpp, law, param, var, predicted_rate, dilation);
+    if (viscous) {
+        const double sv = plane ? second_invariant2(trial,trial_yy) : second_invariant2(trial);
+        const double sp = plane ? second_invariant2(s,syy) : second_invariant2(s);
+        if (keeps_maxwell(sv, sp, trial, plane ? &trial_yy : nullptr,
+                          s, plane ? &syy : nullptr, w, failure_mode >= 0,
+                          law.strength.amc, law.strength.anphi, law.strength.ten_max)) {
+            for (int i=0; i<NSTR; ++i) s[i] = trial[i];
+            if (plane) syy = trial_yy;
+            depls = 0.;
+            return true;
+        }
+    }
+    if (failure_mode < 0) rejection = -failure_mode;
+    return false;
+}
+
 static const char* rejection_text(int reason)
 {
     switch (reason) {
@@ -2891,6 +2926,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
     // from the strain-rate invariant.
     const bool needs_slip_rate = (param.mat.rheol_type == MatProps::rh_ep_rsf)
                               || (param.mat.rheol_type == MatProps::rh_evp_rsf);
+    const double *state_dt = var.local_step.subcycle_state && !initial_equilibrium
+        ? var.local_step.rsf_step_limit.data() : nullptr;
+    const double state_limit = state_dt ? var.dt/param.control.dt_fraction : 0.;
     const bool needs_projected_velocity =
         needs_slip_rate &&
         param.control.rsf_slip_rate_projection_option ==
@@ -2924,12 +2962,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         vel, stress, stressyy, dpressure, viscosity, strain, plstrain, delta_plstrain, \
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, initial_equilibrium, \
-                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti, \
+                     needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti, state_dt, state_limit, \
                      duvaut_lions) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(state_dt) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating,state_limit) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
@@ -3080,7 +3118,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 #endif
 
         double heat_start[NSTR];
-        const double heat_syy_start = syy;
+        double heat_syy_start = syy;
         if (shear_heating)
             for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
         bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
@@ -3183,47 +3221,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             }
             break;
         case MatProps::rh_ep_rsf:
-            {
-                double depls = 0;
-
-                double slip_rate;
-#ifdef THREED
-                select_slip_rate3(
-                    param.control.rsf_slip_rate_projection_option,
-                    continuum_rate, s, vx, vy, vz, slip_rate);
-#else
-                select_slip_rate2(
-                    param.control.rsf_slip_rate_projection_option,
-                    continuum_rate, s, vx, vy, slip_rate);
-#endif
-
-                const StrengthLaw law = update_rsf_state_and_strength(
-                    var.mat, e, plstrain[e], slip_rate, dyn_fric_coeff[e], state_variable[e],
-                    var.dt, param.mat.state_var_model, /*frozen_history=*/initial_equilibrium,
-                    pore_pressure_contribution, start_angles);
-                int failure_mode;
-                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
-                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
-                                  failure_mode, coupled, dpp, law, param, var, predicted_rate, dilation);
-                if (failure_mode < 0) rejection = -failure_mode;
-                plstrain[e] += depls;
-                delta_plstrain[e] = depls;
-                store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
-            }
-            break;
         case MatProps::rh_evp_rsf:
             {
-                double depls = 0;
-                viscosity[e] = var.mat->visc(e);
-                // stress due to maxwell rheology
-                double sv[NSTR];
-                #pragma acc loop seq
-                for (int i=0; i<NSTR; ++i) sv[i] = s[i];
-                double svyy = syy;
-                maxwell(bulkm, shearm, viscosity[e], strain_dt, de, sv,
-                        plane_strain ? &svyy : nullptr, dpp);
-                double svII = plane_strain ? second_invariant2(sv, svyy) : second_invariant2(sv);
-
                 double slip_rate;
 #ifdef THREED
                 select_slip_rate3(
@@ -3234,40 +3233,42 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                     param.control.rsf_slip_rate_projection_option,
                     continuum_rate, s, vx, vy, slip_rate);
 #endif
-
-                const StrengthLaw law = update_rsf_state_and_strength(
-                    var.mat, e, plstrain[e], slip_rate, dyn_fric_coeff[e], state_variable[e],
-                    var.dt, param.mat.state_var_model, /*frozen_history=*/initial_equilibrium,
-                    pore_pressure_contribution, start_angles);
-                // stress due to elasto-plastic rheology
-                double sp[NSTR], spyy = syy;
-                #pragma acc loop seq
-                for (int i=0; i<NSTR; ++i) sp[i] = s[i];
-                int failure_mode;
-                const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
-                plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
-                                  failure_mode, coupled, dpp, law, param, var, predicted_rate, dilation);
-                double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
-
-                // The weaker candidate wins: see keeps_maxwell().
-                if (keeps_maxwell(svII, spII, sv, plane_strain ? &svyy : nullptr,
-                                  sp, plane_strain ? &spyy : nullptr, w, failure_mode >= 0,
-                                  law.strength.amc, law.strength.anphi, law.strength.ten_max)) {
-                    heat_maxwell = true;
-                    #pragma acc loop seq
-                    for (int i=0; i<NSTR; ++i) s[i] = sv[i];
-                    if (plane_strain) syy = svyy;
-                }
-                else {
-                    #pragma acc loop seq
-                    for (int i=0; i<NSTR; ++i) s[i] = sp[i];
-                    // A rejected return matters only where the plastic stress is stored.
-                    if (failure_mode < 0) rejection = -failure_mode;
+                const bool viscous = param.mat.rheol_type == MatProps::rh_evp_rsf;
+                if (viscous) viscosity[e] = var.mat->visc(e);
+                const bool split = state_dt && state_dt[e] < state_limit;
+                if (split)
+                    for (int i=0; i<NSTR; ++i) de[i] *= .5;
+                const double duration = split ? .5*strain_dt : strain_dt;
+                const double w = duvaut_lions ? duration / (var.mat->tau_dl(e) + duration) : 1.;
+                double heat = 0.;
+                for (int rsf_substep=0; rsf_substep<(split ? 2 : 1); ++rsf_substep) {
+                    const StrengthLaw law = update_rsf_state_and_strength(var.mat, e, plstrain[e], slip_rate,
+                        dyn_fric_coeff[e], state_variable[e], split ? .5*var.dt : var.dt,
+                        param.mat.state_var_model, initial_equilibrium, pore_pressure_contribution, start_angles);
+                    double depls = 0.;
+                    const bool used_maxwell_stress = update_rsf_stress(param, var, law, bulkm, shearm,
+                        viscous ? viscosity[e] : 0., duration, de, s, syy, coupled, dpp,
+                        predicted_rate, dilation, depls, rejection, w);
+                    if (rejection) break;
                     plstrain[e] += depls;
-                    delta_plstrain[e] = depls;
-                    store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
-                    if (plane_strain) syy = spyy;
+                    delta_plstrain[e] += depls;
+                    if (!used_maxwell_stress) store_rsf_friction(law, plstrain[e], depls, dyn_fric_coeff[e]);
+                    if (shear_heating) {
+                        if (used_maxwell_stress)
+                            heat += viscous_heat(viscosity[e], duration, edot, heat_start, s,
+                                                 true, plane_strain, heat_syy_start, syy);
+                        else if (depls > 0)
+                            heat += plastic_heat(bulkm, shearm, heat_start, s, de, dpp,
+                                                 plane_strain, heat_syy_start, syy, plastic_work_pressure);
+                        if (split && !rsf_substep) {
+                            for (int i=0; i<NSTR; ++i) heat_start[i] = s[i];
+                            heat_syy_start = syy;
+                        }
+                    }
                 }
+                if (split)
+                    for (int i=0; i<NSTR; ++i) de[i] *= 2.;
+                if (shear_heating) (*var.shear_heating_rate)[e] = heat / var.dt;
             }
             break;
         default:
@@ -3296,7 +3297,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (var.plastic_volume_strain_increment && !initial_equilibrium)
                 (*var.plastic_volume_strain_increment)[e] = plastic_volume;
         }
-        if (shear_heating) {
+        if (shear_heating && !needs_slip_rate) {
             double heat = 0;
             if (param.mat.rheol_type == MatProps::rh_viscous || heat_maxwell)
                 heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,

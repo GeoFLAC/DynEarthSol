@@ -1931,7 +1931,7 @@ static double schedule_local_steps(const Param &param, Variables &var, double dt
     double interval = 2*dt;
     const double limit = interval/param.control.dt_fraction;
     const bool waves = wave < limit;
-    if (heat < limit || state < limit) return dt;
+    if (heat < limit || (state < limit && param.control.has_moving_mesh)) return dt;
     const bool conduction = heat < limit;
     const bool diffusion = surface < limit;
     const bool friction = state < limit;
@@ -2049,6 +2049,9 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
     int nan_elem_count = 0;
     if (schedule_local) var.local_step.element_height.resize(var.nelem);
+    const bool local_state = schedule_local && rsf_step_fraction > 0.;
+    if (local_state) var.local_step.rsf_step_limit.resize(mpi_ee);
+    double *state_dt = local_state ? var.local_step.rsf_step_limit.data() : nullptr;
     double *height = schedule_local ? var.local_step.element_height.data() : nullptr;
 
 #ifndef ACC
@@ -2056,12 +2059,12 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min) \
         reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
         reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, start) firstprivate(height,estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
+        default(none) shared(param, var, start) firstprivate(height,state_dt,estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min) \
         reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
-        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) deviceptr(height) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) deviceptr(height,state_dt) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -2147,13 +2150,12 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             const double rate =
                 2.0 * minh * current_strain_rate_invariant(var, e);
             const double dc = var.mat->d_c(e);
-            if (rate > 0 && dc > 0)
-                dt_rsf = std::min(
-                    dt_rsf, rsf_step_fraction * dc / rate);
+            double limit = std::numeric_limits<double>::max();
+            if (rate > 0 && dc > 0) limit = rsf_step_fraction * dc / rate;
             const double theta = (*var.state_variable)[e];
-            if (theta > 0)
-                dt_rsf = std::min(
-                    dt_rsf, rsf_step_fraction * theta);
+            if (theta > 0) limit = std::min(limit,rsf_step_fraction*theta);
+            dt_rsf = std::min(dt_rsf,limit);
+            if (state_dt) state_dt[e] = limit;
         }
         if (param.control.has_thermal_diffusion)
             dt_diffusion = std::min(dt_diffusion,
