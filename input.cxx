@@ -732,6 +732,9 @@ static void declare_parameters(opt::Registry &cfg,
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
 
+        ("control.hydrostatic_density", opt::list()->default_value("[]"),
+         "Hydrostatic reference densities in kg/m^3 at equal depths from zero to mesh.zlength. "
+         "One value gives a constant density. An empty list uses the ordinary body force.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -3462,6 +3465,26 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if ( p.control.has_PT ) {
                 die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not supported with control.has_PT:\n"
                     "the pseudo-transient iterations exclude artificial damping.");
+            }
+        }
+        const auto profile = vm.str("control.hydrostatic_density");
+        if (profile != "[]") {
+            if (p.control.ref_pressure_option != 0)
+                die(EXIT_CONFIG_VALUE, "control.hydrostatic_density requires control.ref_pressure_option = 0.");
+            auto &rho = p.control.hydrostatic_density;
+            auto &pressure = p.control.hydrostatic_pressure;
+            int count = 1 + std::count(profile.begin(), profile.end(), ',');
+            // A trailing comma counts one extra entry. Retry the shorter list on a parse error.
+            if (read_numbers(profile, rho, count) && (count == 1 || read_numbers(profile, rho, count-1)))
+                die(EXIT_CONFIG_VALUE, "Invalid control.hydrostatic_density list.");
+            pressure.resize(rho.size(),0.);
+            const double h = p.mesh.zlength / std::max(1, int(rho.size())-1);
+            for (int i=0; i<int(rho.size()); ++i) {
+                if (!std::isfinite(rho[i]) || rho[i] <= 0.)
+                    die(EXIT_CONFIG_VALUE, "control.hydrostatic_density must contain positive finite densities.");
+                if (i) pressure[i] = pressure[i-1] + .5 * p.control.gravity * h * (rho[i-1]+rho[i]);
+                if (!std::isfinite(pressure[i]))
+                    die(EXIT_CONFIG_VALUE, "Non-finite pressure in control.hydrostatic_density.");
             }
         }
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it

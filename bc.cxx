@@ -1080,25 +1080,28 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
     static_assert(FACETS_PER_ELEM*NDIMS <= NODES_PER_ELEM*3, "a row holds every facet");
     for (int i=0; i<nbdrytypes; i++) {
         // a free normal on a side wall, or on z0 with a Winkler foundation and z1 with water loading
-        if (!param.bc.side[i].support) continue;
-        if (i != iboundz0 && i != iboundz1 && !var.side_reference)
+        const bool supported = param.bc.side[i].support;
+        const bool balance = !param.control.hydrostatic_density.empty();
+        if (!supported && !balance) continue;
+        if (supported && i != iboundz0 && i != iboundz1 && !var.side_reference)
             die(EXIT_INTERNAL_ASSERT, "A supported side wall under gravity has no side_reference.");
 
         // Plain host reads of two vector sizes: an `acc kernels` block here becomes a serial device
         // kernel plus a synchronization per boundary per step (nvc++).
         int bound = static_cast<int>(var.bfacets[i]->size());
+        if (!bound) continue;
         int nbdry_nodes = static_cast<int>(var.bnodes[i]->size());
 
 #ifndef ACC
         #pragma omp parallel default(none) \
-            shared(param, var, force, i, NODE_OF_FACET, bound, nbdry_nodes, displacement_dt) firstprivate(consistent)
+            shared(param, var, force, i, NODE_OF_FACET, bound, nbdry_nodes, displacement_dt) firstprivate(consistent, balance, supported)
 #endif
         {
             // loops over all bdry facets
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(consistent)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(consistent, balance, supported)
             for (int n=0; n<bound; ++n) {
                 // this facet belongs to element e
                 int e = (*var.bfacets[i])[n].first;
@@ -1121,6 +1124,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                     ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
                 // c: a point of the facet, at its candidate height.
                 const auto pressure = [&](const double* c) {
+                    if (!supported) return 0.;
                     const double z = c[NDIMS-1];
                     if (winkler) return var.compensation_pressure - (density + param.bc.winkler_delta_rho) *
                         param.control.gravity * (z + param.mesh.zlength);
@@ -1146,10 +1150,18 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                         p[j] = pressure(c);
                     }
                     facet_pressure_weights(p, !winkler, weights);
+                    if (balance) {
+                        double reference[NODES_PER_FACET];
+                        for (int j=0; j<NODES_PER_FACET; ++j)
+                            p[j] = ref_pressure(param,facet_coord[j][NDIMS-1]);
+                        facet_pressure_weights(p,false,reference);
+                        for (int j=0; j<NODES_PER_FACET; ++j) weights[j] -= reference[j];
+                    }
                     for (int j=0; j<NODES_PER_FACET; ++j) tmp[f*NODES_PER_FACET + j] = weights[j];
                 } else {
                     double normal[NDIMS], zcenter;
                     normal_vector_of_facet(facet_coord, normal, zcenter);
+                    const double reference_z = zcenter;
                     if (displacement_dt != 0) {
                         double vz = 0;
                         for (int j=0; j<NODES_PER_FACET; ++j) vz += (*var.vel)[idx[j]][NDIMS-1];
@@ -1164,6 +1176,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                     c[NDIMS-1] = zcenter;
                     double p = pressure(c);
                     if (!winkler && p < 0.) p = 0.;
+                    if (balance) p -= ref_pressure(param,reference_z);
                     for (int d=0; d<NDIMS; ++d) tmp[f*NDIMS + d] = p * normal[d] / NODES_PER_FACET;
                 }
             }
@@ -1171,7 +1184,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(consistent)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(consistent, balance, supported)
             for (int j=0; j<nbdry_nodes; ++j) {
                 const int n = (*var.bnodes[i])[j];
                 const int npatch = var.support.size(n);

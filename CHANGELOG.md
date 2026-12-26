@@ -17,6 +17,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `control.hydrostatic_density` balances a reference density column in the stress, body force and boundary loads.
+
 - MPI supports a rigid top platen (`bc.vbc_z1 = 8`) across partition boundaries.
 - Force-balanced stress remapping now tests the force residual in the free directions, including shared platen motion.
 

@@ -86,6 +86,9 @@ inline double kozeny_carman(double k0, double phi0, double phi)
 constexpr double prem_max_depth = 2891e3;
 
 #pragma acc routine seq
+double hydrostatic_density(const Param& param, double z);
+
+#pragma acc routine seq
 double ref_pressure(const Param& param, double z);
 // The weight of the water above a surface at height z_surf, rho_w g max(sea level - z_surf, 0),
 // with bc.has_water_loading; else 0.
