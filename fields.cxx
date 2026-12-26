@@ -917,6 +917,7 @@ static void apply_highpass_damping(const Variables& var, array_t& force)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, force, vm) firstprivate(cf)
 #endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(cf)
     for (int i=0; i<var.nnode; ++i) {
         const double m = (*var.mass)[i];
         for (int j=0; j<NDIMS; j++)
@@ -935,6 +936,7 @@ void update_highpass_mean(Variables& var)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vm) firstprivate(w)
 #endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async firstprivate(w)
     for (int i=0; i<var.nnode; ++i)
         for (int j=0; j<NDIMS; j++)
             vm[i][j] += w * ((*var.vel)[i][j] - vm[i][j]);
