@@ -21,7 +21,7 @@
 // new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
-// 3: the earthquake tracker of a run with rate-and-state friction.
+// 3: the earthquake tracker of a run with rate-and-state friction; the coupling of one with GoSPL.
 #define RESTART_REVISION 3
 // A file of an earlier restart revision opens too: restart() reads it or refuses it
 // (missing_records in dynearthsol.cxx).

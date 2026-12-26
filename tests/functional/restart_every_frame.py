@@ -385,7 +385,7 @@ def check_direct_revision(executable, cfg, output, timeout, later):
     for name in ('direct1', 'direct2'):   # direct and converted: both say where the support comes from
         assert "takes the support below this frame's surface" in (output / (name + '.log')).read_text(), name
     assert "takes the support below" not in (output / 'tosplit.log').read_text()   # a frame with its record
-    # Revision 2 lacks only the earthquake tracker, which this run without rate-and-state friction does not need.
+    # Revision 2 lacks the earthquake tracker and the coupling with GoSPL, which this run does not need.
     for kind in ('save', 'marker'):
         path = output / f'untracked.{kind}.000001.vtkhdf'
         shutil.copyfile(output / f'split.{kind}.000001.vtkhdf', path)

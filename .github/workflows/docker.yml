@@ -173,7 +173,7 @@ jobs:
           ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
           python ../tests/functional/check_gospl.py ../dynearthsol-gospl check-gospl \
-            || { tail -40 check-gospl/gospl.log; exit 1; }
+            || { tail -n 40 check-gospl/gospl.log check-gospl/from*/resumed.log; exit 1; }
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;

@@ -396,7 +396,7 @@ constexpr int slow_updates_interval = 10;
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
  F(checkpoint_stage,             state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "checkpoint stage") \
- F(nremesh_prior,                output(INIT, CHKPT, KEPT),                                           ALWAYS,                           "nremesh") \
+ F(nremesh_prior,                state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "nremesh") \
  F(reference_frame_time,         state(WRITE, "main", CHKPT, KEPT),                                   ALWAYS,                           "reference_frame_time") \
  F(output_start_time,            state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "output start time") \
  F(output_start_step,            state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "output start step") \
@@ -405,6 +405,8 @@ constexpr int slow_updates_interval = 10;
  F(output,                       derived("main", INIT, KEPT),                                         ALWAYS,                           "") \
  F(earthquake,                   state(STEP, "update_earthquake_tracking, main", CHKPT, KEPT),        var.earthquake,                   "earthquake in progress, earthquake last output step, " \
                                                                                                                                         "earthquake moment") \
+ F(gospl_coupling,               state(SURFACE, "surface_processes", CHKPT, KEPT),                    var.gospl_coupling,               "gospl coupling steps, gospl coupling years, " \
+                                                                                                                                        "gospl coupling remeshes, gospl coupling surface") \
  F(noutput,                      output(WRITE, "main", NONE, KEPT),                                   ALWAYS,                           "") \
  F(nphasechange,                 output(SLOW, "phase_changes", NONE, KEPT),                           ALWAYS,                           "") \
  F(nsurface,                     output(STEP, "main", NONE, KEPT),                                    ALWAYS,                           "") \
@@ -446,8 +448,8 @@ constexpr int slow_updates_interval = 10;
  /* field                                             kind                                       held when                                      datasets */ \
  /* state outside Variables */ \
  F("mpi",                                             derived("main", INIT, KEPT),               ALWAYS,                                        "") \
- F("gospl_driver",                                    lost(STEP),                                param.control.surface_process_option == 11,    "") \
- F("statics of use_gospl()",                          lost(STEP),                                param.control.surface_process_option == 11,    "") \
+ F("gospl_driver",                                    derived("main", INIT, KEPT),               param.control.surface_process_option == 11,    "") \
+ F("GoSPL's own surface",                             lost(STEP),                                param.control.surface_process_option == 11,    "") \
  F("Output, the open averaging window",               state(STEP, NONE, RESET).holds(WINDOW),    param.sim.is_outputting_averaged_fields,       "") \
  F("Output, the last averaged velocity",              output(CHECK, FRAME, LINEAR),              param.sim.is_outputting_averaged_fields && param.mesh.quality_check_step_interval > 1, \
                                                                                                                                                 "velocity averaged") \

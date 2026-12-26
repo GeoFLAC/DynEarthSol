@@ -490,6 +490,18 @@ static std::uint64_t sum_of(EarthquakeState *const& earthquake)
     return checksum.sum;
 }
 
+static std::uint64_t sum_of(GoSPLCoupling *const& coupling)
+{
+    field_table::Checksum checksum;
+    if (coupling) {
+        checksum.add(coupling->steps);
+        checksum.add(coupling->years);
+        checksum.add(coupling->surface);
+        checksum.add(coupling->remeshes);
+    }
+    return checksum.sum;
+}
+
 static std::uint64_t sum_of(VirtualTopology *const& grid)
 {
     field_table::Checksum checksum;
@@ -1488,6 +1500,12 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(int(var.earthquake->in_earthquake_mode), "earthquake in progress");
         bin.write_scalar(var.earthquake->last_output_step, "earthquake last output step");
         bin.write_aux_array(var.earthquake->cumulative_moment_by_mat, "earthquake moment");
+    }
+    if (var.gospl_coupling) {
+        bin.write_scalar(var.gospl_coupling->steps, "gospl coupling steps");
+        bin.write_scalar(var.gospl_coupling->years, "gospl coupling years");
+        bin.write_scalar(var.gospl_coupling->remeshes, "gospl coupling remeshes");
+        bin.write_aux_array(var.gospl_coupling->surface, "gospl coupling surface");
     }
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");

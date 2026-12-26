@@ -25,6 +25,8 @@ builds the support of the free-normal side walls below the checkpoint's surface,
 initial surface that a later build keeps is not in such a checkpoint.
 A checkpoint with a friction state variable but without the earthquake tracker gets one outside
 an earthquake: an earthquake in progress then starts again, and its moment lacks the part before.
+A checkpoint of a run with GoSPL without the coupling's records gets none: the coupling interval then
+starts again at the restart.
 The frame, and a marker file copied with it, get the restart revision that DES checks
 (the restart_revision attribute). A checkpoint frame or marker file of a restart revision
 above RESTART_REVISION, as a later build writes, is refused.

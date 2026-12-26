@@ -72,6 +72,7 @@ void init_var(const Param& param, Variables& var)
         var.earthquake = new EarthquakeState;
         init_earthquake_state(param, *var.earthquake);
     }
+    if (param.control.surface_process_option == 11) var.gospl_coupling = new GoSPLCoupling;
     // compute_dt() leaves global_dt_min with fixed_dt. Initialize both explicitly
     // for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
@@ -392,6 +393,11 @@ static const char *no_rate_state_friction(const Param &param)
     return param.mat.rheol_type & MatProps::rh_rsf ? "the rheology has rate-and-state friction" : nullptr;
 }
 
+static const char *no_gospl(const Param &param)
+{
+    return param.control.surface_process_option == 11 ? "the surface process is GoSPL" : nullptr;
+}
+
 // What the frames of the earlier restart revisions from 1 on lack: the last revision without the
 // record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
 // records it does not need. Others need utils/convert_checkpoint.py.
@@ -402,6 +408,7 @@ struct MissingRecord {
 static const MissingRecord missing_records[] = {
     {1, no_free_normal_side_wall},
     {2, no_rate_state_friction},
+    {2, no_gospl},
 };
 
 // Dies unless a restart of this run reads the file path, of restart revision rev.
@@ -422,6 +429,27 @@ static void check_restart_revision(const Param &param, const std::string &path, 
               "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
 }
 
+// Reads the array name, which can be empty, with the length that the frame has.
+static void read_whole_array(HDF5Input &bin, double_vec &values, const char *name)
+{
+    values.resize(bin.rows(name));
+    if (values.empty()) bin.mark_read(name);
+    else bin.read_array(values, name);
+}
+
+static void read_gospl_coupling(HDF5Input &bin, GoSPLCoupling &coupling)
+{
+    // Of a run with another surface process, or converted from an earlier revision.
+    if (!bin.has_array("gospl coupling steps")) {
+        std::cout << "The frame holds no coupling with GoSPL: the first interval starts at this step.\n";
+        return;
+    }
+    bin.read_scalar(coupling.steps, "gospl coupling steps");
+    bin.read_scalar(coupling.years, "gospl coupling years");
+    bin.read_scalar(coupling.remeshes, "gospl coupling remeshes");
+    read_whole_array(bin, coupling.surface, "gospl coupling surface");
+}
+
 static void read_earthquake_state(const Param &param, HDF5Input &bin, EarthquakeState &state)
 {
     // A run without rate-and-state friction had no tracker: this one then starts outside an earthquake.
@@ -433,9 +461,7 @@ static void read_earthquake_state(const Param &param, HDF5Input &bin, Earthquake
     // One value per material of the frame's run; a new material has none yet. A frame converted from an
     // earlier revision has no value at all.
     double_vec &moment = state.cumulative_moment_by_mat;
-    moment.resize(bin.rows("earthquake moment"));
-    if (moment.empty()) bin.mark_read("earthquake moment");
-    else bin.read_array(moment, "earthquake moment");
+    read_whole_array(bin, moment, "earthquake moment");
     moment.resize(param.mat.nmat, 0.);
 }
 
@@ -1214,6 +1240,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         read_earthquake_state(param, bin, *var.earthquake);
     }
+    if (var.gospl_coupling) read_gospl_coupling(bin, *var.gospl_coupling);
 
     bool dt_controls_changed = false;
     const int control_fields = bin.has_array("dt controls version") +
@@ -1290,6 +1317,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 void end(Variables& var) {
     delete var.output;
     delete var.earthquake;
+    delete var.gospl_coupling;
     delete var.material_fractions;
 
     for (size_t i=0; i<var.markersets.size(); i++)
