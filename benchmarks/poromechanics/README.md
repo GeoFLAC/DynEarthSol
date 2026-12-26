@@ -15,11 +15,11 @@ Set initial porosities in `ic.porosity_by_mattype`. At zero porosity the
 solid initially has no pressure coupling. With evolving porosity and
 finite-density flow, plastic dilation can [create storage](pore-storage.md).
 Porous elements assemble the nodal pressure equation, and facets of
-nonporous elements carry zero hydraulic flux. In mixed marker elements, the
-fluid properties are averaged over the porous constituents, and intrinsic
-permeability uses the harmonic mean including the impermeable constituents.
-If the hydrostatic reference material is nonporous, initialization uses the
-first porous material in the input list.
+nonporous elements carry zero hydraulic flux. All rocks share one pore fluid.
+In mixed marker elements, intrinsic permeability uses the harmonic mean
+including the impermeable constituents.
+If the reference rock is nonporous, the first porous rock supplies the
+elastic and storage properties for the initial undrained load.
 For porous materials, supply either the grain
 bulk modulus in `mat.bulk_modulus_s` or the Biot coefficient in
 `mat.biot_coeff`. DES uses `alpha = 1 - K_d/K_s` to derive the other
@@ -236,6 +236,26 @@ python3 tests/functional/compare_runs.py benchmarks/poromechanics/results/baseli
 The comparison requires identical output-file sets and exact payload equality;
 only runtime/provenance records are excluded. It is separate from analytical
 accuracy and conservation checks.
+
+To measure the effect of the [mixed stiffness law](pore-storage.md), run a
+dry two-layer variant of `examples/core-complex.cfg` for 10,000 steps with
+the same mesh, marker fractions and time step in both builds.
+
+```sh
+python3 benchmarks/poromechanics/compare_mixed_stiffness.py /path/to/parent/dynearthsol2d ./dynearthsol2d benchmarks/poromechanics/results/mixed-stiffness
+```
+
+The summary gives the area-weighted RMS change in the in-plane stress tensor
+over the domain and over mixed cells, time spent between frames and binary
+hashes. This measures sensitivity to the mixing law. The independent stress
+check in `check_mixed_hydraulics.py` tests the constitutive equations.
+
+In a reference run, 45 of 721 elements contained both rocks. At 20 billion
+seconds (about 634 years), the RMS change from harmonic to self-consistent
+moduli was 0.326 MPa over the domain (0.154% of the baseline RMS) and
+0.856 MPa in mixed elements. The mesh did not need remeshing and the
+mixture solver ran only at initialization. Changing the marker fractions
+requires a new solve for each affected mixed element.
 
 For the intentional Biot storage correction, preserve parent executables in a
 separate directory **before rebuilding**, then run the same finite-grain column

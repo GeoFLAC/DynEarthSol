@@ -804,8 +804,9 @@ static void write_pore_history(HDF5Output &bin, const Param &param, const Variab
         bin.write_aux_array(*var.energy_balance,"sensible energy balance");
         bin.write_aux_array(var.split_energy_balance,"fixed-stress energy balance");
     }
+    if (param.mat.nmat > 1) bin.write_scalar(1, "mixture version");
     if (var.pore_strain) {
-        bin.write_scalar(1,"pore closure version");
+        bin.write_scalar(param.mat.nmat > 1 ? 2 : 1, "pore closure version");
         bin.write_cell_array(*var.pore_strain, "pore strain");
     }
 }

@@ -160,8 +160,6 @@ public:
     const DiffusionShape permeability_shape, conductivity_shape;
     const bool has_conductivity_shape;
     const int permeability_evolution_option;
-    double hydro_step_limit = 0; // rebuilt after storage/mesh changes, not checkpointed
-    double thermal_step_limit = 0; // rebuilt after capacity/mesh changes, not checkpointed
 
     #pragma acc routine seq
     const DiffusionShape& permeability_shape_at(int e) const;
@@ -190,9 +188,9 @@ public:
     #pragma acc routine seq
     double cp(int e) const;
     #pragma acc routine seq
-    double specific_heat(int e) const { return arithmetic_property(heat_capacity, e); }
+    double specific_heat(int e, double temperature) const;
     #pragma acc routine seq
-    double cp_fluid(int e) const;
+    double cp_fluid() const { return fluid_heat_capacity; }
     #pragma acc routine seq
     double vol_heat_capacity(int e) const;
     #pragma acc routine seq
@@ -272,11 +270,11 @@ public:
     #pragma acc routine seq
     double created_porosity(int e) const;
     #pragma acc routine seq
-    double phi0(int e) const { return cache_props[std::size_t(e) * MP_STRIDE + MPC_PHI0]; }
+    double phi0(int e) const { return cache_props[e][MPC_PHI0]; }
     #pragma acc routine seq
     double perm(int e) const;
     #pragma acc routine seq
-    double alpha_fluid(int e) const;
+    double alpha_fluid() const { return fluid_alpha; }
     #pragma acc routine seq
     double alpha_solid(int e) const;
     #pragma acc routine seq
@@ -286,15 +284,12 @@ public:
     #pragma acc routine seq
     double pore_recovery_rate(int e) const;
     #pragma acc routine seq
-    double beta_fluid(int e) const { return cache_props[std::size_t(e) * MP_STRIDE + MPC_BETA_FLUID]; }
-    // Constant material reference density for Darcy gravity and mixture weight.
+    double beta_fluid() const { return fluid_compressibility; }
+    // Shared fluid density at the reference pressure and temperature.
     #pragma acc routine seq
-    double rho_fluid_reference(int e) const;
+    double rho_fluid_reference() const { return fluid_rho0; }
     #pragma acc routine seq
-    static double rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
-                                      const double_vec *porosity);
-    #pragma acc routine seq
-    double mu_fluid(int e) const;
+    double mu_fluid() const { return fluid_visc; }
     #pragma acc routine seq
     double alpha_biot(int e) const;
     #pragma acc routine seq
@@ -304,17 +299,19 @@ public:
     bool has_nonporous_material = false;
     #pragma acc routine seq
     bool porous_material(int m) const { return porosity0[m] > 0; }
+    // Rock index for retention, or -1 when several rocks share the element.
     #pragma acc routine seq
     int fluid_material(int e) const { return nmat == 1 ? 0 : sole_material[e]; }
     #pragma acc routine seq
-    double reference_biot(int m) const { return biot_coeff[m]; }
+    bool mixed_isotropic(int e) const { return isotropic_mixture && sole_material[e] < 0; }
+    double legacy_pore_coordinate(int e, double x, bool bounded) const;
     // Unnormalized share of host pores. A common factor cancels for a single material.
     #pragma acc routine seq
     double pore_weight(int e, int m) const
     {
         const double w = material_weight(e,m);
         if (!w || !porosity0[m]) return 0;
-        return w*(mixed_frame(e) ? material_state(m,strain_at(e)).phi : porosity0[m]);
+        return w*porosity0[m];
     }
     // Intrinsic permeability of material m (m^2).
     #pragma acc routine seq
@@ -479,8 +476,7 @@ private:
     #pragma acc routine seq
     int single_value(const double_vec &values, int e, const double_vec *porosity) const;
     #pragma acc routine seq
-    double arithmetic_property(const double_vec &values, int e,
-                               const double_vec *porosity = nullptr) const;
+    double arithmetic_property(const double_vec &values, int e) const;
     #pragma acc routine seq
     double harmonic_property(const double_vec &values, int e,
                              const double_vec *porosity = nullptr) const;
@@ -507,10 +503,31 @@ private:
 
     // refresh_elem_cache() updates these material means from the material weights.
     // Density and viscosity also depend on evolving fields.
-    static constexpr int MP_STRIDE = 8;  // One 64-byte stride per element.
     enum CacheSlot : int { MPC_BULKM = 0, MPC_SHEARM, MPC_ALPHA_BIOT,
-                           MPC_CP, MPC_THERMAL_CONDUCTIVITY, MPC_BETA_FLUID, MPC_FAILURE_PRESSURE, MPC_PHI0 };
-    double_vec cache_props;
+                           MPC_CP, MPC_THERMAL_CONDUCTIVITY, MPC_FAILURE_PRESSURE, MPC_PHI0, MPC_COUNT };
+    Array2D<double, MPC_COUNT> cache_props;
+    // Derived only when the material fractions change. No history field.
+    bool isotropic_mixture = false;
+    double_vec host_grain_compressibility;
+    struct Mixture {
+        FrameCurve shear_curve;
+        double strain_scale;
+    };
+    std::vector<Mixture> mixtures;
+    #pragma acc routine seq
+    bool self_consistent(int e, double &bulk, double &shear, double &coupling) const;
+    enum FrameError { stiffness_failed = 1, invalid_tangent = 2 };
+    #pragma acc routine seq
+    bool update_material_weights(int e, const double_vec2D *fractions);
+    #pragma acc routine seq
+    int cache_reference_frame(int e);
+    #pragma acc routine seq
+    bool calibrate_mixed_frame(int e, double opening_biot_slope);
+    bool temperature_dependent_cp = false;
+    #pragma acc routine seq
+    double mixed_specific_heat(int e, double temperature) const;
+    #pragma acc routine seq
+    double element_temperature(int e) const;
     std::vector<PoreFrame> pore_frames;
     std::vector<FrameCurve> frames;
     struct PoreSample {
@@ -528,7 +545,7 @@ private:
     #pragma acc routine seq
     double curve_coordinate(int m, double phi, int *interval=nullptr) const;
     #pragma acc routine seq
-    PoreFrame intact_frame(int e) const;
+    PoreFrame intact_frame(int e, double &opening_biot_slope) const;
 
     // Flat copy of elemmarkers, or of the material volume fractions, kept ONLY to
     // detect that it moved. A version counter bumped by each mutation site would go
@@ -538,7 +555,7 @@ private:
     int_vec sole_material;
     double_vec cache_fractions;
     double_vec heat_capacity, therm_cond;
-    double_vec fluid_heat_capacity;
+    double fluid_heat_capacity;
     double_vec pls0, pls1;
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
@@ -553,12 +570,12 @@ private:
     const double_vec &sin_table;
 
     const double_vec *porosity;
-    double_vec porosity0, hydraulic_perm, fluid_rho0;
+    double_vec porosity0, hydraulic_perm;
     double_vec dual_porosity_storage, dual_porosity_exchange;
     double_vec permeability_exponent, permeability_reference_porosity;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     const double_vec *pore_strain, *structural_porosity, *new_porosity_at_vertex;
-    double_vec fluid_alpha, fluid_bulk_modulus, fluid_visc;
+    double fluid_rho0, fluid_alpha, fluid_compressibility, fluid_visc;
     double_vec biot_coeff, grain_compressibility, failure_pressure_coefficients;
     std::vector<SaturationLaw> saturation_laws;
     std::vector<VanGenuchtenIntegral> retention_integrals;

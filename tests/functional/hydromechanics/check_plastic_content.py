@@ -47,7 +47,7 @@ def configuration(method, psi, elastic=False, flowing=False):
     cfg['ic']['porosity_by_mattype'] = f'[{PHI}]'
     cfg['mat'].update(rheology_type='elastic' if elastic else 'elasto-plastic', is_plane_strain='true',
                       biot_coeff=f'[{ALPHA}]', bulk_modulus=f'[{BULK}]',
-                      shear_modulus=f'[{SHEAR}]', fluid_bulk_modulus=f'[{FLUID}]',
+                      shear_modulus=f'[{SHEAR}]', fluid_bulk_modulus=repr(FLUID),
                       hydraulic_perm='[1e-8]' if flowing else '[0]', cohesion0='[100]', cohesion1='[100]',
                       friction_angle0='[20]', friction_angle1='[20]', dilation_angle0=f'[{psi}]',
                       dilation_angle1=f'[{psi}]', max_tension='1e9')
@@ -65,7 +65,7 @@ def analyze(folder, method, continuation=None, open_boundary=False):
     volume = simplex_volumes(x, conn)
     lag = ALPHA**2/mean_stress_modulus(dim, BULK, SHEAR) if method == 'pt' else 0.
     cfg = configparser.ConfigParser(); cfg.read(folder/'column.cfg')
-    mobility = json.loads(cfg['mat']['hydraulic_perm'])[0]/json.loads(cfg['mat']['fluid_visc'])[0]
+    mobility = json.loads(cfg['mat']['hydraulic_perm'])[0]/float(cfg['mat']['fluid_visc'])
     substeps = 1
     if mobility:
         substeps = hydraulic_substeps(x, conn, STORAGE+lag, mobility, DT)
@@ -142,8 +142,8 @@ def plastic_pore_coupling(exe, folder, ndims, method):
     cfg['control'].update(has_shear_heating='true', is_using_mixed_stress='false')
     cfg['ic']['pore_pressure_value'] = repr(initial)
     cfg['mat'].update(biot_coeff=f'[{alpha}]', failure_pressure_coeff=f'[{failure}]',
-                      heat_capacity=f'[{specific_heat}]', fluid_rho0=f'[{fluid_density}]',
-                      fluid_heat_capacity=f'[{fluid_specific_heat}]')
+                      heat_capacity=f'[{specific_heat}]', fluid_rho0=repr(fluid_density),
+                      fluid_heat_capacity=repr(fluid_specific_heat))
     folder.mkdir()
     model = run_model(exe, folder, cfg, 'column')
     assert model.ndims == ndims
@@ -653,8 +653,8 @@ def thermal_check(exe, folder, ndims, replay=False):
     cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true',
                           has_darcy_heat_advection='true')
     alpha_s, alpha_f = 1e-5, 2e-4
-    cfg['mat'].update(alpha=f'[{alpha_s}]', fluid_alpha=f'[{alpha_f}]', heat_capacity='[1000]',
-                      fluid_heat_capacity='[4180]', therm_cond='[0]')
+    cfg['mat'].update(alpha=f'[{alpha_s}]', fluid_alpha=repr(alpha_f), heat_capacity='[1000]',
+                      fluid_heat_capacity='4180', therm_cond='[0]')
     reset_boundaries(cfg['bc'], tbc='0')
     cfg['ic'].update(temperature_option='4', temperature_background='273', temperature_anomaly_amplitude='0')
     if replay:

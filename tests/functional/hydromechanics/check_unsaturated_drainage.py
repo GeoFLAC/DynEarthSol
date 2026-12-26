@@ -74,9 +74,9 @@ def config(ndims, h, steps):
     cfg['ic'].update(hydrostatic_head='0', pore_pressure_option='0', porosity_by_mattype=f"[{p['porosity']!r}]")
     cfg['mat'].update(rho0='[2650]', bulk_modulus=f"[{p['bulk']!r}]", shear_modulus=f"[{p['shear']!r}]",
                       biot_coeff=f"[{p['biot']!r}]",
-                      fluid_bulk_modulus=f"[{p['fluid_bulk']!r}]",
-                      hydraulic_perm=f"[{p['permeability']!r}]", fluid_visc=f"[{p['viscosity']!r}]",
-                      fluid_rho0=f'[{RHO!r}]', fluid_alpha='[0]', pore_saturation_option='[1]',
+                      fluid_bulk_modulus=repr(p['fluid_bulk']),
+                      hydraulic_perm=f"[{p['permeability']!r}]", fluid_visc=repr(p['viscosity']),
+                      fluid_rho0=repr(RHO), fluid_alpha='0', pore_saturation_option='[1]',
                       pore_saturation_alpha=f"[{p['vg_alpha']!r}]", pore_saturation_n=f"[{p['vg_n']!r}]",
                       pore_saturation_residual=f"[{p['sr']!r}]")
     return cfg

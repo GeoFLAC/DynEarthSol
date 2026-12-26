@@ -37,7 +37,7 @@ def configuration(method, psi, *, sealed=False, temperature=T0, energy=0.):
                           use_global_velocity_scaling=str(method == 'gvs'))
     cfg['control']['porosity_evolution_option'] = '1'
     cfg['mat'].update(biot_coeff=repr([ALPHA]), bulk_modulus_s=repr([GRAIN]),
-                      fluid_bulk_modulus=repr([FLUID]),
+                      fluid_bulk_modulus=repr(FLUID),
                       permeability_evolution_option='2', hydraulic_perm='[1e-18]', pore_recovery_time=repr([TAU]),
                       pore_recovery_temperature=repr([T0]), pore_recovery_energy=repr([energy]))
     cfg['ic'].update(temperature_option='4', temperature_background=repr(temperature),

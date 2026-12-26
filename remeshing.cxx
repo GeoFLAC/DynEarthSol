@@ -4958,7 +4958,7 @@ long double temperature_cell_target(const Param &param, const Variables &var, in
                 double capacity = material_density(param, material, t) * param.mat.heat_capacity[material];
                 if (var.mat->use_saturated_heat_capacity) {
                     const double phi = param.ic.porosity[material];
-                    capacity = (1. - phi) * capacity + phi * param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                    capacity = (1. - phi) * capacity + phi * param.mat.fluid_rho0 * param.mat.fluid_heat_capacity;
                 }
                 heat = capacity * (t - sensible_heat_reference);
                 if (!(t > 0. && capacity > 0.) || !std::isfinite(heat))
@@ -6939,7 +6939,7 @@ void prepare_inlets(const Param &param, Variables &var, const OldMesh &old, cons
                 const double pore = param.ic.porosity[material];
                 if (inlet->radiogenic_power) *inlet->radiogenic_power *= 1. - pore;
                 if (inlet->sensible_heat) {
-                    const double fluid = param.mat.fluid_rho0[material] * param.mat.fluid_heat_capacity[material];
+                    const double fluid = param.mat.fluid_rho0 * param.mat.fluid_heat_capacity;
                     *inlet->sensible_heat = (1. - pore) * *inlet->sensible_heat +
                         pore * fluid * (inlet->temperature - sensible_heat_reference);
                 }

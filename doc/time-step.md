@@ -310,6 +310,12 @@ water), Darcy heat advection by the pore fluid
 
 ## 2.6 Pore fluid
 
+All rocks share one fluid. Its reference density, thermal expansivity,
+bulk modulus, viscosity and specific heat each take one value. At a given
+nodal pressure and temperature, the mass solve uses the same density in
+all incident elements. Their storage and saturation depend on the solid
+and the local pore geometry.
+
 With `control.has_hydraulic_diffusion`, the pore pressure $p$ on the nodes obeys Biot's
 poroelasticity,
 

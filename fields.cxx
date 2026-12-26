@@ -206,11 +206,7 @@ void reallocate_variables(const Param& param, Variables& var)
     // already swapped in remapped copies sized to the new mesh, which
     // spr_node_to_elem reads before overwriting with the SPR average.
 
-    // Must run AFTER remap_markers(), which deletes and recreates *var.elemmarkers:
-    // MatProps binds it by REFERENCE and its constructor seeds the property-mean cache.
-    // Called earlier the cache is built from empty counts -- wrong means, not a crash.
-    // It also binds strain_rate, recreated above. remesh() freed it (null) when the old
-    // mesh was moved out.
+    // The property cache needs the new marker counts and the new strain-rate array.
     renew(var.mat, param, var);
 
 }
@@ -232,7 +228,7 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
     double q[NDIMS];
     hydraulic_element_flux(param, var, e, q, g);
     const double kv = param.control.has_thermal_diffusion ? var.mat->k(e)*(*var.volume)[e] : 0;
-    const double cv = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+    const double cv = var.mat->rho_fluid_reference()*var.mat->cp_fluid()*
         (*var.volume)[e]/NODES_PER_ELEM;
     const auto* shape = kv != 0 && var.mat->has_conductivity_shape
         ? &var.mat->conductivity_shape_at(e) : nullptr;
@@ -311,7 +307,7 @@ static double temperature_boundary_at_node(const Param &param, const Variables &
             const double area = compute_facet_measure(var.coord->view_const(nodes));
             measure += area;
             gradient += area * adiabatic_gradient(var.mat->alpha_solid(e), param.control.gravity,
-                                                   var.mat->specific_heat(e));
+                                                   var.mat->specific_heat(e,reference_temperature));
         }
     }
     return adiabatic_temperature(reference_temperature, param.bc.tbc_reference_depth[side],
@@ -372,11 +368,10 @@ static void check_point_source_nodes(const Param &param, const Variables &var,
     }
 }
 
-// Volumetric heat capacity of the injected fluid, from the reference material.
+// Volumetric heat capacity of the injected fluid.
 static double inflow_capacity(const Param &param)
 {
-    const int m = hydraulic_reference_material(param);
-    return param.mat.fluid_rho0[m] * param.mat.fluid_heat_capacity[m];
+    return param.mat.fluid_rho0 * param.mat.fluid_heat_capacity;
 }
 
 // Fluid injected at a prescribed temperature over [start, stop]: the nodal
@@ -395,6 +390,8 @@ static void assemble_inflow(const Param &param, const Variables &var, double sta
                            peak_rate ? nullptr : var.injected_heat_rate, peak_rate ? nullptr : &source.temperature);
 }
 
+// Keep the Darcy matrix out of the pure conduction kernel.
+template <bool advect>
 static double temperature_step_limit(const Param &param, const Variables &var, elem_cache &work,
                                      ThermalOperator *prepared)
 {
@@ -409,7 +406,7 @@ static double temperature_step_limit(const Param &param, const Variables &var, e
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) deviceptr(prepared)
     for (int e = 0; e < mpi_ee; ++e) {
-        if (param.control.has_darcy_heat_advection) {
+        if constexpr (advect) {
             double a[NODES_PER_ELEM][NODES_PER_ELEM];
             thermal_transport_operator(param, var, e, a);
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
@@ -477,27 +474,27 @@ static double prepare_heat_sources(const Param &param, const Variables &var, dou
     return inflow_heat_capacity;
 }
 
+template <bool advect>
 static void temperature_step(const Param &param, const Variables &var,
                              double_vec &temperature, elem_cache &tmp_result,
                              double dt, double time, const ThermalOperator *prepared)
 {
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
     const double inflow_heat_capacity = prepare_heat_sources(param, var, dt, time);
     PROFILE_RANGE(__FUNCTION__);
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,dt,inflow_heat_capacity,prepared)
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,dt,inflow_heat_capacity,prepared)
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) deviceptr(prepared)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) deviceptr(prepared)
         for (int e=mpi_eb; e<mpi_ee;e++) {
             // Each element contributes heat leaving each node minus its sources.
             ConstConnAccessor conn = (*var.connectivity)[e];
             ElemCacheAccessor heat_residual = tmp_result[e];
-            const bool transport_heat = param.control.has_thermal_diffusion || param.control.has_darcy_heat_advection;
+            const bool transport_heat = param.control.has_thermal_diffusion || advect;
             double source_power_per_node = transport_heat ?
                 (*var.radiogenic_source)[e] * (*var.volume)[e] * var.mat->rho(e) / NODES_PER_ELEM : 0;
             if (var.mat->use_saturated_heat_capacity) source_power_per_node *= 1-var.mat->phi(e);
@@ -509,13 +506,21 @@ static void temperature_step(const Param &param, const Variables &var,
                 for (int i = 0; i < NODES_PER_ELEM; ++i) heat_residual[i] = -source_power_per_node;
                 continue;
             }
-            double transport[NODES_PER_ELEM][NODES_PER_ELEM];
-            if (param.control.has_darcy_heat_advection && !prepared)
-                thermal_transport_operator(param, var, e, transport);
-            const double kv = !param.control.has_darcy_heat_advection && param.control.has_thermal_diffusion
-                ? var.mat->k(e)*(*var.volume)[e] : 0;
-            const auto* shape = !param.control.has_darcy_heat_advection && var.mat->has_conductivity_shape
-                ? &var.mat->conductivity_shape_at(e) : nullptr;
+            if constexpr (advect) {
+                double transport[NODES_PER_ELEM][NODES_PER_ELEM];
+                if (!prepared) thermal_transport_operator(param, var, e, transport);
+                for (int i=0; i<NODES_PER_ELEM; ++i) {
+                    double value = -source_power_per_node;
+                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                        const double entry = prepared ? prepared[e].row[i][j] : transport[i][j];
+                        value += entry*temperature[conn[j]];
+                    }
+                    heat_residual[i] = value;
+                }
+                continue;
+            }
+            const double kv = var.mat->k(e)*(*var.volume)[e];
+            const auto* shape = var.mat->has_conductivity_shape ? &var.mat->conductivity_shape_at(e) : nullptr;
             if (shape && shape->anisotropic) {
                 double g[NDIMS][NODES_PER_ELEM], gradient[NDIMS] = {}, flux[NDIMS];
                 get_shape_gradients(var, e, g);
@@ -534,23 +539,12 @@ static void temperature_step(const Param &param, const Variables &var,
             }
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-            if (!param.control.has_darcy_heat_advection)
-                get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
+            get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
 #else
             double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
-            if (!param.control.has_darcy_heat_advection)
-                get_local_shape_fn(var, e, shpdx, shpdz);
+            get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
             for (int i=0; i<NODES_PER_ELEM; ++i) {
-                if (param.control.has_darcy_heat_advection) {
-                    double value = -source_power_per_node;
-                    for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                        const double entry = prepared ? prepared[e].row[i][j] : transport[i][j];
-                        value += entry*temperature[conn[j]];
-                    }
-                    heat_residual[i] = value;
-                    continue;
-                }
                 double diffusion = 0.;
                 for (int j=0; j<NODES_PER_ELEM; ++j) {
 #ifdef THREED
@@ -639,7 +633,8 @@ void update_temperature(const Param &param, const Variables &var,
     const bool check_fixed_conduction = param.control.has_thermal_diffusion && param.control.fixed_dt > 0 &&
         (param.control.has_thermal_pressurization || var.pending_shear_heat || param.heat_point_sources.enabled ||
          param.bc.has_nondefault_temperature_boundary);
-    const bool tensor_conduction = param.control.has_thermal_diffusion && var.mat->has_conductivity_shape;
+    const bool tensor_conduction = param.control.has_thermal_diffusion &&
+        !param.mat.conductivity_shapes.empty() && var.mat->has_conductivity_shape;
     // With buoyancy off, the pressure and geometry fix the transport operator
     // for this entire thermal update.
     std::unique_ptr<ThermalOperator[]> operators;
@@ -648,21 +643,25 @@ void update_temperature(const Param &param, const Variables &var,
     if (advect_heat || check_fixed_conduction || tensor_conduction) {
         // A short inflow pulse can be faster than its whole-step mean.
         if (var.injected_volume_rate) assemble_inflow(param, var, -var.dt, 0, true);
-        if (advect_heat || var.mat->thermal_step_limit == 0)
-            var.mat->thermal_step_limit = temperature_step_limit(param, var, work, operators.get());
+        if (advect_heat)
+            var.thermal_step_limit = temperature_step_limit<true>(param, var, work, operators.get());
+        else if (var.thermal_step_limit == 0)
+            var.thermal_step_limit = temperature_step_limit<false>(param, var, work, nullptr);
         // Ordinary conduction uses the Euler stability bound. Fixed coupled
         // conduction uses half that bound to avoid reversing an eigenmode.
         const double dt_to_check = check_fixed_conduction ? var.dt : 0.5*var.dt;
-        if (advect_heat || dt_to_check > var.mat->thermal_step_limit)
-            steps = explicit_substeps(var.dt, var.mat->thermal_step_limit,
+        if (advect_heat || dt_to_check > var.thermal_step_limit)
+            steps = explicit_substeps(var.dt, var.thermal_step_limit,
                                       "Thermal timestep needs too many explicit substeps.");
     }
     const double dt = var.dt / steps;
     for (int i = 0; i < steps; ++i) {
         // Each substep reads its neighbours' ghost temperatures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, temperature, MpiEntity::Node);
-        temperature_step(param, var, temperature, work, dt,
-            -(steps-i-1)*dt, operators.get());
+        if (advect_heat)
+            temperature_step<true>(param, var, temperature, work, dt, -(steps-i-1)*dt, operators.get());
+        else
+            temperature_step<false>(param, var, temperature, work, dt, -(steps-i-1)*dt, nullptr);
     }
     if (operators || var.pending_shear_heat) {
         #pragma acc wait

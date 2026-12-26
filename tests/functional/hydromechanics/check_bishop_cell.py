@@ -95,8 +95,8 @@ def config(ndims, steps, state, pt_option=0, storage_option=0):
                      porosity_by_mattype=f"[{MAT['porosity']!r}]")
     cfg['mat'].update(bulk_modulus=f"[{MAT['bulk']!r}]", shear_modulus=f"[{MAT['shear']!r}]",
                       biot_coeff=f"[{MAT['biot']!r}]",
-                      fluid_bulk_modulus=f"[{MAT['fluid_bulk']!r}]",
-                      hydraulic_perm=f"[{MAT['permeability']!r}]", fluid_visc=f"[{MAT['viscosity']!r}]",
+                      fluid_bulk_modulus=repr(MAT['fluid_bulk']),
+                      hydraulic_perm=f"[{MAT['permeability']!r}]", fluid_visc=repr(MAT['viscosity']),
                       pore_saturation_storage_option=str(storage_option),
                       **pore_saturation_options(SaturationLaw('gardner', alpha, sr=MAT['sr'])))
     return cfg

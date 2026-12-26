@@ -641,9 +641,9 @@ static void test_body_force() {
     p.bulk_modulus = {1e9}; p.shear_modulus = {1e9};
     p.visc_exponent = {1.0}; p.visc_coefficient = {1.0};
     p.biot_coeff = {1.0}; p.heat_capacity = {1.0};
-    p.therm_cond = {1.0}; p.fluid_bulk_modulus = {2e9}; p.grain_compressibility = {1.0/37e9};
-    p.fluid_rho0 = {1200};
-    p.hydraulic_perm = {1e-12}; p.fluid_visc = {1e-3};
+    p.therm_cond = {1.0}; p.fluid_bulk_modulus = 2e9; p.grain_compressibility = {1.0/37e9};
+    p.fluid_rho0 = 1200;
+    p.hydraulic_perm = {1e-12}; p.fluid_visc = 1e-3;
     m->param.control.gravity = 9.8;
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.damping_option = 2;
@@ -909,7 +909,7 @@ struct MaterialFixture {
         p.visc_exponent={1}; p.visc_coefficient={1};
         p.visc_activation_energy={0}; p.visc_activation_volume={0};
         p.visc_min=p.visc_max=1e9;
-        p.biot_coeff={alpha}; p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9}; p.grain_compressibility={1.0/37e9};
+        p.biot_coeff={alpha}; p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus=2e9; p.grain_compressibility={1.0/37e9};
         p.pls0={1}; p.pls1={2}; p.cohesion0=p.cohesion1={1e8};
         p.friction_angle0=p.friction_angle1={0};
         p.dilation_angle0=p.dilation_angle1={0}; p.tension_max=1e8;
@@ -1689,14 +1689,194 @@ static void mix_two_materials(MaterialFixture& f, bool pure_2d) {
     auto& p=f.m->param.mat;
     if(pure_2d) p.is_plane_strain=false;
     set_mc_material(f, 0);
+    // The strength tests use alpha = 0. Porous tests supply their own pore fractions.
+    f.m->param.ic.porosity = {0., 0.};
     p.nmat=2;
     for(auto* v : {&p.rho0,&p.alpha,&p.bulk_modulus,&p.shear_modulus,
                    &p.visc_exponent,&p.visc_coefficient,&p.visc_activation_energy,
                    &p.visc_activation_volume,&p.biot_coeff,&p.heat_capacity,&p.therm_cond,
-                   &p.fluid_bulk_modulus,&p.friction_angle0,&p.friction_angle1,
+                   &p.friction_angle0,&p.friction_angle1,
                    &p.dilation_angle0,&p.dilation_angle1})
         v->resize(2,v->front());
     for(auto& marks : f.m->markers) marks={1,1};
+}
+
+// Different values in both rows expose swapped slots and a stale partial refresh.
+static void test_material_cache() {
+    MaterialFixture f(MatProps::rh_ep, 0);
+    mix_two_materials(f, false);
+    auto& m = *f.m;
+    auto& p = m.param.mat;
+    p.bulk_modulus = {4e9, 12e9};
+    p.shear_modulus = {3e9, 6e9};
+    p.fluid_bulk_modulus = 2e9;
+    p.biot_coeff = {.5, 1};
+    p.failure_pressure_coeff = {.75, 1};
+    p.heat_capacity = {800, 1200};
+    p.therm_cond = {2, 8};
+    m.param.ic.porosity = {.125, .375};
+    m.markers[0] = {2, 0};
+    f.set_material();
+    auto *mat = m.var.mat;
+    const int_vec changed{1};
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            m.markers[1] = {0, 2};
+            check("one changed marker row", mat->refresh_elem_cache(&changed), 1);
+        }
+        check("unchanged material weights", mat->refresh_elem_cache(), 0);
+        double values[2][8];
+        #pragma acc parallel loop copyout(values[0:2][0:8])
+        for (int e = 0; e < 2; ++e) {
+            values[e][0] = mat->bulkm(e)/1e9;
+            values[e][1] = mat->shearm(e)/1e9;
+            values[e][2] = mat->existing_biot(e);
+            values[e][3] = mat->failure_pressure_coeff(e);
+            values[e][4] = mat->phi0(e);
+            values[e][5] = mat->beta_fluid()*1e9;
+            values[e][6] = mat->cp(e);
+            values[e][7] = mat->k(e);
+        }
+        // Reference from the coupled equations in spherical_mixture().
+        // Neither the Voigt nor Reuss limits solve both residuals.
+        const double expected[][8] = {{4, 3, .5, .75, .125, .5, 800, 2},
+                                        {6.82897656020234, 4.24744645766738, .676811035012646, .875, .25, .5, 1000, 5},
+                                        {12, 6, 1, 1, .375, .5, 1200, 8}};
+        for (int j = 0; j < 8; ++j) {
+            check("untouched material row", values[0][j], expected[0][j]);
+            check("mixed then replaced material row", values[1][j], expected[pass+1][j]);
+        }
+    }
+}
+
+static void test_mixture_tangents() {
+    MaterialFixture f(MatProps::rh_elastic, 0.);
+    mix_two_materials(f, false);
+    auto& m = *f.m;
+    auto& p = m.param.mat;
+    m.param.control.has_hydraulic_diffusion = true;
+    p.bulk_modulus = {40e9, 10e9};
+    p.biot_coeff = {.2, .8};
+    p.grain_compressibility = {1./50e9, 1./50e9};
+    p.rho0 = {2000, 3000};
+    p.heat_capacity = {800, 1200};
+    p.alpha = {1.e-5, 2.e-5};
+    m.param.ic.porosity = {.1, .1};
+    f.set_material();
+    auto *mat = m.var.mat;
+    check("unjacketed strain per unit grain strain", (1-mat->alpha_biot(0))*50e9/mat->bulkm(0), 1.);
+    check("reference solid capacity", 2500*mat->specific_heat(0,273.), 2.6e6);
+    const double heat = 1e3*(1-27e-5)*800 + 1.5e3*(1-54e-5)*1200;
+    check("hot solid capacity", mat->rho(0)*mat->cp(0), heat);
+    p.grain_compressibility[1] = 1./25e9;
+    p.biot_coeff[1] = .6;
+    m.param.ic.porosity[1] = .3;
+    p.fluid_bulk_modulus = 2e9;
+    f.set_material();
+    mat = m.var.mat;
+    const double s = hydraulic_inverse_biot_modulus(*mat,0,mat->phi0(0));
+    // With equal shear moduli the bulk polarization is known exactly.
+    const double l = 4.*10/3, v = (10+l)/(50+2*l);
+    const double a = .2*v+.6*(1-v), k = 40*v+10*(1-v);
+    check("storage per GPa", s*1.e9, .2/2+(a-.2)*(1-a)/k);
+    m.markers[0] = {0, 2};
+    const int_vec changed{0};
+    mat->refresh_elem_cache(&changed);
+    check("pure grain after refresh", mat->beta_mineral(0)*1.e9, 1./25);
+    check("pure heat after refresh", mat->cp(0), 1200);
+}
+
+// A fully intact mixture has no initial porosity from which to infer the
+// opening slope. The two calibrated endpoints give slopes 2 and 4.
+static void test_mixed_opening_tangent() {
+    MaterialFixture f(MatProps::rh_elastic, 0.);
+    mix_two_materials(f, false);
+    auto &m = *f.m;
+    auto &p = m.param.mat;
+    m.param.control.fluid_mass_option = 1;
+    m.param.control.porosity_evolution_option = 2;
+    p.bulk_modulus = {20e9,20e9};
+    p.shear_modulus = {15e9,15e9};
+    p.grain_compressibility = {1./20e9,1./20e9};
+    p.failure_pressure_coeff = {1.,1.};
+    p.frames = {{20e9,15e9,1.},{20e9,15e9,.5}};
+    double_vec opened(m.var.nelem*NODES_PER_ELEM,0.);
+    m.var.new_porosity_at_vertex = &opened;
+    f.set_material();
+    const auto *mat = m.var.mat;
+    const double phi = .1;
+    const auto frame = mat->elastic_frame(0,0,phi);
+    const double solid = (.9*.9+.8*.8)/2;
+    check("opening volume sets mixed Biot", frame.coupling, 1-solid);
+    check("opening pressure sets mixed bulk modulus", frame.bulk/20e9, solid);
+    check("opening slope sets mixed shear modulus", frame.shear/15e9, .85*.85);
+    m.var.new_porosity_at_vertex = nullptr;
+}
+
+// Exercise the production frame without time splitting. Follow an e,p
+// rectangle at zero shear, then compare the two e,Q derivatives of the
+// pressure potential, Q = D:D. Use GPa units in the numerical integrals.
+static void test_mixture_energy() {
+    MaterialFixture f(MatProps::rh_elastic,0.);
+    mix_two_materials(f,false);
+    auto &m = *f.m;
+    auto &p = m.param.mat;
+    m.param.control.has_hydraulic_diffusion = true;
+    m.param.control.fluid_mass_option = 1;
+    m.param.ic.porosity = {.2,.2};
+    p.bulk_modulus = {32e9,16e9};
+    p.shear_modulus = {24e9,12e9};
+    p.biot_coeff = {.36,.36};
+    p.grain_compressibility = {1./50e9,1./25e9};
+    p.frames = {{50e9,37.5e9,1.},{25e9,18.75e9,1.}};
+    f.set_material();
+    const auto *mat = m.var.mat;
+    double bulk, shear, pressure;
+    #pragma acc serial copyout(bulk,shear,pressure)
+    {
+        const auto ref = mat->elastic_frame(0,0,0);
+        bulk = ref.bulk;
+        shear = ref.shear;
+        pressure = mat->beta_mineral(0);
+    }
+    check("spherical equal-volume K",bulk/1e9,std::sqrt(32.*16));
+    check("spherical equal-volume G",shear/1e9,std::sqrt(24.*12));
+    check("grain compliance from pressure work",bulk*pressure,.64);
+    const double beta = pressure*1e9, e = -.001, pmax = .01;
+    const auto frame = [mat](double x) { return mat->elastic_frame(0,x,0); };
+    const double nodes[] = {-.8611363115940526,-.3399810435848563,.3399810435848563,.8611363115940526};
+    const double weights[] = {.3478548451374539,.6521451548625461,.6521451548625461,.3478548451374539};
+    double residual = 0;
+    for (int i=0; i<4; ++i) {
+        const double u = .5*(1+nodes[i]);
+        const double dk = (frame(u*e).bulk-frame(u*e+beta*pmax).bulk)/1e9;
+        const double da = frame(e+u*beta*pmax).coupling-frame(u*beta*pmax).coupling;
+        residual += .5*weights[i]*(e*dk-pmax*da);
+    }
+    check("closed pressure path in MPa",residual*1e3,0.);
+    const double h = 1.e-5;
+    const auto state = frame(e);
+    const auto left = frame(e-h), right = frame(e+h);
+    const double work = ((1-state.phi)-state.bulk*pressure)*state.shear_slope;
+    check("shear and volume work",work/state.shear,
+          (right.shear-left.shear)/(2*h*state.shear));
+    check("pressure and volume work",state.coupling,
+          (std::exp(h)*right.phi-std::exp(-h)*left.phi)/(2*h));
+    check("inverse storage on remap",mat->pore_coordinate(0,state.phi),e);
+
+    // Different rigidity endpoints give a non-unit change of coordinate.
+    p.bulk_modulus[1] = 18e9;
+    p.shear_modulus[1] = 13.5e9;
+    p.biot_coeff[1] = .64;
+    p.grain_compressibility[1] = 1./50e9;
+    p.frames[1] = {50e9,37.5e9,.5};
+    f.set_material();
+    mat = m.var.mat;
+    const double old = .5*(mat->material_state(0,e).phi+mat->material_state(1,e).phi);
+    const double converted = mat->legacy_pore_coordinate(0,e,true);
+    check("legacy coordinate preserves pore volume",mat->host_state(0,converted).phi,old);
+    check("rescaled pore tangent",mat->host_state(0,0).coupling,
+          (std::exp(h)*mat->host_state(0,h).phi-std::exp(-h)*mat->host_state(0,-h).phi)/(2*h));
 }
 
 // Two materials mixed 1:1 whose cohesions jump the other way: the mean rises from
@@ -2425,7 +2605,7 @@ static void test_mixed_stress_trace()
     m.param.mat.is_plane_strain = true;
     m.param.mat.visc_exponent = {1, 1};
     m.param.mat.visc_coefficient = {1, 1};
-    m.param.mat.fluid_bulk_modulus = {2e9, 2e9};
+    m.param.mat.fluid_bulk_modulus = 2e9;
     m.param.ic.porosity = {0, 0.3};
     m.markers = {{1, 0}, {0, 1}};
     reset_material(m);
@@ -2462,8 +2642,8 @@ static void bind_darcy_material(Fixture *m) {
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
-    p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
+    p.fluid_bulk_modulus=2e9; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
+    p.fluid_visc=1e-3; p.fluid_rho0=1200; p.fluid_alpha=0;
     reset_material(*m);
 }
 
@@ -2549,7 +2729,7 @@ static void test_darcy_gravity_limit() {
     {
         const bool thermal_pressurization = m->param.control.has_thermal_pressurization;
         m->param.control.has_thermal_pressurization = true;
-        p.alpha={3e-5}; p.fluid_alpha={2e-4}; p.biot_coeff={0.6};
+        p.alpha={3e-5}; p.fluid_alpha=2e-4; p.biot_coeff={0.6};
         reset_material(*m);
         auto& old_temperature=m->old_temperature;
         old_temperature.assign(nn,273);
@@ -2593,7 +2773,7 @@ static void test_darcy_gravity_limit() {
         std::fill(flags->begin(),flags->end(),0); m->param.bc.hbc_type[iboundz1]=hbc_no_flow;
         m->param.control.has_thermal_pressurization = thermal_pressurization;
         m->var.old_temperature=nullptr;
-        p.alpha={0}; p.fluid_alpha={0};
+        p.alpha={0}; p.fluid_alpha=0;
     }
     reset_material(*m);
     {
@@ -2625,7 +2805,7 @@ static void test_darcy_gravity_limit() {
             check("pending pressure increment spans every substep",m->pressure_increment[n],1-m->pressure[n]);
         for(int e=0;e<ne;++e) check("subcycled exchange fluid balance",0.5*m->pressure[0]+matrix[e],0.5);
         for (double &value : *mass) value *= 2;
-        m->var.mat->hydro_step_limit = 0;
+        m->var.hydro_step_limit = 0;
         m->pressure.assign(nn,1);
         std::fill(matrix.begin(),matrix.end(),0);
         m->var.dt = 10;
@@ -2867,8 +3047,8 @@ static void test_thermal_subcycling() {
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={0}; p.grain_compressibility={0};
-    p.fluid_visc={1e-3}; p.fluid_rho0={1}; p.fluid_heat_capacity={1};
+    p.fluid_bulk_modulus=2e9; p.hydraulic_perm={0}; p.grain_compressibility={0};
+    p.fluid_visc=1e-3; p.fluid_rho0=1; p.fluid_heat_capacity=1;
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.gravity = 0;
     reset_material(*m);
@@ -2942,7 +3122,7 @@ static void test_thermal_subcycling() {
     std::fill(old_temperature.begin(), old_temperature.end(), 273.);
     update_temperature(m->param, m->var, m->temperature, m->tmp_result);
     #pragma acc wait
-    check("heat row bound", m->var.mat->thermal_step_limit, bound);
+    check("heat row bound", m->var.thermal_step_limit, bound);
     double heat = 0;
     for (int n=0; n<nn; ++n) {
         check("subcycled heat eigenmode", m->temperature[n], 273 + decay*(n == 0 ? -NDIMS : 1));
@@ -2967,14 +3147,14 @@ static void test_thermal_subcycling() {
     double_vec volume_n(nn), mass(nn), hmass(nn), ymass(nn);
     compute_mass(m->param, m->var, 0.01, volume_n, mass, capacity, hmass, ymass, m->tmp_result);
     #pragma acc wait
-    check("heat cache invalidated by mass assembly", m->var.mat->thermal_step_limit, 0);
+    check("heat cache invalidated by mass assembly", m->var.thermal_step_limit, 0);
     for (auto& value : capacity) value *= 2;
     flags[0] = BOUNDZ1;
     m->param.bc.surface_temperature = 280;
     m->var.dt = 3.5 * bound;
     update_temperature(m->param, m->var, m->temperature, m->tmp_result);
     #pragma acc wait
-    check("heat bound follows changed capacity", m->var.mat->thermal_step_limit, 2*bound);
+    check("heat bound follows changed capacity", m->var.thermal_step_limit, 2*bound);
     check("subcycled prescribed surface temperature", m->temperature[0], 280);
     delete m->var.mat;
     delete m;
@@ -3060,9 +3240,9 @@ static void test_fluid_state(bool reject_transfer = false) {
     p.rho0={2650}; p.alpha={3e-5}; m->param.ic.porosity={.2}; p.biot_coeff={.6};
     p.bulk_modulus={2e7}; p.shear_modulus={1e7};
     p.visc_exponent={1}; p.visc_coefficient={1};
-    p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus={1e8};
-    p.grain_compressibility={1.0/1e8}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
-    p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus=1e8;
+    p.grain_compressibility={1.0/1e8}; p.fluid_rho0=1000; p.fluid_alpha=2e-4;
+    p.hydraulic_perm={0}; p.fluid_visc=1e-3;
     double_vec strain(m->var.nelem,0.);
     m->var.pore_strain = &strain;
     p.biot_coeff[0] = .2; // A fixed host has no inverse for a new volume.
@@ -3113,9 +3293,9 @@ static void test_strain_pressure(bool scaled = false) {
     p.rho0={2500}; p.alpha={3e-5}; m->param.ic.porosity={.2}; p.biot_coeff={.6};
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
-    p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9};
-    p.grain_compressibility={1.0/37e9}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
-    p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus=2e9;
+    p.grain_compressibility={1.0/37e9}; p.fluid_rho0=1000; p.fluid_alpha=2e-4;
+    p.hydraulic_perm={0}; p.fluid_visc=1e-3;
     m->param.control.has_hydraulic_diffusion=true;
     m->param.control.has_thermal_pressurization=true;
     m->param.control.is_quasi_static=scaled;
@@ -3157,7 +3337,7 @@ static void test_strain_pressure(bool scaled = false) {
     for(int substeps : {1,7}) {
         std::fill(m->pressure.begin(),m->pressure.end(),5e4);
         std::fill(m->pressure_increment.begin(),m->pressure_increment.end(),999);
-        m->var.mat->hydro_step_limit=m->var.dt/substeps;
+        m->var.hydro_step_limit=m->var.dt/substeps;
         update_pore_pressure(m->param,m->var,m->pressure,m->pressure_increment,
                              rate,m->tmp_result,m->stress,old_mean);
         #pragma acc wait
@@ -3171,15 +3351,15 @@ static void test_strain_pressure(bool scaled = false) {
     }
     if (scaled) {
         const double storage_at_node = hmass[0];
-        const double limit = m->var.mat->hydro_step_limit;
+        const double limit = m->var.hydro_step_limit;
         compute_mass(m->param,m->var,.02,volume_n,mass,tmass,hmass,ymass,m->tmp_result,false);
         #pragma acc wait
         check("inertia update keeps hydraulic storage",hmass[0]/storage_at_node,1);
-        check("inertia update keeps hydraulic step limit",m->var.mat->hydro_step_limit/limit,1);
+        check("inertia update keeps hydraulic step limit",m->var.hydro_step_limit/limit,1);
         for (int e=0;e<ne;++e) m->volume[e] *= 2;
         compute_mass(m->param,m->var,.02,volume_n,mass,tmass,hmass,ymass,m->tmp_result);
         check("mesh volume changes hydraulic storage",hmass[0]/storage_at_node,2);
-        check("new hydraulic storage invalidates step limit",m->var.mat->hydro_step_limit,0);
+        check("new hydraulic storage invalidates step limit",m->var.hydro_step_limit,0);
     }
     delete m->var.mat; delete m;
 }
@@ -3200,9 +3380,9 @@ static void test_fluid_heat_transport() {
     p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={.2}; p.biot_coeff={1};
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
-    p.heat_capacity={1000}; p.therm_cond={0}; p.fluid_bulk_modulus={2e9};
-    p.grain_compressibility={0}; p.fluid_rho0={1200}; p.fluid_heat_capacity={4000};
-    p.fluid_alpha={0}; p.hydraulic_perm={1e-12}; p.fluid_visc={1e-3};
+    p.heat_capacity={1000}; p.therm_cond={0}; p.fluid_bulk_modulus=2e9;
+    p.grain_compressibility={0}; p.fluid_rho0=1200; p.fluid_heat_capacity=4000;
+    p.fluid_alpha=0; p.hydraulic_perm={1e-12}; p.fluid_visc=1e-3;
     m->param.control.has_hydraulic_diffusion=true;
     m->param.control.has_thermal_diffusion = true;
     reset_material(*m);
@@ -3252,7 +3432,7 @@ static void test_fluid_heat_transport() {
         const double reference=-m->var.dt*1200*4000*(2*expected_q[0]+3*expected_q[NDIMS-1])*total_volume;
         check("integrated affine heat-advection energy",energy/reference,1);
         m->temperature.assign(nn,300);
-        m->var.dt=10*m->var.mat->thermal_step_limit;
+        m->var.dt=10*m->var.thermal_step_limit;
         update_temperature(m->param,m->var,m->temperature,m->tmp_result);
         #pragma acc wait
         for(double t:m->temperature) check("advection preserves constant temperature",t,300);
@@ -3269,7 +3449,7 @@ static void test_fluid_heat_transport() {
     m->param.bc.mantle_temperature=400;
     m->param.control.gravity=10;
     m->param.control.has_darcy_thermal_buoyancy=true;
-    p.fluid_alpha={.001};
+    p.fluid_alpha=.001;
     reset_material(*m);
     for (bool fixed_ends : {false,true}) {
         m->param.bc.tbc[iboundz0]=m->param.bc.tbc[iboundz1]=fixed_ends ? 1:0;
@@ -3295,7 +3475,7 @@ static void test_fluid_heat_transport() {
     // At zero flow, enabling advection must retain the ordinary conduction
     // operator, including positive off-diagonals on an obtuse simplex. Hold
     // the mixed thermal mass fixed when comparing the two update paths.
-    p.fluid_alpha={0}; p.therm_cond={10};
+    p.fluid_alpha=0; p.therm_cond={10};
     m->param.control.gravity=0;
     m->param.control.has_thermal_diffusion=true;
     m->param.bc.tbc[iboundz0]=m->param.bc.tbc[iboundz1]=0;
@@ -3602,9 +3782,9 @@ static void test_directional_transport()
     auto& p = m.param.mat;
     // I + 3*n*n^T for the unit axis n = (0.6, 0, 0.8).
     p.permeability_shapes = p.conductivity_shapes = {{2.08, 1, 2.92, 0, 1.44, 0}};
-    p.fluid_rho0 = {1200};
-    p.fluid_heat_capacity = {1};
-    p.hydraulic_perm = p.fluid_visc = {1e-3};
+    p.fluid_rho0 = 1200;
+    p.fluid_heat_capacity = 1;
+    p.hydraulic_perm = {1e-3}; p.fluid_visc = 1e-3;
     m.param.control.has_thermal_diffusion = true;
     f.set_material();
     m.param.control.gravity = 10;
@@ -4020,6 +4200,10 @@ int main(int argc, char** argv) {
     test_darcy_gravity_limit();
     test_pt_norm();
     test_material_trials();
+    test_material_cache();
+    test_mixture_tangents();
+    test_mixture_energy();
+    test_mixed_opening_tangent();
     test_activation_volume();
     test_directional_transport();
 #ifndef ACC

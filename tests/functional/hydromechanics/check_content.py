@@ -44,7 +44,7 @@ def analyze(config, until=None):
     phi = uniform(initial_porosity(cfg), 'porosity')
     alpha = uniform(biot, 'biot_coeff')
     beta_s = uniform(grain_compressibility, 'grain compressibility')
-    storage = phi/prop('fluid_bulk_modulus')+(alpha-phi)*beta_s
+    storage = phi/float(cfg['mat']['fluid_bulk_modulus'])+(alpha-phi)*beta_s
     model = Dynearthsol(str(config.parent/cfg['sim']['modelname']))
     rows = scan_frames(model.modelname)
     if until is not None:

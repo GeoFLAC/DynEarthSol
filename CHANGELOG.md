@@ -423,6 +423,13 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** All materials share one pore fluid. Enter `mat.fluid_rho0`,
+  `mat.fluid_alpha`, `mat.fluid_bulk_modulus`, `mat.fluid_visc` and
+  `mat.fluid_heat_capacity` as numbers, for example `fluid_rho0 = 1000`.
+  Lists, including `[1000]`, are rejected. If the old values differed by
+  material, choose the properties of the transported fluid.
+- Restart and remeshing allocate fewer marker lists. Restart reports an
+  invalid element or material index before using it to index the mesh.
 - **Breaking.** A surface process of your own
   (`control.surface_process_option = 101`, `custom_surface_processes()` in
   `bc.cxx`) sets the change of each top node in `surfinfo.dh`, in the order of
@@ -750,6 +757,17 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- Mixed isotropic cells now compute bulk and shear stiffness together
+  with a spherical self-consistent model. This changes dry and hydraulic
+  results. Pressure coupling and reversible pore volume use the same
+  effective grain stiffness. Mixed retention curves use fixed reference
+  pore shares.
+- Restarts from older mixed-material checkpoints now recover pressure
+  or filling fraction from the water mass saved at each node. This lets
+  compatible runs continue when the mixture law changes. Invalid or
+  physically inconsistent water masses still stop the restart.
+- Solid heat capacity in a mixed cell now sums the mass times the
+  specific heat of each constituent, including thermal expansion.
 - On GPU, remeshing a moving bottom boundary could intermittently stop
   with exit 42 or transfer the wrong amount of heat into the new mesh.
 - **Breaking.** With GoSPL, erosion now removes the markers above the new

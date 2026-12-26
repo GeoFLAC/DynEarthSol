@@ -69,8 +69,8 @@ def study(exe,out,spacings,steps,porosity,restart,*,check_convergence=False):
                 tbc_x0='1',tbc_val_x0='274.15',stress_bc_z1='0',stress_val_z1='0')
             cfg['ic']['porosity_by_mattype'] = f'[{porosity}]'
             cfg['mat'].update(rho0=f'[{rho_s}]',alpha='[0]',heat_capacity=f'[{cs}]',therm_cond=f'[{conductivity}]',
-                fluid_rho0=f'[{rho_f}]',fluid_heat_capacity=f'[{cf}]',fluid_visc='[1]',hydraulic_perm='[1]',
-                biot_coeff='[1]',fluid_bulk_modulus='[1e-6]',
+                fluid_rho0=repr(rho_f),fluid_heat_capacity=repr(cf),fluid_visc='1',hydraulic_perm='[1]',
+                biot_coeff='[1]',fluid_bulk_modulus='1e-6',
                 bulk_modulus='[1e9]',shear_modulus='[1e9]',pore_saturation_option='[0]')
             run_des(exe,folder,'fresh',cfg,timeout=180)
             model=Dynearthsol(str(folder/'column'));rows=scan_frames(str(folder/'column'))

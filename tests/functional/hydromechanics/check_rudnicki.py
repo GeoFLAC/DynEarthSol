@@ -25,8 +25,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'benchmarks'/'poromechanics'))
+sys.path.insert(0, str(ROOT/'tests/functional'))
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from rudnicki_reference import Rudnicki
+from des_test_utils import probe_interpolation
 
 L, ZONE, Q, DURATION = 60.0, 10.0, 1e-4, 240.0      # box, refined zone (m), total rate, end time
 BAND = (2.5, 8.0)
@@ -86,29 +88,6 @@ def pressure_window():
     probes = (directions[:, None, :] * radii[None, :, None]).reshape(-1, 3)
     reference = REF.pressure(np.linalg.norm(probes, axis=1)[None, :], PROBE_TIMES[:, None])
     return probes, reference, float(np.max(np.abs(reference)))
-
-
-def probe_interpolation(coord, conn, probes):
-    """Locate each probe in the actual tetrahedral mesh and return its P1 weights."""
-    cells = coord[conn]
-    lower, upper = cells.min(axis=1), cells.max(axis=1)
-    nodes, weights = [], []
-    for point in probes:
-        # Allow roundoff at tetrahedron faces on the symmetry planes.
-        candidates = np.flatnonzero(np.all((lower - 1e-12 <= point) & (point <= upper + 1e-12), axis=1))
-        if not candidates.size:
-            raise ValueError(f'No tetrahedron bounds include probe {point}')
-        corners = cells[candidates]
-        edges = (corners[:, 1:] - corners[:, :1]).transpose(0, 2, 1)
-        bary = np.linalg.solve(edges, (point - corners[:, 0])[..., None])[..., 0]
-        bary = np.column_stack((1 - bary.sum(axis=1), bary))
-        inside = np.flatnonzero(np.min(bary, axis=1) >= -1e-11)
-        if not inside.size:
-            raise ValueError(f'No tetrahedron contains probe {point}')
-        j = inside[0]
-        nodes.append(conn[candidates[j]])
-        weights.append(bary[j])
-    return np.asarray(nodes), np.asarray(weights)
 
 
 def compare(folder, window=None):

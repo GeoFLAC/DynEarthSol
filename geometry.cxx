@@ -1425,7 +1425,7 @@ static const double_vec* remesh_pore_excess(const Param &param, const Variables 
 {
     if (!param.control.has_hydraulic_diffusion) return nullptr;
 
-    const double weight = param.mat.fluid_rho0[hydraulic_reference_material(param)] * param.control.gravity;
+    const double weight = param.mat.fluid_rho0 * param.control.gravity;
     const double head = param.ic.hydrostatic_head;
     // A pressure step after mechanics leaves dp = p_used - p_current.
     const bool lagged = !hydraulic_strain_form(param);
@@ -1915,7 +1915,7 @@ double compute_dt(const Param& param, Variables& var)
             double q[NDIMS], norm = 0;
             hydraulic_element_flux(param, var, e, q);
             for (int d = 0; d < NDIMS; ++d) norm += q[d]*q[d];
-            const double speed = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+            const double speed = var.mat->rho_fluid_reference()*var.mat->cp_fluid()*
                 std::sqrt(norm)/var.mat->vol_heat_capacity(e);
             if (speed > 0)
                 dt_thermal_advection = std::min(dt_thermal_advection, 0.5*minh/speed);
@@ -2095,8 +2095,8 @@ void compute_mass(const Param &param, const Variables &var,
     const double pseudo_speed_ATP = var.max_global_vel_mag * param.control.inertial_scaling; // for ATP using global max velocity
 
     const bool hydraulic = rebuild_hydraulics && param.control.has_hydraulic_diffusion;
-    if (hydraulic) var.mat->hydro_step_limit = 0;
-    var.mat->thermal_step_limit = 0;
+    if (hydraulic) var.hydro_step_limit = 0;
+    var.thermal_step_limit = 0;
     constexpr int hydraulic_mass_slot = 4, hydraulic_check_slot = 5;
 
 #ifndef ACC

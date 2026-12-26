@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]/'tests/functional/hyd
 from des_case import digest, material_properties, read_config, run_des, source_revision, write_json
 from des_test_utils import simplex_volumes
 
+FLUID_KEYS = ('fluid_rho0', 'fluid_alpha', 'fluid_bulk_modulus', 'fluid_visc', 'fluid_heat_capacity')
+
 def make_config(dim):
     cfg = read_config(ROOT / f'benchmarks/poromechanics/1d-consolidation-des{dim}d_traction.cfg')
     cfg['control'].update(PT_option='1', PT_absolute_tolerance='1e-6', gravity='10')
@@ -44,6 +46,11 @@ def reference_from_config(cfg):
 def load_case(output, dim):
     case = output / f'terzaghi-{dim}d'
     cfg = read_config(case / 'input.cfg')
+    # Old single-material columns record one-entry lists.
+    for key in FLUID_KEYS:
+        if cfg['mat'].get(key, '').startswith('['):
+            value, = json.loads(cfg['mat'][key])
+            cfg['mat'][key] = str(value)
     model = Dynearthsol(str(case / cfg['sim']['modelname']))
     if model.ndims != dim or len(model.frames) < 2:
         raise RuntimeError(f'{dim}D case has incomplete or unexpected output')
@@ -60,7 +67,7 @@ def load_case(output, dim):
     area = np.sum(volume) / reference.height
     depth = -coordinate[:, -1]
     initial_strain = model.read_field(model.frames[0], 'strain')
-    density = json.loads(cfg['mat']['fluid_rho0'])[0]
+    density = float(cfg['mat']['fluid_rho0'])
     fluid_weight = density * cfg.getfloat('control', 'gravity')
     excess, settlement = [], []
     for frame in model.frames:

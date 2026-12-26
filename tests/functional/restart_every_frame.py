@@ -216,6 +216,16 @@ def check_frame_id(executable, cfg, output, timeout):
                restarting_from_modelname=str(output / 'edited'), restarting_from_frame='1')
     assert code == 0, f'A restart with edited marker times exited with {code}'
 
+    # Check both indices before building the per-element marker lists.
+    for field, value in (('elem', -1), ('mattype', 2**30)):
+        name = 'bad-' + field
+        with h5py.File(pair(name, 1, 'split.marker.000001.vtkhdf'), 'r+') as stream:
+            stream['VTKHDF/markerset/PointData/markerset.' + field][0] = value
+        code = run(executable, cfg, output, name+'1', timeout, is_restarting='yes',
+                   restarting_from_modelname=str(output / name), restarting_from_frame='1')
+        assert code == 22, (field, code)
+        assert 'Invalid element or material for marker 0' in (output / (name+'1.log')).read_text()
+
     # A frame whose id was removed.
     pair('noid', 1, 'split.marker.000001.vtkhdf')
     with h5py.File(output / 'noid.save.000001.vtkhdf', 'r+') as stream:

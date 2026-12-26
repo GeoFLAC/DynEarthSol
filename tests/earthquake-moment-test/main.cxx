@@ -42,7 +42,7 @@ int main()
     mat.shear_modulus={3e10,4e10}; mat.bulk_modulus={5e10};
     mat.visc_exponent={1,1}; mat.visc_coefficient={1,1};
     mat.biot_coeff={0}; mat.heat_capacity={1};
-    mat.therm_cond={0}; mat.fluid_bulk_modulus={1};
+    mat.therm_cond={0}; mat.fluid_bulk_modulus=1;
     MatProps properties(param,var); var.mat=&properties;
     param.sim.seismic_moment_calculate_output=true;
     param.sim.earthquake_start_factor=2; param.sim.earthquake_end_factor=1;
