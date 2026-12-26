@@ -647,6 +647,7 @@ SRCS =	\
 	prescribed_slip.cxx \
 	pseudo_transient.cxx \
 	remeshing.cxx \
+	thermal-remap.cxx \
 	rheology.cxx \
 	runtime_info.cxx \
 	utils.cxx \
@@ -698,6 +699,7 @@ INCS =	\
 	pseudo_transient.hpp \
 	remesh-scratch.hpp \
 	remeshing.hpp \
+	thermal-remap.hpp \
 	rheology.hpp \
 	runtime_info.hpp \
 	sortindex.hpp \

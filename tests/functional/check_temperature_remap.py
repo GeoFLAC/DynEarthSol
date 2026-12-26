@@ -13,6 +13,7 @@ from scipy.spatial import ConvexHull
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
+from check_mmg_refinement import anomaly
 from des_test_utils import edit_checkpoint, read_config, region_budget, run_des, simplex_volumes
 
 
@@ -111,6 +112,72 @@ def squeeze_vertex(x, cells, flags, center, threshold):
                         return
             x[node] = original
     raise AssertionError(f'Could not create a local defect near {center} with threshold {threshold}.')
+
+
+def check_dry_mass(exe, folder, dim, mixed=False):
+    """Check independent mass and heat targets on the same closed box."""
+    cfg = anomaly(dim)
+    cfg['sim']['modelname'] = 'seed'
+    cfg['mesh'].update(conservative_temperature_remap='yes', remeshing_option='0',
+                       mmg_refinement_criteria='[temperature-difference]', meshing_verbosity='0')
+    cfg['mat'].update(therm_cond='[0]', heat_capacity='[1000]')
+    if mixed:
+        cfg['mat'].update(num_materials='2', rho0='[2600, 3200]', heat_capacity='[800, 1200]',
+                          alpha='[1e-4, 2e-4]')
+    cfg['control'].update(has_moving_mesh='no', has_thermal_diffusion='yes')
+    cfg['bc'].update(vbc_val_z0='0', vbc_val_z1='0')
+    run_des(exe, folder, 'seed', cfg)
+    seed = Dynearthsol(str(folder/'seed'))
+    x, cells, flags = (seed.read_field(0, key) for key in ('coordinate', 'connectivity', 'bcflag'))
+    center = np.full(dim, .5)
+    center[-1] = -.5
+    squeeze_vertex(x, cells, flags.ravel(), center, .4)
+    if mixed:
+        share = .25 + .5*x[cells, 0].mean(axis=1)
+        edit_checkpoint(folder/'seed.save.000000',
+                        add={'material volume fractions': np.column_stack((share, 1.-share)).ravel()})
+        cfg['mesh']['conservative_material_remap'] = 'yes'
+    edit_checkpoint(folder/'seed.save.000000',
+                    replace={'coordinate': x, 'coord0': x, 'volume_old': simplex_volumes(x, cells)})
+
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname='seed', restarting_from_frame='0')
+    cfg['control']['has_moving_mesh'] = 'yes'
+    cfg['mesh'].update(min_quality='.4' if mixed else '.48', smallest_size='.01')
+
+    def restart(label, mass, *, threads=1):
+        cfg['sim']['modelname'] = label
+        cfg['mesh']['conservative_mass_remap'] = mass
+        log = run_des(exe, folder, label, cfg, threads=threads).stdout
+        assert log.count('New mesh (MMG):') == 1, log
+        if mass == 'yes':
+            assert 'Temperature remap: heat residual' not in log, log
+        model = Dynearthsol(str(folder/label))
+        before, after = scan_frames(model.modelname)[-2:]
+        assert (before['steps'], before['time']) == (after['steps'], after['time'])
+        return model, before['frame'], after['frame']
+
+    def budget(model, frame):
+        x, cells, temperature = (model.read_field(frame, k) for k in ('coordinate', 'connectivity', 'temperature'))
+        volume = simplex_volumes(x, cells)
+        excess = temperature.ravel()[cells].mean(axis=1) - 273.
+        fractions = (model.read_field(frame, 'material volume fractions').reshape(-1, 2)
+                     if mixed else np.ones((len(cells), 1)))
+        rho, alpha, cp = (np.array(json.loads(cfg['mat'][k])) for k in ('rho0', 'alpha', 'heat_capacity'))
+        partial = fractions * rho * (1. - alpha*excess[:, None])
+        np.testing.assert_allclose(model.read_field(frame, 'density').ravel(), partial.sum(axis=1), rtol=1e-11)
+        return [volume.sum(), volume @ partial.sum(axis=1), (volume*excess) @ (partial @ cp)]
+
+    heat_only, _, frame = restart('heat', 'no')
+    model, before, after = restart('mass', 'yes')
+    for key in ('coordinate', 'connectivity'):
+        np.testing.assert_array_equal(model.read_field(after, key), heat_only.read_field(frame, key))
+    initial, final = np.array(budget(model, before)), np.array(budget(model, after))
+    np.testing.assert_allclose(final, initial, rtol=1e-11, atol=0.)
+    parallel, _, other = restart('parallel', 'yes', threads=4)
+    for key in ('coordinate', 'connectivity', 'temperature'):
+        np.testing.assert_array_equal(parallel.read_field(other, key), model.read_field(after, key))
+    return dict(mass_error=(final[1]-initial[1])/initial[1], heat_error=(final[2]-initial[2])/initial[2],
+                heat_only_mass_error=(budget(heat_only,frame)[1]-initial[1])/initial[1])
 
 
 def check_local_heat(x, cells, old, base, corrected, mapped, untouched):
@@ -667,6 +734,9 @@ if __name__ == '__main__':
              'expanding-layers', 'expanding-expansion', 'expanding-bottom-material')
     results = {case: check_case(args.reference, args.candidate, args.output/case, args.ndims, case)
                for case in cases}
+    for mixed in (False, True):
+        case = 'dry-mixture' if mixed else 'dry-single'
+        results[case] = check_dry_mass(args.candidate, args.output/case, args.ndims, mixed)
     results['inlet-corner'] = check_inlet_corner(args.candidate, args.output/'inlet-corner', args.ndims)
     results['basal-locality'] = check_basal_locality(args.candidate, args.output/'basal-locality', args.ndims)
     results['fixed-temperature-profile'] = check_fixed_temperature_profile(

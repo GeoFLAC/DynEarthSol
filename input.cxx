@@ -416,6 +416,9 @@ static void declare_parameters(opt::Registry &cfg,
          "inherits the interpolated or restored source and the receiving cell density. "
          "Specific heating is recovered using the new density.\n")
 
+        ("mesh.conservative_mass_remap", opt::value<bool>(&p.mesh.conservative_mass_remap)->default_value(false),
+         "Balance dry mass and sensible heat within temperature bounds. Requires conservative_temperature_remap "
+         "and, for mixtures, conservative_material_remap. Default false.")
         ("mesh.conservative_temperature_remap", opt::value<bool>(&p.mesh.conservative_temperature_remap)->default_value(false),
          "Experimental overlap-based sensible heat remapping relative to 273 K. Each cell's heat "
          "defect is offered to its free vertices and then to the free vertices of adjacent cells. "
@@ -3905,6 +3908,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
         if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
             die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
+
+        if (p.mesh.conservative_mass_remap) {
+            if (!p.mesh.conservative_temperature_remap || p.control.has_hydraulic_diffusion)
+                die(EXIT_CONFIG_VALUE, "mesh.conservative_mass_remap requires a dry run with conservative_temperature_remap.");
+            if (p.mat.nmat > 1 && !p.mesh.conservative_material_remap)
+                die(EXIT_CONFIG_VALUE, "mesh.conservative_mass_remap requires conservative_material_remap for mixtures.");
+        }
 
         if (p.mesh.force_balanced_stress_remap && (p.control.has_PT || p.control.has_hydraulic_diffusion))
             die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap requires a dry run without PT.");

@@ -29,6 +29,7 @@
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "markerset.hpp"
+#include "thermal-remap.hpp"
 #include "remeshing.hpp"
 #include "remesh-scratch.hpp"
 #include "output.hpp"
@@ -4745,9 +4746,6 @@ void relocate_wall_division_nodes(const Param &param, Variables &var,
 }
 #endif  // !THREED
 
-constexpr double sensible_heat_reference = 273.;  // K
-
-using SimplexValues = std::array<double, NODES_PER_ELEM>;
 
 // Fraction of a simplex on the positive side of a plane, given the vertices'
 // signed distances. Split at the crossing on an edge joining opposite signs.
@@ -5040,22 +5038,6 @@ double inlet_density_fraction(const Param &param, const Variables &var, ConstCon
     return weighted;
 }
 
-double checked_heat_capacity(const MatProps &mat, int e)
-{
-    const double capacity = mat.vol_heat_capacity(e);
-    if (!(capacity > 0) || !std::isfinite(capacity))
-        die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite positive volumetric heat capacity.");
-    return capacity;
-}
-
-struct TemperatureCell {
-    long double overlap_sensible_heat = 0;
-    double lower = std::numeric_limits<double>::infinity();
-    double upper = -std::numeric_limits<double>::infinity();
-    SimplexValues exterior{};
-    bool changed = false;
-};
-
 // Heat is in J in 3D, or J per metre out of plane in 2D.
 void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &overlaps,
                          const array_t &old_coord, const conn_t &old_connectivity,
@@ -5096,7 +5078,8 @@ void temperature_overlap(TemperatureCell &cell, const std::vector<CellOverlap> &
 long double temperature_cell_target(const Param &param, const Variables &var, int e, const TemperatureCell &cell,
                                     const PrescribedInlet &side, const PrescribedInlet &bottom,
                                     const SimplexValues *swept_bottom,
-                                    double_vec &lower_bound, double_vec &upper_bound)
+                                    double_vec &lower_bound, double_vec &upper_bound,
+                                    double *mass_target)
 {
     const auto conn = (*var.connectivity)[e];
     const auto &temperature = *var.temperature;
@@ -5141,6 +5124,11 @@ long double temperature_cell_target(const Param &param, const Variables &var, in
                 if (!(t > 0. && capacity > 0.) || !std::isfinite(heat))
                     die(EXIT_RUNTIME_NAN, "Adiabatic inflow requires finite heat and positive temperature and capacity.");
             }
+            if (mass_target) {
+                const double rho = inlet.adiabatic_gradient == 0. ? *inlet.density
+                    : material_density(param,inlet.material,t);
+                *mass_target += supplied*rho;
+            }
             target += static_cast<long double>(heat) * supplied;
             lower_bound[n] = std::min(lower_bound[n], t);
             upper_bound[n] = std::max(upper_bound[n], t);
@@ -5159,9 +5147,11 @@ long double temperature_cell_target(const Param &param, const Variables &var, in
     }
     if (incoming_lower <= incoming_upper) {
         const double capacity = checked_heat_capacity(*var.mat, e);
+        const double density = mass_target ? var.mat->rho(e) : 0.;
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             if (other_moments[i] == 0.) continue;
             const int n = conn[i];
+            if (mass_target) *mass_target += density*other_moments[i];
             target += static_cast<long double>(capacity) * other_moments[i] *
                       (temperature[n] - sensible_heat_reference);
             lower_bound[n] = std::min(lower_bound[n], incoming_lower);
@@ -5171,216 +5161,145 @@ long double temperature_cell_target(const Param &param, const Variables &var, in
     return target;
 }
 
-// Each element offers its heat defect to its own free nodes. Rejected heat
-// may use the free nodes in the same element's vertex neighborhood.
-// Limit the offers simultaneously so the result cannot follow a chain of cells
-// in element order. Including the full nodal capacity accounts for the heat
-// changed in every incident cell, including cells that survived the remesh.
-long double distribute_heat_defects(Variables &var, const int_vec &cells, const uchar_vec &fixed,
-                             const double_vec &lower, const double_vec &upper, const double_vec &capacity,
-                             std::vector<long double> &defect, bool neighbors)
+DryCell dry_cell_mass_and_capacity(const Param &param, const Variables &var, int e)
 {
-    auto &temperature = *var.temperature;
-    std::array<double_vec,2> room, received, accepted;
-    for (int sign = 0; sign < 2; ++sign) {
-        room[sign].resize(var.nnode);
-        received[sign].resize(var.nnode,0.);
-        accepted[sign].resize(var.nnode,1.);
+    const auto &mat = param.mat;
+    const double volume = (*var.volume)[e];
+    if (!var.material_fractions) {
+        const double mass = mat.rho0[0]*volume;
+        const double capacity = mass*mat.heat_capacity[0];
+        return {mass, mass*mat.alpha[0], capacity, capacity*mat.alpha[0]};
     }
-    for (int n = 0; n < var.nnode; ++n) {
-        if (fixed[n]) continue;
-        room[0][n] = capacity[n] * (temperature[n] - lower[n]);
-        room[1][n] = capacity[n] * (upper[n] - temperature[n]);
+    DryCell cell = {};
+    double total = 0.;
+    for (int m=0; m<mat.nmat; ++m) {
+        const double fraction = var.mat->material_weight(e,m);
+        if (fraction == 0.) continue;
+        const double mass = fraction*mat.rho0[m];
+        const double capacity = mass*mat.heat_capacity[m];
+        total += fraction;
+        cell.mass += mass;
+        cell.mass_slope += mass*mat.alpha[m];
+        cell.capacity += capacity;
+        cell.capacity_slope += capacity*mat.alpha[m];
     }
-
-    int_vec nodes, marked(var.nnode,-1);
-    const auto collect = [&](int e) {
-        nodes.clear();
-        const auto add_nodes = [&](int cell) {
-            const auto conn = (*var.connectivity)[cell];
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const int n = conn[j];
-                if (!fixed[n] && marked[n] != e) {
-                    marked[n] = e;
-                    nodes.push_back(n);
-                }
-            }
-        };
-        add_nodes(e);
-        if (neighbors) {
-            const auto conn = (*var.connectivity)[e];
-            for (int j = 0; j < NODES_PER_ELEM; ++j) {
-                const int n = conn[j];
-                const int *support = var.support.patch(n);
-                for (int k = 0; k < var.support.size(n); ++k) add_nodes(support[k]);
-            }
-        }
-    };
-
-    double_vec offer_weight(var.nelem,0.);
-    const auto distribution_weight = [&](int n, int sign) {
-        // Inside the source element each P1 vertex has the same local mass.
-        return neighbors ? room[sign][n] : room[sign][n] / capacity[n];
-    };
-    for (int e : cells) {
-        if (defect[e] == 0.) continue;
-        collect(e);
-        const int sign = defect[e] > 0.;
-        double available = 0.;
-        for (int n : nodes) available += distribution_weight(n,sign);
-        if (available == 0.) continue;
-        const double offer = static_cast<double>(std::fabs(defect[e]));
-        offer_weight[e] = available;
-        for (int n : nodes) received[sign][n] += offer * (distribution_weight(n,sign) / available);
-    }
-    for (int n = 0; n < var.nnode; ++n) {
-        const double net = received[1][n] - received[0][n];
-        const int sign = net > 0.;
-        if (std::fabs(net) > room[sign][n])
-            accepted[sign][n] = (room[sign][n] + received[1-sign][n]) / received[sign][n];
-    }
-
-    long double remaining = 0.;
-    std::fill(marked.begin(),marked.end(),-1);
-    for (int e : cells) {
-        if (offer_weight[e] != 0.) {
-            collect(e);
-            const int sign = defect[e] > 0.;
-            double placed = 0.;
-            for (int n : nodes) placed += accepted[sign][n] * distribution_weight(n,sign);
-            defect[e] *= 1. - std::min(placed / offer_weight[e],1.);
-        }
-        remaining += std::fabs(defect[e]);
-    }
-    for (int n = 0; n < var.nnode; ++n) {
-        if (fixed[n]) continue;
-        const double heat = accepted[1][n]*received[1][n] - accepted[0][n]*received[0][n];
-        temperature[n] = std::clamp(temperature[n] + heat / capacity[n],lower[n],upper[n]);
-    }
-    return remaining;
+    if (!(total > 0.)) die(EXIT_MESH_QUALITY, "Missing material in a thermal repair patch.");
+    const double scale = volume/total;
+    return {cell.mass*scale, cell.mass_slope*scale, cell.capacity*scale, cell.capacity_slope*scale};
 }
 
-long double assemble_heat_defects(const Variables &var, const int_vec &cells, const double_vec &base,
-                                  const std::vector<long double> &target, double_vec &capacity,
-                                  std::vector<long double> &defect)
+struct HeatDonors {
+    const std::vector<TemperatureCell> &cells;
+    const int_vec &changed;
+    const PrescribedInlet &side, &bottom;
+    const std::vector<SimplexValues> &swept;
+    bool restore_floor;
+};
+
+void activate_thermal_cell(const Param &param, Variables &var, const HeatDonors &donor, int e,
+                           HeatTargets &heat, double_vec &cell_mass_target)
 {
-    std::fill(capacity.begin(),capacity.end(),0.);
-    long double tolerance = 0.;
-    for (int e : cells) {
-        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
-        const auto conn = (*var.connectivity)[e];
-        long double t = 0., scale = 0.;
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            const int n = conn[j];
-            capacity[n] += lump;
-            t += base[n] - sensible_heat_reference;
-            scale += std::max(std::fabs(base[n]),sensible_heat_reference);
-        }
-        defect[e] = target[e] - t*lump;
-        const long double roundoff = 8*std::numeric_limits<double>::epsilon()*lump*scale;
-        tolerance += roundoff;
-        if (std::fabs(defect[e]) <= roundoff)
-            defect[e] = 0.;
+    const auto conn = (*var.connectivity)[e];
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        const int n = conn[j];
+        double value;
+        if (prescribed_temperature(param, var, n, value))
+            (*var.temperature)[n] = value;
+        else if (!donor.restore_floor || !((*var.bcflag)[n] & BOUNDZ0))
+            heat.fixed[n] = false;
     }
-    return tolerance;
+    heat.target[e] = temperature_cell_target(param,var,e,donor.cells[e],donor.side,donor.bottom,
+        donor.swept.empty() ? nullptr : &donor.swept[e],heat.lower,heat.upper,
+        cell_mass_target.empty() ? nullptr : &cell_mass_target[e]);
 }
 
-void check_heat_distribution(const Variables &var, const int_vec &cells,
-                             const std::vector<long double> &target, const std::vector<long double> &defect)
+// Keep element order for the heat sums. Sort a sparse patch; for a
+// larger one, scanning its marks takes fewer comparisons than k log2(k).
+void order_thermal_cells(const int_vec &marked, int_vec &cells)
+{
+    const size_t count = cells.size();
+    if (count < 2) return;
+    if (count == marked.size()) {
+        std::iota(cells.begin(),cells.end(),0);
+    } else if (count*std::log2(count) < marked.size()) {
+        std::sort(cells.begin(),cells.end());
+    } else {
+        cells.clear();
+        for (size_t e=0; e<marked.size(); ++e)
+            if (marked[e]) cells.push_back(e);
+    }
+}
+
+void append_thermal_neighbors(const Variables &var, int n, int_vec &marked, int_vec &cells)
+{
+    const int *incident = var.support.patch(n);
+    for (int i=0; i<var.support.size(n); ++i) {
+        const int e = incident[i];
+        if (marked[e]) continue;
+        marked[e] = 1;
+        cells.push_back(e);
+    }
+}
+
+// Include surviving cells incident on a free vertex. The changed cells
+// themselves contribute even if every vertex has a prescribed temperature.
+void collect_thermal_cells(const Variables &var, const HeatDonors &donor,
+                           HeatTargets &heat, int_vec &marked)
+{
+    heat.cells = donor.changed;
+    if (heat.cells.size() == donor.cells.size() || heat.free_nodes.empty()) return;
+
+    marked.assign(var.nelem,0);
+    for (int e : donor.changed) marked[e] = 1;
+    for (int n : heat.free_nodes) append_thermal_neighbors(var,n,marked,heat.cells);
+    if (heat.cells.size() == donor.changed.size()) return;
+    for (size_t i=donor.changed.size(); i<heat.cells.size(); ++i) {
+        const int e = heat.cells[i];
+        heat.target[e] = donor.cells[e].overlap_sensible_heat;
+    }
+    order_thermal_cells(marked,heat.cells);
+}
+
+void prepare_dry_cells(const Param &param, const Variables &var, HeatTargets &heat)
+{
+    // Fixed composition makes both slopes constant for the duration
+    // of the patch solve. Only active cells need material sums.
+    heat.index.resize(var.nelem);
+    heat.laws.reserve(heat.cells.size());
+    for (int e : heat.cells) {
+        heat.index[e] = heat.laws.size();
+        heat.laws.push_back(dry_cell_mass_and_capacity(param,var,e));
+    }
+}
+
+void prepare_heat_targets(const Param &param, Variables &var, const HeatDonors &donor,
+                          double_vec &cell_mass_target, HeatTargets &heat)
 {
     const auto &temperature = *var.temperature;
-    long double residual = 0., unplaced = 0., scale = 0.;
-    int unclosed = 0;
-    for (int e : cells) {
-        const double lump = checked_heat_capacity(*var.mat,e) * (*var.volume)[e] / NODES_PER_ELEM;
-        const auto conn = (*var.connectivity)[e];
-        long double heat = 0., magnitude = 0.;
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            const double t = temperature[conn[j]];
-            heat += t - sensible_heat_reference;
-            magnitude += std::max(std::fabs(t),sensible_heat_reference);
-        }
-        residual += target[e] - heat*lump;
-        scale += magnitude*lump;
-        if (std::fabs(defect[e]) > 8*std::numeric_limits<double>::epsilon()*lump*magnitude) {
-            unplaced += std::fabs(defect[e]);
-            ++unclosed;
-        }
-    }
-    if (unclosed || std::fabs(residual) > 8*std::numeric_limits<double>::epsilon()*scale)
-        std::fprintf(stderr,"Temperature remap: heat residual (target minus actual) %.17Lg %s; "
-                     "unplaced absolute defect %.17Lg across %d cells.\n",
-                     residual,NDIMS == 2 ? "J/m" : "J",unplaced,unclosed);
-}
+    heat.fixed.assign(var.nnode,true);
+    heat.lower.assign(var.nnode,std::numeric_limits<double>::infinity());
+    heat.upper.assign(var.nnode,-std::numeric_limits<double>::infinity());
+    heat.target.resize(var.nelem);
+    for (int e : donor.changed) activate_thermal_cell(param,var,donor,e,heat,cell_mass_target);
 
-void restore_sensible_heat(const Param &param, Variables &var, const std::vector<TemperatureCell> &cell_heat,
-                           const PrescribedInlet &side, const PrescribedInlet &bottom,
-                           const std::vector<SimplexValues> &swept_bottom)
-{
-    const bool restore_floor = legacy_bottom_temperature(param);
-    const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
-                                     [](double alpha) { return alpha != 0.; });
-    auto &temperature = *var.temperature;
-    uchar_vec fixed(var.nnode, 1);
-    double_vec lower(var.nnode, std::numeric_limits<double>::infinity());
-    double_vec upper(var.nnode, -std::numeric_limits<double>::infinity());
-    std::vector<long double> target(var.nelem);
-    for (int e = 0; e < var.nelem; ++e) {
-        const auto conn = (*var.connectivity)[e];
-        if (!cell_heat[e].changed) {
-            target[e] = cell_heat[e].overlap_sensible_heat;
-            continue;
-        }
-        for (int j = 0; j < NODES_PER_ELEM; ++j) {
-            const int n = conn[j];
-            double value;
-            if (prescribed_temperature(param, var, n, value))
-                temperature[n] = value;
-            else if (!restore_floor || !((*var.bcflag)[n] & BOUNDZ0))
-                fixed[n] = 0;
-        }
-        target[e] = temperature_cell_target(param,var,e,cell_heat[e],side,bottom,
-            swept_bottom.empty() ? nullptr : &swept_bottom[e],lower,upper);
-    }
-
-    double_vec base = temperature;
+    heat.free_nodes.reserve(std::min(size_t(var.nnode), donor.changed.size()*NODES_PER_ELEM));
+    heat.base = temperature;
     for (int n = 0; n < var.nnode; ++n) {
         if (!std::isfinite(temperature[n]))
             die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite nodal temperature.");
-        if (fixed[n]) continue;
-        if (lower[n] > upper[n]) lower[n] = upper[n] = temperature[n];
-        base[n] = std::clamp(temperature[n],lower[n],upper[n]);
+        if (heat.fixed[n]) continue;
+        heat.free_nodes.push_back(n);
+        if (heat.lower[n] > heat.upper[n]) heat.lower[n] = heat.upper[n] = temperature[n];
+        heat.base[n] = std::clamp(temperature[n],heat.lower[n],heat.upper[n]);
     }
-
-    int_vec cells;
-    for (int e = 0; e < var.nelem; ++e) {
-        const auto conn = (*var.connectivity)[e];
-        bool active = cell_heat[e].changed;
-        for (int j = 0; j < NODES_PER_ELEM; ++j) active = active || !fixed[conn[j]];
-        if (active) cells.push_back(e);
+    int_vec marked;
+    collect_thermal_cells(var,donor,heat,marked);
+    if (!cell_mass_target.empty()) {
+        heat.index = std::move(marked);
+        prepare_dry_cells(param,var,heat);
     }
-    if (cells.empty()) return;
-
-    double_vec capacity(var.nnode);
-    std::vector<long double> defect(var.nelem);
-    constexpr int max_passes = 50;
-    for (int pass = 0; pass < max_passes; ++pass) {
-        const long double tolerance = assemble_heat_defects(var, cells, base, target, capacity, defect);
-        const double_vec previous = expands ? temperature : double_vec{};
-        temperature = base;
-        long double remaining = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,false);
-        for (int i = 0; i < max_passes && remaining > tolerance; ++i) {
-            const long double next = distribute_heat_defects(var,cells,fixed,lower,upper,capacity,defect,true);
-            if (remaining - next <= tolerance) break;
-            remaining = next;
-        }
-        if (!expands || std::equal(temperature.begin(),temperature.end(),previous.begin(),
-            [](double a, double b) { return std::fabs(a-b) <= 4*std::numeric_limits<double>::epsilon()*std::fabs(a); }))
-            break;
-    }
-
-    check_heat_distribution(var, cells, target, defect);
 }
+
 
 // Initialize the composition from the same marker weights used by legacy
 // material properties. Each row represents the element's full volume.
@@ -6944,7 +6863,7 @@ namespace {
 // Donor arrays live until the overlap traversal finishes. Only the target
 // integrals and boundary data survive the change of mesh.
 struct RemapDonors {
-    double_vec surface_area, temperature, heat_capacity, radiogenic_power;
+    double_vec surface_area, temperature, heat_capacity, density, radiogenic_power;
     double_vec2D seed_fractions;
     std::pair<array_t,conn_t> bottom_geometry;
     bool saturated_heat = false;
@@ -6954,6 +6873,8 @@ struct RemapTargets {
     PrescribedInlet side, bottom;
     std::vector<SimplexValues> swept_bottom;
     std::vector<TemperatureCell> heat;
+    int_vec changed_thermal_cells;
+    double_vec mass;
     double_vec radiogenic_power, uncovered_fraction;
     std::vector<char> stress_rebuilt;
 };
@@ -7099,8 +7020,14 @@ void capture_donor_fields(const Param &param, Variables &var, RemeshScratch &rs,
                          [](double t) { return std::isfinite(t); }))
             die(EXIT_RUNTIME_NAN, "Temperature remapping requires finite donor temperature.");
         donor.heat_capacity.resize(var.nelem);
-        for (int e = 0; e < var.nelem; ++e)
-            donor.heat_capacity[e] = checked_heat_capacity(*var.mat, e);
+        const auto &cp = param.mat.heat_capacity;
+        if (param.mesh.conservative_mass_remap && has_thermal_expansion(param.mat.alpha) &&
+            std::adjacent_find(cp.begin(),cp.end(),std::not_equal_to<double>()) != cp.end())
+            donor.density.resize(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) {
+            donor.heat_capacity[e] = checked_heat_capacity(*var.mat,e);
+            if (!donor.density.empty()) donor.density[e] = var.mat->rho(e);
+        }
     }
 }
 
@@ -7266,6 +7193,8 @@ void prepare_cell_targets(const Param &param, Variables &var, const RemapDonors 
         target.uncovered_fraction.resize(var.nelem);
     }
     if (param.mesh.conservative_temperature_remap) target.heat.resize(var.nelem);
+    if (param.mesh.conservative_mass_remap && has_thermal_expansion(param.mat.alpha))
+        target.mass.resize(var.nelem);
 }
 
 void project_centered_stress(const Param &param, Variables &var, RemeshScratch &rs, int e,
@@ -7368,6 +7297,14 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
             if (!donor.radiogenic_power.empty())
                 project_radiogenic_power(param, var, e, donor, target, overlaps, covered, uncovered,
                                          side_plane, bottom_plane);
+            if (!target.mass.empty()) {
+                const bool common_cp = donor.density.empty();
+                const auto &weight = common_cp ? donor.heat_capacity : donor.density;
+                double sum = 0.;
+                for (const auto &row : overlaps)
+                    sum += weight[row.donor] * row.intersection.volume;
+                target.mass[e] = common_cp ? sum / param.mat.heat_capacity[0] : sum;
+            }
             if (param.mesh.conservative_temperature_remap)
                 temperature_overlap(target.heat[e], overlaps, old.coord, old.connectivity,
                                     var.coord->view_const((*var.connectivity)[e]), donor.temperature,
@@ -7375,8 +7312,17 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
             return porosity;
         };
     }
+    // Temperature and centered stress already copy a matching donor.
+    // Other inventories need every intersection, including thin slivers.
+    const bool allow_match = !remap_material && !rs.old_plstrain && donor.radiogenic_power.empty() &&
+                             target.mass.empty() && transfer_cells;
     fluid_remap.transfer(param, var, old.coord, old.connectivity,
-                         param.mesh.conservative_temperature_remap, transfer_cells);
+                         param.mesh.conservative_temperature_remap, transfer_cells,
+                         allow_match ? &rs.nearest_old_cell : nullptr);
+    int_vec().swap(rs.nearest_old_cell);
+    // Overlap callbacks can run concurrently. Keep a deterministic cell order.
+    for (size_t e = 0; e < target.heat.size(); ++e)
+        if (target.heat[e].changed) target.changed_thermal_cells.push_back(e);
     if (remap_material) report_material_remap(var);
 }
 
@@ -7520,15 +7466,24 @@ void restore_remesh_boundaries(const Param &param, Variables &var, const SourceP
     restore_bottom_conditions(param, var);
 }
 
+void restore_sensible_heat(const Param &param, Variables &var, RemapTargets &target)
+{
+    const HeatDonors donor{target.heat,target.changed_thermal_cells,target.side,target.bottom,
+                           target.swept_bottom,legacy_bottom_temperature(param)};
+    HeatTargets heat;
+    prepare_heat_targets(param,var,donor,target.mass,heat);
+    if (!heat.cells.empty()) balance_remapped_heat(param,var,heat,target.heat,target.mass);
+}
+
 void restore_pore_volume_and_temperature(const Param &param, Variables &var, ContentRemap &fluid_remap,
-                                         const RemapTargets &target)
+                                         RemapTargets &target)
 {
     // Thermal capacity and the next diffusion limit use the remapped pore geometry.
     if (var.pore_strain) fluid_remap.restore_pore_volume(var);
     validate_temperature_bcs(param, var, var.temperature);
     if (param.mesh.conservative_temperature_remap) {
         #pragma acc wait
-        restore_sensible_heat(param, var, target.heat, target.side, target.bottom, target.swept_bottom);
+        restore_sensible_heat(param, var, target);
     }
 }
 
