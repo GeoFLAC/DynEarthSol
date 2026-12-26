@@ -136,7 +136,8 @@ def check_dry_mass(exe, folder, dim, mixed=False, local=False):
         share = .25 + .5*x[cells, 0].mean(axis=1)
         edit_checkpoint(folder/'seed.save.000000',
                         add={'material volume fractions': np.column_stack((share, 1.-share)).ravel()})
-        cfg['mesh']['conservative_material_remap'] = 'yes'
+        # A temperature front still requires MMG even with local repair enabled.
+        cfg['mesh'].update(conservative_material_remap='yes', mmg_local_repair='yes')
     edit_checkpoint(folder/'seed.save.000000',
                     replace={'coordinate': x, 'coord0': x, 'volume_old': simplex_volumes(x, cells)})
 
@@ -152,9 +153,9 @@ def check_dry_mass(exe, folder, dim, mixed=False, local=False):
         cfg['sim']['modelname'] = label
         cfg['mesh']['conservative_mass_remap'] = mass
         log = run_des(exe, folder, label, cfg, threads=threads).stdout
-        assert log.count('New mesh (MMG):') == 1, log
-        if local:
-            assert 'Local mesh repair:' in log, log
+        engine = 'local repair' if local else 'MMG'
+        assert log.count('New mesh (') == 1 and f'New mesh ({engine}):' in log, log
+        assert ('Local mesh repair:' in log) == local, log
         if mass == 'yes':
             assert 'Temperature remap: heat residual' not in log, log
         model = Dynearthsol(str(folder/label))
