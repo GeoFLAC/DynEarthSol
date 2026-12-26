@@ -756,18 +756,10 @@ void check_remesh(const Param& param, const Variables& var)
     check_calls(var, "The remesh skipped ");
     check_steps(Look::REMESH_ENDS, param, var);
     compare_inputs(param, var);
-    bool old_mass = false;
-    for (int i = 0; i < member_count; ++i) {
-        if (!(*var.stale_fields)[i] || !member_rows[i].held(param, var)) continue;
-        if (is_carried(member_kinds[i].at_remesh)) stop("The remesh did not carry ", member_names[i], ".");
-        // remesh() computes the mass before it restores the pore pressure; the next step computes
-        // it again.
-        old_mass = i == FIELD(mass) && !param.control.is_quasi_static && any_partial_saturation(param);
-        if (!old_mass) stop("The remesh did not rebuild ", member_names[i], ".");
-        std::cerr << "Warning: the remesh leaves mass out of date until the next step, and a restart from "
-                     "its frame rebuilds it (known gap).\n";
-    }
-    if (old_mass) mark_computed(var, "compute_mass");   // no further warning for it
+    for (int i = 0; i < member_count; ++i)
+        if ((*var.stale_fields)[i] && member_rows[i].held(param, var))
+            stop(is_carried(member_kinds[i].at_remesh) ? "The remesh did not carry " : "The remesh did not rebuild ",
+                 member_names[i], ".");
     check_allocated(param, var);
 
     const std::size_t nn = var.nnode, ne = var.nelem;
