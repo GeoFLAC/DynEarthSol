@@ -680,8 +680,7 @@ static void declare_parameters(opt::Registry &cfg,
          "control.is_quasi_static and not control.has_PT, and is not available with\n"
          "control.use_global_velocity_scaling (which RSF rheologies turn on: the pseudo wave speed\n"
          "then changes over an earthquake cycle, and one alpha and T_f cannot follow it) or in MPI\n"
-         "or GPU builds. The mean velocity is interpolated through remeshing like vel and is\n"
-         "checkpointed.\n")
+         "builds. The mean velocity is interpolated through remeshing like vel and is checkpointed.\n")
         ("control.highpass_damping_rate", opt::value<double>(&p.control.highpass_damping_rate)->default_value(0),
          "Damping rate alpha of control.has_highpass_damping (in 1/s). 0: 50 * c / L, where\n"
          "c = max boundary velocity (or control.characteristic_speed) * control.inertial_scaling\n"
@@ -3387,9 +3386,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             die(EXIT_CONFIG_VALUE, "control.highpass_averaging_time must be finite and nonnegative.");
         }
         if ( p.control.has_highpass_damping ) {
-#ifdef ACC
-            die(EXIT_CONFIG_VALUE, "control.has_highpass_damping is not implemented for GPU builds.");
-#endif
             if ( p.control.highpass_averaging_time == 0 ) {
                 die(EXIT_CONFIG_VALUE, "control.has_highpass_damping needs control.highpass_averaging_time > 0:\n"
                     "the averaging time decides which motion is damped (see its help).");
