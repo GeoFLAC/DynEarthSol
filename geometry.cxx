@@ -2988,8 +2988,15 @@ static bool eliminate(Real (&a)[NDIMS][columns])
     return true;
 }
 
+static Real evaluate(const Plane &plane, const Point &x)
+{
+    Real value = plane[0];
+    for (int d = 0; d < NDIMS; ++d) value += plane[d+1]*x[d];
+    return value;
+}
+
 struct Shape {
-    Real coefficient[N][N] = {};
+    Plane coefficient[N] = {};
     bool build(const Simplex &x)
     {
         Real a[NDIMS][2*NDIMS];
@@ -3013,18 +3020,50 @@ struct Shape {
     }
     Real at(int j, const Point &x) const
     {
-        Real value = coefficient[j][0];
-        for (int d = 0; d < NDIMS; ++d) value += coefficient[j][d+1]*x[d];
-        return value;
+        return evaluate(coefficient[j],x);
     }
 };
 
-static Real evaluate(const Plane &plane, const Point &x)
+static Simplex relative_vertices(ConstArrayIndirectAccessor cell, ConstArrayAccessor origin, Real scale)
 {
-    Real value = plane[0];
-    for (int d = 0; d < NDIMS; ++d) value += plane[d+1]*x[d];
-    return value;
+    Simplex points;
+    for (int j=0; j<N; ++j)
+        for (int d=0; d<NDIMS; ++d) points[j][d] = (Real(cell[j][d])-origin[d])/scale;
+    return points;
 }
+
+#ifdef THREED
+constexpr Real face_roundoff = 128*std::numeric_limits<double>::epsilon();
+
+// A target face separates the tetrahedra if all donor vertices lie
+// outside or coincide with corners of that face. Leave other near
+// contacts to the full clipper in the donor frame.
+static bool separated(const Shape &shape, const Simplex &target, ConstArrayAccessor origin,
+                      ConstArrayIndirectAccessor source, double reach)
+{
+    const Simplex points = relative_vertices(source,origin,1);
+    for (int face=0; face<N; ++face) {
+        // Twice the sum of the enclosing radii bounds the spread on every axis.
+        Real scale = 1.;
+        for (int d=0; d<NDIMS; ++d) scale += 2*reach*std::fabs(shape.coefficient[face][d+1]);
+        const Real tol = face_roundoff*scale;
+        bool outside = false;
+        int j = 0;
+        for (; j<N; ++j) {
+            const Real value = shape.at(face,points[j]);
+            if (value < -tol) {
+                outside = true;
+            } else {
+                if (value > tol) break;
+                const auto corner = std::find(target.begin(),target.end(),points[j]);
+                if (corner == target.end() || corner == target.begin()+face) break;
+            }
+        }
+        if (outside && j == N) return true;
+    }
+    return false;
+}
+#endif
 
 // A half-space in the frame x' = (x - origin)/scale, with a unit normal.
 static Plane scaled_plane(const HalfSpace &half_space, ConstArrayIndirectAccessor origin, Real scale)
@@ -3054,18 +3093,27 @@ static Real volume(const Simplex &x)
 #endif
 }
 
-static void integrate(const Simplex &piece, const Shape &old, const Shape &current,
-                      Real scale_volume, bool integrate_shape_products, bool integrate_first_moments,
-                      SimplexOverlap &result)
+struct ShapeValues {
+    Real donor[N], target[N];
+
+    void evaluate_at(const Point &point, const Shape &old, const Shape &current)
+    {
+        for (int i = 0; i < N; ++i) {
+            donor[i] = old.at(i,point);
+            target[i] = current.at(i,point);
+        }
+    }
+};
+
+static void integrate_moments(Real v, const ShapeValues *const values[N],
+                              bool integrate_shape_products, bool integrate_first_moments,
+                              SimplexOverlap &result)
 {
-    const Real v = volume(piece)*scale_volume;
-    result.volume += v;
-    if (v == 0 || (!integrate_shape_products && !integrate_first_moments)) return;
-    Real a[N][N], b[N][N], suma[N]={}, sumb[N]={};
+    Real suma[N]={}, sumb[N]={};
     for (int k = 0; k < N; ++k)
         for (int j = 0; j < N; ++j) {
-            a[k][j]=old.at(j,piece[k]); b[k][j]=current.at(j,piece[k]);
-            suma[j]+=a[k][j]; sumb[j]+=b[k][j];
+            suma[j] += values[k]->donor[j];
+            sumb[j] += values[k]->target[j];
         }
     if (integrate_first_moments)
         for (int i = 0; i < N; ++i) {
@@ -3076,7 +3124,7 @@ static void integrate(const Simplex &piece, const Shape &old, const Shape &curre
     for (int i = 0; i < N; ++i)
         for (int j = 0; j < N; ++j) {
             Real value = suma[j]*sumb[i];
-            for (int k = 0; k < N; ++k) value += a[k][j]*b[k][i];
+            for (int k = 0; k < N; ++k) value += values[k]->donor[j]*values[k]->target[i];
             result.product[i][j] += v*value/(N*(N+1));
         }
 }
@@ -3091,6 +3139,21 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
                            int plane_count, Real scale, bool integrate_shape_products,
                            bool integrate_first_moments)
 {
+    // Every later cut stays inside the donor. Skip a target plane that
+    // contains all its vertices, leaving near contacts to the tolerant clip.
+    bool covered[N];
+    for (int p = 0; p < N; ++p) {
+        bool outside = false, inside = false;
+        covered[p] = true;
+        for (const Point &point : old) {
+            const Real value = evaluate(planes[p],point);
+            inside |= value > tolerance[p];
+            outside |= value < -tolerance[p];
+            covered[p] &= value >= 0;
+            if (inside && !covered[p]) break;
+        }
+        if (outside && !inside) return {};
+    }
     struct Face { int count; Point vertex[MAX_VERTEX]; };
     struct Polyhedron { int count; Face face[N+MAX_PLANE]; };
     Polyhedron buffers[2];
@@ -3112,6 +3175,7 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
         if (std::find(cap.vertex,end,point) == end) append(cap,point);
     };
     for (int plane = 0; plane < plane_count; ++plane) {
+        if (plane < N && covered[plane]) continue;
         next->count = 0;
         cap.count = 0;
         bool inside = false, outside = false;
@@ -3201,15 +3265,27 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
     for (int d = 0; d < NDIMS; ++d) center[d] /= count;
     SimplexOverlap result;
     const Real scale_volume = scale*scale*scale;
+    // All tetrahedra in a face fan share the two centers and each edge endpoint twice.
+    const bool need_values = integrate_shape_products || integrate_first_moments;
+    ShapeValues at_center, at_midpoint, at_vertex[MAX_VERTEX];
+    if (need_values) at_center.evaluate_at(center,old_shape,current_shape);
     for (int f = 0; f < poly->count; ++f) {
         const Face &face = poly->face[f];
         Point midpoint{};
         for (int j = 0; j < face.count; ++j)
             for (int d = 0; d < NDIMS; ++d) midpoint[d] += face.vertex[j][d]/face.count;
+        if (need_values) {
+            at_midpoint.evaluate_at(midpoint,old_shape,current_shape);
+            for (int j = 0; j < face.count; ++j)
+                at_vertex[j].evaluate_at(face.vertex[j],old_shape,current_shape);
+        }
         for (int j = 0; j < face.count; ++j) {
-            const Simplex piece = {center,midpoint,face.vertex[j],face.vertex[(j+1)%face.count]};
-            integrate(piece,old_shape,current_shape,scale_volume,integrate_shape_products,
-                      integrate_first_moments,result);
+            const int next = (j+1)%face.count;
+            const Real v = volume({center,midpoint,face.vertex[j],face.vertex[next]})*scale_volume;
+            result.volume += v;
+            if (v == 0 || !need_values) continue;
+            const ShapeValues *values[N] = {&at_center,&at_midpoint,&at_vertex[j],&at_vertex[next]};
+            integrate_moments(v,values,integrate_shape_products,integrate_first_moments,result);
         }
     }
     return result;
@@ -3237,30 +3313,25 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
         span[d] = std::max(source_extent, target_extent);
 #endif
     }
-    Simplex old, current;
-    for (int j = 0; j < N; ++j)
-        for (int d = 0; d < NDIMS; ++d) {
-            old[j][d]=(Real(source[j][d])-source[0][d])/scale;
-            current[j][d]=(Real(target[j][d])-source[0][d])/scale;
-        }
+    const Simplex old = relative_vertices(source,source[0],scale);
+    const Simplex current = relative_vertices(target,source[0],scale);
     Shape old_shape, current_shape;
     if (!old_shape.build(old) || !current_shape.build(current))
         die(EXIT_MESH_QUALITY, "Degenerate simplex in conservative remapping.");
 #ifdef THREED
     // The inputs are doubles. Scale the coordinate tolerance by the
     // local extent of the simplex pair in each direction.
-    constexpr Real eps = 128*std::numeric_limits<double>::epsilon();
     Real margin[NDIMS];
-    for (int d = 0; d < NDIMS; ++d) margin[d] = eps*(span[d]/scale);
+    for (int d = 0; d < NDIMS; ++d) margin[d] = face_roundoff*(span[d]/scale);
     Plane planes[MAX_PLANE];
     Real tolerance[MAX_PLANE] = {};
     int plane_count = 0;
     for (int p = 0; p < N; ++p, ++plane_count)
-        std::copy_n(current_shape.coefficient[p], N, planes[plane_count].begin());
+        planes[plane_count] = current_shape.coefficient[p];
     for (int h = 0; h < half_space_count; ++h, ++plane_count)
         planes[plane_count] = scaled_plane(half_spaces[h], source, scale);
     for (int p = 0; pad_faces && p < plane_count; ++p) {
-        tolerance[p] = eps;
+        tolerance[p] = face_roundoff;
         for (int d = 0; d < NDIMS; ++d)
             tolerance[p] += margin[d]*std::fabs(planes[p][d+1]);
     }
@@ -3337,8 +3408,14 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
     const Point *polygon = vertices[active];
     for (int k = 1; k + 1 < count; ++k) {
         const Simplex piece = {polygon[0], polygon[k], polygon[k + 1]};
-        integrate(piece, old_shape, current_shape, scale * scale, integrate_shape_products,
-                  integrate_first_moments, result);
+        const Real v = volume(piece)*(scale*scale);
+        result.volume += v;
+        if (v == 0 || (!integrate_shape_products && !integrate_first_moments)) continue;
+        ShapeValues at_vertex[N];
+        for (int j = 0; j < N; ++j)
+            at_vertex[j].evaluate_at(piece[j],old_shape,current_shape);
+        const ShapeValues *values[N] = {&at_vertex[0],&at_vertex[1],&at_vertex[2]};
+        integrate_moments(v,values,integrate_shape_products,integrate_first_moments,result);
     }
     return result;
 #endif
@@ -3417,10 +3494,27 @@ void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccesso
     }
 }
 
+// Thin cells far from the origin can match by coordinates alone. Require
+// full coverage within the remap tolerance, including the face padding.
+static bool confirm_matching_donor(int donor, ConstArrayIndirectAccessor source,
+                                   ConstArrayIndirectAccessor target, bool first_moments,
+                                   std::vector<CellOverlap> &overlaps)
+{
+    if (!match_simplex_vertices(source,target)) return false;
+    const auto row = simplex_overlap(source,target,false,first_moments);
+    const double volume = std::fabs(compute_volume(target));
+    if (!(row.volume > 0) || overlap_exceeds_cell_volume(row.volume,volume) ||
+        overlap_exceeds_cell_volume(volume,row.volume))
+        return false;
+    overlaps.assign(1,{donor,row});
+    return true;
+}
+
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
                          const array_t &new_coordinate, const conn_t &new_connectivity,
                          bool integrate_shape_products, bool integrate_first_moments,
-                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit)
+                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit,
+                         const int_vec *nearest_old_cell)
 {
     // Centroid of a simplex and the radius about it that encloses the simplex.
     auto enclose = [](const auto &coordinate, double center[NDIMS]) {
@@ -3475,9 +3569,24 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
     std::vector<CellOverlap> overlaps;
     for (int e = 0; e < static_cast<int>(new_connectivity.size()); ++e) {
         const auto coordinate = new_coordinate.view_const(new_connectivity[e]);
+        if (nearest_old_cell && !integrate_shape_products && e < static_cast<int>(nearest_old_cell->size())) {
+            const int old = (*nearest_old_cell)[e];
+            if (old >= 0 && old < static_cast<int>(old_connectivity.size()) &&
+                confirm_matching_donor(old,old_coordinate.view_const(old_connectivity[old]),
+                                       coordinate,integrate_first_moments,overlaps)) {
+                visit(e,overlaps,overlaps.front().intersection.volume);
+                continue;
+            }
+        }
         const auto target_bounds = overlap::simplex_bounds(coordinate);
         double center[NDIMS];
         const double local_radius = enclose(coordinate,center);
+#ifdef THREED
+        // Reuse the target planes across the donor search.
+        const auto target = overlap::relative_vertices(coordinate,coordinate[0],1);
+        overlap::Shape shape;
+        const bool valid = shape.build(target);
+#endif
         candidates.clear();
         for (const auto &entry : groups) {
             const DonorGroup &group = entry.second;
@@ -3486,8 +3595,13 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
             for (const Candidate &item : nearby) {
                 const int old = group.elements[item.first];
                 const double bound = (radii[old]+local_radius)*(1+1e-12);
-                if (item.second <= bound*bound && !overlap::disjoint(bounds[old], target_bounds))
-                    candidates.emplace_back(old,item.second);
+                if (item.second > bound*bound || overlap::disjoint(bounds[old],target_bounds)) continue;
+#ifdef THREED
+                if (valid && overlap::separated(shape,target,coordinate[0],
+                                               old_coordinate.view_const(old_connectivity[old]),
+                                               local_radius+radii[old])) continue;
+#endif
+                candidates.emplace_back(old,item.second);
             }
         }
         std::sort(candidates.begin(),candidates.end(),[](const Candidate &a, const Candidate &b) {

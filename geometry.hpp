@@ -65,7 +65,8 @@ inline bool overlap_exceeds_cell_volume(double covered, double volume)
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
                          const array_t &new_coordinate, const conn_t &new_connectivity,
                          bool integrate_shape_products, bool integrate_first_moments,
-                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit);
+                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit,
+                         const int_vec *nearest_old_cell = nullptr);
 
 // Match the same simplex regardless of local vertex numbering.
 bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
