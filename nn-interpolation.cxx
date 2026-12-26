@@ -67,6 +67,54 @@ namespace {
 
     }
 
+    #pragma acc routine seq
+    int sample_owner(const Barycentric_transformation &bary, ConstArrayAccessor point,
+                     const neighbor *row, int count, int limit)
+    {
+        for (int j=0; j<count; ++j) {
+            if (row[j].idx < 0) break;
+            // A distance tie can change the first containing donor in a longer list.
+            if (count < limit && (j+1 == count || row[j].dist2 == row[j+1].dist2)) break;
+            double r[NDIMS];
+            bary.transform(point,row[j].idx,r);
+            if (bary.is_inside(r)) return row[j].idx;
+        }
+        return -1;
+    }
+
+#if defined(ACC) && !defined(USEMPI)
+    // Retry misses and ties with the full neighbour list. Scatter the owners
+    // back to sample order before accumulating the volume fractions.
+    void locate_acm_samples(KNN &tree, const Barycentric_transformation &bary,
+                            const array_t &queries, int count, int limit, int_vec &owners,
+                            array_t &retry, int_vec &indices)
+    {
+        // A wider first pass limits costly full searches on graded meshes.
+        const int initial_candidates = std::min(2 * NDIMS, limit);
+        for (int pass=0; pass<2; ++pass) {
+            const int k = pass ? limit : initial_candidates;
+            const array_t &points = pass ? retry : queries;
+            const neighbor *neighbors = tree.search(points,count,k,false);
+            int missing = 0;
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors) copy(missing)
+            for (int i=0; i<count; ++i) {
+                const int owner = sample_owner(bary,points[i],neighbors+i*k,k,limit);
+                if (owner < 0 && k < limit) {
+                    int slot;
+                    #pragma acc atomic capture
+                    slot = missing++;
+                    indices[slot] = i;
+                    for (int d=0; d<NDIMS; ++d) retry[slot][d] = queries[i][d];
+                } else {
+                    owners[pass ? indices[i] : i] = owner;
+                }
+            }
+            if (!missing) break;
+            count = missing;
+        }
+    }
+#endif
+
     void find_acm_elem_ratios(const Variables &var,
                               const Barycentric_transformation &bary,
                               int_vec &is_changed,
@@ -168,6 +216,10 @@ namespace {
         }
 
         array_t queries(elems_per_block*nsample);
+#if defined(ACC) && !defined(USEMPI)
+        int_vec owners(queries.size()), indices(queries.size());
+        array_t retry(queries.size());
+#endif
 
         conn_t *ptr_conn;
         int nnode_cell;
@@ -186,20 +238,15 @@ namespace {
 
             if (nblocks > 1) {printf(" %d", b+1); fflush(stdout);}
 
-            queries.resize((end - start) * nsample);
-
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, ptr_conn, nnode_cell, start, end, \
                 sample_eta, nsample, queries, changed)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2)
             for (int i=start; i<end; i++) {
-                int e = changed[i];
-                int query_start = i - start;
-                ConstArrayIndirectAccessor coord = var.coord->view_const((*ptr_conn)[e]);
-
                 for (int j=0; j<nsample; j++) {
-                    ArrayAccessor x = queries[query_start*nsample + j];
+                    const auto coord = var.coord->view_const((*ptr_conn)[changed[i]]);
+                    ArrayAccessor x = queries[(i-start)*nsample + j];
                     for (int d=0; d<NDIMS; d++) {
                         x[d] = 0;
                         for (int n=0; n<nnode_cell; n++)
@@ -208,15 +255,17 @@ namespace {
                 }
             }
 
-            // find the nearest point nn in old_center
-            neighbor* neighbors = kdtree.search(queries, (end-start)*nsample, max_el, false);
-
+#if defined(ACC) && !defined(USEMPI)
+            locate_acm_samples(kdtree,bary,queries,(end-start)*nsample,max_el,owners,retry,indices);
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+#else
+            const neighbor *neighbors = kdtree.search(queries,(end-start)*nsample,max_el,false);
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, bary, is_changed, \
                 elems_vec, ratios_vec, empty_vec, sample_eta, \
                 nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
+#endif
             for (int i=start; i<end; i++) {
                 int query_start = (i - start) * nsample;
                 int e = changed[i];
@@ -226,52 +275,25 @@ namespace {
                 // Samples inside the old mesh. It includes the samples in an old element past
                 // the 32 slots of elems_vec, which are not stored but are not outside either.
                 int ninside = 0;
-                /* Procedure:
-                *   1. Create a bunch of temporary points, uniformly distributed in the element.
-                *   2. Locate these points on old elements.
-                *   3. The percentage of points in each old elements is used as (approximate)
-                *      volume weighting for the mapping.
-                */
-                for (int j=0; j<nsample; j++) {
-                    // find the old element that is enclosing x
-                    double r[NDIMS];
-                    int old_e;
-                    for (int jj=0; jj<max_el; jj++) {
-                        old_e = neighbors[(query_start + j) * max_el + jj].idx;
-
-                        if (old_e < 0) break; // occurs when cuda knn cannot find enough neighbors
-
-                        bary.transform(queries[query_start + j], old_e, r);
-                        if (bary.is_inside(r)) {
-                            ++ninside;
-                            bool found = false;
-                            for (int ei = 0; ei < elem_size; ++ei) {
-                                if (elem_keys[ei] == old_e) {
-                                    elem_count_buf[ei]++;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found && elem_size < 32) {
-                                elem_keys[elem_size] = old_e;
-                                elem_count_buf[elem_size] = 1;
-                                elem_size++;
-                            }
-                            break;
-                        }
-                    }
-
-                    /* not found, do nothing */
-                    // std::cout << " not found\n";
-                    continue;
+                for (int j=0; j<nsample; ++j) {
+                    const int sample = query_start + j;
+#if defined(ACC) && !defined(USEMPI)
+                    const int old_e = owners[sample];
+#else
+                    const int old_e = sample_owner(bary,queries[sample],neighbors+sample*max_el,max_el,max_el);
+#endif
+                    if (old_e < 0) continue;
+                    ++ninside;
+                    int slot = 0;
+                    while (slot < elem_size && elem_keys[slot] != old_e) ++slot;
+                    if (slot == 32) continue;
+                    if (slot == elem_size) elem_keys[elem_size++] = old_e;
+                    ++elem_count_buf[slot];
                 }
 
-                // Count
                 int total_count = 0;
                 for (int k=0; k<elem_size; ++k)
                     total_count += elem_count_buf[k];
-
-                // std::cout << "  has " << total_count << " points\n";
 
                 // count ratio of new element volume outside the old boundary
                 empty_vec[i] = double(nsample - ninside) / nsample;
@@ -744,6 +766,7 @@ void nearest_neighbor_interpolation(Variables &var,
             var.shear_heating_rate = power;
         }
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
+        if (!is_surface) rs.nearest_old_cell.swap(idx);
     }
 
 }
