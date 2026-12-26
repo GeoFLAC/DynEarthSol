@@ -6490,16 +6490,14 @@ std::optional<double> transfer_material_fractions(
     return std::nullopt;
 }
 
-// 1 for each velocity component that the boundary conditions leave free, by node and direction.
-std::vector<char> free_velocity_components(const Param &param, const Variables &var)
+// A componentwise mask cannot represent the tangent plane of a curved boundary.
+void project_onto_free_directions(const VelocityConstraints &constraints, int n, double *v)
 {
-    VelocityConstraints constraints(var.nnode);
-    build_velocity_constraints(param, var, constraints, true);
-    std::vector<char> free(std::size_t(var.nnode) * NDIMS);
-    for (int n = 0; n < var.nnode; ++n)
-        for (int d = 0; d < NDIMS; ++d)
-            free[std::size_t(n) * NDIMS + d] = constraints.projector[n][d*NDIMS+d] > .5;
-    return free;
+    const auto P = constraints.projector[n];
+    double x[NDIMS] = {};
+    for (int a = 0; a < NDIMS; ++a)
+        for (int b = 0; b < NDIMS; ++b) x[a] += P[a*NDIMS+b] * v[b];
+    std::copy(x, x + NDIMS, v);
 }
 
 std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables &var,
@@ -6513,23 +6511,24 @@ std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables
     }
 
     auto acceleration = std::make_unique<array_t>(var.nnode, 0.);
-    const std::vector<char> free = free_velocity_components(param, var);
+    VelocityConstraints constraints(var.nnode);
+    build_velocity_constraints(param, var, constraints, true);
     int_vec free_nodes, boundary_nodes;
     for (int n = 0; n < var.nnode; ++n) {
-        bool all_free = true;
-        for (int d = 0; d < NDIMS; ++d) {
-            if (free[std::size_t(n) * NDIMS + d])
-                (*acceleration)[n][d] = (*var.force)[n][d] / (*var.mass)[n];
-            else
-                all_free = false;
+        double a[NDIMS];
+        for (int d = 0; d < NDIMS; ++d) a[d] = (*var.force)[n][d] / (*var.mass)[n];
+        if (constraints.free_rank[n] == NDIMS)
+            free_nodes.push_back(n);
+        else {
+            project_onto_free_directions(constraints, n, a);
+            boundary_nodes.push_back(n);
         }
-        (all_free ? free_nodes : boundary_nodes).push_back(n);
+        for (int d = 0; d < NDIMS; ++d) (*acceleration)[n][d] = a[d];
     }
-    if (free_nodes.empty()) return acceleration;
+    if (free_nodes.empty() || boundary_nodes.empty()) return acceleration;
 
-    // Reactions on prescribed components do not sample the bulk acceleration. Extend the
-    // nearest fully free node's value to each prescribed component so P1 transfer reproduces
-    // a constant acceleration on cells incident to the boundary.
+    // Extend only the constrained part from the nearest interior node. Together
+    // with the free part this reproduces constant acceleration under P1 transfer.
     array_t points(free_nodes.size());
     for (std::size_t i = 0; i < free_nodes.size(); ++i)
         for (int d = 0; d < NDIMS; ++d)
@@ -6542,9 +6541,11 @@ std::unique_ptr<array_t> donor_stress_acceleration(const Param &param, Variables
         std::uint32_t neighbor;
         double distance2;
         interior_tree.knnSearch(position, 1, &neighbor, &distance2);
+        const auto a = (*acceleration)[free_nodes[neighbor]];
+        const auto P = constraints.projector[n];
         for (int d = 0; d < NDIMS; ++d)
-            if (!free[std::size_t(n) * NDIMS + d])
-                (*acceleration)[n][d] = (*acceleration)[free_nodes[neighbor]][d];
+            for (int k = 0; k < NDIMS; ++k)
+                (*acceleration)[n][d] += ((d == k) - P[d*NDIMS+k]) * a[k];
     }
     return acceleration;
 }
@@ -6563,13 +6564,8 @@ void project_platen_components(const int_vec &nodes, double_vec &v)
 struct StressPatches {
     std::vector<int_vec> cells;     // per patch, ascending
     std::vector<int_vec> nodes;     // per patch, ascending
+    std::vector<int_vec> constrained; // nodes requiring projection at every CG step
     std::vector<int_vec> platen;    // per patch, its platen nodes in the platen's order
-};
-
-// A nodal motion on one patch's free components: component index[i] moves by value[i].
-struct PatchMotion {
-    int_vec index;
-    double_vec value;
 };
 
 int find_root(int_vec &parent, int i)
@@ -6583,7 +6579,7 @@ int find_root(int_vec &parent, int i)
 // agree where they share a node, and the platen's nodes in a patch share one vertical motion.
 // These motions change no rebuilt cell's strain, so a patch's force mismatch along them is out
 // of reach of its stress.
-std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, const std::vector<char> &free,
+std::vector<std::vector<double_vec>> patch_rigid_motions(const Variables &var, const VelocityConstraints &constraints,
                                                           const std::vector<char> &rebuilt,
                                                           const StressPatches &patches)
 {
@@ -6617,7 +6613,7 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
         }
     };
     constexpr double rank_tolerance = 1e-12;
-    std::vector<std::vector<PatchMotion>> motions(patches.nodes.size());
+    std::vector<std::vector<double_vec>> motions(patches.nodes.size());
     for (std::size_t p = 0; p < patches.nodes.size(); ++p) {
         const int_vec &nodes = patches.nodes[p];
         // The parts of each patch node, numbered within the patch in order of first appearance.
@@ -6643,10 +6639,10 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
             for (int d = 0; d < NDIMS; ++d)
                 length = std::max(length, std::fabs(x[n][d] - origin[d]));
 
-        // The rigid motion of part `slot` evaluated at node n, direction d.
-        const auto row = [&](int n, int d, int slot) {
-            double_vec values(size, 0.);
-            double *v = values.data() + count * slot;
+        // The rigid motion of one part at node n, direction d.
+        using Row = std::array<double, count>;
+        const auto row = [&](int n, int d) {
+            Row v = {};
             v[d] = 1.;
             int rotation = NDIMS;
             for (int a = 0; a < NDIMS; ++a)
@@ -6654,52 +6650,91 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
                     if (d == a) v[rotation] = -(x[n][b] - origin[b]) / length;
                     if (d == b) v[rotation] =  (x[n][a] - origin[a]) / length;
                 }
-            return values;
+            return v;
         };
-        std::vector<double_vec> constrained;
-        const auto constrain = [&](double_vec v) {
-            orthogonalize(v, constrained);
-            orthogonalize(v, constrained);
+        const auto constrain = [&](auto v, auto &basis) {
+            orthogonalize(v, basis);
+            orthogonalize(v, basis);
             const double norm = std::sqrt(std::inner_product(v.begin(), v.end(), v.begin(), 0.));
             if (norm <= rank_tolerance) return;
             for (double &value : v) value /= norm;
-            constrained.push_back(std::move(v));
+            basis.push_back(std::move(v));
         };
-        const auto full = [&] { return int(constrained.size()) == size; };
-        for (std::size_t i = 0; i < nodes.size() && !full(); ++i)
-            for (int d = 0; d < NDIMS && !full(); ++d) {
-                const int n = nodes[i];
-                if (!free[n*NDIMS+d]) {
-                    for (int slot : node_parts[i]) constrain(row(n, d, slot));
-                    continue;
+        // Reduce (I-P)u = 0 within each rigid part before joining the parts.
+        // A shared node needs the constraint only once, on its first part.
+        std::vector<std::vector<Row>> rows(roots.size());
+        for (std::size_t i = 0; i < nodes.size(); ++i) {
+            const int n = nodes[i];
+            if (constraints.free_rank[n] == NDIMS) continue;
+            const auto P = constraints.projector[n];
+            for (int d = 0; d < NDIMS; ++d) {
+                Row v = {};
+                for (int a = 0; a < NDIMS; ++a) {
+                    const double weight = (d == a) - P[d*NDIMS+a];
+                    const Row r = row(n, a);
+                    for (int k = 0; k < count; ++k) v[k] += weight * r[k];
                 }
-                for (std::size_t j = 1; j < node_parts[i].size(); ++j) {
-                    double_vec v = row(n, d, node_parts[i][0]);
-                    const double_vec other = row(n, d, node_parts[i][j]);
-                    for (int k = 0; k < size; ++k) v[k] -= other[k];
-                    constrain(std::move(v));
-                }
+                rows[node_parts[i][0]].push_back(v);
             }
-        const auto first_part = [&](int n) {
-            return node_parts[std::lower_bound(nodes.begin(), nodes.end(), n) - nodes.begin()][0];
+        }
+        std::vector<double_vec> constrained;
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            // Pivot before normalizing. Nearly parallel boundary normals can
+            // otherwise turn roundoff into a constraint on a rigid rotation.
+            std::vector<Row> basis;
+            while (basis.size() < count) {
+                Row pivot = {};
+                double largest = rank_tolerance * rank_tolerance;
+                for (Row &v : rows[j]) {
+                    if (!basis.empty()) {
+                        const Row &q = basis.back();
+                        const double dot = std::inner_product(v.begin(), v.end(), q.begin(), 0.);
+                        for (int k = 0; k < count; ++k) v[k] -= dot * q[k];
+                    }
+                    const double norm2 = std::inner_product(v.begin(), v.end(), v.begin(), 0.);
+                    if (norm2 > largest) {
+                        largest = norm2;
+                        pivot = v;
+                    }
+                }
+                const auto rank = basis.size();
+                constrain(pivot, basis);
+                if (basis.size() == rank) break;
+                constrained.emplace_back(size, 0.);
+                std::copy(basis.back().begin(), basis.back().end(), constrained.back().begin() + count*j);
+            }
+        }
+        const auto full = [&] { return int(constrained.size()) == size; };
+        const auto part_row = [&](int n, int d, int slot) {
+            double_vec v(size, 0.);
+            const Row r = row(n, d);
+            std::copy(r.begin(), r.end(), v.begin() + count*slot);
+            return v;
+        };
+        for (std::size_t i = 0; i < nodes.size() && !full(); ++i)
+            for (std::size_t j = 1; j < node_parts[i].size(); ++j)
+                for (int d = 0; d < NDIMS && !full(); ++d) {
+                    double_vec v = part_row(nodes[i], d, node_parts[i][0]);
+                    const double_vec other = part_row(nodes[i], d, node_parts[i][j]);
+                    for (int k = 0; k < size; ++k) v[k] -= other[k];
+                    constrain(std::move(v), constrained);
+                }
+        const auto local_node = [&](int n) {
+            return std::lower_bound(nodes.begin(), nodes.end(), n) - nodes.begin();
         };
         const int_vec &platen = patches.platen[p];
         if (!platen.empty() && !full()) {
-            const double_vec base = row(platen.front(), NDIMS - 1, first_part(platen.front()));
+            const double_vec base = part_row(platen.front(), NDIMS - 1, node_parts[local_node(platen.front())][0]);
             for (int n : platen) {
-                double_vec v = row(n, NDIMS - 1, first_part(n));
+                double_vec v = part_row(n, NDIMS - 1, node_parts[local_node(n)][0]);
                 for (int k = 0; k < size; ++k) v[k] -= base[k];
-                constrain(std::move(v));
+                constrain(std::move(v), constrained);
                 if (full()) break;
             }
         }
         if (full()) continue;
 
-        PatchMotion layout;
-        for (int n : nodes)
-            for (int d = 0; d < NDIMS; ++d)
-                if (free[n*NDIMS+d]) layout.index.push_back(n*NDIMS+d);
-        std::vector<double_vec> modes;
+        auto &modes = motions[p];
         auto basis = std::move(constrained);
         // The diagonal of the remaining coefficient-space projector gives
         // the squared norm of each projected coordinate axis. Pivot on its
@@ -6723,21 +6758,25 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
                 coefficients[i] /= coefficient_norm;
                 axis_norm2[i] -= coefficients[i] * coefficients[i];
             }
-            double_vec mode(layout.index.size());
-            for (std::size_t i = 0; i < layout.index.size(); ++i) {
-                const int n = layout.index[i] / NDIMS, d = layout.index[i] % NDIMS;
-                const double_vec values = row(n, d, first_part(n));
-                mode[i] = std::inner_product(values.begin(), values.end(), coefficients.begin(), 0.);
+            double_vec mode(nodes.size()*NDIMS);
+            for (std::size_t i = 0; i < nodes.size(); ++i) {
+                const int n = nodes[i];
+                const auto part = coefficients.begin() + count*node_parts[i][0];
+                for (int d = 0; d < NDIMS; ++d) {
+                    const Row r = row(n, d);
+                    mode[i*NDIMS+d] = std::inner_product(r.begin(), r.end(), part, 0.);
+                }
+                if (constraints.free_rank[n] < NDIMS) project_onto_free_directions(constraints, n, &mode[i*NDIMS]);
             }
             basis.push_back(std::move(coefficients));
             if (!platen.empty()) {
                 // The platen's shared vertical motion, the mean of its nodes' vertical components.
                 double mean = 0.;
                 for (int n : platen)
-                    mean += mode[std::lower_bound(layout.index.begin(), layout.index.end(), n*NDIMS + NDIMS - 1) - layout.index.begin()];
+                    mean += mode[local_node(n)*NDIMS + NDIMS - 1];
                 mean /= platen.size();
                 for (int n : platen)
-                    mode[std::lower_bound(layout.index.begin(), layout.index.end(), n*NDIMS + NDIMS - 1) - layout.index.begin()] = mean;
+                    mode[local_node(n)*NDIMS + NDIMS - 1] = mean;
             }
             orthogonalize(mode, modes);
             orthogonalize(mode, modes);
@@ -6746,8 +6785,6 @@ std::vector<std::vector<PatchMotion>> patch_rigid_motions(const Variables &var, 
             for (double &value : mode) value /= norm;
             modes.push_back(std::move(mode));
         }
-        for (double_vec &mode : modes)
-            motions[p].push_back({layout.index, std::move(mode)});
     }
     return motions;
 }
@@ -6789,21 +6826,21 @@ struct StressRemapSolver {
     const double platen_acceleration;
     const bool has_platen, has_yield, plane_strain;
     const int component_count;
-    const std::vector<char> velocity_free;
+    VelocityConstraints constraints;
     std::unique_ptr<Gradients[]> gradient;
-    std::vector<char> active_cells, free_components;
+    std::vector<char> active_cells;
     std::vector<Cell> overlap_stress, corrected_stress;
     std::vector<MatProps::Strength> strength;
     std::vector<YieldProjection> projection;
     std::vector<std::array<double, NODES_PER_ELEM * NDIMS>> element_force;
     double_vec cell_objective, inverse_diagonal, force_target, load_scale;
     StressPatches patches;
-    std::vector<std::vector<PatchMotion>> modes;
+    std::vector<std::vector<double_vec>> modes;
     std::vector<int_vec> dofs;
     int free_nodes = 0;
 
     double regularization = initial_regularization;
-    double_vec cg_residual, direction, applied;
+    double_vec cg_residual, direction, applied, rigid_components;
     double_vec multiplier, residual, trial, delta, trial_residual;
     int cg_iterations = 0;
 
@@ -6812,7 +6849,7 @@ struct StressRemapSolver {
         : var(var_), acceleration(acceleration_), rebuilt(rebuilt_), platen_acceleration(platen_acceleration_),
           has_platen(param.bc.vbc_z1 == 8), has_yield((param.mat.rheol_type & MatProps::rh_plastic) != 0),
           plane_strain(param.mat.is_plane_strain), component_count(var.nnode * NDIMS),
-          velocity_free(free_velocity_components(param, var)), gradient(std::make_unique<Gradients[]>(var.nelem)),
+          constraints(var.nnode), gradient(std::make_unique<Gradients[]>(var.nelem)),
           active_cells(rebuilt), overlap_stress(var.nelem), corrected_stress(var.nelem),
           strength(has_yield ? var.nelem : 0), projection(has_yield ? var.nelem : 0),
           element_force(var.nelem), cell_objective(var.nelem), cg_residual(component_count, 0.),
@@ -6820,6 +6857,7 @@ struct StressRemapSolver {
           residual(component_count, 0.), trial(component_count, 0.), delta(component_count, 0.),
           trial_residual(component_count, 0.)
     {
+        build_velocity_constraints(param, var, constraints, true);
         for (int e = 0; e < var.nelem; ++e) get_shape_gradients(var, e, gradient[e]);
         // A rate-and-state cell keeps its transferred friction coefficient, its strength at the
         // last step.
@@ -6885,20 +6923,30 @@ struct StressRemapSolver {
         return sum;
     }
 
-    double project_constraints(int p, double_vec &r) const
+    double project_constraints(int p, double_vec &r)
     {
-        for (int i : dofs[p])
-            if (!free_components[i]) r[i] = 0.;
+        for (int n : patches.constrained[p]) project_onto_free_directions(constraints, n, &r[n*NDIMS]);
         // Pair the sum of a patch's top vertical forces with one platen displacement.
         if (!patches.platen[p].empty()) project_platen_components(patches.platen[p], r);
-        double removed2 = 0.;
-        for (const PatchMotion &mode : modes[p]) {
+        // The modes are orthonormal. Compute their coefficients independently,
+        // then subtract them in a fixed order on disjoint ranges of the patch.
+        const auto &basis = modes[p];
+        if (basis.empty()) return 0.;
+        const auto &index = dofs[p];
+        rigid_components.resize(basis.size());
+        parallel_for(basis.size(), [&](int j) {
             double component = 0.;
-            for (std::size_t k = 0; k < mode.index.size(); ++k) component += r[mode.index[k]] * mode.value[k];
-            for (std::size_t k = 0; k < mode.index.size(); ++k) r[mode.index[k]] -= component * mode.value[k];
-            removed2 += component * component;
-        }
-        return removed2;
+            for (std::size_t k = 0; k < index.size(); ++k) component += r[index[k]] * basis[j][k];
+            rigid_components[j] = component;
+        });
+        parallel_for(basis.size(), [&](int block) {
+            const std::size_t begin = index.size()*block / basis.size();
+            const std::size_t end = index.size()*(block+1) / basis.size();
+            for (std::size_t j = 0; j < basis.size(); ++j)
+                for (std::size_t k = begin; k < end; ++k)
+                    r[index[k]] -= rigid_components[j] * basis[j][k];
+        });
+        return std::inner_product(rigid_components.begin(), rigid_components.end(), rigid_components.begin(), 0.);
     }
 
     // Sum the cell contributions in the same order at every thread count.
@@ -6941,10 +6989,6 @@ struct StressRemapSolver {
                     inverse_diagonal[conn[i]*NDIMS+d] += .5 * volume * (norm2 + g[d][i] * g[d][i]);
             }
         }
-        free_components = velocity_free;
-        for (int n = 0; n < var.nnode; ++n)
-            if (!patch_node[n])
-                for (int d = 0; d < NDIMS; ++d) free_components[n*NDIMS+d] = 0;
         // Patches: the cells in active_cells joined through shared nodes.
         patches = StressPatches();
         int_vec parent(var.nelem);
@@ -6984,10 +7028,12 @@ struct StressRemapSolver {
                 patch_of_root[root] = patches.nodes.size();
                 patches.cells.emplace_back();
                 patches.nodes.emplace_back();
+                patches.constrained.emplace_back();
                 patches.platen.emplace_back();
             }
             node_patch[n] = patch_of_root[root];
             patches.nodes[node_patch[n]].push_back(n);
+            if (constraints.free_rank[n] < NDIMS) patches.constrained[node_patch[n]].push_back(n);
         }
         for (int e = 0; e < var.nelem; ++e)
             if (active_cells[e]) patches.cells[node_patch[(*var.connectivity)[e][0]]].push_back(e);
@@ -6997,12 +7043,13 @@ struct StressRemapSolver {
 
         free_nodes = 0;
         for (int n = 0; n < var.nnode; ++n) {
-            free_nodes += std::any_of(free_components.begin() + std::size_t(n) * NDIMS,
-                                      free_components.begin() + std::size_t(n + 1) * NDIMS, [](char f) { return f != 0; });
+            if (!patch_node[n]) continue;
+            const bool free = constraints.free_rank[n] != 0;
+            free_nodes += free;
             for (int d = 0; d < NDIMS; ++d) {
                 const int i = n*NDIMS+d;
-                inverse_diagonal[i] = free_components[i] ? 1. / inverse_diagonal[i] : 0.;
-                if (free_components[i]) force_target[i] = (*var.force)[n][d] - (*var.mass)[n] * acceleration[n][d];
+                inverse_diagonal[i] = free ? 1. / inverse_diagonal[i] : 0.;
+                if (free) force_target[i] = (*var.force)[n][d] - (*var.mass)[n] * acceleration[n][d];
             }
         }
         if (has_platen) {
@@ -7015,10 +7062,7 @@ struct StressRemapSolver {
         }
         // Symmetric stress does no work on a rigid motion. Retain only the part
         // of the transferred force target that stress can change.
-        // P D P is the diagonal preconditioner restricted to each patch's shared platen DOF.
-        for (const int_vec &platen : patches.platen)
-            if (!platen.empty()) project_platen_components(platen, inverse_diagonal);
-        modes = patch_rigid_motions(var, free_components, active_cells, patches);
+        modes = patch_rigid_motions(var, constraints, active_cells, patches);
         // Each patch is a separate problem on its own nodal components, ascending.
         const int npatches = patches.nodes.size();
         dofs.assign(npatches, int_vec());
@@ -7042,8 +7086,9 @@ struct StressRemapSolver {
         load_scale.assign(npatches, 0.);
         for (int p = 0; p < npatches; ++p) {
             gather_force(p, magnitude);
-            for (int i : dofs[p])
-                if (!free_components[i]) magnitude[i] = 0.;
+            for (int n : patches.nodes[p])
+                for (int d = 0; d < NDIMS; ++d)
+                    if (constraints.projector[n][d*NDIMS+d] == 0.) magnitude[n*NDIMS+d] = 0.;
             load_scale[p] = std::sqrt(dot(p, magnitude, magnitude));
         }
         for (int e = 0; e < var.nelem; ++e)
@@ -7113,6 +7158,9 @@ struct StressRemapSolver {
             x[i] = 0.;
             direction[i] = inverse_diagonal[i] * cg_residual[i];
         }
+        // Project the Jacobi step too: diagonal scaling need not preserve a
+        // tangent plane or orthogonality to the patch's rigid motions.
+        project_constraints(p, direction);
         double product = dot(p, cg_residual, direction), error = dot(p, cg_residual, cg_residual);
         for (std::size_t iterations = 0; error > tolerance * tolerance; ++iterations) {
             if (iterations == max_iterations) return false;
@@ -7121,17 +7169,18 @@ struct StressRemapSolver {
             const double curvature = dot(p, direction, applied);
             if (!(curvature > 0.) || !std::isfinite(curvature)) return false;
             const double step = product / curvature;
-            double next = 0.;
             error = 0.;
             for (int i : dofs[p]) {
                 if (inverse_diagonal[i] == 0.) continue;
                 x[i] += step * direction[i];
                 cg_residual[i] -= step * applied[i];
                 error += cg_residual[i] * cg_residual[i];
-                next += inverse_diagonal[i] * cg_residual[i] * cg_residual[i];
             }
+            for (int i : dofs[p]) applied[i] = inverse_diagonal[i] * cg_residual[i];
+            project_constraints(p, applied);
+            const double next = dot(p, cg_residual, applied);
             const double beta = next / product;
-            for (int i : dofs[p]) direction[i] = inverse_diagonal[i] * cg_residual[i] + beta * direction[i];
+            for (int i : dofs[p]) direction[i] = applied[i] + beta * direction[i];
             product = next;
             if (!std::isfinite(error)) return false;
         }

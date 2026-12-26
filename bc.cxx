@@ -1235,14 +1235,15 @@ static double platen_average(const Variables& var, const array_t& field, bool we
 {
     // The preceding force/velocity update can still be on an async queue.
     #pragma acc wait
+    const int end = mpi_node_end(var);
     double t = 0, m = 0;
     double low = std::numeric_limits<double>::max(), high = -low;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, field) firstprivate(weighted) \
+    #pragma omp parallel for default(none) shared(var, field) firstprivate(weighted,end) \
         reduction(+:t,m) reduction(min:low) reduction(max:high)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:t,m) reduction(min:low) reduction(max:high)
-    for (int n=0; n<var.nnode; ++n) {
+    for (int n=0; n<end; ++n) {
         if (!((*var.bcflag)[n] & BOUNDZ1)) continue;
         const double mn = (*var.mass)[n];
         const double value = field[n][NDIMS-1];
@@ -1253,8 +1254,23 @@ static double platen_average(const Variables& var, const array_t& field, bool we
             high = std::max(high, value);
         }
     }
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) {
+        // Each top node contributes once, including at partition boundaries.
+        double totals[] = {t, m};
+        var.mpi->sum(totals, 2);
+        t = totals[0];
+        m = totals[1];
+        if (weighted) {
+            double extrema[] = {-low, high};
+            var.mpi->maximum(extrema, 2);
+            low = -extrema[0];
+            high = extrema[1];
+        }
+    }
+#endif
     if (!(m > 0 && std::isfinite(m)))
-        die(EXIT_CONFIG_VALUE, "A rigid top platen requires top nodes with positive finite mass.");
+        die_together(EXIT_CONFIG_VALUE, "A rigid top platen requires top nodes with positive finite mass.");
     // A uniform velocity is already admissible. Preserve its exact value,
     // including when initialization reapplies the constraint after restart.
     return weighted && low == high ? low : t/m;
@@ -1263,24 +1279,26 @@ static double platen_average(const Variables& var, const array_t& field, bool we
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel)
 {
     if (param.bc.vbc_z1 != 8) return;
+    const int end = mpi_node_end(var);
     const double v = platen_average(var, vel, true);
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, vel) firstprivate(v)
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(v,end)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-    for (int n=0; n<var.nnode; ++n)
+    for (int n=0; n<end; ++n)
         if ((*var.bcflag)[n] & BOUNDZ1) vel[n][NDIMS-1] = v;
 }
 
 void apply_platen_force(const Param& param, const Variables& var, array_t& force)
 {
     if (param.bc.vbc_z1 != 8) return;
+    const int end = mpi_node_end(var);
     const double a = platen_average(var, force, false);  // platen acceleration
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force) firstprivate(a)
+    #pragma omp parallel for default(none) shared(var, force) firstprivate(a,end)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-    for (int n=0; n<var.nnode; ++n)
+    for (int n=0; n<end; ++n)
         if ((*var.bcflag)[n] & BOUNDZ1) force[n][NDIMS-1] = (*var.mass)[n] * a;
 }
 
@@ -2684,7 +2702,23 @@ void build_velocity_constraints(const Param& param, const Variables& var,
         int rank = 0;
         double scale = 0;
         for (int d=0; d<NDIMS; ++d) scale = std::max(scale, std::abs(offset[n][d]));
-        for (int row=0; row<NDIMS; ++row) {
+        // Start with the longest row. Near a coordinate plane, normalizing
+        // a tiny row of I-J first can turn roundoff into a second constraint.
+        int pivot = 0;
+        double largest = 0;
+        for (int i=0; i<NDIMS; ++i) {
+            double norm2 = 0;
+            for (int d=0; d<NDIMS; ++d) {
+                const double a = p[n][i*NDIMS+d];
+                norm2 += a*a;
+            }
+            if (norm2 > largest) {
+                pivot = i;
+                largest = norm2;
+            }
+        }
+        for (int i=0; i<NDIMS; ++i) {
+            const int row = (pivot+i) % NDIMS;
             double a[NDIMS], b = offset[n][row];
             for (int d=0; d<NDIMS; ++d) a[d] = p[n][row*NDIMS+d];
             for (int pass=0; pass<2; ++pass)

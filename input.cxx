@@ -2443,7 +2443,6 @@ static void check_mpi_support(const Param& p)
                              p.bc.stress_bc_y1, p.bc.stress_bc_z0, p.bc.stress_bc_z1};
     struct Feature { const char* name; bool used; };
     const Feature features[] = {
-        {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"control.has_highpass_damping", p.control.has_highpass_damping},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };

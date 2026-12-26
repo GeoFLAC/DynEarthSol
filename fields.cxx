@@ -1167,7 +1167,7 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 }
 
 
-void update_velocity(const Variables& var, array_t& vel)
+void update_velocity(const Param& param, const Variables& var, array_t& vel)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Velocity, var, 0.0)) return;
@@ -1185,6 +1185,7 @@ void update_velocity(const Variables& var, array_t& vel)
         for (int j=0;j<NDIMS;j++)
             vel[i][j] += var.dt * (*var.force)[i][j] / (*var.mass)[i];
 
+    apply_platen_velocity(param, var, vel);
 }
 
 void update_coordinate(const Variables& var, array_t& coord)

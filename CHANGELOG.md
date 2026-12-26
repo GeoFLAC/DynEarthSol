@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- MPI supports a rigid top platen (`bc.vbc_z1 = 8`) across partition boundaries.
+- Force-balanced stress remapping now tests the force residual in the free directions, including shared platen motion.
+
 - `mesh.mmg_repair_output` checks shape and size after MMG on eligible dry, single-material, nonplastic meshes with an isotropic metric.
   Repair and optional minimum-altitude recovery (`mesh.mmg_recover_altitude`) use the same volume margin as the MMG retry check.
 

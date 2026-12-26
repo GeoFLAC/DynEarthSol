@@ -1379,7 +1379,7 @@ struct MpiSimulation::Impl {
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
             break;
         case MpiOp::Velocity:
-            update_velocity(var, *var.vel);
+            update_velocity(param, var, *var.vel);
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::VelocityBC:
