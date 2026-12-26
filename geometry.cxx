@@ -1737,7 +1737,8 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_thermal_diffusion),
             static_cast<double>(c.has_hydraulic_diffusion),
             static_cast<double>(c.has_darcy_heat_advection),
-            static_cast<double>(c.has_darcy_thermal_buoyancy)};
+            static_cast<double>(c.has_darcy_thermal_buoyancy),
+            c.has_moving_mesh ? max_surface_diffusivity(param) : 0.0};
 }
 
 // The coupling estimate uses the full CFL ceiling even when the
@@ -1816,6 +1817,38 @@ static double coupled_wave_step(double dry_step, double min_bulk_to_dry_density_
     const double scaled_step = 0.5*NODES_PER_ELEM*dry_step;
     return dry_step / std::sqrt(1/min_bulk_to_dry_density_ratio + scaled_step*scaled_step/pressure_wave_time_squared);
 }
+
+// Upper bound for simple_diffusion(), including the two slope multipliers in 2D.
+double max_surface_diffusivity(const Param& param)
+{
+    const Control& c = param.control;
+    if (c.surface_process_option != 1 && c.surface_process_option != 102) return 0;
+#ifdef THREED
+    return c.surface_diffusivity;
+#else
+    return c.surface_diffusivity * std::max({1.0, c.surf_diff_ratio_terrig, c.surf_diff_ratio_marine});
+#endif
+}
+
+#ifdef THREED
+// simple_diffusion() uses horizontal projections. On a segment or triangle
+// the squared shape gradients are bounded by 1/h^2 for projected altitude h.
+// Their projections in any direction sum to zero. For a segment or
+// triangle this bounds the largest Gram eigenvalue by 2/h^2.
+#pragma acc routine seq
+static double min_projected_altitude_squared(const Variables& var, int e, int facet)
+{
+    const auto conn = (*var.connectivity)[e];
+    ConstArrayAccessor a = (*var.coord)[conn[NODE_OF_FACET[facet][0]]];
+    ConstArrayAccessor b = (*var.coord)[conn[NODE_OF_FACET[facet][1]]];
+    const double x = b[0] - a[0];
+    ConstArrayAccessor c = (*var.coord)[conn[NODE_OF_FACET[facet][2]]];
+    const double y = b[1] - a[1], u = c[0] - a[0], v = c[1] - a[1];
+    const double det = x*v - y*u;
+    const double longest2 = std::max(std::max(x*x+y*y, u*u+v*v), (x-u)*(x-u)+(y-v)*(y-v));
+    return longest2 > 0 ? det*det / longest2 : 0;
+}
+#endif
 
 double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled)
 {
@@ -2052,6 +2085,40 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
                 minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
+    // A stationary production mesh has no surface update. During initial
+    // isostasy the surface integrator enforces its own explicit substeps.
+    const double surface_diffusivity = fixed_step || !param.control.has_moving_mesh
+        ? 0 : max_surface_diffusivity(param);
+    double surface_h2 = std::numeric_limits<double>::max();
+    if (surface_diffusivity > 0) {
+#ifdef THREED
+        const auto& top = *var.bfacets[iboundz1];
+        const int count = top.size();
+        #pragma acc parallel loop if(des_acc_offload_enabled()) reduction(min:surface_h2) async
+        for (int i = 0; i < count; ++i)
+            surface_h2 = std::min(surface_h2, min_projected_altitude_squared(var, top[i].first, top[i].second));
+#else
+        // simple_diffusion() uses consecutive nodes in the stored profile,
+        // which need not be mesh neighbors on an overhanging surface.
+        const Variables* profile = &var;
+#ifdef USEMPI
+        if (in_op) profile = var.mpi->diffusion_profile();
+#endif
+        if (profile) {
+            const auto& top = *profile->surfinfo.top_nodes;
+            const auto& coord = *profile->coord;
+            const int count = profile->surfinfo.ntop - 1;
+            const int owned = profile == &var ? mpi_node_end(var) : profile->nnode;
+            const bool offload = profile == &var && des_acc_offload_enabled();
+            #pragma acc parallel loop if(offload) reduction(min:surface_h2) async
+            for (int i = 0; i < count; ++i) {
+                if (top[i] >= owned) continue;
+                const double dx = coord[top[i+1]][0] - coord[top[i]][0];
+                surface_h2 = std::min(surface_h2, dx*dx);
+            }
+        }
+#endif
+    }
     #pragma acc wait
 
 #ifdef USEMPI
@@ -2059,11 +2126,12 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
                                pressure_wave_length_squared, pressure_wave_time_squared,
-                               min_bulk_to_dry_density_ratio, dt_thermal_advection};
-            var.mpi->minimum(limits, std::size(limits));
+                               min_bulk_to_dry_density_ratio, dt_thermal_advection, surface_h2};
+            var.mpi->minimum(limits, std::size(limits) - (surface_diffusivity == 0));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; pressure_wave_length_squared=limits[5];
             pressure_wave_time_squared=limits[6]; min_bulk_to_dry_density_ratio=limits[7]; dt_thermal_advection=limits[8];
+            surface_h2 = limits[9];
         }
         double maxima[] = {global_max_vem, hydro_bound, opening_rate, relative_mass_rate,
                            correction, normal, rate_change, rate_scale};
@@ -2145,6 +2213,9 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         dt_hydro_wave = coupled_wave_step(dt_elastic, min_bulk_to_dry_density_ratio, pressure_wave_time_squared);
     }
 
+    // On the current projection this limits the Euler diffusion number to one.
+    const double dt_surface = surface_diffusivity > 0
+        ? 0.5 * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
     // The step is the smallest of the limits, times dt_fraction.
     // The single-rate estimate uses max D and the minimum mesh altitude.
     double dt_hydro_global = std::numeric_limits<double>::max();
@@ -2154,7 +2225,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         dt_hydro_global = subcycled ? 0.5 * param.control.hydraulic_dt_multiplier / hydro_bound
                                     : 0.5 * minl * minl / hydro_bound;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
-                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection}) *
+                          dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_surface}) *
                 param.control.dt_fraction;
     const double ceiling = dt;
     constexpr double target = 0.05;
@@ -2172,7 +2243,8 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
                   << dt_rsf << " " << dt_diffusion << " "
                   << dt_hydro_global << " " << dt_advection << " " << dt_elastic
-                  << " sec, hydraulic wave limit = " << dt_hydro_wave << " sec\n";
+                  << " sec, hydraulic wave limit = " << dt_hydro_wave
+                  << " sec, surface diffusion limit = " << dt_surface << " sec\n";
         if (estimate)
             std::printf("  Coupled step %d: h=%.17g ceiling=%.17g stress=%.17g volume=%.17g next=%.17g\n",
                         var.steps,var.dt,ceiling,stress_ratio,volume_ratio,dt);
@@ -2185,7 +2257,8 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
                       << " " << dt_diffusion
                       << " " << dt_hydro_global << " " << dt_advection << " " << dt_elastic
-                      << ", hydraulic wave limit = " << dt_hydro_wave << " sec\n";
+                      << ", hydraulic wave limit = " << dt_hydro_wave
+                      << " sec, surface diffusion limit = " << dt_surface << " sec\n";
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
         die(EXIT_RUNTIME_NAN);

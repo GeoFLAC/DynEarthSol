@@ -333,8 +333,6 @@ void release(Variables& var) {
     RELEASE(surfinfo.edvacc_surf)
     RELEASE(surfinfo.top_facet_elems)
     RELEASE(surfinfo.elem_and_nodes)
-    RELEASE(surfinfo.total_dx)
-    RELEASE(surfinfo.total_slope)
     RELEASE(fluid_balance)
     RELEASE(energy_balance)
     RELEASE(connectivity_surface)
@@ -1194,8 +1192,6 @@ struct MpiSimulation::Impl {
         create_surface_connectivity(var);
         renew(surf.top_facet_elems, surf.etop, 0);
         renew(surf.elem_and_nodes, surf.etop);
-        renew(surf.total_dx, var.nnode, 0.);
-        renew(surf.total_slope, var.nnode, 0.);
         index_surface(var, surf);
         surf.surf_diff = param.control.surface_diffusivity;
         surf.base_level = param.control.surf_base_level;
@@ -1446,29 +1442,21 @@ struct MpiSimulation::Impl {
                 if (rank == 0) {
                     root_coord.add(master->coord);
                     AccOffloadScope host(false);
-                    compute_surface_dh(param, *master);
-                    correct_boundary_nodes(*master, *master->coord);
-                    update_max_surface_speed(param, *master, master->dt, master->surfinfo);
+                    update_surface_topography(param, *master, *master->coord, master->surfinfo);
                 }
                 scatter_rows(true, true, root_coord, local_coord);
             } else {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment
                 // (2D) holds only ghost top nodes and has nothing to diffuse over.
-                if (!surface_etmp.empty()) {
-                    double_vec* etmp = var.etmp;
-                    elem_cache* terms = var.tmp_result;
-                    var.etmp = &surface_etmp;
-                    var.tmp_result = &surface_terms;
-                    compute_surface_dh(param, var);
-                    #pragma acc wait
-                    var.etmp = etmp;
-                    var.tmp_result = terms;
-                }
-                share_surface_dh();
-                correct_boundary_nodes(var, *var.coord);
-                update_max_surface_speed(param, var, var.dt, var.surfinfo);
-                allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
+                // Ranks without surface nodes also participate in the step decision.
+                double_vec* etmp = var.etmp;
+                elem_cache* terms = var.tmp_result;
+                var.etmp = &surface_etmp;
+                var.tmp_result = &surface_terms;
+                update_surface_topography(param, var, *var.coord, var.surfinfo, true);
+                var.etmp = etmp;
+                var.tmp_result = terms;
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;
                 // update_mesh() reads the restored side walls' new tops on root's mesh.
@@ -1813,6 +1801,18 @@ bool MpiSimulation::distributed() const {
 bool MpiSimulation::in_kernel() const {
     return impl_->inside && !management(impl_->current);
 }
+
+#ifndef THREED
+// The owner of a top node has its right neighbor on a distributed profile.
+// Otherwise the surface update already keeps the complete profile on root.
+const Variables* MpiSimulation::diffusion_profile() const {
+    if (impl_->surface_on_root || impl_->param.control.surface_process_option == 102)
+        return is_root() ? impl_->master : nullptr;
+    return &impl_->local;
+}
+#endif
+
+void MpiSimulation::share_surface_dh() { impl_->share_surface_dh(); }
 
 int MpiSimulation::owned_nodes() const {
     return impl_->part.owned_nodes;

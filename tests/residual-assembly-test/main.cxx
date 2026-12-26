@@ -4288,6 +4288,78 @@ static void test_material_anisotropy()
 }
 #endif
 
+// One segment or right triangle in the moved horizontal projection.
+// The central peak minus either outer height is an eigenmode.
+static void test_surface_interval() {
+    auto *m = new Fixture();
+    build_mesh(*m);
+    auto& v = m->var;
+    auto& surf = v.surfinfo;
+    auto& c = m->param.control;
+    const int n = NODES_PER_FACET;
+    c.surface_process_option = 1;
+    surf.surf_diff = c.surface_diffusivity = 1;
+    surf.diff_ratio_terrig = c.surf_diff_ratio_terrig = 1;
+    surf.diff_ratio_marine = c.surf_diff_ratio_marine = 1;
+    surf.base_level = 0;
+    surf.etop = 1;
+    surf.ntop = n;
+    surf.top_nodes = new int_vec(n);
+    surf.elem_and_nodes = new segment_t(1);
+    surf.dh = new double_vec(n,0);
+    surf.dhacc = new double_vec(v.nnode,0);
+    surf.edvacc_surf = new double_vec(1,0);
+    v.etmp = new double_vec(1,0);
+    v.connectivity_surface = new conn_t(1);
+    for (int i=0; i<n; ++i) {
+        (*surf.top_nodes)[i] = (*surf.elem_and_nodes)[0][i] = (*v.connectivity_surface)[0][i] = i;
+        surf.support_surf.arr_data.push_back(0);
+        surf.support_surf.idx_data.push_back(i);
+    }
+    surf.support_surf.idx_data.push_back(n);
+    surf.support_surf.rebind();
+    // The unit segment and right triangle have peak modes of rate 2 and 3.
+    // Include both old stability endpoints where the segment failed to decay.
+    auto check_mode = [&](double dt, double amplitude) {
+        for (int i=0; i<n; ++i) m->coord[i][NDIMS-1] = i == 0 ? 1 : 0;
+        v.dt = dt;
+        update_surface_topography(m->param,v,m->coord,surf);
+        const double contrast = m->coord[0][NDIMS-1] - m->coord[1][NDIMS-1];
+        check("surface mode decays without reversal", contrast >= -1e-14 && contrast < 1., true);
+        for (int i=0; i<n; ++i) {
+            const double expected = (1-amplitude)/n+(i==0 ? amplitude : 0.);
+            check("projected diffusion height",m->coord[i][NDIMS-1],expected);
+            check("net vertical displacement",(*surf.dh)[i],expected-(i==0 ? 1. : 0.));
+        }
+        check("surface speed over outer interval",surf.max_surf_vel,(1-amplitude)*(n-1)/(n*dt));
+        check("mechanical interval unchanged",v.dt,dt);
+    };
+    check_mode(.1, 1.-n*.1);
+#ifdef THREED
+    check_mode(.5, .25*.25);
+    check_mode(1., std::pow(.25,4));
+    check_mode(1.25, std::pow(.25,5));
+    // The equilateral triangle has two nonzero eigenvalues of 2.
+    // At dt = .36, using only the trace would force a second step.
+    m->coord[2][0] = .5;
+    m->coord[2][1] = std::sqrt(.75);
+    check_mode(.36, .28);
+#else
+    check_mode(.9, .01);
+    check_mode(1., 0.);
+    check_mode(1.25, 1./216.);
+    check_mode(2., 0.);
+#endif
+    delete v.connectivity_surface;
+    delete v.etmp;
+    delete surf.edvacc_surf;
+    delete surf.dhacc;
+    delete surf.dh;
+    delete surf.elem_and_nodes;
+    delete surf.top_nodes;
+    delete m;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1],"--reject-pore-transfer") == 0) {
         test_fluid_state(true);
@@ -4334,6 +4406,7 @@ int main(int argc, char** argv) {
     test_mixture_tangents();
     test_mixture_energy();
     test_mixed_opening_tangent();
+    test_surface_interval();
     test_activation_volume();
     test_directional_transport();
 #ifndef ACC

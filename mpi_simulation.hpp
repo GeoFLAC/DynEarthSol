@@ -50,6 +50,10 @@ public:
     double result() const;
     PTResult pt_result() const;
     ShearHeatReport shear_heat_report() const;
+#ifndef THREED
+    const Variables* diffusion_profile() const;
+#endif
+    void share_surface_dh();
     int owned_nodes() const;
     int owned_elements() const;
     // The whole mesh's number of one of this rank's elements, and back (-1: not on this rank).

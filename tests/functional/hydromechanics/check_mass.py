@@ -3302,20 +3302,24 @@ def surface_checks(exe, out, timeout=600):
     """Surface diffusion exchanges sediment and water without straining stationary rock."""
     out.mkdir()
     results = {}
-    for method, thermal, initial, sediment in [('explicit', False, .25, .25),
-                                              ('explicit', True, .25, .25),
-                                              ('pt', True, .25, .35),
-                                              ('explicit', False, 0., .35),
-                                              ('explicit', False, .25, 0.)]:
+    # The fast case exceeds the projected Euler interval on both meshes.
+    # The conserved inventories below must see only the net displacement.
+    cases = [('explicit', 'explicit', False, .25, .25, 8.),
+             ('layered', 'explicit', True, .25, .25, 8.),
+             ('fast-layered', 'explicit', True, .25, .25, 375.),
+             ('pt', 'pt', True, .25, .35, 8.),
+             ('intact', 'explicit', False, 0., .35, 8.),
+             ('deposit', 'explicit', False, .25, 0., .5)]
+    for name, method, thermal, initial, sediment, diffusivity in cases:
         layered = thermal and initial == sediment
-        folder = out/('layered' if layered else 'deposit' if sediment == 0 else 'intact' if initial == 0 else method)
+        folder = out/name
         folder.mkdir()
         cfg = cell_tests.moving_surface_configuration(method, 0)
         cfg['sim'].update(max_steps='4', output_step_interval='1')
         cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5',
                            conservative_material_remap='true')
         cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2',
-                              surface_diffusivity='8', gravity='0', fixed_dt='.001',
+                              surface_diffusivity=str(diffusivity), gravity='0', fixed_dt='.001',
                               has_thermal_diffusion=str(thermal), has_darcy_heat_advection=str(thermal),
                               has_thermal_pressurization=str(thermal))
         reset_boundaries(cfg['bc'], tbc='0', hbc='0')
@@ -3338,7 +3342,6 @@ def surface_checks(exe, out, timeout=600):
             # Deposit on only part of the mesh between full MPI redistributions.
             cfg['mesh'].update(resolution='.125', smallest_size='.125', largest_size='.125',
                                quality_check_step_interval='10')
-            cfg['control']['surface_diffusivity'] = '.5'
         seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
         x, c = (seed.read_field(0, name) for name in ('coordinate', 'connectivity'))
         x[:, -1] += .15*x[:, 0]*(x[:, -1]+1)
