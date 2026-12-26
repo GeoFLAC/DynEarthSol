@@ -41,15 +41,16 @@ inline double pore_weighted(double phi, double alpha, double fluid, double solid
 #pragma acc routine seq
 inline double element_effective_saturation(const MatProps &mat, int e, double p,
                                             double *sat = nullptr, double *dsat = nullptr,
-                                            double *load = nullptr)
+                                            double *load = nullptr, double *dse = nullptr)
 {
-    double se = 0, s = 0, ds = 0, pores = 0, integral = 0;
+    double se = 0, s = 0, ds = 0, pores = 0, integral = 0, effective_slope = 0;
     for (int m = 0; m < mat.nmat; ++m) {
         const double w = mat.pore_weight(e,m);
         if (w == 0) continue;
         const SaturationLaw &r = mat.saturation_law(m);
         double derivative = 0.;
-        const double se_m = effective_saturation(r, p, dsat ? &derivative : nullptr);
+        const double se_m = effective_saturation(r, p, dsat || dse ? &derivative : nullptr);
+        if (dse) effective_slope += w * derivative;
         if (load) integral += w*mat.retention_pressure(m,p);
         se += w * se_m;
         s += w * saturation_of_effective(r, se_m);
@@ -59,6 +60,7 @@ inline double element_effective_saturation(const MatProps &mat, int e, double p,
     if (load) *load = pores > 0 ? integral/pores : p;
     if (sat) *sat = pores > 0 ? s / pores : 1;
     if (dsat) *dsat = pores > 0 ? ds / pores : 0;
+    if (dse) *dse = pores > 0 ? effective_slope / pores : 0;
     return pores > 0 ? se / pores : 1;
 }
 
@@ -116,6 +118,21 @@ struct FluidState {
 inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
 {
     return phi > 0 && phi < 1 && phi <= mat.alpha_biot(e);
+}
+
+// On a fixed grid the water inventory uses the deformed volume.
+#pragma acc routine seq
+inline double fixed_mesh_fluid_volume(const Variables &var, int e)
+{
+    double dilation = 0;
+    for (int d=0; d<NDIMS; ++d) dilation += (*var.strain)[e][d];
+    return (*var.volume)[e]*std::exp(dilation);
+}
+
+#pragma acc routine seq
+inline double effective_fluid_volume(const Param &param, const Variables &var, int e)
+{
+    return param.control.has_moving_mesh ? (*var.volume)[e] : fixed_mesh_fluid_volume(var,e);
 }
 
 // The saved porosity is anchored at the mean equivalent pressure. The

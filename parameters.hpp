@@ -1125,6 +1125,11 @@ struct LocalTimeStep {
     int wave_substeps = 0;
     double wave_stage_weights[3] = {};
     bool partition_ready = false;
+    enum class WaveSupport { unknown, dry, coupled };
+    WaveSupport wave_support = WaveSupport::unknown;
+    bool openings_stay_closed = false;
+    bool resume_local_waves = false;
+    mutable double_vec linear_pressure_storage;  // free-node derivative at the end of linear flow
     int_vec is_fine_wave_node;
     double heat_height_cutoff = 0.;
     double_vec element_height;
@@ -1132,6 +1137,8 @@ struct LocalTimeStep {
     bool subcycle_state = false;
 
     bool active() const { return single_step_dt > 0.; }
+    bool has_waves() const { return wave_substeps > 1; }
+    bool needs_pressure_tangent() const { return has_waves() && wave_support == WaveSupport::coupled; }
 
     void clear_schedule()
     {

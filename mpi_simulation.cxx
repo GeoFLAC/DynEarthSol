@@ -1385,7 +1385,7 @@ struct MpiSimulation::Impl {
             integrate_local_waves(param,var,wave_displacement);
             break;
         case MpiOp::Velocity:
-            update_velocity(param, var, *var.vel);
+            update_velocity(param, var, *var.vel, arg);
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
             break;
         case MpiOp::VelocityBC:
@@ -1422,6 +1422,7 @@ struct MpiSimulation::Impl {
                 master->local_step.single_step_dt = var.local_step.single_step_dt;
                 master->local_step.wave_substeps = var.local_step.wave_substeps;
                 master->local_step.wave_height_cutoff = var.local_step.wave_height_cutoff;
+                master->local_step.subcycle_state = var.local_step.subcycle_state;
             }
             if (rank == 0) {
                 master->max_global_vel_mag = var.max_global_vel_mag;

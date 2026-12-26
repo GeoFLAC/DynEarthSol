@@ -14,6 +14,7 @@ from des_test_utils import (edit_checkpoint, fields, lumped_volumes, physical_di
 
 sys.path.insert(0, str(Path(__file__).resolve().parent/'hydromechanics'))
 from check_mass import configuration
+from unsaturated_reference import SaturationLaw
 from des_case import expect_exit, run_model
 
 
@@ -181,25 +182,27 @@ def wave_polynomial(exe, out):
     np.testing.assert_allclose(result.time[-1],2*.6*wave_limit,rtol=1.e-11)
 
 
-def moving_mesh_fallback(exe, out):
-    # A plastic mesh needs full wave updates. Changing element heights must
-    # not change the cadence of the ordinary timestep calculation.
+def moving_plastic_waves(exe, out):
     cfg = graded_mesh()
-    cfg['control']['has_moving_mesh'] = 'true'
+    cfg['control'].update(has_moving_mesh='true', local_time_stepping='true')
     cfg['mat']['rheology_type'] = 'elasto-plastic'
     _, x, _ = initial_mesh(exe, out, cfg)
     v = np.zeros_like(x)
     v[:,0] = -.01*x[:,0]
     edit_checkpoint(out/'seed.save.000000', replace={'velocity':v})
-    cfg['sim'].update(max_steps='6', output_step_interval='6')
-    ref = run_model(exe, out, cfg, 'reference')
-    cfg['control']['local_time_stepping'] = 'true'
-    m = run_model(exe, out, cfg, 'local')
-    assert 'Local steps' not in (out/'local.log').read_text()
-    assert m.time[-1] == ref.time[-1]
+    cfg['sim'].update(max_steps='6', output_step_interval='1')
+    local = run_model(exe, out, cfg, 'local')
+    assert 'Local wave substeps' in (out/'local.log').read_text()
+    assert np.any(local.read_field(6, 'coordinate') != x)
+    cfg['sim'].update(restarting_from_frame='3', restarting_from_modelname='local')
+    resume = run_model(exe, out, cfg, 'resume')
+    np.testing.assert_allclose(resume.time[-1], local.time[-1], rtol=1.e-12)
     for key in ('coordinate', 'velocity', 'stress'):
-        np.testing.assert_array_equal(m.read_field(1, key), ref.read_field(1, key))
-    print('moving mesh fallback OK')
+        ref = local.read_field(6, key)
+        assert np.isfinite(ref).all()
+        np.testing.assert_allclose(resume.read_field(6, key), ref, rtol=0.,
+                                   atol=max(1.e-15, 1.e-11*np.max(np.abs(ref))), err_msg=key)
+    print('moving plastic waves and restart OK')
 
 
 def remesh_restart(exe, out):
@@ -271,7 +274,263 @@ def aging(exe, out, yielding=False):
     print('aging and plastic work OK' if yielding else 'aging law OK')
 
 
-def fallback(exe, out):
+def surface(exe, out):
+    cfg = graded_mesh()
+    cfg['control'].update(has_moving_mesh='true', surface_process_option='1',
+                          surface_diffusivity='1.e5', local_time_stepping='true')
+    _, x, cells = initial_mesh(exe, out, cfg)
+    top = abs(x[:,-1]) < 1.e-9
+    x[top,-1] += .001*np.sin(np.pi*x[top,0])
+    edit_checkpoint(out/'seed.save.000000', replace={'coordinate':x})
+    m = run_model(exe, out, cfg, 'local')
+    assert 'surface=1' in (out/'local.log').read_text()
+    y = m.read_field(1,'coordinate')
+    assert np.max(abs(y[top]-x[top])) > 0
+    np.testing.assert_array_equal(y[~top], x[~top])
+    np.testing.assert_allclose(simplex_volumes(y,cells).sum(), simplex_volumes(x,cells).sum(), rtol=1.e-12)
+    print('surface volume OK')
+
+
+def coupled(exe, out):
+    cfg = configuration()
+    cfg['sim'].update(max_steps='6', output_step_interval='1')
+    cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
+    cfg['control'].update(fixed_dt='.0015', has_PT='false', has_thermal_diffusion='true',
+                          has_darcy_heat_advection='true', has_thermal_pressurization='true')
+    cfg['debug'] = {'dt':'true'}
+    cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.25]',
+                     num_mattype_layers='2', pore_pressure_value='50000',
+                     temperature_anomaly_amplitude='12', temperature_anomaly_xwidth='.4',
+                     temperature_anomaly_zwidth='.3')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='[.001]', therm_cond='[4]')
+    cfg['bc'].update(hbc_x0='2', hbc_val_x0='20000', hbc_x1='2', hbc_val_x1='80000')
+    ref = run_model(exe, out, cfg, 'reference')
+    cfg['control']['local_time_stepping'] = 'true'
+    m = run_model(exe, out, cfg, 'local')
+    assert re.search(r'Hydraulic local intervals at step 1: [1-9]', (out/'local.log').read_text())
+    for i in range(1,7):
+        assert abs(m.read_field(i,'fluid mass balance')[-1]) < 1.e-10
+        assert abs(m.read_field(i,'sensible energy balance')[-1]) < 1.e-5
+        for key, atol in [('temperature',1.e-7), ('pore pressure',10.)]:
+            np.testing.assert_allclose(m.read_field(i,key), ref.read_field(i,key), atol=atol, rtol=0.)
+    print('coupled balance OK')
+
+
+def wet_wave_config(dim):
+    cfg = configuration()
+    cfg['control'].update(gravity='0', fixed_dt='0', has_PT='false', dt_fraction='.5', is_quasi_static='true',
+                          characteristic_speed='5e-4', damping_option='0', has_moving_mesh='false',
+                          hydraulic_dt_multiplier='0', local_time_stepping='true')
+    cfg['mesh'].update(resolution='.09', meshing_option='2', meshing_elem_shape='0', largest_size=str(4**dim),
+                       refined_zonex='[.4,.6]', refined_zoney='[.4,.6]', refined_zonez='[.4,.6]')
+    cfg['debug'] = {'dt': 'true'}
+    cfg['sim'].update(has_marker_output='true', output_step_interval='1', max_steps='2')
+    for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
+        cfg['bc']['vbc_'+face] = '0'
+    cfg['mat'].pop('bulk_modulus_s')
+    cfg['mat'].update(biot_coeff='[1]', fluid_bulk_modulus='[1.e7]')
+    cfg['ic'].update(pore_pressure_value='0')
+    return cfg
+
+
+def moving_wet_waves(exe, out, dim):
+    """The grid must drift with the half-step velocity, even across a flow update."""
+    cfg = wet_wave_config(dim)
+    cfg['sim']['max_steps'] = '0'
+    cfg['control'].update(has_moving_mesh='true', is_using_mixed_stress='true',
+                          hydraulic_dt_multiplier='1')
+    _, x, cells = initial_mesh(exe, out, cfg)
+    velocity = np.zeros_like(x)
+    velocity[cells[simplex_heights(x,cells).argmin(),0], 0] = 1.e-5
+    edit_checkpoint(out/'seed.save.000000', replace={'velocity':velocity})
+    cfg['sim'].update(max_steps='4')
+    m = run_model(exe, out, cfg, 'pulse')
+    assert (out/'pulse.log').read_text().count('Local wave substeps') == 4
+    force = np.zeros_like(x)
+    for frame in range(1,5):
+        dt = m.time[frame]-m.time[frame-1]
+        mass = lumped_volumes(x,cells,simplex_volumes(x,cells))*2.e7/(5.e-4*1.e5)**2
+        midpoint = velocity + .5*dt*force/mass[:,None]
+        position = m.read_field(frame,'coordinate')
+        np.testing.assert_allclose(position,x+dt*midpoint,rtol=0.,atol=1.e-14)
+        force = m.read_field(frame,'force')
+        velocity = m.read_field(frame,'velocity')
+        np.testing.assert_allclose(velocity,midpoint+.5*dt*force/mass[:,None],rtol=1.e-11,atol=1.e-16)
+        assert abs(m.read_field(frame,'fluid mass balance')[-1]) < 1.e-10
+        x = position
+    print('moving wet half steps OK')
+
+
+def undrained_wave(exe, out, dim, retention=None, linear=False, mixed=False):
+    """Expand the two-half-step operator for a sealed frame with or without suction."""
+    cfg = wet_wave_config(dim)
+    if linear:
+        cfg['control'].update(fluid_mass_option='0', hydraulic_dt_multiplier='1',
+                              porosity_evolution_option='0')
+    cfg['control']['is_using_mixed_stress'] = str(mixed)
+    if retention:
+        cfg['mat'].update(pore_saturation_option='[1]', pore_saturation_n=str([retention.n]),
+                          pore_saturation_alpha=str([retention.alpha]),
+                          pore_saturation_residual=str([retention.sr]))
+        cfg['ic'].update(pore_pressure_value='-7500')
+    seed = run_model(exe, out, cfg, 'seed')
+    assert 'Local wave substeps at step 2: 2' in (out/'seed.log').read_text()
+    x, cells = (seed.read_field(1, k) for k in ('coordinate','connectivity'))
+    assert not np.any(seed.read_field(1, 'force'))
+    volume = simplex_volumes(x, cells)
+    grad = simplex_gradients(x, cells)
+    heights = simplex_heights(x, cells, volume)
+    fine = np.unique(cells[heights < 2*heights.min()])
+    v = np.zeros_like(x)
+    v[cells[heights.argmin(),0], 0] = 1.e-3
+    edit_checkpoint(out/'seed.save.000001', replace={'velocity':v})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='1')
+    local = run_model(exe, out, cfg, 'local')
+    h = local.time[-1]-local.time[0]
+    cfg['control'].update(fixed_dt=repr(float(h)), local_time_stepping='false', hydraulic_dt_multiplier='1')
+    full = run_model(exe, out, cfg, 'global')
+    np.testing.assert_allclose(local.time[-1],full.time[-1],rtol=1.e-12)
+    impulse = full.read_field(2,'velocity')-v
+    displacement = np.zeros_like(v)
+    displacement[fine] = h*impulse[fine]/16
+    gradient = np.einsum('eij,eik->ejk', displacement[cells], grad)
+    trace = gradient.trace(axis1=1,axis2=2)
+    weights = lumped_volumes(x,cells,volume)
+    dilation = (lumped_volumes(x,cells,volume*trace)/weights)[cells].mean(1)
+    p = local.read_field(2,'pore pressure')
+    slope = (1-retention.sr)*retention.dse(p) if retention else 0.
+    if linear:
+        # The source uses mean Se, while the stress load is Se(p)*p.
+        chi = retention.se(p) if retention else np.ones_like(p)
+        derivative = retention.dse(p) if retention else 0.
+        storage = weights*.25*(slope+1/1.e7)
+        drop = lumped_volumes(x,cells,volume*dilation*chi[cells].mean(1))/storage
+        load = (chi+p*derivative)*drop
+    else:
+        # For alpha = 1, density cancels locally in d(rho S phi V) = 0.
+        strain = local.read_field(2,'strain')
+        current = volume*np.exp(strain[:,:dim].sum(axis=1))
+        saturation = retention.sat(p) if retention else 1.
+        if retention:
+            assert np.all((saturation > retention.sr) & (saturation < 1.))
+        pore_volume = lumped_volumes(x,cells,current*local.read_field(2,'porosity'))
+        storage = pore_volume*(slope+saturation/1.e7)
+        load = saturation**2*lumped_volumes(x,cells,current*dilation)/storage
+    dev = gradient + gradient.swapaxes(1,2) - np.eye(dim)*(2*trace[:,None,None]/dim)
+    # In plane strain the mixed mean includes the out-of-plane stress.
+    # Project the 3D mean before restoring the in-plane deviator.
+    pressure = 2.e7*dilation + load[cells].mean(1)
+    if mixed:
+        pressure = (lumped_volumes(x,cells,volume*pressure)/weights)[cells].mean(1)
+    pressure += 2.e7*(1/dim-1/3)*dilation
+    stress = 1.e7*dev + np.eye(dim)*pressure[:,None,None]
+    force = np.zeros_like(v)
+    np.add.at(force,cells,-np.einsum('eij,ekj,e->eki',stress,grad,volume))
+    mass = weights*2.e7/(5.e-4*1.e5)**2
+    kick = 1. if linear else .5
+    correction = kick*h*force/mass[:,None]
+    observed = local.read_field(2,'velocity')-v-kick*impulse
+    error = np.linalg.norm(observed-correction)/np.linalg.norm(correction)
+    print('wave tangent', dim, 'linear' if linear else 'finite density',
+          'mixed' if mixed else 'direct', 'partial' if retention else 'saturated', error)
+    assert error < 1.e-8, error
+
+
+def layered_aquifers(dim):
+    """Resolve short elastic waves below two aquifers with different diffusivities."""
+    cfg = configuration()
+    cfg['sim'].update(has_marker_output='true', max_steps='40', output_step_interval='1')
+    # largest_size is a volume ratio. Keep the same length ratio in 2D and 3D.
+    cfg['mesh'].update(resolution='.025', meshing_option='2', meshing_elem_shape='0',
+                       smallest_size='1', largest_size=str(8**dim),
+                       refined_zonex='[.45, .55]', refined_zoney='[.45, .55]', refined_zonez='[.72, .82]')
+    cfg['control'].update(fixed_dt='0', has_PT='false', dt_fraction='.35', is_quasi_static='true', characteristic_speed='5e-4',
+                          damping_option='0', has_thermal_diffusion='true', has_darcy_heat_advection='true',
+                          has_thermal_pressurization='true', local_time_stepping='true', hydraulic_dt_multiplier='0')
+    cfg['debug'] = {'dt': 'true'}
+    cfg['ic'].update(mattype_option='1', num_mattype_layers='3', layer_mattypes='[0, 1, 2]',
+                     mattype_layer_depths='[.17, .38]', porosity_by_mattype='[.25, .25, 0]',
+                     pore_pressure_value='50000', temperature_anomaly_amplitude='12',
+                     temperature_anomaly_xwidth='.4', temperature_anomaly_zwidth='.3')
+    cfg['mat'].pop('bulk_modulus_s')
+    cfg['mat'].update(num_materials='3', hydraulic_perm='[1e-9, 1e-13, 0]', biot_coeff='[.98, .98, 0]',
+                      fluid_visc='[.001]', therm_cond='[4]')
+    cfg['bc'].update(hbc_x0='2', hbc_val_x0='49000', hbc_x1='2', hbc_val_x1='51000')
+    return cfg
+
+
+def coupled_waves(exe, out, dim):
+    cfg = layered_aquifers(dim)
+    model = run_model(exe, out, cfg, 'joint')
+    log = (out/'joint.log').read_text()
+    assert model.ndims == dim
+    waves = {int(step) for step in re.findall(r'Local wave substeps at step (\d+): 2', log)}
+    water = {int(step): int(n) for step, n in re.findall(r'Hydraulic local intervals at step (\d+): (\d+)', log)}
+    joint = sorted(waves.intersection(water))
+    assert 1 not in waves and joint
+    first = joint[0]
+    mass = max(abs(model.read_field(i, 'fluid mass balance')[-1]) for i in model.frames[1:])
+    heat = max(abs(model.read_field(i, 'sensible energy balance')[-1]) for i in model.frames[1:])
+    print('joint balance', dim, first, water[first], mass, heat)
+    assert mass < 1.e-10 and heat < 1.e-5
+
+    # Restart once after the initial pressure transient and once with
+    # a local interval already selected for the next step.
+    keys = ('velocity', 'pore pressure', 'temperature')
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='joint')
+    for start in sorted({1, first-1}):
+        cfg['sim'].update(restarting_from_frame=str(start), max_steps=str(start+1))
+        resume = run_model(exe, out, cfg, f'resume{start}')
+        np.testing.assert_allclose(resume.time[-1], model.time[start+1], rtol=1.e-12)
+        for key in keys:
+            ref = model.read_field(start+1, key)
+            v = resume.read_field(resume.frames[-1], key)
+            np.testing.assert_allclose(v, ref, atol=1.e-12*np.max(abs(ref)), rtol=0.)
+
+    compare_sync_interval(exe, out, cfg, first, model, keys)
+
+    # Fine cells now touch the aquifer. A balanced column must stay at rest.
+    overlap = layered_aquifers(dim)
+    overlap['ic'].update(layer_mattypes='[2, 1, 0]', temperature_anomaly_amplitude='0',
+                         pore_pressure_value='0')
+    overlap['mat']['hydraulic_perm'] = '[1e-13, 1e-13, 0]'
+    overlap['bc'].update(hbc_val_x0='0', hbc_val_x1='0')
+    overlap['sim'].update(max_steps='3')
+    wet = run_model(exe, out, overlap, 'overlap')
+    assert 'Local wave substeps' in (out/'overlap.log').read_text()
+    for key in ('velocity', 'pore pressure'):
+        assert not np.any(wet.read_field(wet.frames[-1], key))
+
+
+def compare_sync_interval(exe, out, cfg, first, model, keys):
+    """Separate local sampling error from the common time discretization."""
+    dim = model.ndims
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='joint',
+                      restarting_from_frame=str(first-1))
+    duration = model.time[first]-model.time[first-1]
+    cfg['control'].update(local_time_stepping='false', hydraulic_dt_multiplier='1')
+    solutions = []
+    for steps in (1, 4, 8, 16):
+        cfg['control']['fixed_dt'] = repr(float(duration/steps))
+        cfg['sim'].update(max_steps=str(first-1+steps), output_step_interval=str(steps))
+        m = run_model(exe, out, cfg, f'uniform{steps}')
+        np.testing.assert_allclose(m.time[-1], model.time[first], rtol=1.e-12)
+        solutions.append(m)
+    for key in keys:
+        single, a, b, c = (m.read_field(m.frames[-1], key) for m in solutions)
+        changes = np.linalg.norm(c-model.read_field(first-1, key))
+        local = model.read_field(first, key)
+        assert changes > 0.
+        error = [np.linalg.norm(v-c)/changes for v in (local, single, a, b)]
+        extra = np.linalg.norm(local-single)/changes
+        print('joint errors', dim, key, changes, extra, *error)
+        # Compare both time integrators to the same refined solution.
+        # A centered update may cross it relative to the one-sided step.
+        assert error[0] < min(.01, error[1]), (key, error)
+        assert error[3] < error[2] < error[1], (key, error)
+
+
+def wave_controls(exe, out):
     cfg = graded_mesh()
     cfg['sim'].update(max_steps='10', output_step_interval='10')
     cfg['control'].update(local_time_stepping='true', has_PT='true')
@@ -283,11 +542,12 @@ def fallback(exe, out):
     cfg['control']['local_wave_max_substeps'] = '4'
     cfg['mat'].update(num_materials='2', phase_change_option='101')
     m = run_model(exe, out, cfg, 'phase')
-    assert 'Local steps' not in (out/'phase.log').read_text()
+    assert 'Local wave substeps' in (out/'phase.log').read_text()
     cfg['control']['local_time_stepping'] = 'false'
     ref = run_model(exe, out, cfg, 'reference')
-    assert m.time[-1] == ref.time[-1]
-    print('PT and phase-change guards OK')
+    assert ref.time[-1] < m.time[-1] <= 4*ref.time[-1]
+    assert np.isfinite(m.read_field(1, 'stress')).all()
+    print('explicit wave controls and phase change OK')
 
 
 if __name__ == '__main__':
@@ -297,9 +557,19 @@ if __name__ == '__main__':
     parser.add_argument('--ndims', type=int, required=True, choices=(2,3))
     args = parser.parse_args()
     pulse(args.exe, args.out/'wave', False)
+    pulse(args.exe, args.out/'heat', True)
     wave_polynomial(args.exe, args.out/'polynomial')
     aging(args.exe, args.out/'aging')
     aging(args.exe, args.out/'yield', True)
-    fallback(args.exe, args.out/'fallback')
-    moving_mesh_fallback(args.exe, args.out/'moving')
+    coupled(args.exe, args.out/'coupled')
+    undrained_wave(args.exe, args.out/'undrained', args.ndims)
+    retention = SaturationLaw('van_genuchten', 2e-4, 1.6, .1)
+    undrained_wave(args.exe, args.out/'partial', args.ndims, retention)
+    undrained_wave(args.exe, args.out/'linear', args.ndims, retention, linear=True)
+    undrained_wave(args.exe, args.out/'mixed', args.ndims, retention, mixed=True)
+    moving_wet_waves(args.exe, args.out/'drift', args.ndims)
+    coupled_waves(args.exe, args.out/'joint', args.ndims)
+    surface(args.exe, args.out/'surface')
+    wave_controls(args.exe, args.out/'controls')
+    moving_plastic_waves(args.exe, args.out/'moving')
     remesh_restart(args.exe, args.out/'remesh')

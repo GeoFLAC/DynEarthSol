@@ -738,7 +738,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.local_wave_max_substeps", opt::value<int>(&p.control.local_wave_max_substeps)->default_value(2),
          "Maximum local wave steps per explicit interval (2 to 4). Other local rates keep their own clocks.")
         ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
-         "Use local explicit steps where the wave limit varies across the mesh.")
+         "Use local explicit steps for waves, friction, conduction and Darcy heat transport. "
+         "Coupled waves use two steps within the pressure and material limits.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
