@@ -137,6 +137,9 @@ def check_overlap_moments(dimension, exe, unit, pairs, expected):
     # Discarding separated candidate pairs must preserve the integrated moments.
     visited = overlap_output(exe, pairs, '--visit')
     np.testing.assert_allclose(visited, both, rtol=2e-10, atol=2e-12)
+    # The same hint can be an unchanged cell, a partial donor or disjoint.
+    hinted = overlap_output(exe, pairs, '--hint')
+    np.testing.assert_allclose(hinted, first, rtol=2e-10, atol=2e-12)
     n = dimension+1
     np.testing.assert_array_equal(first[:, 0], volume)
     np.testing.assert_array_equal(both[:, :1+n*n], np.column_stack((volume, product.reshape(-1, n*n))))

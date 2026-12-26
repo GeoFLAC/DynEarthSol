@@ -766,6 +766,7 @@ void nearest_neighbor_interpolation(Variables &var,
             var.shear_heating_rate = power;
         }
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
+        if (!is_surface) rs.nearest_old_cell.swap(idx);
     }
 
 }

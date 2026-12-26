@@ -546,7 +546,11 @@ The stress of rheologies with a viscous part is instead
 recovered by superconvergent patch recovery through the nodes. Experimental options
 (`mesh.conservative_plstrain_remap`, `_material_remap`, `_radiogenic_remap`,
 `_temperature_remap`) replace these by the conservative overlap transfer of
-(C13-43)–(C13-45) on exact simplex intersections. With several materials, finite-density
+(C13-43)–(C13-45) on exact simplex intersections. For dry temperature and
+centered stress alone, the nearest old cell suffices if its vertices
+match and its intersection covers the receiving volume within tolerance.
+Transfers of material fractions and pore inventories still use the full
+overlap list. With several materials, finite-density
 surface diffusion requires `mesh.conservative_material_remap`. DES enables it when omitted
 and rejects an explicit `false`. For a piecewise-constant cell average, such as
 plastic strain, material fractions or radiogenic heat, it is
