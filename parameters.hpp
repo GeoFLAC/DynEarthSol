@@ -2,6 +2,7 @@
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <limits>
@@ -1135,6 +1136,11 @@ struct Variables {
     int info_display_next_step;
     Time func_time;
     Output *output = nullptr;
+    // Of field_table.hpp, only in a build with fieldcheck=1:
+    int_vec *stale_fields = nullptr;   // one mark per member and row of UPDATE_CALLS
+    struct FieldWatch *field_watch = nullptr;
+    // The checksum of each input when a derived field was computed from it, by row of INPUTS.
+    std::vector<std::uint64_t> *input_sums = nullptr;
 
     int nnode;
     int nelem;

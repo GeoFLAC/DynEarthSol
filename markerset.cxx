@@ -9,6 +9,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "barycentric-fn.hpp"
 #include "binaryio.hpp"
 #include "markerset.hpp"
@@ -1812,6 +1813,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
     delete var.elemmarkers;
     delete var.markers_in_elem;
     create_elemmarkers( param, var );
+    mark_carried(var, {FIELD(markersets)});
 
     // Locating markers in new elements
     {

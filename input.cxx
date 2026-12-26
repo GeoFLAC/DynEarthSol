@@ -12,6 +12,7 @@
 #include "parameters.hpp"
 #include "fields.hpp"
 #include "matprops.hpp"
+#include "output.hpp"
 #include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
 #include "utils.hpp"
@@ -2397,7 +2398,7 @@ static void read_side_bcs(const opt::Registry &vm, Param &p)
 
 #ifdef USEMPI
 // The values of the options that choose code inside the distributed kernels, each
-// checked against the MPI backend: its fields are in mpi_local_fields.hpp and
+// checked against the MPI backend: its fields are in an MPI_ section of field_table.hpp and
 // tests/functional/mpi compares it with a serial run. An MPI build refuses any other
 // value, which would otherwise run without the fields it needs on the compute ranks.
 // Add a value here only once it passes those checks (doc/mpi.md, "Adding a
@@ -4104,6 +4105,8 @@ void get_input_parameters(const char* filename, Param& p)
             ;
         // The patterns are split across literals: a whole copy in .rodata would surface as a
         // stray match in the very extraction they describe.
+        std::cout << "\nFields of a run, their datasets and the functions that it must call:\n"
+                     "    ./" << exe << " --list-fields\n";
         std::cout << "\nBuild snapshot:\n"
                      "  The build identity is embedded in the executable. A run\n"
                      "  prints it at start ([build][...] lines) unless\n"
@@ -4117,6 +4120,10 @@ void get_input_parameters(const char* filename, Param& p)
                   << "in :$/,/^build\\.code-changes\\.e" << "nd   :$/p'\n";
         // Not die(): that prints an "[DES exit N] <category>" banner meant for
         // failures, and --help is a successful run with nothing to diagnose.
+        std::exit(EXIT_OK);
+    }
+    if (std::strcmp(filename, "--list-fields") == 0) {
+        print_field_table(std::cout);
         std::exit(EXIT_OK);
     }
     read_parameters_from_file(filename, cfg);

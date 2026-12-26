@@ -42,6 +42,11 @@ Three cadences therefore exist: every step, every 10 steps (the "slow" updates: 
 changes and, when no other branch has chosen it, the next time step), and every quality
 check (surface marker correction, remeshing and the end of an averaging window).
 
+`dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
+fields that each one changes, and for each field the steps in which it can change. A build with
+`fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
+step or a call that the field's row does not name; see [field-table.md](field-table.md).
+
 ## 2.1 Equation of motion
 
 The momentum balance (C13-1) is solved in Lagrangian form on linear triangles (2D) or

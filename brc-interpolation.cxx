@@ -7,6 +7,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 
 #include "barycentric-fn.hpp"
 #include "geometry.hpp"
@@ -562,6 +563,14 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
         new_stressyy_n = std::make_unique<double_vec>(n);
         interpolate_field(brc, el, old_connectivity, *rs.stressyy_n, *new_stressyy_n, n);
     }
+
+    mark_carried(var, {FIELD(init_elem_size_n), FIELD(refined_elem_size_n), FIELD(vel),
+                       FIELD(vel_highpass_mean), FIELD(coord0)});
+    // The hydraulic and conservative remaps correct these later in remesh().
+    if (!param.control.has_hydraulic_diffusion)
+        mark_carried(var, {FIELD(ppressure), FIELD(pending_pressure_drop)});
+    if (!param.mesh.conservative_temperature_remap && !var.fixed_stress_buffer)
+        mark_carried(var, {FIELD(temperature)});
 
     delete var.temperature;
     var.temperature = new_temperature;

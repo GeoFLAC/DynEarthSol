@@ -9,6 +9,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "hydraulics.hpp"
@@ -358,7 +359,7 @@ void clear_inactive_pressure_nodes(const Variables &var)
     if (!var.mat->has_nonporous_material) return;
     #pragma acc wait
     for (int n = 0; n < var.nnode; ++n)
-        if ((*var.nodal_pressure_storage)[n] == 0) (*var.ppressure)[n] = (*var.pending_pressure_drop)[n] = 0;
+        if (!hydraulic_node(n, var)) (*var.ppressure)[n] = (*var.pending_pressure_drop)[n] = 0;
 }
 
 void reset_hydraulic_assembly(const Param &param, Variables &var)
@@ -648,6 +649,7 @@ void place_well_screens(const Param &param, Variables &var, const double_vec *en
 
 void assemble_well_source(const Param &param, const Variables &var)
 {
+    MARK_CALL(var);
     if (!param.control.has_hydraulic_diffusion || param.bc.num_wells == 0) return;
     #pragma acc wait
     const BC &bc = param.bc;
@@ -738,6 +740,7 @@ void validate_hydraulic_boundaries(const Param &param, const Variables &var)
 void initial_hydrostatic_state(const Param &param, const Variables &var,
                                double_vec &ppressure, double_vec &pending_pressure_drop)
 {
+    MARK_CALL(var);
     const auto boundary_value = hydraulic_boundary_values(param, var, 0, 0);
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
@@ -928,6 +931,7 @@ static void commit_plastic_pore_content(const Variables &var)
 void update_porosity(const Param &param, const Variables &var)
 {
     if (!var.pore_strain) return;
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Porosity, var)) return;
 #endif
@@ -979,9 +983,10 @@ void update_porosity(const Param &param, const Variables &var)
     if (!hydraulic_strain_form(param)) commit_plastic_pore_content(var);
 }
 
-void update_old_mean_stress(const Param& param, const Variables& var, tensor_t& stress,
+void update_old_mean_stress(const Param& param, const Variables& var, const tensor_t& stress,
                    double_vec& old_mean_stress)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::OldMeanStress, var, 0.0)) return;
 #endif
@@ -1414,8 +1419,9 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
 
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &p, double_vec &dp, double_vec &rate,
-                         elem_cache &work, tensor_t &stress, double_vec &old_stress)
+                         elem_cache &work, const tensor_t &stress, const double_vec &old_stress)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PorePressure, var, 0.0)) return;
 #endif
@@ -1975,6 +1981,9 @@ static double elastic_shear_norm(const Variables &var, int e, double shear)
 void HydraulicStep::begin(const Param &param, const Variables &var)
 {
     if (!var.fixed_stress_buffer && !var.recoverable_dilation) return;
+    MARK_CALL(var);
+    // The predictor of the opening keeps its storage there until the next compute_mass().
+    if (hydraulic_dilation_predictor(param,var)) mark_stale(var, {FIELD(nodal_pressure_storage)});
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PoreStart, var)) return;
 #endif
@@ -2216,6 +2225,7 @@ double HydraulicStep::prepare_motion(const Param &param, Variables &var, bool tr
 void HydraulicStep::advance(const Param &param, Variables &var)
 {
     if (!var.fixed_stress_buffer) return;
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::FluidStep, var)) return;
     auto *mpi = var.mpi && var.mpi->in_kernel() ? var.mpi : nullptr;
@@ -3742,6 +3752,8 @@ void ContentRemap::transfer(const Param &param, Variables &var, const array_t &o
                             const conn_t &old_connectivity, bool integrate_first_moments,
                             const CellTransfer &transfer_cells)
 {
+    mark_carried(var, {FIELD(porosity), FIELD(plastic_pore_content),
+                       FIELD(pending_plastic_pore_content)});
     DonorFields donors{old_coordinate, old_connectivity};
     if (!prepare_overlap_transfer(param, var, transfer_cells, donors)) return;
     std::vector<PoreOverlap> pores;
@@ -4044,6 +4056,8 @@ void restore_dual_porosity_matrix_pressure(Variables &var, const std::vector<Con
 
 void ContentRemap::restore(const Param &param, Variables &var, double_vec &pressure_change, const double_vec &inlet_pressure)
 {
+    mark_carried(var, {FIELD(ppressure), FIELD(pending_pressure_drop), FIELD(matrix_pressure),
+                       FIELD(pending_shear_heat)});
     #pragma acc wait
     if (!heat_density.empty()) {
         *var.pending_shear_heat = mapped_heat;
@@ -4076,6 +4090,8 @@ void ContentRemap::restore(const Param &param, Variables &var, double_vec &press
 
 void ContentRemap::restore_pore_volume(const Variables &var) const
 {
+    mark_carried(var, {FIELD(pore_strain), FIELD(structural_porosity), FIELD(new_porosity_at_vertex),
+                       FIELD(water_saturation_in_new_pores)});
     if (var.new_porosity_at_vertex)
         for (int n = 0; n < var.nnode; ++n)
             (*var.water_saturation_in_new_pores)[n] = mapped_capacity[n] > 0 ? std::clamp((*var.water_saturation_in_new_pores)[n]/mapped_capacity[n],0.,1.) : 0.;
@@ -4352,6 +4368,8 @@ void ContentRemap::report_remap_balance(const InventoryBalance &balance) const
 
 void ContentRemap::restore_inventory(const Param &param, Variables &var, const double_vec &inlet_pressure) const
 {
+    mark_carried(var, {FIELD(temperature), FIELD(solid_mass), FIELD(solid_capacity),
+                       FIELD(fixed_stress_buffer), FIELD(pending_temperature)});
     // Close each node independently. Keep its interpolated pressure until the balances pass.
     NodalInventory target(projected);
     const auto volume = lumped_volume(var);

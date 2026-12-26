@@ -933,7 +933,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
 // the same pressure. Before stores the material weights by element.
 void check_saturation_phase_change(const Variables &var, const double_vec &before);
 void update_old_mean_stress(const Param &param, const Variables &var,
-                           tensor_t &stress, double_vec &old_mean_stress);
+                           const tensor_t& stress, double_vec &old_mean_stress);
 
 // pending_pressure_drop is the negative pressure change across one physical interval.
 // hydraulic_strain_form selects the pressure order. tdot and tmp_result
@@ -941,6 +941,6 @@ void update_old_mean_stress(const Param &param, const Variables &var,
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &ppressure, double_vec &pending_pressure_drop,
                          double_vec &tdot, elem_cache &tmp_result,
-                         tensor_t &stress, double_vec &old_mean_stress);
+                         const tensor_t &stress, const double_vec &old_mean_stress);
 
 #endif
