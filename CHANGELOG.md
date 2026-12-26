@@ -442,6 +442,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- Single-GPU remeshing reduces the cost of locating samples in the old mesh.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
