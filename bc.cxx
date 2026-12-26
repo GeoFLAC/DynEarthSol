@@ -15,6 +15,7 @@
 #include "markerset.hpp"
 #include "barycentric-fn.hpp"
 #include "geometry.hpp"
+#include "fields.hpp"
 #include "utils.hpp"
 #ifdef HAS_GOSPL_CPP_INTERFACE
 #include "gospl_driver/gospl-driver.hpp"
@@ -1451,21 +1452,20 @@ static const int min_threaded_loop = 128;
 
 namespace {
 
-    void simple_diffusion(const Variables& var)
+    // The horizontal projection stays fixed throughout the surface update.
+    // Bound the moved operator from the same projected gradients used
+    // for the flux. Only owners contribute nodal extrema.
+    double simple_diffusion(const Variables& var, int owned, double dt, bool first,
+                            double& rate_bound)
     {
         PROFILE_RANGE_DETAIL(__FUNCTION__);
-        /* Diffusing surface topography to simulate the effect of erosion and
-         * sedimentation.
-         */
-
+        double peak = 0, bound = 0;
 #ifndef ACC
-        #pragma omp parallel default(none) shared(var,NODE_OF_FACET) if(var.surfinfo.ntop >= min_threaded_loop)
+        #pragma omp parallel default(none) shared(var) firstprivate(owned,dt,first) reduction(max:peak,bound) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
         {
             const array_t& coord = *var.coord;
             const int_vec& top_nodes = *var.surfinfo.top_nodes;
-
-            const auto& top = *(var.bfacets[iboundz1]);
 
             const int ntop = var.surfinfo.ntop;
             // 3D diffuses over the top facets, 2D over the segments between consecutive top
@@ -1473,74 +1473,27 @@ namespace {
 #ifdef THREED
             const int nsurf = var.surfinfo.etop;
 #else
-            const int nsurf = ntop - 1;
+            const int nsurf = std::max(0,ntop-1);
 #endif
 
-            double_vec& total_dx = *var.surfinfo.total_dx;
-            double_vec& total_slope = *var.surfinfo.total_slope;
             double_vec& dh = *var.surfinfo.dh;
 
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-            for (int i=0; i<ntop; i++) {
-                total_dx[top_nodes[i]] = 0.;
-                total_slope[top_nodes[i]] = 0.;
-            }
-
-            // loops over all top facets
-#ifndef ACC
-            #pragma omp for
-#endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:bound) async firstprivate(first,owned)
             for (int i=0; i<nsurf; ++i) {
 #ifdef THREED
-                // this facet belongs to element e
-                int e = top[i].first;
-                // this facet is the f-th facet of e
-                int f = top[i].second;
-
-                ConstConnAccessor conn = (*var.connectivity)[e];
-                int idx[NODES_PER_FACET];
-                for (int j=0; j<NODES_PER_FACET; ++j)
-                    idx[j] = conn[NODE_OF_FACET[f][j]];
-
-                ConstArrayIndirectAccessor coord_f = var.coord->view_const(idx);
-
-                double projected_area;
-                {
-                    // normal vector of this facet
-                    double normal[NDIMS];
-
-                    // two vectors n0-n1 and n0-n2
-                    // n is the cross product of these two vectors
-                    // the length of n is 2 * triangle area
-                    double x01, y01, z01, x02, y02, z02;
-                    x01 = coord_f[1][0] - coord_f[0][0];
-                    y01 = coord_f[1][1] - coord_f[0][1];
-                    z01 = coord_f[1][2] - coord_f[0][2];
-                    x02 = coord_f[2][0] - coord_f[0][0];
-                    y02 = coord_f[2][1] - coord_f[0][1];
-                    z02 = coord_f[2][2] - coord_f[0][2];
-
-                    normal[0] = y01*z02 - z01*y02;
-                    normal[1] = z01*x02 - x01*z02;
-                    normal[2] = x01*y02 - y01*x02;
-
-                    /* the area of this facet is:
-                    *   0.5 * std::sqrt(normal[0]*normal[0] + normal[1]*normal[1] + normal[2]*normal[2])
-                    *
-                    * theta is the angle between this facet and horizontal
-                    *   tan_theta = std::sqrt(normal[0]*normal[0] + normal[1]*normal[1]) / normal[2]
-                    *   cos_theta = normal[2] / (2 * area)
-                    *
-                    * the area projected on the horizontal plane is:
-                    *   projected_area = area * cos_theta = 0.5 * normal[2]
-                    */
-                    projected_area = 0.5 * normal[2];
+                ConstArrayIndirectAccessor coord_f = var.coord->view_const((*var.connectivity_surface)[i]);
+                const double x = coord_f[1][0]-coord_f[0][0], y = coord_f[1][1]-coord_f[0][1];
+                const double u = coord_f[2][0]-coord_f[0][0], v = coord_f[2][1]-coord_f[0][1];
+                const double projected_area = 0.5*(x*v-y*u);
+                if (!(projected_area > 0)) {
+                    bound = std::numeric_limits<double>::infinity();
+                    (*var.etmp)[i] = 1;
+                    for (int j=0; j<NODES_PER_FACET; ++j) (*var.tmp_result)[i][j] = 0;
+                    continue;
                 }
-
                 (*var.etmp)[i] = projected_area;
 
                 double shp2dx[NODES_PER_FACET], shp2dy[NODES_PER_FACET];
@@ -1560,95 +1513,89 @@ namespace {
                     }
                 }
 
+                if (first) {
+                    // In any direction the three projected gradients sum to zero.
+                    // Their squared projections sum to at most twice the largest
+                    // squared norm. The trace can be tighter on thin triangles.
+                    const double trace = D[0][0] + D[1][1] + D[2][2];
+                    const double largest = std::max(D[0][0], std::max(D[1][1], D[2][2]));
+                    bound = std::max(bound, std::min(trace, 2*largest));
+                }
+                double z[NODES_PER_FACET];
+                for (int j=0; j<NODES_PER_FACET; ++j)
+                    z[j] = coord_f[j][2] + (first ? 0. : dh[(*var.surfinfo.elem_and_nodes)[i][j]]);
                 for (int j=0; j<NODES_PER_FACET; j++) {
                     double slope = 0;
                     for (int k=0; k<NODES_PER_FACET; k++)
-                        slope += D[j][k] * coord_f[k][2];
+                        slope += D[j][k] * z[k];
                     (*var.tmp_result)[i][j] = slope * projected_area;
                 }
 #else
-                /* The 1D diffusion operation is implemented ad hoc, not using FEM
-                * formulation (e.g. computing shape function derivation on the edges).
-                */
-                int n0 = top_nodes[i];
-                int n1 = top_nodes[i+1];
-
-                double dx = std::fabs(coord[n1][0] - coord[n0][0]);
+                const int n0 = top_nodes[i], n1 = top_nodes[i+1];
+                if (n0 >= owned && n1 >= owned) continue;
+                const double dx = std::fabs(coord[n1][0] - coord[n0][0]);
+                if (!(dx > 0)) {
+                    bound = std::numeric_limits<double>::infinity();
+                    (*var.etmp)[i] = 1;
+                    for (int j=0; j<NODES_PER_FACET; ++j) (*var.tmp_result)[i][j] = 0;
+                    continue;
+                }
+                if (first) bound = std::max(bound, 2/(dx*dx));
+                const double z0 = coord[n0][1] + (first ? 0. : dh[i]);
+                const double z1 = coord[n1][1] + (first ? 0. : dh[i+1]);
                 (*var.etmp)[i] = dx;
-
-                (*var.tmp_result)[i][0] = -(coord[n1][1] - coord[n0][1]) / dx;
-                (*var.tmp_result)[i][1] = (coord[n1][1] - coord[n0][1]) / dx;
+                (*var.tmp_result)[i][0] = -(z1-z0)/dx;
+                (*var.tmp_result)[i][1] = (z1-z0)/dx;
 #endif
             }
 
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:peak) async firstprivate(first,owned,dt)
             for (int i=0; i<ntop; ++i) {
-                int n = top_nodes[i];
+                const int n = top_nodes[i];
+                if (n >= owned) continue;
+                double measure = 0, slope = 0;
 #ifdef THREED
-                const int nsurf_sup = var.surfinfo.support_surf.size(i);
-                const int* surf_sup = var.surfinfo.support_surf.patch(i);
-
-                for (int j=0; j<nsurf_sup; ++j) {
-                    int k = surf_sup[j];
-                    total_dx[n] += (*var.etmp)[k];
-
-                    // this facet belongs to element e
-                    int e = top[k].first;
-                    // this facet is the f-th facet of e
-                    int f = top[k].second;
-
-                    ConstConnAccessor conn = (*var.connectivity)[e];
-                    int n0 = conn[NODE_OF_FACET[f][0]];
-                    int n1 = conn[NODE_OF_FACET[f][1]];
-                    int n2 = conn[NODE_OF_FACET[f][2]];
-
-                    const int nn[NODES_PER_FACET] = {n0, n1, n2};
-
+                const int count = var.surfinfo.support_surf.size(i);
+                const int* patch = var.surfinfo.support_surf.patch(i);
+                for (int j=0; j<count; ++j) {
+                    const int k = patch[j];
+                    measure += (*var.etmp)[k];
                     for (int m=0; m<NODES_PER_FACET; ++m) {
-                        if (nn[m] == n) {
-                            total_slope[n] += (*var.tmp_result)[k][m];
+                        if ((*var.surfinfo.elem_and_nodes)[k][m] == i) {
+                            slope += (*var.tmp_result)[k][m];
                             break;
                         }
                     }
                 }
 #else
-                if (i == 0) {
-                    total_dx[n] = (*var.etmp)[i];
-                    total_slope[n] = (*var.tmp_result)[i][0];
-                } else if (i == ntop-1) {
-                    total_dx[n] = (*var.etmp)[i-1];
-                    total_slope[n] = (*var.tmp_result)[i-1][1];
-                } else {
-                    total_dx[n] = (*var.etmp)[i-1] + (*var.etmp)[i];
-                    total_slope[n] = (*var.tmp_result)[i-1][1] + (*var.tmp_result)[i][0];
+                if (i > 0) {
+                    measure += (*var.etmp)[i-1];
+                    slope += (*var.tmp_result)[i-1][1];
+                }
+                if (i+1 < ntop) {
+                    measure += (*var.etmp)[i];
+                    slope += (*var.tmp_result)[i][0];
                 }
 #endif
-            }
-
-#ifndef ACC
-            #pragma omp for
+                const double old = first ? 0. : dh[i];
+                double conv = var.surfinfo.surf_diff * dt * slope / measure;
+#ifndef THREED
+                const double z = coord[n][1]+old;
+                if (z > var.surfinfo.base_level && conv > 0.)
+                    conv *= var.surfinfo.diff_ratio_terrig;
+                else if (z <= var.surfinfo.base_level && conv < 0.)
+                    conv *= var.surfinfo.diff_ratio_marine;
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-            for (int i=0; i<ntop; ++i) {
-                // we don't treat edge nodes specially, i.e. reflecting bc is used for erosion.
-                int n = top_nodes[i];
-                double conv =  var.surfinfo.surf_diff * var.dt * total_slope[n] / total_dx[n];
-    #ifdef THREED
-                dh[i] -= conv;
-    #else
-                if ( coord[n][1] >  var.surfinfo.base_level && conv > 0.) {
-                    dh[i] -= var.surfinfo.diff_ratio_terrig * conv;
-                } else if ( coord[n][1] <= var.surfinfo.base_level && conv < 0. ) {
-                    dh[i] -= var.surfinfo.diff_ratio_marine * conv;
-                } else {
-                    dh[i] -= conv;
-                }
-    #endif
+                dh[i] = old - conv;
+                peak = std::max(peak, std::fabs(dh[i]));
             }
         }
+        #pragma acc wait
+        rate_bound = bound;
+        return peak;
     }
 
 
@@ -2290,9 +2237,9 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
         double new_volumes = compute_volume(coord1);
         // With finite-density flow the material update has already swapped
         // the volumes. Scale the previous volume by surface growth alone.
-        const bool material_step = var.fixed_stress_buffer && mix_porosity && var.steps != 0;
-        const double rdv = new_volumes / (material_step ? volume[e] : (*var.volume_old)[e]);
-        (*var.volume_old)[e] = (material_step ? (*var.volume_old)[e] : volume[e]) * rdv;
+        const bool use_material_volumes = var.fixed_stress_buffer && mix_porosity && var.steps != 0;
+        const double rdv = new_volumes / (use_material_volumes ? volume[e] : (*var.volume_old)[e]);
+        (*var.volume_old)[e] = (use_material_volumes ? (*var.volume_old)[e] : volume[e]) * rdv;
         volume[e] = new_volumes;
         mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
                              mix_fractions, sediment, nmat, hydraulic);
@@ -2367,7 +2314,48 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     }
 }
 
-double compute_surface_dh(const Param& param, const Variables& var)
+// For MPI, the master mesh may also execute this function on the host.
+static double integrate_surface_diffusion(const Param& param, const Variables& var, bool distributed)
+{
+    const int owned = distributed ? mpi_node_end(var) : var.nnode;
+    const double kappa = max_surface_diffusivity(param);
+    double limits[2] = {};
+    int steps = 1;
+    for (int k=0; k<steps; ++k) {
+        const bool first = k == 0;
+        double bound = 0;
+        limits[0] = simple_diffusion(var, owned, var.dt/steps, first, bound);
+        limits[1] = bound;
+#ifdef USEMPI
+        if (distributed && (first || k+1 == steps))
+            var.mpi->maximum(limits, first ? 2 : 1);
+#endif
+        if (first) {
+            if (!std::isfinite(limits[1]))
+                die(EXIT_MESH_QUALITY, "Invalid horizontal projection of a surface facet.");
+            // The first pass already computed the full Euler increment.
+            // Keep each Euler mode in [0,1]. At the stability endpoint
+            // the shortest wave would alternate forever without decaying.
+            if (limits[1] > 0 && kappa > 0)
+                steps = explicit_substeps(var.dt, 1/(kappa*limits[1]),
+                                          "Too many explicit surface diffusion steps.");
+            if (steps > 1) {
+#ifndef ACC
+                #pragma omp parallel for default(none) shared(var) firstprivate(steps,owned)
+#endif
+                #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(steps,owned)
+                for (int i=0; i<var.surfinfo.ntop; ++i)
+                    if ((*var.surfinfo.top_nodes)[i] < owned) (*var.surfinfo.dh)[i] /= steps;
+            }
+        }
+#ifdef USEMPI
+        if (distributed) var.mpi->share_surface_dh();
+#endif
+    }
+    return limits[0];
+}
+
+static double compute_surface_dh(const Param& param, const Variables& var)
 {
     double dh_time = var.dt;
 #ifndef ACC
@@ -2379,11 +2367,8 @@ double compute_surface_dh(const Param& param, const Variables& var)
 
     switch (param.control.surface_process_option) {
     case 0:
-        // no surface process
-        break;
     case 1:
-        simple_diffusion(var);
-        break;
+        return var.dt;
 #ifdef HAS_GOSPL_CPP_INTERFACE
     case 11:
         dh_time = 0;
@@ -2401,7 +2386,7 @@ double compute_surface_dh(const Param& param, const Variables& var)
 #ifdef THREED
         die(EXIT_UNSUPPORTED_DIM, "3D deposition of sediment processes is not ready yet.");
 #else
-        simple_diffusion(var);
+        if (var.surfinfo.surf_diff > 0) integrate_surface_diffusion(param, var, false);
         if (var.steps != 0) {
             terrigenous_deposition(param, var);
             if (param.control.hemipelagic_sedimentation_rate > 0. || param.control.pelagic_sedimentation_rate > 0.)
@@ -2416,7 +2401,7 @@ double compute_surface_dh(const Param& param, const Variables& var)
     return dh_time;
 }
 
-void correct_boundary_nodes(const Variables& var, array_t& coord)
+static void correct_boundary_nodes(const Variables& var, array_t& coord)
 {
 #ifndef ACC
     #pragma omp parallel default(none) shared(var, coord) if(var.surfinfo.ntop >= min_threaded_loop)
@@ -2454,7 +2439,7 @@ void correct_boundary_nodes(const Variables& var, array_t& coord)
     }
 }
 
-void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo)
+static void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo)
 {
     if (param.control.surface_process_option == 0) {
         #pragma acc wait
@@ -2481,6 +2466,22 @@ void update_max_surface_speed(const Param& param, const Variables& var, double d
     #pragma acc wait
 
     surfinfo.max_surf_vel = maxdh / dh_time;
+}
+
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, bool distributed)
+{
+    if (param.control.surface_process_option == 1 && surfinfo.surf_diff > 0) {
+        // The diffusion steps already reduced the net displacement over all ranks.
+        const double peak = integrate_surface_diffusion(param, var, distributed);
+        correct_boundary_nodes(var, coord);
+        #pragma acc wait
+        surfinfo.max_surf_vel = peak / var.dt;
+        return;
+    }
+    const double dh_time = compute_surface_dh(param, var);
+    if (param.control.surface_process_option != 0) correct_boundary_nodes(var, coord);
+    update_max_surface_speed(param, var, dh_time, surfinfo);
 }
 
 static bool boundary_moves_pending(const Variables& var)
@@ -2542,8 +2543,8 @@ void correct_pending_markers(const Param& param, Variables& var)
 
 // All that follows from a boundary node that moves apart from the rock: the node itself and the
 // elements that touch it every step, their markers at a mesh check.
-static void correct_boundaries(const Param& param, const Variables& var, array_t& coord, tensor_t& stress,
-                               tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
+static void correct_boundaries(const Param& param, const Variables& var, array_t& coord, SurfaceInfo& surfinfo,
+                               tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
                                double_vec& volume, std::vector<MarkerSet*> &markersets,
                                int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                                double *pore_volume_fractions)
@@ -2554,19 +2555,19 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
                              var.steps % param.mesh.quality_check_step_interval == 0;
     // With no moving node the element correction changes nothing, but on a marker step it puts
     // the volume at the present coordinates in volume for the marker updates.
-    const bool correct = nodes_move || marker_step;
-    const bool material_step = var.fixed_stress_buffer && nodes_move && var.steps != 0;
-    if (correct && !material_step) save_boundary_volumes(var, elems, *var.volume_old);
-    if (nodes_move) correct_boundary_nodes(var, coord);
-    if (correct)
+    const bool update_top_elements = nodes_move || marker_step;
+    const bool use_material_volumes = var.fixed_stress_buffer && nodes_move && var.steps != 0;
+    if (update_top_elements && !use_material_volumes) save_boundary_volumes(var, elems, *var.volume_old);
+    update_surface_topography(param, var, coord, surfinfo);
+    if (update_top_elements)
         correct_boundary_elements(param, var, elems, volume, stress, strain, strain_rate, plstrain,
                                   pore_volume_fractions);
     // The main loop rebuilds the serpentinization grid on marker maintenance steps.
     if (marker_step)
         correct_boundary_markers(param, var, elems, volume, markersets, elemmarkers, markers_in_elem);
     // Last: the marker updates read the volume after the move.
-    if (correct && !material_step) restore_boundary_volumes(var, elems, volume);
-    if (material_step) {
+    if (update_top_elements && !use_material_volumes) restore_boundary_volumes(var, elems, volume);
+    if (use_material_volumes) {
         #pragma acc wait   // The host reads the composition and pore targets.
     }
 }
@@ -2598,10 +2599,8 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
-    const double dh_time = compute_surface_dh(param, var);
-    correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume,
+    correct_boundaries(param, var, coord, surfinfo, stress, strain, strain_rate, plstrain, volume,
                        markersets, elemmarkers, markers_in_elem, pore_volume_fractions);
-    update_max_surface_speed(param, var, dh_time, surfinfo);
     // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
     // remesh takes dh / dt for the speed of the surface.
     if (param.control.surface_process_option == 11)

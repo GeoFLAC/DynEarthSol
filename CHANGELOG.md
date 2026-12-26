@@ -836,6 +836,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   six steps of a test model ([#221]).
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
+- The adaptive time step accounts for explicit surface diffusion on the
+  horizontal projection. If the surface shrinks or a prescribed interval
+  is too large, only diffusion takes smaller steps so short waves decay
+  without reversing sign. Old checkpoints keep a saved interval shorter
+  than the new limit.
+- Surface diffusion stops if a segment has zero horizontal width in 2D
+  or a triangle has nonpositive oriented projected area in 3D.
 - Basal restoration continues capillary pressure into newly added material
   that is unsaturated at the donor pressure. Saturated extensions retain the
   hydrostatic pressure increase. Prescribed face pressure is applied

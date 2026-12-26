@@ -18,7 +18,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
-from des_test_utils import compare_continuation, digest, fields, mesh_measures, read_config, roller_free, run_des
+from des_test_utils import (checkpoint_arrays, compare_continuation, digest,
+                            fields, mesh_measures, read_config, roller_free, run_des, simplex_gradients)
 
 BULK, SHEAR, DENSITY = 2e7, 1e7, 2650.
 
@@ -90,6 +91,83 @@ def check_interval(folder, cfg, model):
     return result
 
 
+def diffusion_dt(folder, name, model, c):
+    frame = model.frames[0]
+    # Read the projected surface directly and invert the P1 basis.
+    data = checkpoint_arrays(folder/f'{name}.save.{frame:06d}', ('segment', 'segflag'))
+    top = data['segment'].reshape(-1, model.ndims)[(data['segflag'] & 32) != 0]
+    x = model.read_field(frame, 'coordinate')[:, :-1]
+    if model.ndims == 2:
+        nodes = np.unique(top)
+        order = nodes[np.argsort(x[nodes, 0])]
+        top = np.column_stack((order[:-1], order[1:]))
+    gradients = simplex_gradients(x, top)
+    height2 = 1 / np.sum(gradients**2, axis=2).max()
+    kappa = c.getfloat('surface_diffusivity')
+    if model.ndims == 2:
+        kappa *= max(1., c.getfloat('surf_diff_ratio_terrig'), c.getfloat('surf_diff_ratio_marine'))
+    return .5*height2 / kappa * c.getfloat('dt_fraction')
+
+
+def surface_diffusion(executable, folder):
+    import h5py
+
+    cfg = config()
+    c = cfg['control']
+    c.update(has_PT='false', has_moving_mesh='true', fixed_dt='0', surface_process_option='1',
+             surface_diffusivity='10', surf_diff_ratio_terrig='2', surf_diff_ratio_marine='3')
+    result = {}
+
+    def check(name, source=None):
+        model = run(executable, folder, cfg, name, 2, source)
+        if (c.getfloat('fixed_dt') or c.getint('surface_process_option') == 0
+                or not c.getboolean('has_moving_mesh')):
+            expected = expected_dt(cfg, mesh_measures(model)[1])
+        else:
+            expected = diffusion_dt(folder, name, model, c)
+        a, b = scan_frames(str(folder/name))[:2]
+        interval = b['time'] - a['time']
+        np.testing.assert_allclose(interval, expected, rtol=2e-13, atol=2e-15)
+        result[name] = interval
+        return model.ndims
+
+    dimension = check('fresh')
+    c.update(surface_diffusivity='100', surf_diff_ratio_terrig='5')
+    check('resumed', folder/'fresh')
+    # Older frames had no surface limit. The saved interval is too large here.
+    path = folder/'fresh.save.000001.vtkhdf'
+    for version, size in ((2, 13), (1, 11)):
+        with h5py.File(path, 'r+') as f:
+            if version == 2:
+                assert f['dt controls version'][0] == 3 and f['dt controls'].size == 14
+            f['dt controls version'][...] = version
+            controls = f['dt controls'][:size]
+            del f['dt controls'], f['Checkpoint/dt controls']
+            f['dt controls'] = controls
+            f['Checkpoint/dt controls'] = f['dt controls']
+        check(f'v{version}', folder/'fresh')
+        # An old checkpoint may also carry a tighter, transient accuracy limit.
+        with h5py.File(path, 'r+') as f:
+            saved = f['dt'][0]
+            short = min(saved, result['resumed'])*.25
+            f['dt'][...] = short
+        run(executable, folder, cfg, f'short-v{version}', 2, folder/'fresh')
+        a, b = scan_frames(str(folder/f'short-v{version}'))[:2]
+        np.testing.assert_allclose(b['time']-a['time'], short, rtol=1e-11, atol=2e-15)
+        with h5py.File(path, 'r+') as f:
+            f['dt'][...] = saved
+    if dimension == 2:
+        c.update(surface_process_option='102')
+        check('with-deposition')
+    c.update(surface_process_option='1', fixed_dt='1e-6')
+    check('fixed')
+    c.update(fixed_dt='0', surface_process_option='0')
+    check('disabled')
+    c.update(has_moving_mesh='false', surface_process_option='1')
+    check('stationary')
+    return result
+
+
 def changed_boundary(executable, folder):
     cfg = config()
     cfg['control'].update(has_PT='false', characteristic_speed='0', fixed_dt='0')
@@ -151,6 +229,8 @@ def main():
         except AssertionError:
             report['failure'] = name;save();raise
         report['cases'].append(dict(name=name,**result));save()
+    report['cases'].append(dict(name='surface-diffusion',
+                                **surface_diffusion(executable, output/'surface-diffusion')))
     report['cases'].append(dict(name='boundary-velocity',
                                 **changed_boundary(executable, output/'boundary-velocity')))
     assert digest(executable) == report['executable_sha256']

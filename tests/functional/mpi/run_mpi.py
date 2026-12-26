@@ -846,6 +846,9 @@ def main():
         "report": ([(10000, 0), (8500, 0), (7600, 800), (6900, -500), (5800, -120), (5200, 600),
                     (4100, -270), (3000, 600), (2000, 20), (1600, 0), (0, 0)], "1000", 10001, True),
     }
+    # The folded profile starts diffusion-limited. The moved surface also
+    # contributes to the mechanical wave limit at the slow dt update.
+    surfaces["folded-dt"] = (*surfaces["overhang"][:2], 10, False)
     for name, (top, resolution, steps, report) in surfaces.items():
         points = [(0, -4000), (10000, -4000)] + top
         facets = ([(0, 1, 16), (1, 2, 2)] + [(i, i + 1, 32) for i in range(2, len(points) - 1)]
@@ -863,8 +866,26 @@ def main():
                            min_angle="8", remeshing_option="0", quality_check_step_interval=str(2 * steps))
         cfg["control"].update(surface_process_option="1", surface_diffusivity="1e-6", has_moving_mesh="yes",
                               is_reporting_terrigenous_info="yes" if report else "no")
+        if name == "folded-dt":
+            cfg["control"].update(surface_diffusivity="1e6", dt_fraction="0.2", inertial_scaling="1e5")
         label = f"surface-{name}"
         reference, _ = run(label + "-parent", cfg, executables["serial"])
+        if name == "folded-dt":
+            import h5py
+            import numpy as np
+            from des_test_utils import simplex_heights
+            control = cfg["control"]
+            for frame in (0, 2):
+                with h5py.File(reference / f"result.save.{frame:06d}.vtkhdf") as f:
+                    top = f["segment"][...][(f["segflag"][...].ravel() & 32) != 0]
+                    coord = f["coordinate"][...]
+                    x = coord[np.unique(top), 0]
+                    diffusion = .5*np.diff(np.sort(x)).min()**2/control.getfloat("surface_diffusivity")
+                    h = simplex_heights(coord, f["connectivity"][...]).min()
+                    speed = max(f["max_vbc_val"][0], .5*f["max_surf_vel"][0])
+                    wave = .5*h/(control.getfloat("inertial_scaling")*speed)
+                    expected = control.getfloat("dt_fraction")*min(diffusion, wave)
+                    np.testing.assert_allclose(f["dt"][0], expected, rtol=1e-12)
         for ranks in (r for r in args.ranks if r > 1):
             current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi"], ranks)
             for frame in range(3):

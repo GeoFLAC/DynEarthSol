@@ -87,6 +87,7 @@ TESTS = [
      'python3 frame_layout.py {exe} 2d-ep-irregular.cfg {out}'),
     ('2', 'frames at the end of a run and after a restart between mesh checks',
      'python3 run_end_frames.py {exe} 2d-ep-irregular.cfg {out}'),
+    ('23', 'time step limits at restart', 'python3 check_restart_dt.py {exe} {out}'),
     ('2', 'explicit and GVS restart continuation', 'python3 check_remesh_restart.py {exe} {out}'),
     ('2', 'monitor CSV restart', 'python3 monitor_restart/run_monitor_restart.py --exe {exe} --threads 1'),
 

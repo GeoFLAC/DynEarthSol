@@ -1040,9 +1040,6 @@ struct SurfaceInfo {
     double_vec *dh;
     double_vec *src_locs;
 
-    double_vec *total_dx;
-    double_vec *total_slope;
-
     int_vec *top_nodes;
     int_vec *top_facet_elems;
 

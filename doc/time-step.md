@@ -124,7 +124,7 @@ interval into as many hydraulic steps as it needs (section 2.6). For automatic s
 $$
 H = c_{\Delta t}\,\min\!\left(
 \frac{h_{\min}}{2 c_1 V},\ \frac{h_{\min}}{2V},\ \frac{\eta_{\min}}{2G},\
-\frac{h_{\min}^2}{2\kappa},\ \Delta t_{\rm hydro},\ \Delta t_{\rm RSF},\ \Delta t_{\rm adv}
+\frac{h_{\min}^2}{2\kappa},\ \Delta t_{\rm hydro},\ \Delta t_{\rm RSF},\ \Delta t_{\rm adv},\ \Delta t_{\rm surf}
 \right) , \tag{6}
 $$
 
@@ -133,14 +133,44 @@ dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat
 or of material 0 under global velocity scaling; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
 time, thermal diffusion, the hydraulic limits below, the change of the
-rate-and-state state variable per step when `control.rsf_dtheta_max` is set, and Darcy heat
-advection. Without global velocity scaling or `control.characteristic_speed`, $V$ in these
+rate-and-state state variable per step when `control.rsf_dtheta_max` is set, Darcy heat
+advection and surface diffusion. Without global velocity scaling or `control.characteristic_speed`, $V$ in these
 terms also covers half the fastest surface speed when surface processes are on; for GoSPL that
 is its change over the last coupling interval, divided by the interval. A prescribed
 `control.fixed_dt` replaces the dynamic value. With global velocity
 scaling, $V$ in the first two terms is $|\mathbf u|_{\max}$, and the elastic limit is kept no
 smaller than $\min_e h_e\big/\!\left(5\sqrt{M_s/\rho}\right)$, the step that the density
 floor of (5) allows.
+
+**Surface diffusion.** On a moving mesh the automatic limit is
+$\Delta t_{\rm surf}=h_s^2/(2\kappa_s)$. Here $h_s$ is the smallest horizontal
+spacing in the stored 2D profile or the minimum altitude of a projected top
+triangle in 3D. $\kappa_s$ includes the largest active erosion or deposition
+multiplier. A stationary mesh or zero diffusivity adds no limit.
+
+After mesh motion, each projected facet contributes its P1 gradient Gram
+matrix $D_f$ weighted by its length or area. DES divides the assembled rows by
+the incident measure. For a segment or triangle let
+
+$$
+B_f = \min\left(\operatorname{tr}D_f,\;2\max_i (D_f)_{ii}\right).
+$$
+
+Both terms bound the largest eigenvalue. The first follows from positive
+semidefiniteness. For the second, project the shape gradients onto any unit
+direction. The two or three projections sum to zero, so the sum of their squares
+is at most twice the largest squared projection. Summing the local bounds
+with the facet measures gives the same bound for the assembled operator in
+the nodal measure norm. In 2D, $\kappa_s$ bounds the active row multipliers.
+
+For an outer interval $H$, including a fixed step, DES takes
+$\max(1,\lceil H\kappa_s\max_f B_f\rceil)$ equal Euler steps. Each frozen
+diffusion mode has amplification in $[0,1]$. A bound of two on the Euler
+diffusion number could leave a short wave oscillating without decay.
+Only elevation evolves inside these steps. Diffusion stops with a mesh error
+if a 2D segment has zero projected width or a 3D facet has nonpositive
+oriented projected area.
+The net height change drives the solid, water and heat exchange once per interval.
 
 The step is recomputed every step with global velocity scaling, evolving porosity or
 finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwise every 10

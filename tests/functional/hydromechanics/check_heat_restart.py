@@ -98,8 +98,8 @@ def legacy_dt_checkpoint(exe, legacy_exe, folder):
     old = checkpoint_arrays(folder/f'legacy.save.{step:06d}', keys)
     new = checkpoint_arrays(folder/f'fresh.save.{step:06d}', keys)
     assert old[keys[0]].item() == 1 and len(old[keys[1]]) == 11
-    assert new[keys[0]].item() == 2 and len(new[keys[1]]) == 13
-    np.testing.assert_array_equal(new[keys[1]], np.r_[old[keys[1]], 0., 0.])
+    assert new[keys[0]].item() == 3 and len(new[keys[1]]) == 14
+    np.testing.assert_array_equal(new[keys[1]], np.r_[old[keys[1]], 0., 0., 0.])
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=legacy.modelname,
                       restarting_from_frame=str(step))
     resumed = heat.run(exe, folder, cfg, 'legacy-resumed')

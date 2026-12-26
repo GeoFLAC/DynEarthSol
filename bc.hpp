@@ -52,14 +52,9 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
 void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
                                tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
                                double *pore_volume_fractions = nullptr);
-// This step's change of each top node by the surface process (surfinfo.dh). Returns the time that
-// the change covers (s): the step, or GoSPL's coupling interval, or 0 in a step without coupling.
-double compute_surface_dh(const Param& param, const Variables& var);
-// Moves the top nodes by surfinfo.dh and accumulates what the marker correction reads.
-void correct_boundary_nodes(const Variables& var, array_t& coord);
-// surfinfo.max_surf_vel, which compute_dt reads: the largest surfinfo.dh over the time DH_TIME that
-// it covers. The speed of GoSPL's last coupling interval holds while DH_TIME is 0.
-void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo);
+// Accumulate the whole surface increment before changing the material inventory.
+void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
+                               SurfaceInfo& surfinfo, bool distributed = false);
 // For a remesh, which clears surfinfo.dhacc: corrects the markers first if it holds moves that they
 // have not seen. The mesh check of the same step has done that, unless the run restarts at a step that
 // was no mesh check in the frame's run.
