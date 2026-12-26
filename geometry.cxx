@@ -1742,6 +1742,19 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
+double_vec dynamic_step_inputs(const Param& param)
+{
+    const Mat& m = param.mat;
+    double_vec v = {static_cast<double>(m.mattype_ref)};
+    for (int i = 0; i < m.nmat; ++i) {
+        v.push_back(m.bulk_modulus[i]);
+        v.push_back(m.shear_modulus[i]);
+        v.push_back(m.rho0[i]);
+        v.push_back(m.alpha[i]);
+    }
+    return v;
+}
+
 double compute_dt(const Param& param, Variables& var)
 {
     const bool fixed_step = param.control.fixed_dt != 0;
@@ -1795,16 +1808,18 @@ double compute_dt(const Param& param, Variables& var)
     // Global max velocity for elements
     double global_max_vem = 0.0;
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
+    // Dynamic runs: half the P-wave crossing time of the stiffest element, which caps the step.
+    double dt_pwave = std::numeric_limits<double>::max();
     int nan_elem_count = 0;
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, dt_pwave) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, dt_pwave) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -1910,6 +1925,11 @@ double compute_dt(const Param& param, Variables& var)
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
+        if (!param.control.is_quasi_static) {
+            double bulk, shear;
+            var.mat->elastic_moduli(e,bulk,shear);
+            dt_pwave = std::min(dt_pwave, 0.5*minh/std::sqrt((bulk + 4.0/3.0*shear)/dry_density));
+        }
 
         if (hydraulic && param.control.has_darcy_heat_advection) {
             double q[NDIMS], norm = 0;
@@ -1973,11 +1993,13 @@ double compute_dt(const Param& param, Variables& var)
     if (var.mpi && var.mpi->in_kernel()) {
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
-                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection};
+                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection,
+                               dt_pwave};
             var.mpi->minimum(limits, std::size(limits));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; dt_hydro_wave=limits[5];
             hydro_wave_length=limits[6]; hydro_wave_floor=limits[7]; dt_thermal_advection=limits[8];
+            dt_pwave=limits[9];
         }
         double maxima[] = {global_max_vem, hydro_diffusivity};
         var.mpi->maximum(maxima, fixed_step ? 1 : 2);
@@ -2034,7 +2056,7 @@ double compute_dt(const Param& param, Variables& var)
         dt_advection = 0.5 * minl / global_max_vem;
         dt_elastic = (param.control.is_quasi_static) ?
         0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
-        0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
+        0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
         dt_elastic = std::max(dt_elastic, global_dt_min);
     }
     else
@@ -2044,6 +2066,10 @@ double compute_dt(const Param& param, Variables& var)
         0.5 * minl / (max_vbc_val * param.control.inertial_scaling) :
         0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
     }
+    // The reference material's estimate can exceed the crossing time of a stiffer element, and
+    // the floor above can raise it further; the P-wave limit has the last word.
+    if (!param.control.is_quasi_static)
+        dt_elastic = std::min(dt_elastic, dt_pwave);
 
 #ifndef ACC
     if (uses_ti)

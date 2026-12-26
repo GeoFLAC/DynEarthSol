@@ -1197,6 +1197,17 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         dt_controls_changed = (!param.control.has_PT && bin.has_array("PT output start time")) ||
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
+    if (!param.control.is_quasi_static && param.control.fixed_dt == 0) {
+        // The saved step holds only for the inputs that capped it.
+        const double_vec current = dynamic_step_inputs(param);
+        bool same = bin.rows("dynamic step inputs") == current.size();
+        if (same) {
+            double_vec saved(current.size());
+            bin.read_array(saved, "dynamic step inputs");
+            same = saved == current;
+        }
+        dt_controls_changed |= !same;
+    }
     int saved_ratio = 1;
     if (bin.has_array("hydraulic timestep ratio"))
         bin.read_scalar(saved_ratio, "hydraulic timestep ratio");

@@ -121,6 +121,8 @@ TESTS = [
      'python3 plane_strain_elastic/run_plane_strain_viscous.py {exe}'),
     ('2', 'plane-strain phase changes read the mean of the three normal stresses',
      'python3 plane_strain_elastic/run_plane_strain_phase_pressure.py {exe}'),
+    ('23', 'dynamic step capped by the stiffest P-wave',
+     'python3 check_dynamic_dt_cap.py {exe} {out} --ndims {nd}'),
     ('2', 'stress of surface elements follows their volume change and growth',
      'python3 surface_volume/check_surface_volume.py {exe}'),
     ('2', 'markers after a restart with another mesh check interval',
