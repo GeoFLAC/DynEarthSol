@@ -7422,17 +7422,21 @@ void ContentRemap::transfer_content_to_porous_cells(const DonorFields &donors)
 
 void ContentRemap::transfer(const Param &param, Variables &var, const array_t &old_coordinate,
                             const conn_t &old_connectivity, bool integrate_first_moments,
-                            const CellTransfer &transfer_cells)
+                            const CellTransfer &transfer_cells, const int_vec *nearest_old_cell)
 {
     DonorFields donors{old_coordinate, old_connectivity};
     if (!prepare_overlap_transfer(param, var, transfer_cells, donors)) return;
     std::vector<PoreOverlap> pores;
 
+    if (fluid || nonlinear || var.porosity || var.pore_strain || var.structural_porosity ||
+        var.new_porosity_at_vertex || var.plastic_pore_content || !heat_density.empty() ||
+        !old_dual_porosity_matrix_content.empty())
+        nearest_old_cell = nullptr;
     visit_cell_overlaps(old_coordinate, old_connectivity, *var.coord, *var.connectivity,
                         fluid || nonlinear, integrate_first_moments,
                         [&](int e, const std::vector<CellOverlap> &overlaps, double covered_volume) {
         project_cell(param, var, donors, transfer_cells, e, overlaps, covered_volume, pores);
-    });
+    }, nearest_old_cell);
     transfer_content_to_porous_cells(donors);
     for (const auto &cell : budget) mapped += cell.target[0];
     old_content.resize(0,false);
