@@ -1444,6 +1444,11 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 }
 
+// OpenMP: a loop over fewer boundary nodes or elements than this runs on one thread, because
+// starting and joining the threads costs more than the loop. From timings of the 2D surface step
+// with 6 threads: 256 is slower than threading every loop at 150 top nodes with g++.
+static const int min_threaded_loop = 128;
+
 namespace {
 
     void simple_diffusion(const Variables& var)
@@ -1454,7 +1459,7 @@ namespace {
          */
 
 #ifndef ACC
-        #pragma omp parallel default(none) shared(var,NODE_OF_FACET)
+        #pragma omp parallel default(none) shared(var,NODE_OF_FACET) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
         {
             const array_t& coord = *var.coord;
@@ -1475,16 +1480,16 @@ namespace {
             double_vec& total_slope = *var.surfinfo.total_slope;
             double_vec& dh = *var.surfinfo.dh;
 
-            // loops over all top facets
 #ifndef ACC
             #pragma omp for
 #endif
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-            for (int i=0; i<var.nnode; i++) {
-                total_dx[i] = 0.;
-                total_slope[i] = 0.;
+            for (int i=0; i<ntop; i++) {
+                total_dx[top_nodes[i]] = 0.;
+                total_slope[top_nodes[i]] = 0.;
             }
 
+            // loops over all top facets
 #ifndef ACC
             #pragma omp for
 #endif
@@ -1647,16 +1652,16 @@ namespace {
     }
 
 
-    void custom_surface_processes(const Variables& var, array_t& coord)
+    // Template for a user's own process: set surfinfo.dh, the change of each top node in this step.
+    void custom_surface_processes(const Variables& var)
     {
         #pragma acc wait // here is not ACC parallelized yet
 
-        const int top_bdry = iboundz1;
-        const int_vec& top_nodes = *var.bnodes[top_bdry];
-        const std::size_t ntop = top_nodes.size();
+        const array_t& coord = *var.coord;
+        const int_vec& top_nodes = *var.surfinfo.top_nodes;
 
         // loops over all top nodes
-        for (std::size_t i=0; i<ntop; ++i) {
+        for (int i=0; i<var.surfinfo.ntop; ++i) {
             int n = top_nodes[i];
 
             // coordinate of this node
@@ -1670,16 +1675,17 @@ namespace {
                 // dh == ....
             }
 
-            coord[n][NDIMS-1] += dh;
+            (*var.surfinfo.dh)[i] = dh;
         }
     }
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
-    void use_gospl(const Param& param, const Variables& var)
+    // Returns the coupling interval that dh covers (s), 0 in a step without coupling.
+    double use_gospl(const Param& param, const Variables& var)
     {
         if (!var.gospl_driver || !var.gospl_driver->is_initialized()) {
             std::cerr << "Error: GoSPL driver is not initialized" << std::endl;
-            return;
+            return 0;
         }
 
         // Accumulate time and steps since last coupling
@@ -1696,14 +1702,15 @@ namespace {
             do_couple = (var.gospl_driver->step_counter >= var.gospl_driver->coupling_frequency);
 
         if (!do_couple)
-            return;  // GoSPL idle this step
+            return 0;  // GoSPL idle this step
 
         // ===== COUPLING STEP =====
         double total_dt = var.gospl_driver->accumulated_dt;
         var.gospl_driver->accumulated_dt = 0.0;
         var.gospl_driver->step_counter   = 0;
 
-        const int_vec& top_nodes = *var.bnodes[iboundz1];
+        #pragma acc wait   // the host reads coord and writes dh below
+        const int_vec& top_nodes = *var.surfinfo.top_nodes;
         const std::size_t ntop = top_nodes.size();
 
         // Only the first event is logged in full, as a check on the setup; later
@@ -1820,20 +1827,19 @@ namespace {
             // coupling cannot continue from it.
             die(EXIT_RUNTIME_GOSPL, "GoSPL run_and_get_erosion failed");
 
-        // Apply dh to all DES surface nodes.
+        // Return dh of all DES surface nodes; the caller moves them.
         // net_erosion contains only erosion+diffusion (uplift stripped in Python);
         // tectonic uplift is already present in DES coords from the mechanical solver.
         // The GoSPL mesh is padded beyond the DES domain (gospl_mesh_padding),
         // so all DES nodes query interior GoSPL nodes, free of boundary artifacts.
         double min_dh = 0, max_dh = 0, sum_dh = 0;
         for (std::size_t i = 0; i < ntop; ++i) {
-            int n = top_nodes[i];
             double dh = net_erosion[i];
             min_dh = std::min(min_dh, dh);
             max_dh = std::max(max_dh, dh);
             sum_dh += dh;
-            (*var.coord)[n][NDIMS-1] += dh;
-            coords[i*3+NDIMS-1]      += dh;  // keep coords in sync for recording below
+            (*var.surfinfo.dh)[i] = dh;
+            coords[i*3+NDIMS-1] += dh;  // keep coords in sync for recording below
         }
 
         // Record end-of-coupling surface coords for next interval's time-averaged velocity.
@@ -1847,6 +1853,7 @@ namespace {
         if (log_event)
             std::cout << "GoSPL: dh [" << min_dh << ", " << max_dh << "]"
                       << " mean=" << sum_dh / ntop << std::endl;
+        return total_dt * SEC_PER_YR;
     }
 #endif
 
@@ -2161,37 +2168,41 @@ namespace {
 }
 
 
-// Writes each top element's volume at the present coordinates into VOLUME. Before the
-// surface move, volume_old holds it for correct_surface_element: volume_old is free for
+// Writes the volume of each element of ELEMS at the present coordinates into VOLUME. Before a
+// boundary moves, volume_old holds it for correct_boundary_elements: volume_old is free for
 // this, as update_mesh swaps it into volume, which compute_volume fills.
-void save_surface_element_volumes(const Variables& var, double_vec& volume)
+void save_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume)
 {
+    const int n = elems.size();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, volume)
+    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int i = 0; i < var.ntop_elems; ++i) {
-        const int e = (*var.top_elems)[i];
+    for (int i = 0; i < n; ++i) {
+        const int e = elems[i];
         volume[e] = compute_volume(var.coord->view_const((*var.connectivity)[e]));
     }
 }
 
-// update_mesh swaps volume into volume_old next, so the top elements' volume_old, which the
-// checkpoint stores, is the volume that correct_surface_element carried. No rheology reads
+// update_mesh swaps volume into volume_old next, so the volume_old of ELEMS, which the
+// checkpoint stores, is the volume that correct_boundary_elements carried. No rheology reads
 // volume/volume_old: the stress updates take the volume change from the strain increment.
-void restore_top_volumes(const Variables& var, double_vec& volume)
+void restore_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume)
 {
+    const int n = elems.size();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, volume)
+    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int i=0; i<var.ntop_elems; i++) {
-        const int e = (*var.top_elems)[i];
+    for (int i=0; i<n; i++) {
+        const int e = elems[i];
         volume[e] = (*var.volume_old)[e];
     }
     #pragma acc wait   // update_mesh swaps the pointers that these kernels read
 }
 
+// The pores and materials of top element E, the I-th of top_elems, which the surface move
+// scaled by RDV.
 #pragma acc routine seq
 static inline void mix_surface_sediment(const Variables& var, int i, int e, double rdv,
                                  double *pore_volume_fractions, bool mix_porosity, double sediment_phi,
@@ -2240,11 +2251,14 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
     }
 }
 
-void correct_surface_element(const Param& param, const Variables& var, double_vec& volume, \
+void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
     double *pore_volume_fractions)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    // The pore index, the sediment mixing and the water load below hold for the top elements only.
+    if (&elems != var.top_elems)
+        die(EXIT_INTERNAL_ASSERT, "correct_boundary_elements() has no rule for elements other than top_elems.");
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
@@ -2258,18 +2272,19 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
     const bool water_load = param.bc.has_water_loading;
     const double sea_level = param.control.surf_base_level;
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
+    const int n = elems.size();
 #ifndef ACC
-    #pragma omp parallel for default(none) \
-        shared(var, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+    #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
+        shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
+        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         deviceptr(pore_volume_fractions) \
-        firstprivate(hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
-    for (int i=0; i<var.ntop_elems; i++) {
-        const int e = (*var.top_elems)[i];
+    for (int i=0; i<n; i++) {
+        const int e = elems[i];
 
         ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
         double new_volumes = compute_volume(coord1);
@@ -2314,9 +2329,9 @@ void correct_surface_element(const Param& param, const Variables& var, double_ve
             int ntop = 0;
             #pragma acc loop seq
             for (int k=0; k<NODES_PER_ELEM; k++) {
-                const int n = (*var.connectivity)[e][k];
-                if ((*var.bcflag)[n] & BOUNDZ1) {
-                    top += (*var.coord)[n][NDIMS-1];
+                const int node = (*var.connectivity)[e][k];
+                if ((*var.bcflag)[node] & BOUNDZ1) {
+                    top += (*var.coord)[node][NDIMS-1];
                     ntop++;
                 }
             }
@@ -2352,10 +2367,11 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     }
 }
 
-void compute_surface_dh(const Param& param, const Variables& var, array_t& coord)
+double compute_surface_dh(const Param& param, const Variables& var)
 {
+    double dh_time = var.dt;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var)
+    #pragma omp parallel for default(none) shared(var) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int i=0;i<var.surfinfo.ntop;i++)
@@ -2370,15 +2386,16 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         break;
 #ifdef HAS_GOSPL_CPP_INTERFACE
     case 11:
+        dh_time = 0;
         if (var.gospl_driver != nullptr) {
-            use_gospl(param, var);
+            dh_time = use_gospl(param, var);
         } else {
             std::cerr << "Error: GoSPL driver not initialized for surface process option 11" << std::endl;
         }
         break;
 #endif
     case 101:
-        custom_surface_processes(var, coord);
+        custom_surface_processes(var);
         break;
     case 102:
 #ifdef THREED
@@ -2396,12 +2413,13 @@ void compute_surface_dh(const Param& param, const Variables& var, array_t& coord
         std::cout << "Error: unknown surface process option: " << param.control.surface_process_option << '\n';
         die(EXIT_CONFIG_VALUE);
     }
+    return dh_time;
 }
 
-void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinfo)
+void correct_boundary_nodes(const Variables& var, array_t& coord)
 {
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var, coord)
+    #pragma omp parallel default(none) shared(var, coord) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
     {
 #ifndef ACC
@@ -2434,11 +2452,23 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
             (*var.surfinfo.edvacc_surf)[i] += dh_e * base / NDIMS;
         }
     }
+}
 
-    // find max surface velocity
+void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo)
+{
+    if (param.control.surface_process_option == 0) {
+        #pragma acc wait
+        surfinfo.max_surf_vel = 0;
+        return;
+    }
+    if (dh_time == 0) {
+        #pragma acc wait  // The host clears dh even on an idle GoSPL step.
+        return;
+    }
+
     double maxdh = 0.;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) reduction(max:maxdh)
+    #pragma omp parallel for default(none) shared(var) reduction(max:maxdh) if(var.surfinfo.ntop >= min_threaded_loop)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:maxdh) async
     for (int i=0; i<var.surfinfo.ntop; ++i) {
@@ -2450,20 +2480,111 @@ void apply_surface_dh(const Variables& var, array_t& coord, SurfaceInfo& surfinf
 
     #pragma acc wait
 
-    surfinfo.max_surf_vel = maxdh / var.dt;
+    surfinfo.max_surf_vel = maxdh / dh_time;
 }
 
-void update_surface_topography(const Param& param, const Variables& var, array_t& coord,
-                               SurfaceInfo& surfinfo)
+static bool boundary_moves_pending(const Variables& var)
 {
-    compute_surface_dh(param, var, coord);
-    if (param.control.surface_process_option == 0) {
-        #pragma acc wait
-        surfinfo.max_surf_vel = 0;
-        return;
-    }
-    apply_surface_dh(var, coord, surfinfo);
+    const double_vec& dhacc = *var.surfinfo.dhacc;
+    const auto& nodes = *var.surfinfo.top_nodes;
+    return std::any_of(nodes.begin(), nodes.end(), [&dhacc](int n) { return dhacc[n] != 0.; });
 }
+
+// At a mesh check or before a remesh: puts the markers of the boundary elements back at their places in the rock, from
+// the moves that dhacc accumulates, deletes those left outside, and adds sediment markers for the
+// deposited volume, which edvacc_surf accumulates.
+static void correct_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
+                                     const double_vec& volume, std::vector<MarkerSet*> &markersets,
+                                     int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+{
+    const bool skip_idle = param.control.has_hydraulic_diffusion && param.control.surface_process_option == 0;
+    double_vec& dhacc = *var.surfinfo.dhacc;
+    double_vec& edvacc = *var.surfinfo.edvacc_surf;
+    // Material motion preserves marker weights. A restart can carry pending
+    // surface displacement and deposition even with surface processes off.
+    const bool move_markers = !skip_idle || boundary_moves_pending(var);
+    const bool deposit_markers = !skip_idle ||
+        std::any_of(edvacc.begin(), edvacc.end(), [](double dv) { return dv != 0.; });
+    if (deposit_markers && !move_markers) {
+        // Deposition reads the new volumes on the host.
+        #pragma acc wait
+    }
+    if (move_markers)
+        markersets[0]->correct_boundary_marker(param, var, elems, volume, dhacc, elemmarkers, markers_in_elem);
+    if (deposit_markers)
+        markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
+                                         edvacc, elemmarkers, markers_in_elem);
+    if (move_markers) {
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) if(var.surfinfo.ntop >= min_threaded_loop)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+        for (int i=0;i<var.surfinfo.ntop;i++)
+            (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
+    }
+}
+
+void correct_pending_markers(const Param& param, Variables& var)
+{
+    if (!var.surfinfo.dhacc || !var.surfinfo.top_nodes) return;
+    #pragma acc wait
+    if (!boundary_moves_pending(var)) return;
+    // The new marker counts change the means of the elements, and must not change their pores.
+    double_vec pores(var.pore_strain ? 2 * var.ntop_elems : 0);
+    if (var.pore_strain)
+        for (int i = 0; i < var.ntop_elems; ++i)
+            mix_surface_sediment(var, i, (*var.top_elems)[i], 1., pores.data(), false, 0., false, 0, 0, true);
+    correct_boundary_markers(param, var, *var.top_elems, *var.volume, var.markersets, *var.elemmarkers,
+                             *var.markers_in_elem);
+    var.mat->refresh_elem_cache();
+    if (var.pore_strain) restore_surface_porosity(var, pores);
+}
+
+// All that follows from a boundary node that moves apart from the rock: the node itself and the
+// elements that touch it every step, their markers at a mesh check.
+static void correct_boundaries(const Param& param, const Variables& var, array_t& coord, tensor_t& stress,
+                               tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
+                               double_vec& volume, std::vector<MarkerSet*> &markersets,
+                               int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
+                               double *pore_volume_fractions)
+{
+    const int_vec& elems = *var.top_elems;
+    const bool nodes_move = param.control.surface_process_option != 0;
+    const bool marker_step = var.steps != 0 &&
+                             var.steps % param.mesh.quality_check_step_interval == 0;
+    // With no moving node the element correction changes nothing, but on a marker step it puts
+    // the volume at the present coordinates in volume for the marker updates.
+    const bool correct = nodes_move || marker_step;
+    const bool material_step = var.fixed_stress_buffer && nodes_move && var.steps != 0;
+    if (correct && !material_step) save_boundary_volumes(var, elems, *var.volume_old);
+    if (nodes_move) correct_boundary_nodes(var, coord);
+    if (correct)
+        correct_boundary_elements(param, var, elems, volume, stress, strain, strain_rate, plstrain,
+                                  pore_volume_fractions);
+    // The main loop rebuilds the serpentinization grid on marker maintenance steps.
+    if (marker_step)
+        correct_boundary_markers(param, var, elems, volume, markersets, elemmarkers, markers_in_elem);
+    // Last: the marker updates read the volume after the move.
+    if (correct && !material_step) restore_boundary_volumes(var, elems, volume);
+    if (material_step) {
+        #pragma acc wait   // The host reads the composition and pore targets.
+    }
+}
+
+#ifndef THREED
+static void report_terrigenous_rates(const Variables& var)
+{
+    double max_dh = 0., min_dh = 0.;
+    for (int i=0;i<var.surfinfo.ntop;i++) {
+        max_dh = std::max(max_dh, (*var.surfinfo.dh)[i]);
+        min_dh = std::min(min_dh, (*var.surfinfo.dh)[i]);
+    }
+
+    std::cout << "\tMax erosion / sedimentation rate (mm/yr):  "
+                << std::fixed << std::setprecision(3) << min_dh / var.dt * 1000. * YEAR2SEC << " / "
+                << std::fixed << std::setprecision(3) << max_dh / var.dt * 1000. * YEAR2SEC << '\n';
+}
+#endif
 
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \
@@ -2477,76 +2598,18 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 
-    const bool topography_active = param.control.surface_process_option != 0;
-    const bool hydraulic = param.control.has_hydraulic_diffusion;
-    const bool marker_step = var.steps != 0 &&
-                             var.steps % param.mesh.quality_check_step_interval == 0;
-    // Without a surface process no top node moves and the correction changes nothing, but on a
-    // marker step it puts the volume at the present coordinates in volume for the marker updates.
-    const bool correct = topography_active || marker_step;
-    const bool material_step = var.fixed_stress_buffer && topography_active && var.steps != 0;
-    if (correct && !material_step) save_surface_element_volumes(var, *var.volume_old);
-    update_surface_topography(param, var, coord, surfinfo);
-
-    if (correct)
-        correct_surface_element(param, var, volume, stress, strain, strain_rate, plstrain,
-                                pore_volume_fractions);
-
-    // The main loop rebuilds the serpentinization grid on marker maintenance steps.
-    if (marker_step) {
-        const bool skip_idle = hydraulic && !topography_active;
-        double_vec& dhacc = *surfinfo.dhacc;
-        double_vec& edvacc = *surfinfo.edvacc_surf;
-        // Material motion preserves marker weights. A restart can carry pending
-        // surface displacement and deposition even with surface processes off.
-        const bool move_markers = !skip_idle ||
-            std::any_of(surfinfo.top_nodes->begin(), surfinfo.top_nodes->end(),
-                        [&dhacc](int n) { return dhacc[n] != 0.; });
-        const bool deposit_markers = !skip_idle ||
-            std::any_of(edvacc.begin(), edvacc.end(), [](double dv) { return dv != 0.; });
-        if (deposit_markers && !move_markers) {
-            // Deposition reads the new volumes on the host.
-            #pragma acc wait
-        }
-        if (move_markers) {
-            markersets[0]->correct_surface_marker(param, var, volume, dhacc,
-                                                  elemmarkers, markers_in_elem);
-
-#ifndef ACC
-            #pragma omp parallel for default(none) shared(var)
-#endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-            for (int i=0;i<var.surfinfo.ntop;i++)
-                (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
-        }
-        if (deposit_markers)
-            markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
-                                             edvacc, elemmarkers, markers_in_elem);
-    }
-
+    const double dh_time = compute_surface_dh(param, var);
+    correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume,
+                       markersets, elemmarkers, markers_in_elem, pore_volume_fractions);
+    update_max_surface_speed(param, var, dh_time, surfinfo);
+    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
+    // remesh takes dh / dt for the speed of the surface.
+    if (param.control.surface_process_option == 11)
+        std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
 #ifndef THREED
-    if ( param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 &&  var.steps != 0  ) {
-        double max_dh = 0., min_dh = 0.;
-        for (int i=0;i<var.surfinfo.ntop;i++) {
-            max_dh = std::max(max_dh, (*var.surfinfo.dh)[i]);
-            min_dh = std::min(min_dh, (*var.surfinfo.dh)[i]);
-        }
-
-        std::cout << "\tMax erosion / sedimentation rate (mm/yr):  "
-                    << std::fixed << std::setprecision(3) << min_dh / var.dt * 1000. * YEAR2SEC << " / "
-                    << std::fixed << std::setprecision(3) << max_dh / var.dt * 1000. * YEAR2SEC << '\n';
-
-    }
+    if (param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 && var.steps != 0)
+        report_terrigenous_rates(var);
 #endif
-
-    // Last: the marker updates above read the volume after the move.
-    if (correct && !material_step) restore_top_volumes(var, volume);
-    else if (material_step) {
-        #pragma acc wait   // the composition and surface pore targets are read on the host
-    }
-
-
-
 }
 
 static constexpr const char *platen_constraint_error =

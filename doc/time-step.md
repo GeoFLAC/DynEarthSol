@@ -135,7 +135,8 @@ wave of its stiffest direction, at a fifth of the crossing time), the advection 
 time, thermal diffusion, the hydraulic limits below, the change of the
 rate-and-state state variable per step when `control.rsf_dtheta_max` is set, and Darcy heat
 advection. Without global velocity scaling or `control.characteristic_speed`, $V$ in these
-terms also covers half the fastest surface speed when surface processes are on. A prescribed
+terms also covers half the fastest surface speed when surface processes are on; for GoSPL that
+is its change over the last coupling interval, divided by the interval. A prescribed
 `control.fixed_dt` replaces the dynamic value. With global velocity
 scaling, $V$ in the first two terms is $|\mathbf u|_{\max}$, and the elastic limit is kept no
 smaller than $\min_e h_e\big/\!\left(5\sqrt{M_s/\rho}\right)$, the step that the density
@@ -450,7 +451,8 @@ surface processes run after the solve, as in the explicit path.
 
 After the nodes move, the surface processes (`control.surface_process_option`) change the
 elevation of the top nodes: diffusion, sediment deposition, or coupling to the landscape model
-GoSPL. The top elements then receive their volume change, and new sediment dilutes their
+GoSPL. GoSPL runs once per coupling interval, and the change of the whole interval is applied in
+that one step. The top elements then receive their volume change, and new sediment dilutes their
 accumulated plastic strain by the ratio of old to new volume. Markers in the top elements are
 corrected for the surface change, and sediment markers are created, at each quality check.
 
