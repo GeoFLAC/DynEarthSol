@@ -1903,7 +1903,7 @@ int main(int argc, const char* argv[])
         else if (!finite_density && update_inertia) {
             // A fixed mesh still needs the accepted velocity's GVS mass and
             // timestep together; changing only dt leaves stale inertia.
-            var.dt = compute_dt(param, var);
+            var.dt = compute_dt(param, var, nullptr, local_steps);
             compute_mass(param, var, var.max_vbc_val, *var.volume_n,
                          *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
                          *var.tmp_result, phase_change_step || var.pore_strain);
@@ -1960,7 +1960,8 @@ int main(int argc, const char* argv[])
         const bool new_ti_limit = mesh_update.surface_material_changed && param.control.fixed_dt == 0 &&
             param.mat.rheol_type == MatProps::rh_maxwell &&
             (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
-        const bool refresh_local = var.local_step.active() && param.control.has_moving_mesh;
+        const bool refresh_local = var.local_step.subcycle_state ||
+            (var.local_step.active() && param.control.has_moving_mesh);
         if (!dt_chosen && (slow_step || new_ti_limit || refresh_local))
             var.dt = compute_dt(param, var, nullptr, local_steps);
 

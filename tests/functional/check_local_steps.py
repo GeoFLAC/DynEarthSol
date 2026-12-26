@@ -232,6 +232,45 @@ def remesh_restart(exe, out):
     print('local steps across remeshing OK')
 
 
+def aging(exe, out, yielding=False):
+    cfg = graded_mesh()
+    cfg['mat'].update(rheology_type='elasto-plastic-rsf', direct_a='[.02]', evolution_b='[.03]',
+                      characteristic_distance='[1e-8]', characteristic_velocity='[1e-5]',
+                      state_var_model='1', pls0='[0]', pls1='[.1]', cohesion0='[1e6]',
+                      cohesion1='[1e6]', friction_angle0='[30]', friction_angle1='[30]',
+                      dilation_angle0='[0]', dilation_angle1='[0]')
+    cfg['control'].update(rsf_slip_rate_projection_option='1', rsf_dtheta_max='.2',
+                          local_time_stepping='true')
+    if yielding:
+        cfg['control']['has_shear_heating'] = 'true'
+        cfg['mat'].update(rheology_type='elasto-visco-plastic-rsf', cohesion0='[.001]',
+                          cohesion1='[.001]', min_viscosity='1.e7', max_viscosity='1.e7', max_tension='1.e2')
+    seed, x, cells = initial_mesh(exe, out, cfg)
+    v = np.zeros_like(x)
+    v[:,0] = .01*x[:,-1]
+    theta = seed.read_field(0,'friction state variable')
+    theta[:] = 1.e-3
+    theta[::20] = 1.e-6
+    edit_checkpoint(out/'seed.save.000000', replace={'velocity':v,'friction state variable':theta})
+    m = run_model(exe, out, cfg, 'local')
+    dt = m.time[-1]
+    np.testing.assert_allclose(dt, 2*.6*.2*theta.min(), rtol=1.e-12)
+    # Simple shear gives V = height * |dv_x/dz|. Fast cells age twice.
+    rate = .01*simplex_heights(x,cells)/1.e-8
+    expected = theta + dt*(1-rate*theta)
+    half = theta + .5*dt*(1-rate*theta)
+    expected[::20] = (half + .5*dt*(1-rate*half))[::20]
+    np.testing.assert_allclose(m.read_field(1,'friction state variable'), expected, rtol=1.e-12)
+    if yielding:
+        plastic = m.read_field(1,'plastic strain')
+        power = m.read_field(1,'shear heating')
+        assert np.min(plastic) > 0 and np.min(power) > 0
+        np.testing.assert_allclose(dt*m.read_field(1,'plastic strain-rate'), plastic, rtol=1.e-12)
+        np.testing.assert_allclose(m.read_field(1,'pending shear heat'),
+                                   simplex_volumes(x,cells)*dt*power, rtol=1.e-12)
+    print('aging and plastic work OK' if yielding else 'aging law OK')
+
+
 def fallback(exe, out):
     cfg = graded_mesh()
     cfg['sim'].update(max_steps='10', output_step_interval='10')
@@ -259,6 +298,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     pulse(args.exe, args.out/'wave', False)
     wave_polynomial(args.exe, args.out/'polynomial')
+    aging(args.exe, args.out/'aging')
+    aging(args.exe, args.out/'yield', True)
     fallback(args.exe, args.out/'fallback')
     moving_mesh_fallback(args.exe, args.out/'moving')
     remesh_restart(args.exe, args.out/'remesh')

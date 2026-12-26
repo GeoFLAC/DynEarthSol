@@ -17,6 +17,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Allow local rate-and-state updates on a fixed mesh with explicit local stepping.
+
 - `control.local_time_stepping` lets eligible elastic and Maxwell cells use smaller explicit wave steps. The default is off.
 
 - `control.hydrostatic_density` balances a reference density column in the stress, body force and boundary loads.
