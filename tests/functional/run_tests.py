@@ -83,6 +83,18 @@ TESTS = [
         --set mesh.meshing_option=90 --set mesh.poly_filename=2d-ridge.poly
         --set mesh.quality_check_step_interval=1000 --set mesh.min_quality=0.99
         --set control.surface_diffusivity=1e-3'''),
+    # The fluid pressure and the porosity of compaction flow cross a restart and a remesh.
+    *((nd, 'restart from every frame of compaction flow', f'''python3 restart_every_frame.py {{exe}} {cfg} {{out}}
+        --jobs 1 --restarts-only --set sim.has_output_during_remeshing=yes
+        --set control.porosity_evolution_option=3 --set mat.rheology_type=maxwell
+        --set ic.porosity_option=1 --set 'ic.porosity_by_mattype=[0.03]' --set ic.porosity_blob_amplitude=0.06
+        --set ic.pore_pressure_option=3 --set mat.permeability_evolution_option=3
+        --set 'mat.permeability_reference_porosity=[0.05]' --set 'mat.percolation_threshold=[0.02]'
+        --set mesh.min_quality=0.99''' + extra)
+      for nd, cfg, extra in (
+          ('2', '2d-ep-irregular.cfg', ''' --set sim.max_steps=20000 --set sim.output_step_interval=5000
+              --set mesh.quality_check_step_interval=10000'''),
+          ('3', '3d-evp-regular.cfg', ' --set mesh.quality_check_step_interval=200 --set mesh.resolution=10e3'))),
     # The temperature dome from each frame, including both sides of a remesh. The marker, converter
     # and reader checks do not depend on the dimension: they run in 2D.
     ('3', 'restart from every frame', '''python3 restart_every_frame.py {exe} 3d-evp-regular.cfg {out}
@@ -113,6 +125,9 @@ TESTS = [
 
     ('23', 'hydraulic subcycling', 'python3 hydromechanics/check_hydraulic_multirate.py {exe} {out} {nd}'),
     ('23', 'Darcy flux output', 'python3 hydromechanics/check_darcy_flux.py {exe}'),
+
+    ('23', 'start, permeability and remesh of compaction flow',
+     'python3 check_compaction_flow.py {exe} {out} --ndims {nd}'),
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
     ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
