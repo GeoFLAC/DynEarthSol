@@ -14,6 +14,8 @@ double compute_area_facet(ConstArrayIndirectAccessor coord);
 double compute_facet_measure(ConstArrayIndirectAccessor coord);
 void compute_volume(const array_t &coord, const conn_t &connectivity,
                     double_vec &volume);
+// compute_volume() for var.volume.
+void update_volume(const Variables &var);
 void update_element_volumes(Variables &var);
 // The point of element e with barycentric coordinates w (NODES_PER_ELEM).
 void barycentric_point(const Variables &var, int e, const double *w, double x[NDIMS]);
@@ -219,6 +221,21 @@ constexpr int dt_controls_v1_size = 11;
 double_vec dt_controls(const Param& param);
 
 double compute_dt(const Param& param, Variables& var);
+
+// Whether the time loop chooses dt at every step, and not only at the slow updates.
+inline bool chooses_dt_every_step(const Param& param)
+{
+    return param.control.use_global_velocity_scaling || param.control.fluid_mass_option == 1 ||
+           param.control.porosity_evolution_option != 0 ||
+           (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0);
+}
+// Whether new sediment can introduce a faster Maxwell mode between the slow updates.
+bool sediment_limits_dt(const Param& param);
+// Whether update_mesh() can change the materials of the elements in this step: surface marker maintenance at
+// a mesh check, and deposition into material volume fractions at each step.
+bool can_deposit(const Param& param, const Variables& var, int step);
+// Whether the time loop can choose a new dt in this step.
+bool can_choose_dt(const Param& param, const Variables& var, int step);
 
 
 void compute_mass(const Param &param, const Variables &var,

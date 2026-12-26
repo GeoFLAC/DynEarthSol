@@ -17,7 +17,7 @@
 #include <utility>
 #include "mpi_simulation.hpp"
 #include "mpi_partition.hpp"
-#include "mpi_local_fields.hpp"
+#include "field_table.hpp"
 #include "mpi_transport.hpp"
 #include "mpi_halo_kernels.hpp"
 #ifdef ACC
@@ -132,7 +132,7 @@ struct Fields {
 
 Fields node_fields(Variables& var) {
     Fields fields;
-#define ADD_FIELD(x) fields.add(var.x);
+#define ADD_FIELD(x, ...) fields.add(var.x);
     MPI_NODE_VECTORS(ADD_FIELD)
     MPI_NODE_ARRAYS(ADD_FIELD)
 #undef ADD_FIELD
@@ -141,11 +141,11 @@ Fields node_fields(Variables& var) {
 
 Fields element_fields(Variables& var) {
     Fields fields;
-#define ADD_FIELD(x) fields.add(var.x);
+#define ADD_FIELD(x, ...) fields.add(var.x);
     MPI_ELEMENT_VECTORS(ADD_FIELD)
     MPI_ELEMENT_ARRAYS(ADD_FIELD)
 #undef ADD_FIELD
-#define ADD_CORNERS(x) if (var.x) fields.add(var.x->data(), var.nelem, NODES_PER_ELEM, true);
+#define ADD_CORNERS(x, ...) if (var.x) fields.add(var.x->data(), var.nelem, NODES_PER_ELEM, true);
     MPI_ELEMENT_CORNERS(ADD_CORNERS)
 #undef ADD_CORNERS
     return fields;
@@ -288,12 +288,14 @@ void metadata(MpiState& state, Variables& var) {
 void local_archive(MpiState& state, Variables& var) {
     metadata(state, var);
 #define ARCHIVE(x) state.value(var.x);
-    MPI_NODE_VECTORS(ARCHIVE)
-    MPI_NODE_ARRAYS(ARCHIVE)
-    MPI_ELEMENT_VECTORS(ARCHIVE)
-    MPI_ELEMENT_ARRAYS(ARCHIVE)
-    MPI_ELEMENT_CORNERS(ARCHIVE)
-    MPI_IMMUTABLE_ELEMENT_TABLES(ARCHIVE)
+#define ARCHIVE_ROW(x, ...) ARCHIVE(x)
+    MPI_NODE_VECTORS(ARCHIVE_ROW)
+    MPI_NODE_ARRAYS(ARCHIVE_ROW)
+    MPI_ELEMENT_VECTORS(ARCHIVE_ROW)
+    MPI_ELEMENT_ARRAYS(ARCHIVE_ROW)
+    MPI_ELEMENT_CORNERS(ARCHIVE_ROW)
+    MPI_IMMUTABLE_ELEMENT_TABLES(ARCHIVE_ROW)
+#undef ARCHIVE_ROW
     ARCHIVE(connectivity)
     ARCHIVE(elemmarkers)
     ARCHIVE(top_elems)
@@ -316,12 +318,14 @@ void release(Variables& var) {
 #define RELEASE(x)        \
     delete var.x;         \
     var.x = nullptr;
-    MPI_NODE_VECTORS(RELEASE)
-    MPI_NODE_ARRAYS(RELEASE)
-    MPI_ELEMENT_VECTORS(RELEASE)
-    MPI_ELEMENT_ARRAYS(RELEASE)
-    MPI_ELEMENT_CORNERS(RELEASE)
-    MPI_IMMUTABLE_ELEMENT_TABLES(RELEASE)
+#define RELEASE_ROW(x, ...) RELEASE(x)
+    MPI_NODE_VECTORS(RELEASE_ROW)
+    MPI_NODE_ARRAYS(RELEASE_ROW)
+    MPI_ELEMENT_VECTORS(RELEASE_ROW)
+    MPI_ELEMENT_ARRAYS(RELEASE_ROW)
+    MPI_ELEMENT_CORNERS(RELEASE_ROW)
+    MPI_IMMUTABLE_ELEMENT_TABLES(RELEASE_ROW)
+#undef RELEASE_ROW
     RELEASE(connectivity)
     RELEASE(elemmarkers)
     RELEASE(bnormals)
@@ -419,13 +423,14 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
 #undef COPY
     var.nnode = partition.nodes.size();
     var.nelem = partition.elements.size();
-#define SELECT_NODES(x) select(global.x, var.x, partition.nodes);
+#define SELECT_NODES(x, ...) select(global.x, var.x, partition.nodes);
     MPI_NODE_VECTORS(SELECT_NODES)
     MPI_NODE_ARRAYS(SELECT_NODES)
 #undef SELECT_NODES
 #define SELECT_ELEMENTS(x) select(global.x, var.x, partition.elements);
-    MPI_ELEMENT_VECTORS(SELECT_ELEMENTS)
-    MPI_ELEMENT_ARRAYS(SELECT_ELEMENTS)
+#define SELECT_ELEMENT_ROW(x, ...) SELECT_ELEMENTS(x)
+    MPI_ELEMENT_VECTORS(SELECT_ELEMENT_ROW)
+    MPI_ELEMENT_ARRAYS(SELECT_ELEMENT_ROW)
     if (global.new_porosity_at_vertex) {
         if (!var.new_porosity_at_vertex) var.new_porosity_at_vertex = new double_vec;
         var.new_porosity_at_vertex->resize(std::size_t(var.nelem)*NODES_PER_ELEM);
@@ -433,7 +438,8 @@ void make_local(const Variables& global, const MpiPartition& partition, Variable
             std::copy_n(global.new_porosity_at_vertex->data() + partition.elements[e]*NODES_PER_ELEM,
                         NODES_PER_ELEM, var.new_porosity_at_vertex->data() + e*NODES_PER_ELEM);
     }
-    MPI_IMMUTABLE_ELEMENT_TABLES(SELECT_ELEMENTS)
+    MPI_IMMUTABLE_ELEMENT_TABLES(SELECT_ELEMENT_ROW)
+#undef SELECT_ELEMENT_ROW
     SELECT_ELEMENTS(connectivity)
     SELECT_ELEMENTS(elemmarkers)
 #undef SELECT_ELEMENTS
@@ -713,7 +719,7 @@ struct MpiSimulation::Impl {
         if (rank == 0) {
             // Only root management changes marker composition. Refresh here,
             // before rebuilding the compact caches from the new marker counts.
-            master->mat->refresh_elem_cache();
+            refresh_materials(*master);
             // Marker operations stay on the management mesh. Compute ranks
             // need material counts, not copies of the individual records.
             // Serial remeshing leaves this inactive hydraulic scratch array at
@@ -1043,7 +1049,7 @@ struct MpiSimulation::Impl {
         const int nmat = param.mat.nmat;
         recv_int.resize(std::size_t(local.nelem) * nmat);
         if (rank == 0) {
-            master->mat->refresh_elem_cache();
+            refresh_materials(*master);
             counts.assign(size, 0);
             offsets.assign(size, 0);
             send_int.clear();
@@ -1468,8 +1474,9 @@ struct MpiSimulation::Impl {
                                   *master->strain_rate, *master->plstrain, *master->volume,
                                   master->surfinfo, master->markersets, *master->elemmarkers,
                                   *master->markers_in_elem, mix ? surface_pores.data() : nullptr);
-                if (surface_fractions || mix)
-                    master->mat->refresh_elem_cache(master->material_fractions ? master->top_elems : nullptr);
+                if (surface_fractions || mix) {
+                    refresh_materials(*master, master->material_fractions ? master->top_elems : nullptr);
+                }
                 if (mix) restore_surface_porosity(*master, surface_pores);
             }
             if (whole) distribute(false);

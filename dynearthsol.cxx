@@ -19,6 +19,7 @@
 #include "bc.hpp"
 #include "binaryio.hpp"
 #include "earthquake_state.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "gwb.hpp"
@@ -58,6 +59,7 @@ void init_var(const Param& param, Variables& var)
     var.func_time.phase_change_time = 0;
     var.func_time.surface_time = 0;
     var.func_time.start_time = get_nanoseconds();
+    create_marks(var);
     var.init_elem_size_n = new double_vec(0);
     var.refined_elem_size_n = new double_vec(0);
     var.reference_frame_time = 0.0;
@@ -143,6 +145,8 @@ void init(const Param& param, Variables& var)
 
     gwb_build(param);   // ic options 936 query the world from meshing on
     create_new_mesh(param, var);
+    mark_mesh_fields_stale(var);
+    mark_due(field_table::INIT, param, var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
     validate_stress_remap_boundaries(param, var);
@@ -156,12 +160,13 @@ void init(const Param& param, Variables& var)
 
     create_top_elems(var);
     create_surface_info(param,var,var.surfinfo);
+    check_allocated(param, var);
 
     for(int i=0; i<var.nnode; i++)
         for(int d=0; d<NDIMS; d++)
             (*var.coord0)[i][d] = (*var.coord)[i][d];
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_volume(var);
 
     #pragma acc wait
 
@@ -175,7 +180,7 @@ void init(const Param& param, Variables& var)
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
-    if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
+    if (refresh_materials(var)) initialize_porosity(param, var);
     if (var.structural_porosity)
         for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);
@@ -239,6 +244,7 @@ void init(const Param& param, Variables& var)
     #pragma acc wait
     *var.refined_elem_size_n = *var.init_elem_size_n;
 
+    check_calls(var, "init() skipped ");
     report_mesh_info(var, "initial");
 
 }
@@ -259,7 +265,11 @@ static int read_material_points(HDF5Input &bin, const std::string &prefix, int e
         (positions && bin.has_array((prefix + " point positions").c_str()));
     if (fields != 0 && fields != (positions ? 4 : 3))
         die_error(EXIT_IO_RESTART, "Incomplete ", prefix, " checkpoint state.");
-    if (count <= 0 || count != expected) return count;
+    if (count <= 0 || count != expected) {
+        for (const char *part : {" point elements", " point weights", " point positions"})
+            bin.mark_read(prefix + part);
+        return count;
+    }
     if (positions) {
         positions->resize(std::size_t(count)*NDIMS);
         bin.read_array(*positions, (prefix + " point positions").c_str());
@@ -510,6 +520,7 @@ static void read_pore_strain(HDF5Input &bin, Variables &var)
 static void read_pore_history(const Param &param, HDF5Input &bin, Variables &var, bool saved_structure)
 {
     const bool plastic_transport = param.control.porosity_evolution_option == 2;
+    bin.mark_read("transport porosity model");
     if (plastic_transport != bin.has_array("transport porosity model"))
         die(EXIT_IO_RESTART,"Incompatible transport porosity model.");
     if (plastic_transport || saved_structure) {
@@ -628,6 +639,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.segflag, "segflag");
     }
 
+    mark_mesh_fields_stale(var);
     create_boundary_flags(var);
     create_boundary_nodes(var);
     validate_stress_remap_boundaries(param, var);
@@ -710,6 +722,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     create_top_elems(var);
     create_surface_info(param,var,var.surfinfo);
+    check_allocated(param, var);
 
     bin.read_array(*var.coord0, "coord0");
 
@@ -879,6 +892,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             double_vec packed(direct ? 0 : bin.rows("side wall support reference"));
             var.side_reference = new SurfaceReference;
             if (packed.empty()) {
+                bin.mark_read("side wall support reference");
                 var.side_reference->build(param, var);
                 std::cout << "  " << filename_save << " holds no side-wall support of its run's initial "
                           "surface (restart revision " << bin.restart_revision() << "): a side wall with a "
@@ -1074,7 +1088,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->read_averages(bin, var);
     var.output->resume_at(var.steps);
 
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_volume(var);
     // Source placement and the legacy inventory check read volumes on the host.
     const bool check_inventory = var.fixed_stress_buffer && !bin.has_array("pore closure version") &&
                                  bin.has_array("fluid mass");
@@ -1125,6 +1139,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
                 die(EXIT_IO_RESTART, "Invalid boundary condition controls in checkpoint.");
             velocity_boundary_changed = apply_changed_vbcs(param, var, saved, *var.vel);
+            bin.mark_read("rigid top platen");
             velocity_boundary_changed |= bin.has_array("rigid top platen") != (param.bc.vbc_z1 == 8);
         }
         else if (version == 0 && bin.has_array("velocity boundary controls") &&
@@ -1230,9 +1245,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         // The saved interval may have been selected with a different velocity scale.
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
+    clear_inactive_pressure_nodes(var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
                  *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
-    clear_inactive_pressure_nodes(var);
 
     if (param.monitor.enabled) {
         // A changed point set relocates the configured points.
@@ -1241,6 +1256,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART,"Invalid monitor checkpoint count.");
     }
 
+    check_restart(param, var, bin, marker_bin);
     report_mesh_info(var, "restart");
 
 }
@@ -1300,15 +1316,13 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
 
     update_element_volumes(var);
 
-    // Surface marker maintenance, at a mesh check, and deposition into material
-    // volume fractions, at each step, can change the element composition.
     bool material_changed = false;
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
-    if (var.steps != 0 && (deposits_fractions || var.steps % param.mesh.quality_check_step_interval == 0)) {
+    if (var.steps != 0 && can_deposit(param, var, var.steps)) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
-            material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
+            material_changed = refresh_materials(var, deposits_fractions ? var.top_elems : nullptr);
     }
 
     if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
@@ -1333,6 +1347,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
     const int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
 
     for (int n=0; n<iso_steps; n++) {
+        mark_due(field_table::ISOSTASY, param, var);
         update_strain_rate(var, *var.strain_rate);
         compute_dvoldt(var, *var.ntmp, *var.etmp);
         compute_edvoldt(var, *var.ntmp, *var.edvoldt);
@@ -1371,7 +1386,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
         }
 
         update_mesh(param, var);
-
+        check_calls(var, "The isostasy adjustment skipped ");
     }
     if (iso_steps > 0 && !param.control.use_global_velocity_scaling)
         var.dt = compute_dt(param, var);
@@ -1481,6 +1496,7 @@ int main(int argc, const char* argv[])
     if (argc != 2) {
         std::cout << "Usage: " << argv[0] << " config_file\n";
         std::cout << "       " << argv[0] << " -h or --help\n";
+        std::cout << "       " << argv[0] << " --list-fields\n";
         return -1;
     }
 
@@ -1745,6 +1761,7 @@ int main(int argc, const char* argv[])
 #ifdef NPROF_DETAIL
         nvtxRangePush("kernel");
 #endif
+        mark_due(field_table::STEP, param, var);
         const double step_start_time = var.time;
         var.steps ++;
         var.time += var.dt;
@@ -1757,7 +1774,7 @@ int main(int argc, const char* argv[])
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
 
         // Before the mechanics, whose update_stress() reads the eigenstrain, and after
-        // refresh_elem_cache(), whose shear moduli the band's moment report reads.
+        // refresh_materials(), whose shear moduli the band's moment report reads.
         if (param.source.slip_option != 0)
             prepare_prescribed_slip(param, var, step_start_time);
 
@@ -1777,9 +1794,6 @@ int main(int argc, const char* argv[])
         if (!finite_density)
             update_porosity(param,var);
 
-        // The functions of a slow step are expensive and their inputs change
-        // slowly, so they run every slow_updates_interval steps.
-        const int slow_updates_interval = 10;
         const bool slow_step = var.steps % slow_updates_interval == 0;
         // phase_changes() converts nothing with one material or option 0.
         const bool phase_change_step = slow_step && param.mat.nmat > 1 &&
@@ -1800,7 +1814,7 @@ int main(int argc, const char* argv[])
 #ifdef USEMPI
             if (!var.mpi || !var.mpi->distributed())
 #endif
-                var.mat->refresh_elem_cache();
+                refresh_materials(var);
         }
 
         // Objective rotation still belongs to the current physical step, even
@@ -1877,10 +1891,7 @@ int main(int argc, const char* argv[])
         #pragma acc wait
         monitor_write_if_due(param, var);
 
-        // Sediment can introduce a faster Maxwell mode between slow updates.
-        const bool new_ti_limit = surface_material_changed && param.control.fixed_dt == 0 &&
-            param.mat.rheol_type == MatProps::rh_maxwell &&
-            (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+        const bool new_ti_limit = surface_material_changed && sediment_limits_dt(param);
         if ((slow_step || new_ti_limit) && !dt_chosen)
             var.dt = compute_dt(param, var);
 

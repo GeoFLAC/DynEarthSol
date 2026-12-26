@@ -13,6 +13,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "mpi_simulation.hpp"
 
 #include "barycentric-fn.hpp"
@@ -4425,6 +4426,7 @@ void restore_side_fields(const Param &param, Variables &var,
                          AveragedFields *averages)
 {
     if (param.mesh.remeshing_option != 13) return;
+    MARK_CALL(var);
 
     // Accumulate each profiled wall's signed shift back to its plane.
     // prepare_side_inflow() kept only receiving walls and prescribed inlets.
@@ -5140,9 +5142,9 @@ void restore_sensible_heat(const Param &param, Variables &var, const std::vector
                            const PrescribedInlet &side, const PrescribedInlet &bottom,
                            const std::vector<SimplexValues> &swept_bottom)
 {
+    mark_carried(var, {FIELD(temperature)});
     const bool restore_floor = legacy_bottom_temperature(param);
-    const bool expands = std::any_of(param.mat.alpha.begin(), param.mat.alpha.end(),
-                                     [](double alpha) { return alpha != 0.; });
+    const bool expands = any_thermal_expansion(param);
     auto &temperature = *var.temperature;
     uchar_vec fixed(var.nnode, 1);
     double_vec lower(var.nnode, std::numeric_limits<double>::infinity());
@@ -6668,6 +6670,7 @@ void correct_remapped_stress(const Param &param, Variables &var, const array_t &
                              const std::vector<char> &rebuilt, double platen_acceleration)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
+    mark_carried(var, {FIELD(stress), FIELD(stressyy)});
     if (std::none_of(rebuilt.begin(), rebuilt.end(), [](char cell) { return cell != 0; })) return;
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result, nullptr, 0., false);
     StressRemapSolver solver(param, var, acceleration, rebuilt, platen_acceleration);
@@ -7020,6 +7023,7 @@ void rebuild_mesh_topology(const Param &param, Variables &var, RemeshScratch &rs
         renumbering_mesh(param, *var.coord, *var.connectivity, *var.segment, nullptr);
     }
 
+    mark_remesh_fields_stale(var);
     create_boundary_flags(var);
     for (int i=0; i<nbdrytypes; ++i)
         var.bfacets[i]->clear();
@@ -7062,7 +7066,7 @@ void transfer_markers_and_inflow(const Param &param, Variables &var, RemeshScrat
     #pragma acc wait
     restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
     var.volume->resize(var.nelem);
-    compute_volume(*var.coord, *var.connectivity, *var.volume);
+    update_volume(var);
     // The host needs the new cell volumes to integrate heat and power over swept cells.
     #pragma acc wait
 }
@@ -7195,6 +7199,7 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
     }
     fluid_remap.transfer(param, var, old.coord, old.connectivity,
                          param.mesh.conservative_temperature_remap, transfer_cells);
+    mark_carried(var, {FIELD(plstrain), FIELD(material_fractions)});
     if (remap_material) report_material_remap(var);
 }
 
@@ -7268,6 +7273,7 @@ void restore_interpolated_volumes(Variables &var)
     for (int i=0; i<var.surfinfo.etop; i++) {
         (*var.surfinfo.edvacc_surf)[i] *= surface_area[i];
     }
+    mark_carried(var, {FIELD(surfinfo.edvacc_surf)});
 
     // convert dv back to actual old volume using the new mesh volumes.
 #ifndef ACC
@@ -7276,6 +7282,7 @@ void restore_interpolated_volumes(Variables &var)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<var.nelem; ++e)
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
+    mark_carried(var, {FIELD(volume_old)});
 
     #pragma acc wait
 }
@@ -7385,6 +7392,7 @@ void restore_radiogenic_source(Variables &var, const RemapTargets &target)
             source = target.radiogenic_power[e] / density + target.uncovered_fraction[e] * source;
         }
     }
+    mark_carried(var, {FIELD(radiogenic_source)});
 }
 
 } // anonymous namespace
@@ -7403,6 +7411,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #endif
 
     PROFILE_RANGE(__FUNCTION__);
+    mark_due(field_table::REMESH, param, var);
     correct_pending_markers(param, var);
     // Where the sources sit in the material, to place them again on the new mesh.
     const SourcePositions sources = source_positions(var);
@@ -7447,4 +7456,5 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     build_serpentinization_grid(param, var);
 
     var.nremesh += 1;
+    check_remesh(param, var);
 }

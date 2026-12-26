@@ -29,7 +29,7 @@ EXE = Path(sys.argv[1] if len(sys.argv) > 1 else REPO_ROOT / "dynearthsol2d").re
 CFG = HERE / "plane_strain_elastic.cfg"
 MODEL = "plane-strain-phase-pressure"
 METASEDIMENT, SCHIST = 0, 1
-# Phase changes run on every tenth step (slow_updates_interval in dynearthsol.cxx).
+# Phase changes run on every tenth step (slow_updates_interval in field_table.hpp).
 STEPS = 10
 # At step 10 two elements have a three-stress mean of 2.0 MPa and an in-plane mean
 # of 2.7 MPa; at 741.95 K the line (metasediment_to_schist in phasechanges.cxx) is

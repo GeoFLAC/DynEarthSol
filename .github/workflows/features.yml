@@ -95,7 +95,7 @@ jobs:
     - name: make 2d with gwb
       id: gwb-2d
       if: ${{ !cancelled() }}
-      run: make -j4 ndims=2 usegwb=1 GWB_DIR="$HOME/gwb"
+      run: make -j4 ndims=2 usegwb=1 GWB_DIR="$HOME/gwb" fieldcheck=1
 
     - name: test 2d gwb initial conditions
       if: ${{ !cancelled() && steps.gwb-2d.outcome == 'success' }}
@@ -111,7 +111,7 @@ jobs:
         PYTHON_VERSION=$(python3 -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')")
         PYTHON_INCLUDE_DIR=$(python3 -c "import sysconfig; print(sysconfig.get_path('include'))")
         PYTHON_LIB_DIR=$(python3 -c "import sysconfig; print(sysconfig.get_config_var('LIBDIR'))")
-        make -j4 ndims=3 opt=0 openmp=0 \
+        make -j4 ndims=3 opt=0 openmp=0 fieldcheck=1 \
           useexo=1 EXO_INCLUDE=/opt/seacas/include EXO_LIB_DIR=/opt/seacas/lib \
           usegwb=1 GWB_DIR="$HOME/gwb" \
           usegospl=1 PYTHON_VERSION="$PYTHON_VERSION" \

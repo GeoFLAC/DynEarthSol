@@ -4,6 +4,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "mpi_simulation.hpp"
 #include "markerset.hpp"
 #include "utils.hpp"
@@ -816,6 +817,7 @@ static void convert_material_fractions(const Param& param, Variables& var, const
 void phase_changes(const Param& param, Variables& var)
 {
     if (param.mat.nmat == 1 || param.mat.phase_change_option == 0) return; // no phase change
+    MARK_CALL(var);
 
     // Timed whole, for every option, so the run summary shows its cost. Under MPI
     // that includes the op's gather to root and its redistribution: the time of the

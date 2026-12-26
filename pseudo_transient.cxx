@@ -6,6 +6,7 @@
 
 #include "pseudo_transient.hpp"
 #include "bc.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "hydraulics.hpp"
@@ -502,6 +503,7 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial, HydraulicSte
 
 PTResult run_physical_step_pt(const Param& param, Variables& var, HydraulicStep *water)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::PhysicalPT, var, var.slip_step_increment))
         return var.mpi->pt_result();

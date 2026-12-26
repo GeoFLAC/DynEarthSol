@@ -123,9 +123,15 @@ defaults are not what you want.
   shell profile silently defeats a good package-manager install. `make config`
   shows which prefix was used.
 * `opt=2` is the default optimized build; `opt=3` adds `-march=native -O3`;
-  `opt=0` is for debugging; `opt=-1` adds `-fsanitize=address`, which reports
-  where a memory error occurs and where the memory was allocated without gdb or
-  valgrind, but cannot be combined with valgrind.
+  `opt=0` is for debugging, and overwrites scratch fields at each step to show a
+  stale read ([doc/field-table.md](doc/field-table.md)); `opt=-1` also adds
+  `-fsanitize=address`, which reports where a memory error occurs and where the
+  memory was allocated without gdb or valgrind, but cannot be combined with
+  valgrind.
+* `fieldcheck=1` stops a run that loses a field in a frame, a restart or a remesh, skips a call of a
+  step, changes a field in another step or call than those of its row, or leaves a derived field out of
+  date. It is off by default. CI sets it, and so should you while you change the code
+  ([doc/field-table.md](doc/field-table.md)).
 * `openmp=0` builds a single-threaded executable, which is what valgrind needs.
 
 ### Submodules
@@ -439,6 +445,9 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
   [doc/provenance.md](doc/provenance.md).
+* **Fields**: `dynearthsol2d --list-fields` prints every field with the file that saves it
+  and how a restart gets it back. To add a field, follow
+  [doc/field-table.md](doc/field-table.md).
 * **Restart from the checkpoint of an earlier frame revision** (a `.save`/`.chkpt` pair,
   des-binary or `.vtkhdf`, or a frame whose `revision` and `restart_revision` attributes are
   below this build's, where no `restart_revision` counts as 0; DES stops such a restart with

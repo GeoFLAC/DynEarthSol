@@ -1,11 +1,40 @@
 #ifndef DYNEARTHSOL3D_OUTPUT_HPP
 #define DYNEARTHSOL3D_OUTPUT_HPP
 
+#include <iosfwd>
+#include <set>
+#include <string>
+
 #include "parameters.hpp"
 #include "runtime_info.hpp"
 
 class HDF5Output;
 class HDF5Input;
+
+// Prints field_table.hpp as markdown.
+void print_field_table(std::ostream& out);
+
+// The check_*() functions below do nothing in a build without fieldcheck=1, except for the warnings of
+// check_restart(). Output::check_frame() is not called there.
+
+// In init() and restart(), after the arrays are created and before their first use, and in
+// check_remesh(): stops if the run holds a nodal, element or surface array that is not allocated.
+void check_allocated(const Param& param, const Variables& var);
+
+// Stops if a function of UPDATE_CALLS is still due. where: the start of the message.
+void check_calls(const Variables& var, const char *where);
+
+// At the end of remesh(): stops if it skipped a function of UPDATE_CALLS, if a field was not
+// carried onto or rebuilt on the new mesh (a known gap of the mass only warns), or if a nodal or
+// element array does not have its length.
+void check_remesh(const Param& param, const Variables& var);
+
+// At the end of restart(): stops if a field that the table says is read or rebuilt was not, or was
+// rebuilt to another value than the frame's. Warns, in every build, of a known gap that makes the run
+// continue in another way.
+// markers: the file the markers came from.
+void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
+                   const HDF5Input& markers);
 
 class Output
 {
@@ -55,12 +84,18 @@ private:
     // The window buffers above stay as they are, so two frames of one step write the same.
     AveragedFields held_;
     int held_step_;
+    int_vec warned_gaps_;   // the members whose known gap a frame already warned of
 
     void write_info(const Variables& var, double dt);
     // is_checkpoint: the frame holds the arrays a restart needs; false only for the frame
     // written at a fatal error.
     void _write(const Variables& var, bool is_checkpoint, bool disable_averaging=false,
                 CheckpointStage stage=checkpoint_regular);
+    // Stops if a frame's datasets are not those of field_table.hpp or in another group, if the run
+    // skipped a function of UPDATE_CALLS, or if a derived field is stale.
+    // checkpoint_names: the names of its /Checkpoint group.
+    void check_frame(const Variables& var, const std::set<std::string>& names,
+                     const std::set<std::string>& checkpoint_names);
     void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage) const;
     // Fills held_ from the window that ends on this step.
     void hold_window_averages(const Variables& var);

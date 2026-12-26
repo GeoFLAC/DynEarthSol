@@ -1,14 +1,22 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>   // For realpath, std::free
+#include <cstring>
+#include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <random>    // For std::random_device
+#include <set>
+#include <sstream>
+#include <utility>   // For std::declval
 
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "markerset.hpp"
@@ -313,7 +321,644 @@ std::uint64_t new_frame_id()
     return (std::uint64_t(device()) << 32) | device();
 }
 
+bool has_side_profiles(const Variables& var)
+{
+    return std::any_of(var.side_profile, var.side_profile + NSIDEWALL,
+                       [](const SideProfile& p) { return p.nnode() > 0 || p.wall_shift != 0.; });
+}
+
 } // anonymous namespace
+
+namespace field_table {
+namespace {
+
+struct Row {
+    const char *name;
+    Kind kind;
+    bool (*held)(const Param& param, const Variables& var);
+    const char *held_text, *datasets;
+};
+
+#define OTHER_ROW(name, kind, held, datasets) \
+    {name, kind, [](const Param& param, const Variables& var) -> bool { return held; }, #held, datasets},
+// sizeof stops a row that names no member.
+#define MEMBER_ROW(name, ...) \
+    OTHER_ROW((static_cast<void>(sizeof(std::declval<Variables&>().name)), #name), __VA_ARGS__)
+
+template <class... Args>
+[[noreturn]] void stop(const Args&... args)
+{
+    die_error(EXIT_INTERNAL_ASSERT, args..., " See Messages in doc/field-table.md.");
+}
+
+template <class Array>
+void check_length(const Param& param, const Variables& var, const Row& row, const Array *array, std::size_t n)
+{
+    if (row.held(param, var) && array->size() != n)
+        stop("The remesh left ", array->size(), " values in ", row.name, " for ", n, " of the new mesh.");
+}
+
+constexpr Row member_rows[] = {MEMBER_FIELDS(MEMBER_ROW)};   // indexed by FIELD()
+constexpr Row other_rows[] = {OTHER_DATA(OTHER_ROW)};
+
+// The table's own rule: a field needed to continue is saved or a known gap.
+template <std::size_t N>
+constexpr bool every_state_is_restored(const Row (&rows)[N])
+{
+    for (const Row& row : rows)
+        if (row.kind.role == STATE && !row.kind.where && row.kind.restart != LOST &&
+            row.kind.at_frame != WINDOW) return false;
+    return true;
+}
+static_assert(every_state_is_restored(member_rows) && every_state_is_restored(other_rows),
+              "a state() row of field_table.hpp is neither saved nor a known gap");
+
+// Calls f(name, required, prefix) for each dataset of a row. prefix: name starts the names of
+// several datasets.
+template <class F>
+void for_each_dataset(const Row& row, F f)
+{
+    std::istringstream list(row.datasets);
+    for (std::string name; std::getline(list >> std::ws, name, ','); ) {
+        const bool some_frames = name.back() == '?', prefix = name.back() == '*';
+        if (some_frames || prefix) name.pop_back();
+        f(name, !some_frames && !prefix, prefix);
+    }
+}
+
+} // anonymous namespace
+} // namespace field_table
+
+
+#ifdef DES_DEBUG
+template <class T> static void spoil(const T&) {}
+static void spoil(double_vec *a) { if (a) std::fill(a->begin(), a->end(), 1e33); }
+static void spoil(int_vec *a) { if (a) std::fill(a->begin(), a->end(), -1000000000); }
+template <int N> static void spoil(Array2D<double,N> *a)
+{
+    if (a) std::fill(a->data(), a->data() + a->num_elements(), 1e33);
+}
+
+// A debug build overwrites the scratch arrays at the start of a step, with a finite value, as
+// check_nan() also reads dpressure where no rheology writes it. A run that needs an old value of
+// one then gives a wrong result.
+static void spoil_scratch(const Variables& var)
+{
+    using namespace field_table;
+    #pragma acc wait
+#define SPOIL(name, ...) \
+    if (member_kinds[FIELD(name)].role == SCRATCH && member_kinds[FIELD(name)].at_remesh == RESET) \
+        spoil(var.name);
+    MEMBER_FIELDS(SPOIL)
+#undef SPOIL
+}
+#endif
+
+
+namespace {
+
+// The names of the bits set in flags, from the lowest.
+template <std::size_t N>
+std::string flag_names(unsigned flags, const char* const (&names)[N])
+{
+    std::string set;
+    for (std::size_t i = 0; i < N; ++i)
+        if (flags & (1u << i)) set += (set.empty() ? "" : ", ") + std::string(names[i]);
+    return set.empty() ? "-" : set;
+}
+
+const char* const cadences[] = {"init", "remesh", "event", "check", "slow", "step", "frame",
+                                "isostasy", "new dt", "surface"};
+
+} // anonymous namespace
+
+
+// Whether the check build can compare a field: numbers, and arrays of numbers.
+template <class T> struct is_summable : std::is_arithmetic<T> {};
+template <class T> struct is_summable<T*> : is_summable<typename std::remove_const<T>::type> {};
+template <class T> struct is_summable<std::vector<T>> : is_summable<T> {};
+template <class T, int N> struct is_summable<Array2D<T,N>> : is_summable<T> {};
+template <> struct is_summable<MatProps> : std::true_type {};
+
+template <class T> static std::uint64_t sum_of(const T& field)
+{
+    field_table::Checksum checksum;
+    if constexpr (is_summable<T>::value) checksum.add(field);
+    return checksum.sum;
+}
+
+template <class T, std::size_t N> static std::uint64_t sum_of(const T (&fields)[N])
+{
+    field_table::Checksum checksum;
+    if constexpr (is_summable<T>::value) for (const T& field : fields) checksum.add(field);
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(const std::vector<MarkerSet*>& markersets)
+{
+    field_table::Checksum checksum;
+    for (const MarkerSet *markers : markersets)
+        for (int m = 0; m < markers->get_nmarkers(); ++m) {
+            checksum.add(markers->get_id(m));
+            checksum.add(markers->get_elem(m));
+            checksum.add(markers->get_mattype(m));
+            for (int k = 0; k < NODES_PER_ELEM; ++k) checksum.add(markers->get_eta(m)[k]);
+        }
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(const SideProfile (&profiles)[NSIDEWALL])
+{
+    field_table::Checksum checksum;
+    for (const SideProfile& profile : profiles) {
+        checksum.add(profile.node_reldepth);
+        checksum.add(profile.wall_shift);
+        checksum.add(profile.top_rise);
+    }
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(VirtualTopology *const& grid)
+{
+    field_table::Checksum checksum;
+    if (grid) {
+        int_vec ints;
+        double_vec doubles;
+        grid->serialize(ints, doubles);
+        checksum.add(ints);
+        checksum.add(doubles);
+    }
+    return checksum.sum;
+}
+
+// Gives each change since the last look to the call that runs, whose name the field's row must hold.
+static void look_at_fields(const Variables& var)
+{
+    using namespace field_table;
+    FieldWatch& watch = *var.field_watch;
+    if (!watch.on) return;
+    #pragma acc wait
+    const char *call = watch.call ? watch.call : "main";
+    int i = 0;
+#define LOOK(name, ...) { \
+        const Kind& kind = member_kinds[i]; \
+        if (kind.role != SCRATCH && kind.role != UNUSED) { \
+            const std::uint64_t sum = sum_of(var.name); \
+            if (sum != watch.sums[i] && !holds_name(kind.calls, call) && !computes(call, kind)) \
+                stop(watch.call ? call : "The time loop", watch.call ? "()" : "", " changes " #name " in step ", var.steps, \
+                     ", but the row of " #name " does not name ", call, "."); \
+            watch.sums[i] = sum; \
+        } \
+    } ++i;
+    MEMBER_FIELDS(LOOK)
+#undef LOOK
+}
+
+// Whether a field or a call with this cadence can come in a step. For WRITE, ask after the step's frame.
+static bool is_step_of(unsigned cadence, const Param& param, const Variables& var, int step)
+{
+    using namespace field_table;
+    return (cadence & STEP) ||
+        ((cadence & SLOW) && step % slow_updates_interval == 0) ||
+        ((cadence & CHECK) && step % param.mesh.quality_check_step_interval == 0) ||
+        ((cadence & SURFACE) && param.control.surface_process_option != 0 && param.control.has_moving_mesh) ||
+        ((cadence & NEW_DT) && can_choose_dt(param, var, step)) ||
+        ((cadence & WRITE) && var.output->last_frame_step() == step);
+}
+
+// Whether the check of the steps can see a field: in a distributed run, root holds its own fields and a
+// few others.
+static bool is_seen(const Variables& var, int field)
+{
+    using namespace field_table;
+    const Role role = member_kinds[field].role;
+    return role != SCRATCH && role != UNUSED &&
+        (holds_input(var, field) || (field >= rank_zero_begin && field < rank_zero_end));
+}
+
+// When the check of the steps looks.
+enum class Look { STEP_ENDS, FRAME, REMESH_STARTS, REMESH_ENDS };
+
+// Stops if a field changed in a step that is not one of its row's. A field rests from the end of a step
+// that can change it to the start of the next such step, a remesh or a frame, and must then have the
+// same checksum. So every step is checked, and most cost nothing. In a remesh, a KEPT field rests
+// whose row does not say REMESH; after it, each field that the rest of the step cannot change.
+static void check_steps(Look look, const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    FieldWatch& watch = *var.field_watch;
+    if ((look == Look::FRAME || look == Look::REMESH_STARTS) && !watch.in_step) return;
+    const int step = var.steps;
+    const auto check = [&](int i, const char *name, const auto& field) {
+        const unsigned cadence = member_kinds[i].cadence;
+        int& since = watch.rest_step[i];
+        const bool can_change_now = is_step_of(cadence, param, var, step);
+        if (look == Look::REMESH_ENDS) {
+            if (since >= 0 && sum_of(field) != watch.rest[i])
+                stop("The remesh changes ", name, ", but its row does not say REMESH.");
+            const bool rests = !can_change_now && !(cadence & WRITE);
+            since = rests ? step - 1 : -1;
+            if (rests) watch.rest[i] = sum_of(field);
+            return;
+        }
+        if (!(cadence & STEP)) {
+            const bool can_change_next = look == Look::STEP_ENDS && is_step_of(cadence, param, var, step + 1);
+            if (since >= 0 && !can_change_now) {
+                // Only the end of the step tells whether it writes a frame.
+                const bool is_time = cadence & WRITE ? look != Look::FRAME : look != Look::STEP_ENDS || can_change_next;
+                if (is_time && sum_of(field) != watch.rest[i])
+                    stop(name, " changed in step ", since + 1 == step ? "" : std::to_string(since + 1) + " to ", step,
+                         ", but its row lets it change only at: ", flag_names(cadence, cadences), ".");
+                if (is_time) since = look == Look::STEP_ENDS ? step : step - 1;
+            } else if (look == Look::STEP_ENDS) {
+                since = can_change_next ? -1 : step;
+                if (!can_change_next) watch.rest[i] = sum_of(field);
+            }
+        }
+        if (look == Look::REMESH_STARTS) {
+            const bool rests = member_kinds[i].at_remesh == KEPT && !(cadence & REMESH);
+            since = rests ? step : -1;
+            if (rests) watch.rest[i] = sum_of(field);
+        }
+    };
+    #pragma acc wait
+    int i = 0;
+#define CHECK_STEPS(name, ...) if (is_seen(var, i)) check(i, #name, var.name); ++i;
+    MEMBER_FIELDS(CHECK_STEPS)
+#undef CHECK_STEPS
+}
+
+// Looks at each call take time, so a run does so in six steps at most: the first three, the first slow
+// one, the first with a mesh check and the one after it, perhaps on a new mesh. Not in a remesh, which
+// changes most fields, nor in a distributed run, in whose steps root does not hold the fields.
+static void watch_calls(field_table::Cadence cadence, const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    FieldWatch& watch = *var.field_watch;
+    look_at_fields(var);
+    const int step = var.steps + 1;     // mark_due() comes before the count
+    const int since_check = step - param.mesh.quality_check_step_interval;
+    watch.on = cadence == STEP && holds_input(var, FIELD(coord)) &&
+        (step <= 3 || step == slow_updates_interval || since_check == 0 || since_check == 1);
+    if (!watch.on) return;
+    #pragma acc wait
+    watch.sums.clear();
+#define SUM(name, ...) watch.sums.push_back(sum_of(var.name));
+    MEMBER_FIELDS(SUM)
+#undef SUM
+}
+
+
+void create_marks(Variables& var)
+{
+    if (!field_table::field_check) return;
+    var.field_watch = new FieldWatch;
+    var.field_watch->look = look_at_fields;
+    var.field_watch->rest.resize(field_table::member_count);
+    var.field_watch->rest_step.assign(field_table::member_count, -1);
+    var.stale_fields = new int_vec(field_table::mark_count, 0);
+    var.input_sums = new std::vector<std::uint64_t>(field_table::input_count*field_table::FieldList::max_count, 0);
+}
+
+
+void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var)
+{
+    using namespace field_table;
+#ifdef DES_DEBUG
+    if (cadence == STEP) spoil_scratch(var);
+#endif
+    if (!field_check) return;
+    FieldWatch& watch = *var.field_watch;
+    if (cadence == STEP || cadence == REMESH) {
+        check_steps(cadence == STEP ? Look::STEP_ENDS : Look::REMESH_STARTS, param, var);
+        watch_calls(cadence, param, var);
+        watch.in_step = cadence == STEP;
+    }
+
+    // The cadences of UPDATE_CALLS that begin now.
+    const unsigned now = cadence == STEP && is_step_of(SLOW, param, var, var.steps + 1) ? STEP|SLOW : cadence;
+    // A function may run in a step if a row says so, or if no row of a step applies to this run.
+    char applies[call_count] = {}, runs[call_count] = {}, has_step[call_count] = {};
+    int row = 0;
+#define IF_DUE(name, call_cadence, when) { \
+        constexpr int first = position(call_names, #name); \
+        const bool is_wanted = when; \
+        if (((call_cadence) & now) && is_wanted) mark_stale(var, {member_count + row}); \
+        if ((call_cadence) & (STEP|SLOW|EVENT)) { \
+            has_step[first] = 1; \
+            applies[first] |= is_wanted; \
+            runs[first] |= is_wanted && ((call_cadence) & (now|EVENT)); \
+        } \
+    } ++row;
+    UPDATE_CALLS(IF_DUE)
+#undef IF_DUE
+    watch.may_run.resize(call_count);
+    for (int i = 0; i < call_count; ++i) watch.may_run[i] = has_step[i] && (runs[i] || !applies[i]);
+}
+
+
+void check_calls(const Variables& var, const char *where)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    for (int i = member_count; i < mark_count; ++i)
+        if ((*var.stale_fields)[i])
+            stop(where, call_names[i - member_count], "(), at step ", var.steps, ".");
+}
+
+
+// The derived fields of an input that changed since they were computed are stale.
+static void compare_inputs(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    #pragma acc wait
+    int row = 0;
+#define COMPARE(input_field, derived_fields, when) \
+    if ((when) && holds_input(var, input_rows[row].input)) { \
+        const std::uint64_t sum = input_sum(var, row); \
+        const FieldList& derived = input_rows[row].derived; \
+        for (int k = 0; k < derived.count; ++k) \
+            if ((*var.input_sums)[row*FieldList::max_count + k] != sum) mark_stale(var, {derived.field[k]}); \
+    } \
+    ++row;
+    INPUTS(COMPARE)
+#undef COMPARE
+}
+
+
+template <class T> static bool is_null(const T&) { return false; }
+template <class T> static bool is_null(T *const& array) { return !array; }
+
+void check_allocated(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    // Not KEPT: some of those are null in a valid run, such as regattr after a restart.
+#define ALLOCATED(name, ...) \
+    if (member_kinds[FIELD(name)].at_remesh != KEPT && member_rows[FIELD(name)].held(param, var) && \
+        is_null(var.name)) stop(#name, " is not allocated.");
+    MEMBER_FIELDS(ALLOCATED)
+#undef ALLOCATED
+}
+
+
+void Output::check_frame(const Variables& var, const std::set<std::string>& names,
+                         const std::set<std::string>& checkpoint_names)
+{
+    using namespace field_table;
+    std::set<std::string> unlisted = names;
+    const auto check_datasets = [&](const Row& row) {
+        const unsigned where = row.kind.where;
+        if (!where || !row.held(param_, var)) return;
+        for_each_dataset(row, [&](const std::string& name, bool required, bool prefix) {
+            if (required && !names.count(name))
+                stop("Output: the frame lacks '", name, "', which field_table.hpp lists for ", row.name,
+                     " (held when ", row.held_text, ").");
+            // A row of several places does not say which dataset is where.
+            if ((where == FRAME || where == CHKPT) && names.count(name) &&
+                (where == CHKPT) != (checkpoint_names.count(name) > 0))
+                stop("Output: '", name, "' is ", where == CHKPT ? "outside" : "in", " the frame's "
+                     "/Checkpoint group, but field_table.hpp says ", where == CHKPT ? "CHKPT" : "FRAME", ".");
+            if (!prefix) unlisted.erase(name);
+            else for (auto it = unlisted.lower_bound(name);
+                      it != unlisted.end() && it->compare(0, name.size(), name) == 0; )
+                it = unlisted.erase(it);
+        });
+    };
+    for (const Row& row : member_rows) check_datasets(row);
+    for (const Row& row : other_rows) check_datasets(row);
+    if (!unlisted.empty())
+        stop("Output: the frame holds '", *unlisted.begin(), "', which field_table.hpp does not list "
+             "for this run.");
+
+    check_calls(var, "Output: before this frame, the run skipped ");   // first: it names the cause
+    check_steps(Look::FRAME, param_, var);
+    compare_inputs(param_, var);
+    warned_gaps_.resize(member_count, 0);
+    for (int i = 0; i < member_count; ++i) {
+        const Row& row = member_rows[i];
+        if (!(*var.stale_fields)[i] || !row.held(param_, var)) continue;
+        const char *effect = " can be out of date, and a restart from this frame rebuilds it";
+        if (!is_known_gap(param_, i))
+            stop("Output: ", row.name, effect, ", at step ", var.steps, ".");
+        if (!warned_gaps_[i])
+            std::cerr << "Warning: " << row.name << effect << ", at step " << var.steps
+                      << " (known gap; further frames do not warn).\n";
+        warned_gaps_[i] = 1;
+    }
+}
+
+
+void check_remesh(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    if (!field_check) return;
+    check_calls(var, "The remesh skipped ");
+    check_steps(Look::REMESH_ENDS, param, var);
+    compare_inputs(param, var);
+    bool old_mass = false;
+    for (int i = 0; i < member_count; ++i) {
+        if (!(*var.stale_fields)[i] || !member_rows[i].held(param, var)) continue;
+        if (is_carried(member_kinds[i].at_remesh)) stop("The remesh did not carry ", member_names[i], ".");
+        // remesh() computes the mass before it restores the pore pressure; the next step computes
+        // it again.
+        old_mass = i == FIELD(mass) && !param.control.is_quasi_static && any_partial_saturation(param);
+        if (!old_mass) stop("The remesh did not rebuild ", member_names[i], ".");
+        std::cerr << "Warning: the remesh leaves mass out of date until the next step, and a restart from "
+                     "its frame rebuilds it (known gap).\n";
+    }
+    if (old_mass) mark_computed(var, "compute_mass");   // no further warning for it
+    check_allocated(param, var);
+
+    const std::size_t nn = var.nnode, ne = var.nelem;
+#define LENGTH(name, n) check_length(param, var, member_rows[FIELD(name)], var.name, n);
+#define PER_NODE(name, ...) LENGTH(name, nn)
+#define PER_ELEMENT(name, ...) LENGTH(name, ne)
+#define PER_CORNER(name, ...) LENGTH(name, ne*NODES_PER_ELEM)
+    MPI_NODE_VECTORS(PER_NODE) MPI_NODE_ARRAYS(PER_NODE)
+    MPI_ELEMENT_VECTORS(PER_ELEMENT) MPI_ELEMENT_ARRAYS(PER_ELEMENT)
+    MPI_ELEMENT_CORNERS(PER_CORNER) MPI_IMMUTABLE_ELEMENT_TABLES(PER_ELEMENT)
+    PER_NODE(bcflag) PER_NODE(vel_highpass_mean) PER_NODE(surfinfo.dhacc)
+    PER_NODE(surfinfo.total_dx) PER_NODE(surfinfo.total_slope) PER_NODE(ntmp)
+    PER_ELEMENT(connectivity) PER_ELEMENT(ref_pressure_e) PER_ELEMENT(elemmarkers)
+    PER_ELEMENT(markers_in_elem) PER_ELEMENT(etmp) PER_ELEMENT(etmp_int) PER_ELEMENT(tmp_result)
+#undef PER_CORNER
+#undef PER_ELEMENT
+#undef PER_NODE
+#undef LENGTH
+}
+
+
+// Compares a field that restart() rebuilt with the frame's.
+template <class Saved, class T>
+static void check_rebuilt_value(HDF5Input& bin, int field, const char *dataset, const std::vector<T>& rebuilt)
+{
+    const field_table::Row& row = field_table::member_rows[field];
+    const bool only_warns = row.kind.at_frame == field_table::GAP;
+    if (!bin.has_array(dataset) || !(field_table::field_check || only_warns)) return;
+    std::vector<Saved> saved(rebuilt.size());
+    bin.read_array(saved, dataset);
+    if (std::equal(rebuilt.begin(), rebuilt.end(), saved.begin(),
+                   [](T a, Saved b) { return a == static_cast<T>(b); })) return;
+    if (!only_warns)
+        field_table::stop("The restart rebuilt ", row.name, " to another value than '", dataset,
+                          "' of the frame.");
+    std::cerr << "Warning: the restart rebuilds " << row.name << " to another value than the frame's "
+                 "(known gap).\n";
+}
+
+
+void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
+                   const HDF5Input& markers)
+{
+    using namespace field_table;
+    // Every build warns if the run will not continue as before.
+    const auto warn = [&](const Row& row) {
+        if (row.kind.restart == LOST && row.held(param, var))
+            std::cerr << "Warning: the restart does not restore " << row.name << " (known gap).\n";
+    };
+    for (const Row& row : member_rows) warn(row);
+    for (const Row& row : other_rows) warn(row);
+    // A run on a fixed mesh that chooses dt at every step also computes the masses at every step.
+    if (var.steps > 0 && is_known_gap(param, FIELD(tmass)) && !chooses_dt_every_step(param) &&
+        any_thermal_expansion(param) && has_temperature_transport(param))
+        std::cerr << "Warning: the restart rebuilds the masses from the present temperature; the run can "
+                     "have those of an earlier one (known gap).\n";
+    if (member_rows[FIELD(dyn_fric_coeff)].held(param, var))
+        check_rebuilt_value<double>(bin, FIELD(dyn_fric_coeff), "dynamic friction coefficient",
+                                    *var.dyn_fric_coeff);
+    if (!field_check) return;
+
+    std::set<std::string> unread;
+    bin.add_names(unread);
+    markers.add_names(unread);
+    for (auto it = unread.begin(); it != unread.end(); )
+        it = bin.was_read(*it) || markers.was_read(*it) ? unread.erase(it) : std::next(it);
+    const auto check = [&](const Row& row) {
+        if (row.kind.restart != READ || !row.held(param, var)) return;
+        for_each_dataset(row, [&](const std::string& name, bool, bool prefix) {
+            const auto it = unread.lower_bound(name);
+            if (it != unread.end() && (prefix ? it->compare(0, name.size(), name) == 0 : *it == name))
+                stop("The restart did not read '", *it, "', which field_table.hpp lists for ",
+                     row.name, ".");
+        });
+    };
+    for (const Row& row : member_rows) check(row);
+    for (const Row& row : other_rows) check(row);
+    compare_inputs(param, var);
+    for (int i = 0; i < member_count; ++i)
+        if ((*var.stale_fields)[i] && member_rows[i].held(param, var))
+            stop("The restart did not rebuild ", member_names[i], ".");
+    // A saved and rebuilt field. max_vbc_val is not here: a restart can change the speed.
+    check_rebuilt_value<int>(bin, FIELD(bcflag), "bcflag", *var.bcflag);
+}
+
+
+namespace {
+
+// The condition of a row, without the names of the structs.
+std::string condition(std::string text)
+{
+    if (text == "ALWAYS" || text == "true") return "always";
+    if (text == "false") return "when another function makes it due";
+    for (const char *name : {"param.", "var.", "MatProps::"})
+        for (std::size_t at; (at = text.find(name)) != std::string::npos; )
+            text.erase(at, std::strlen(name));
+    for (std::size_t at = 0; (at = text.find('|', at)) != std::string::npos; at += 2)
+        text.insert(at, 1, '\\');   // a bare | ends a markdown cell
+    return text;
+}
+
+// The members whose rows name a call.
+std::string changed_by(const char *call)
+{
+    std::string fields;
+    for (int i = 0; i < field_table::member_count; ++i)
+        if (field_table::holds_name(field_table::member_kinds[i].calls, call))
+            fields += (fields.empty() ? "" : ", ") + std::string(field_table::member_names[i]);
+    return fields.empty() ? "-" : fields;
+}
+
+void print_section(std::ostream& out, const char *title, std::initializer_list<field_table::Row> rows)
+{
+    static const char* const roles[] = {"state", "derived", "output", "scratch", "unused"};
+    static const char* const places[] = {"frame", "checkpoint", "markers"};
+    static const char* const values[] = {"-", "current", "lag", "pending", "window", "known gap"};
+    static const char* const transfers[] = {"kept", "meshed", "nearest", "linear", "integral",
+                                            "recovered", "relocated", "rebuilt", "reset"};
+    static_assert(std::size(roles) == field_table::UNUSED + 1 &&
+                  1u << (std::size(cadences) - 1) == field_table::SURFACE &&
+                  1u << (std::size(places) - 1) == field_table::MARKER &&
+                  std::size(values) == field_table::GAP + 1 &&
+                  std::size(transfers) == field_table::RESET + 1, "one name per enumerator");
+
+    out << "\n## " << title << "\n\n"
+           "| field | role | can change at | changed by | saved in | restart | in the frame | at a remesh | held when | datasets |\n"
+           "|---|---|---|---|---|---|---|---|---|---|\n";
+    for (const field_table::Row& row : rows) {
+        const field_table::Kind& kind = row.kind;
+        out << "| " << row.name << " | " << roles[kind.role]
+            << " | " << flag_names(kind.cadence, cadences) << " | " << (*kind.calls ? kind.calls : "-")
+            << " | " << flag_names(kind.where, places) << " | " << kind.restart << " | " << values[kind.at_frame] << " | " << transfers[kind.at_remesh]
+            << " | " << condition(row.held_text)
+            << " | " << (*row.datasets ? row.datasets : "-") << " |\n";
+    }
+}
+
+} // anonymous namespace
+
+
+void print_field_table(std::ostream& out)
+{
+    using namespace field_table;
+    out << "The fields of a run and the functions that it must call, from field_table.hpp.\n\n"
+           "- role: state is needed to continue the run, derived is rebuilt from the state, output is\n"
+           "  for the user, scratch holds nothing between its uses, and no code reads an unused field.\n"
+           "- can change at: step, any step; slow, every " << slow_updates_interval << " steps; check, each step with a mesh\n"
+           "  check; frame, each step that writes one; new dt, each step that chooses a new dt; surface, each\n"
+           "  step of a run with a surface process. init and remesh are not steps.\n"
+           "- changed by: the calls of a step that change the field, in their order. main is the time loop\n"
+           "  itself. A derived field without them changes only in the functions of the column restart.\n"
+           "- saved in: the frame, its /Checkpoint group or the marker file; - for none.\n"
+           "- restart: read from the frame, the functions that allocate or compute the field (the first one\n"
+           "  does so at a restart), not restored (a known gap), or - if a restart does not need it.\n"
+           "- in the frame: how current the saved or rebuilt value is.\n"
+           "- at a remesh: how the field gets onto the new mesh.\n"
+           "- held when: the condition for the run to hold the field.\n"
+           "- datasets: the names in the file. ? is in some frames only, * starts several names.\n\n"
+           "doc/field-table.md says how to add a field or a function.\n";
+    print_section(out, "Nodal scalars", {MPI_NODE_VECTORS(MEMBER_ROW)});
+    print_section(out, "Nodal vectors", {MPI_NODE_ARRAYS(MEMBER_ROW)});
+    print_section(out, "Element scalars", {MPI_ELEMENT_VECTORS(MEMBER_ROW)});
+    print_section(out, "Element tensors", {MPI_ELEMENT_ARRAYS(MEMBER_ROW)});
+    print_section(out, "Element corners and material fractions",
+                  {MPI_ELEMENT_CORNERS(MEMBER_ROW) MPI_IMMUTABLE_ELEMENT_TABLES(MEMBER_ROW)});
+    print_section(out, "Run state, boundaries, sums and scratch", {EVERY_RANK_FIELDS(MEMBER_ROW)});
+    print_section(out, "Mesh management, markers, output and surface", {RANK_ZERO_FIELDS(MEMBER_ROW)});
+    print_section(out, "Unused members", {UNUSED_FIELDS(MEMBER_ROW)});
+    print_section(out, "Other data and computed datasets", {OTHER_DATA(OTHER_ROW)});
+
+    out << "\n## Functions that the run must call, in this order\n\n"
+           "init is once, in init(), slow every " << slow_updates_interval << " steps, and isostasy every step of the isostasy\n"
+           "adjustment. A function that is called at several places has a row for each, and event is a call\n"
+           "without a fixed place. changes: the fields that the call can change in a step, without scratch.\n"
+           "Not here: the time loop itself, main above, and compute_mass() and refresh_materials(), which\n"
+           "only a changed input needs.\n\n"
+           "| function | called in each | when | changes |\n|---|---|---|---|\n";
+#define PRINT_CALL(name, cadence, when) \
+    out << "| " #name " | " << flag_names(cadence, cadences) << " | " << condition(#when) << " | " \
+        << ((cadence) & (STEP|SLOW|EVENT) ? changed_by(#name) : "-") << " |\n";
+    UPDATE_CALLS(PRINT_CALL)
+#undef PRINT_CALL
+
+    out << "\n## What must follow an update\n\n"
+           "After an update of the input, the run must compute the derived fields again.\n\n"
+           "| input | derived fields | when |\n|---|---|---|\n";
+#define PRINT_INPUT(input, derived, when) \
+    out << "| " #input " | " << derived << " | " << condition(#when) << " |\n";
+    INPUTS(PRINT_INPUT)
+#undef PRINT_INPUT
+}
 
 
 std::string frame_filename(const std::string& modelname, const char *kind, int frame)
@@ -408,6 +1053,11 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     if (var.mpi) var.mpi->collect(var, from_window);
 #endif
     PROFILE_RANGE(__FUNCTION__);
+    // The averaging window that this run opened is not saved, so a remesh frame must come at its
+    // end. A restart's first frame comes before any window.
+    if (is_checkpoint && stage != checkpoint_regular && window_opened_ &&
+        var.steps % average_interval != 0)
+        die(EXIT_INTERNAL_ASSERT, "Output: a remesh frame lies inside an averaging window.");
     run_time_ns = get_nanoseconds() - start_time;
 
     double dt = var.dt;
@@ -546,6 +1196,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     if (is_checkpoint)
         write_checkpoint_arrays(bin, var, stage);
+    std::set<std::string> names;
 
     const bool backup = may_overwrite_ && (frame == start_frame_);
     const std::string marker_filename = frame_filename(modelname, "marker", frame);
@@ -564,6 +1215,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         if (param_.sim.has_separate_marker_file) {
             HDF5Output marker_bin(marker_filename.c_str(), hdf5_compression_level, backup);
             write_markers(marker_bin);
+            if (is_checkpoint) marker_bin.add_names(names);
             // The grid's sizes, of the type the frame's grid block holds them in.
             marker_bin.write_fieldData(long(var.nnode), "nnode");
             marker_bin.write_fieldData(long(var.nelem), "nelem");
@@ -571,6 +1223,12 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         } else {
             write_markers(bin);
         }
+    }
+    if (is_checkpoint && field_table::field_check) {
+        bin.add_names(names);
+        std::set<std::string> checkpoint_names;
+        bin.add_names(checkpoint_names, "/Checkpoint");
+        check_frame(var, names, checkpoint_names);
     }
 
     write_info(var, dt);
@@ -637,14 +1295,17 @@ void Output::read_averages(HDF5Input& bin, const Variables& var)
 {
     if (!param_.sim.is_outputting_averaged_fields || average_interval <= 1) return;
     // A frame of a run without averages, or of an older build, may hold some of them or none;
-    // the restart's first frames then link the averaged names to the step's own fields.
+    // the restart's first frames then link the averaged names to the step's own fields. So do
+    // those of a frame that links them itself.
     const std::size_t n = var.nnode, e = var.nelem;
     if (bin.rows("velocity averaged") != n || bin.rows("strain-rate averaged") != e ||
-        bin.rows("stress averaged") != e || bin.rows("plastic strain-rate averaged") != e)
+        bin.rows("stress averaged") != e || bin.rows("plastic strain-rate averaged") != e ||
+        bin.same_object("stress averaged", "stress")) {
+        for (const char *name : {"velocity averaged", "strain-rate averaged", "stress averaged",
+                                 "plastic strain-rate averaged"})
+            bin.mark_read(name);
         return;
-    // A frame that links them to the step's own fields: its restarted frame links them too.
-    if (bin.same_object("stress averaged", "stress"))
-        return;
+    }
     held_.velocity.resize(n, false);
     held_.strain_rate.resize(e, false);
     held_.stress.resize(e, false);
@@ -693,6 +1354,7 @@ void Output::hold_window_averages(const Variables& var)
 
 void Output::average_fields(Variables& var)
 {
+    MARK_CALL(var);
     // The step on which the average_fields() below opens a window, here or on the compute ranks.
     if (var.steps % average_interval == 1) {
         window_opened_ = true;
@@ -940,8 +1602,6 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     {
         char aname[64];
         int_vec psz(3 * NSIDEWALL, 0);
-        int total = 0;
-        bool shifted = false;
         for (int t = 0; t < NSIDEWALL; ++t) {
             const SideProfile &prof = var.side_profile[t];
             psz[t]                 = prof.nnode();
@@ -951,11 +1611,9 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 #else
             psz[2 * NSIDEWALL + t] = (int)prof.node_support_arr.size();
 #endif
-            total += prof.nnode();
-            shifted = shifted || prof.wall_shift != 0.;
         }
         // also with every column erased: the kept wall shifts continue the entry reference
-        if (total > 0 || shifted) {
+        if (has_side_profiles(var)) {
             bin.write_aux_array(psz, "side_prof_sizes");
             double_vec shifts(NSIDEWALL), rises(NSIDEWALL);
             for (int t = 0; t < NSIDEWALL; ++t) {
