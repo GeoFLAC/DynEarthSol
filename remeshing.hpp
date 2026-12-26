@@ -7,6 +7,8 @@ void validate_stress_remap_boundaries(const Param&, const Variables&);
 void initialize_elem_size_n(const Variables&, double_vec &);
 void detect_side_profile(const Param&, Variables&, uint side_bits);
 double side_wall_top_z(const Variables&, int t);
+// Whether a restored bottom takes var.bottom_temperature.
+bool legacy_bottom_temperature(const Param&);
 
 // Along-strike coordinate of point x (indexed by axis) on restored side wall t: y on the x walls,
 // x on the y walls. A 2D wall is a line: 0.

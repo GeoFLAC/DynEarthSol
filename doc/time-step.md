@@ -40,7 +40,8 @@ finite-density water, `update_porosity()` follows the mechanics in every mode.
 
 Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
 changes and, when no other branch has chosen it, the next time step), and every quality
-check (surface marker correction, remeshing and the end of an averaging window).
+check (marker correction at the surface and at a restored bottom, remeshing and the end of an
+averaging window).
 
 ## 2.1 Equation of motion
 
@@ -293,7 +294,7 @@ then the platen and velocity boundary conditions are imposed (`apply_platen_velo
 can prescribe its components independently. On a moving mesh (`control.has_moving_mesh`) the
 node positions follow (C13-37), $\mathbf x_a^{t+\Delta t} = \mathbf x_a^t + \Delta t\,
 \mathbf u_a^{t+\Delta t}$ (`update_coordinate()`), followed by the surface processes
-(section 2.8), the element volumes and the masses of section 2.1.2; the shape-function
+and the restore of the bottom (section 2.8), the element volumes and the masses of section 2.1.2; the shape-function
 derivatives are computed from the coordinates where they are used.
 
 ## 2.5 Thermal evolution
@@ -366,6 +367,27 @@ that one step. The top elements then receive their volume change, and new sedime
 accumulated plastic strain by the ratio of old to new volume. Markers in the top elements are
 corrected for the surface change, and sediment markers are created, at each quality check.
 
+With `bc.has_winkler_bottom_restore`, the same step moves each bottom node by $d$ back to its plane
+$z=-H$, with $H$ = `mesh.zlength` (`restore_bottom_nodes()`), so rock crosses the bottom and the
+Winkler traction there is the compensation pressure. The node keeps its velocity, which is that of
+the rock. Its displacement reference (`coord0`) and its temperature become those of the rock now
+at the plane. Below rock that leaves ($d>0$) they come from the element above the node. With rock
+that enters ($d<0$) the reference moves by $d$ too, and the temperature stays. An insulated bottom
+takes the temperature that a remesh would give it (`legacy_bottom_temperature()`). The elements
+that touch the bottom (`correct_bottom_rock()`) keep their deviatoric stress and their materials.
+Their pressure follows their centroid, which moves by $d_c$,
+
+$$
+p \leftarrow p - \rho_e g\, d_c ,
+$$
+
+with the element density $\rho_e$ of the Winkler traction, which keeps the nodal forces of a
+lithostatic column in balance. Rock that enters dilutes the total and the plastic strain by the ratio
+of old to new volume. At each quality check, the markers of these elements are corrected with those
+of the surface: a marker below the plane is deleted, and the rock that entered gets markers of its
+element's material at its element's marker density (`add_inflow_markers()`). The averaged velocity
+and strain rate of a frame leave out the moves and the dilution by the restore.
+
 Every 10 steps, the phase changes convert the material of markers that cross a
 pressure–temperature reaction boundary (for example, oceanic crust to eclogite, or mantle to
 serpentinite, `mat.phase_change_option`), and the element composition is updated from them.
@@ -376,7 +398,8 @@ At each quality check the mesh is tested (`remesh_if_needed()`): the smallest el
 against `mesh.min_quality` (default 0.4), the smallest element volume against
 `mesh.smallest_size` times that of an equilateral element of side `mesh.resolution`, and, with `mesh.remeshing_option` 1 or 13, the
 distance of the bottom (and, for 13, the side walls) from their initial planes against
-`mesh.max_boundary_distortion` times `mesh.resolution`. A wall can pass that limit by up to one
+`mesh.max_boundary_distortion` times `mesh.resolution`. A bottom that section 2.8 restores in
+each step is always on its plane. A wall can pass that limit by up to one
 check interval of motion before it is restored. When a test fails, the boundaries are restored
 to their planes, nodes too close to a restored plane are deleted, and a new mesh is built, with
 Triangle or TetGen as in the 2013 paper or with MMG, which adapts the element size to a metric
