@@ -33,7 +33,7 @@ python3 tests/functional/check_field_table.py # find a member or a dataset witho
 | change when or where a step calls a function | change the cadence, the `when` or the place of its row, and [time-step.md](time-step.md) |
 | add an option that turns a field on or off | change the row's `held when` |
 | remove or rename a member | change its row; the compiler finds a row that names no member |
-| keep state in a static variable, or in a class other than `Variables` | add a row in `OTHER_DATA`; no check finds it for you |
+| keep state in a static variable, in a class other than `Variables`, or in a file that a restart reads | add a row in `OTHER_DATA`; no check finds it for you |
 
 ## Add a field
 

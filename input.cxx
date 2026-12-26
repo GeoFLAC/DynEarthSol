@@ -776,6 +776,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Fraction of grid spacing to randomly perturb node positions (0-1). 0 = regular grid, 0.3 = moderate perturbation to avoid grid artifacts.")
         ("control.gospl_mesh_padding", opt::value<double>(&p.control.gospl_mesh_padding)->default_value(0.1),
          "Fractional extension of the GoSPL mesh beyond the DES domain on each side (default: 0.1 = 10%). Keeps DES nodes in the interior of GoSPL's mesh, away from boundary artifacts.")
+        ("control.gospl_allow_inexact_restart", opt::value<bool>(&p.control.gospl_allow_inexact_restart)->default_value(false),
+         "Restart although GoSPL has coupled, or although the frame does not say whether it has. GoSPL then starts "
+         "again: its sediment is lost, its time is time.start, and its surface is that of DES. Off: such a restart stops.")
         ("control.terrig_sediment_diffusivity",opt::value<double>(&p.control.terrig_sediment_diffusivity)->default_value(3.17e-6),
          "Submarine diffusion coefficient (=100 m^2/yr, Kaufman et al., 1991) (in m^2/s).")
         ("control.terrig_depth_coefficient",opt::value<double>(&p.control.terrig_depth_coefficient)->default_value(5e-4),
