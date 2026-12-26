@@ -584,6 +584,43 @@ static void watch_calls(field_table::Cadence cadence, const Param& param, const 
 }
 
 
+// The derived fields of an input that changed since they were computed are stale. The mark names the
+// first such input: 2 + its row of INPUTS.
+static void compare_inputs(const Param& param, const Variables& var)
+{
+    using namespace field_table;
+    #pragma acc wait
+    int row = 0;
+#define COMPARE(input_field, derived_fields, when) \
+    if ((when) && holds_input(var, input_rows[row].input)) { \
+        const std::uint64_t sum = input_sum(var, row); \
+        const FieldList& derived = input_rows[row].derived; \
+        for (int k = 0; k < derived.count; ++k) { \
+            int& mark = (*var.stale_fields)[derived.field[k]]; \
+            if ((*var.input_sums)[row*FieldList::max_count + k] != sum && mark < 2) mark = 2 + row; \
+        } \
+    } \
+    ++row;
+    INPUTS(COMPARE)
+#undef COMPARE
+}
+
+
+// Stops if a derived field is out of date, unless that is a known gap.
+static void check_derived(const Param& param, const Variables& var, const char *before, const char *after)
+{
+    using namespace field_table;
+    compare_inputs(param, var);
+    for (int i = 0; i < member_count; ++i) {
+        const int mark = (*var.stale_fields)[i];
+        if (!mark || !member_rows[i].held(param, var) || is_known_gap(param, i)) continue;
+        const std::string cause = mark < 2 ? std::string() :
+            std::string(": its input ") + member_names[input_rows[mark-2].input] + " changed";
+        stop(before, member_names[i], after, ", at step ", var.steps, cause, ".");
+    }
+}
+
+
 void create_marks(Variables& var)
 {
     if (!field_table::field_check) return;
@@ -602,10 +639,13 @@ void mark_due(field_table::Cadence cadence, const Param& param, const Variables&
     if (!field_check) return;
     FieldWatch& watch = *var.field_watch;
     if (cadence == STEP || cadence == REMESH) {
+        if (watch.in_step) check_calls(var, "The step skipped ");   // first: it names the cause
         check_steps(cadence == STEP ? Look::STEP_ENDS : Look::REMESH_STARTS, param, var);
         watch_calls(cadence, param, var);
+        if (watch.in_step) check_derived(param, var, "The step left ", " out of date");
         watch.in_step = cadence == STEP;
     }
+    if (cadence == ISOSTASY) check_derived(param, var, "The isostasy adjustment left ", " out of date");
 
     // The cadences of UPDATE_CALLS that begin now.
     const unsigned now = cadence == STEP && is_step_of(SLOW, param, var, var.steps + 1) ? STEP|SLOW : cadence;
@@ -636,25 +676,6 @@ void check_calls(const Variables& var, const char *where)
     for (int i = member_count; i < mark_count; ++i)
         if ((*var.stale_fields)[i])
             stop(where, call_names[i - member_count], "(), at step ", var.steps, ".");
-}
-
-
-// The derived fields of an input that changed since they were computed are stale.
-static void compare_inputs(const Param& param, const Variables& var)
-{
-    using namespace field_table;
-    #pragma acc wait
-    int row = 0;
-#define COMPARE(input_field, derived_fields, when) \
-    if ((when) && holds_input(var, input_rows[row].input)) { \
-        const std::uint64_t sum = input_sum(var, row); \
-        const FieldList& derived = input_rows[row].derived; \
-        for (int k = 0; k < derived.count; ++k) \
-            if ((*var.input_sums)[row*FieldList::max_count + k] != sum) mark_stale(var, {derived.field[k]}); \
-    } \
-    ++row;
-    INPUTS(COMPARE)
-#undef COMPARE
 }
 
 
@@ -705,17 +726,13 @@ void Output::check_frame(const Variables& var, const std::set<std::string>& name
 
     check_calls(var, "Output: before this frame, the run skipped ");   // first: it names the cause
     check_steps(Look::FRAME, param_, var);
-    compare_inputs(param_, var);
+    const char *effect = " can be out of date, and a restart from this frame rebuilds it";
+    check_derived(param_, var, "Output: ", effect);
     warned_gaps_.resize(member_count, 0);
-    for (int i = 0; i < member_count; ++i) {
-        const Row& row = member_rows[i];
-        if (!(*var.stale_fields)[i] || !row.held(param_, var)) continue;
-        const char *effect = " can be out of date, and a restart from this frame rebuilds it";
-        if (!is_known_gap(param_, i))
-            stop("Output: ", row.name, effect, ", at step ", var.steps, ".");
-        if (!warned_gaps_[i])
-            std::cerr << "Warning: " << row.name << effect << ", at step " << var.steps
-                      << " (known gap; further frames do not warn).\n";
+    for (int i = 0; i < member_count; ++i) {      // those left are known gaps
+        if (!(*var.stale_fields)[i] || !member_rows[i].held(param_, var) || warned_gaps_[i]) continue;
+        std::cerr << "Warning: " << member_names[i] << effect << ", at step " << var.steps
+                  << " (known gap; further frames do not warn).\n";
         warned_gaps_[i] = 1;
     }
 }

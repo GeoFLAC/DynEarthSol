@@ -617,8 +617,8 @@ constexpr bool names_members(const FieldList& list)
 // when is an expression of param and var: true if this run makes the call. In a build with
 // fieldcheck=1, a call is due from the start of its step, remesh or init() until the function's
 // MARK_CALL(), which stops the run if the call of an earlier row is still due: that one is missing or
-// comes too late. A frame, and the end of init(), of an isostasy step or of the remesh, stop the run if
-// a call is still due. A row with EVENT has no fixed place: surface_processes() makes
+// comes too late. A frame, and the end of init(), of a step, of an isostasy step or of the remesh, stop the
+// run if a call is still due. A row with EVENT has no fixed place: surface_processes() makes
 // restore_surface_porosity() due, and MPI ranks call it earlier. A force-balanced stress remap calls
 // update_force() many times, so the one for the frame after the remesh is not checked there.
 
@@ -690,8 +690,8 @@ constexpr bool names_members(const FieldList& list)
 // What a field is computed from, one row for each input and condition:
 //   F(input, derived fields, when)
 // when is an expression of param and var. The functions that compute the derived fields record a
-// checksum of the input, and each frame, restart and remesh compares it with a new one: if the input
-// changed since, whatever changed it, the derived fields are stale.
+// checksum of the input, and the end of each step, a frame, a restart and a remesh compare it with a new
+// one: if the input changed since, whatever changed it, the derived fields are stale.
 #define INPUTS(F) \
 /* input                    derived              when */ \
  F(coord,                  "volume",            true) \
@@ -844,7 +844,7 @@ inline bool has_marks(const Variables& var) { return field_table::field_check &&
 
 // A derived field is stale from the change of an input until a function of its row computes it again, and
 // one that a remesh carries from the start of the remesh to the end of its last transfer. A frame must
-// hold no stale field, and a restart or a remesh must leave none.
+// hold no stale field, and a step, a restart or a remesh must leave none.
 // Each function of UPDATE_CALLS, and each one that a REBUILT row names, has a MARK_CALL() before an MPI
 // dispatch, as only root's Variables keeps the marks. No function names what it writes: the row of each
 // field names the calls that change it, and INPUTS shows a change that a derived field misses.
@@ -1042,7 +1042,8 @@ inline bool refresh_materials(const Variables& var, const int_vec *elements = nu
 void create_marks(Variables& var);
 
 // At the start of init() (INIT), of a step (STEP or ISOSTASY) or of remesh() (REMESH): the calls that are
-// due. At the end of a step, that no field changed out of its steps.
+// due. First it ends the step before: the run stops if that step skipped a call, changed a field out of its
+// steps or left a derived field out of date. An isostasy step looks for skipped calls itself.
 void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var);
 
 // Whether a stale field is the known gap of its row, which only warns, and not a missing update.

@@ -203,7 +203,7 @@ run stops and names the field or function:
 flowchart LR
     subgraph start ["step starts"]
         direction TB
-        a1["mark_due"] -.-> x1["changed in a<br/>wrong step"]
+        a1["mark_due"] -.-> x1["previous step:<br/>call skipped,<br/>field out of date or<br/>changed in a wrong step"]
     end
     subgraph each ["each f(), in order"]
         direction TB
@@ -231,7 +231,7 @@ flowchart LR
 ```
 
 - **A call is due** from the start of its step, remesh or `init()` until the `MARK_CALL()` of its
-  function. A frame, or the end of `init()`, of an isostasy step or of a remesh, stops the
+  function. A frame, or the end of `init()`, of a step, of an isostasy step or of a remesh, stops the
   run if a call is still due.
 - **The order of the rows is the order of the calls.** A `MARK_CALL()` stops the run if the call of
   an earlier row is still due. A function that is called at several places in this order has a row
@@ -249,8 +249,8 @@ flowchart LR
   order, this fixes the order in which a step changes the fields. `--list-fields` prints it, for the calls of
   `UPDATE_CALLS`.
 - **A derived field is stale** if an input changed after the field was computed. `INPUTS` says what the
-  inputs are. The function that computes the field records a checksum of each one, and a frame, a
-  restart or a remesh compares it with a new checksum. So no code marks the change, and a change that
+  inputs are. The function that computes the field records a checksum of each one, and the end of a step, a
+  frame, a restart or a remesh compares it with a new checksum. So no code marks the change, and a change that
   its author did not think of stops the run too.
 - **A carried field is stale** from the start of a remesh until its last transfer.
 
@@ -290,8 +290,8 @@ What you write:
 | `Output: the frame lacks 'x'` | step 5 is missing, or `held when` is true too often |
 | `Output: the frame holds 'x', which field_table.hpp does not list for this run` | the name is in no row, or `held when` is false when it must be true |
 | `Output: 'x' is outside the frame's /Checkpoint group` (or `in`) | the write and the row's `where` differ |
-| `Output: x can be out of date, and a restart from this frame rebuilds it` | an input of a derived field changed after the field was computed: the call that computes it is missing or comes too early, or something changes the input later |
-| `Output: before this frame, the run skipped f()`, `The remesh skipped f()`, `init() skipped f()`, `The isostasy adjustment skipped f()` | the call is missing, or its `when` in `UPDATE_CALLS` is true too often |
+| `The step left x out of date, at step N: its input y changed`, `The isostasy adjustment left x out of date`, `Output: x can be out of date, and a restart from this frame rebuilds it` | `y` changed after `x` was computed: the call that computes `x` is missing or comes too early, or something changes `y` later |
+| `The step skipped f()`, `Output: before this frame, the run skipped f()`, `The remesh skipped f()`, `init() skipped f()`, `The isostasy adjustment skipped f()` | the call is missing, or its `when` in `UPDATE_CALLS` is true too often |
 | `The run calls f() before g(), whose row in UPDATE_CALLS comes first` | the call of `g()` is missing or comes too late, or its `when` is true too often. If the new order is right, move the row |
 | `refresh_materials() got a list that lacks an element whose materials changed` | the list of the call is too short, or an earlier change of the materials has no `refresh_materials()` |
 | `f() changes x in step N, but the row of x does not name f` | add `f` to the row at its place in the order, or do not change `x` there |

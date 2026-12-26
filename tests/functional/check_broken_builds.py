@@ -43,6 +43,9 @@ VELOCITY = '''    update_velocity(var, *var.vel);
 SLOW_DT = '''        if ((slow_step || new_ti_limit) && !dt_chosen)
             var.dt = compute_dt(param, var);'''
 
+ROTATE_STRESS = '''        if (var.mat->rheol_type & MatProps::rh_elastic)
+            rotate_stress('''
+
 UPDATE_VELOCITY = '''void update_velocity(const Variables& var, array_t& vel)
 {
     MARK_CALL(var);
@@ -69,7 +72,14 @@ CASES = {
     'profile-read': ('dynearthsol.cxx', '            rd(prof.elem_reldepth, "elem_reldepth", ne);\n', '',
                      "The restart did not read 'side_prof_elem_reldepth.x0'"),
     'mass': ('dynearthsol.cxx', COMPUTE_MASS, COMPUTE_MASS.split('\n')[0],
-             'Output: volume_n can be out of date'),
+             'The isostasy adjustment left volume_n out of date'),
+    # In one step without a frame: the next step makes the call again.
+    'mass-once': ('dynearthsol.cxx', COMPUTE_MASS, COMPUTE_MASS.replace('compute_mass(', 'if (var.steps != 2) compute_mass('),
+                  'The step left volume_n out of date, at step 2: its input volume changed'),
+    'call-once': ('dynearthsol.cxx', ROTATE_STRESS, ROTATE_STRESS.replace('if (', 'if (var.steps != 2 && '),
+                  'The step skipped rotate_stress(), at step 2'),
+    'before-frame': ('dynearthsol.cxx', ROTATE_STRESS, ROTATE_STRESS.replace('if (', 'if (var.steps != 93 && '),
+                     'Output: before this frame, the run skipped rotate_stress(), at step 93'),
     'second-update': ('dynearthsol.cxx', 'if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);', '',
                       'The run calls update_coordinate() before apply_vbcs()'),
     'rebuild': ('dynearthsol.cxx', 'update_element_volumes(var);', '',
@@ -77,7 +87,7 @@ CASES = {
     'step': ('dynearthsol.cxx', UPDATE_STRAIN_RATE, UPDATE_STRAIN_RATE.split('\n')[1],
              'The run calls compute_dvoldt() before update_strain_rate()'),
     'order': ('dynearthsol.cxx', FORCE+VELOCITY, VELOCITY+FORCE, 'The run calls update_velocity() before update_force()'),
-    'slow-step': ('dynearthsol.cxx', SLOW_DT, '', 'Output: before this frame, the run skipped compute_dt()'),
+    'slow-step': ('dynearthsol.cxx', SLOW_DT, '', 'The step skipped compute_dt(), at step 10'),
     'change': ('fields.cxx', UPDATE_VELOCITY, UPDATE_VELOCITY + '    (*var.temperature)[0] += 1;\n',
                'Error: update_velocity() changes temperature in step 1,'),
     'loop-change': ('dynearthsol.cxx', AFTER_MASSES,
@@ -90,7 +100,8 @@ CASES = {
     # At the first frame, a step in which the run does not look for changes.
     'input': ('dynearthsol.cxx', AFTER_MASSES,
               '        if (var.steps == 93) (*var.coord)[0][0] += 1e-3;\n' + AFTER_MASSES,
-              'Output: volume can be out of date'),
+              'Output: volume can be out of date, and a restart from this frame rebuilds it, at step 93: '
+              'its input coord changed'),
     'remesh': ('remeshing.cxx', 'restore_stress_from_ref(param, var, surface_new, rs, var.stress, stressyy);', '',
                'The remesh did not carry stress'),
     'after-remesh': ('dynearthsol.cxx', REMESH_IF_NEEDED,
