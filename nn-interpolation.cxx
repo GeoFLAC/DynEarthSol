@@ -6,6 +6,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "barycentric-fn.hpp"
 #include "mesh.hpp"
 #include "utils.hpp"
@@ -530,6 +531,9 @@ namespace {
         } else {
             const int e = var.nelem;
 
+            mark_carried(var, {FIELD(recoverable_dilation), FIELD(plastic_volume_strain_increment),
+                               FIELD(delta_plstrain), FIELD(strain), FIELD(dyn_fric_coeff),
+                               FIELD(state_variable)});
             // pore_closure_strain is rebuilt from recoverable_dilation at the start of every
             // step (prepare_pore_recovery); reallocate_variables only resizes it.
             for (double_vec **history : {&var.pore_strain, &var.matrix_pressure,
@@ -742,6 +746,7 @@ void nearest_neighbor_interpolation(Variables &var,
             #pragma acc wait
             delete var.shear_heating_rate;
             var.shear_heating_rate = power;
+            mark_carried(var, {FIELD(shear_heating_rate)});
         }
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
     }

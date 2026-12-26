@@ -9,6 +9,7 @@
 #include <math.h>
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "mpi_simulation.hpp"
 #include "matprops.hpp"
 #include "hydraulics.hpp"
@@ -271,6 +272,7 @@ double find_max_vbc(const BC &bc)
 void create_boundary_normals(const Param &param, const Variables &var, array_t &bnormals,
                              double_vec& edge_vec, int* edge_slot)
 {
+    MARK_CALL(var);
     /* This subroutine finds the outward normal unit vectors of boundaries.
      * There are two types of boundaries: ibound{x,y,z}? and iboundn?.
      * The first type ibound{x,y,z}? has well defined "normal" direction
@@ -974,6 +976,7 @@ bool apply_changed_vbcs(const Param &param, const Variables &var, const double_v
 
 void apply_vbcs(const Param &param, const Variables &var, array_t &vel, bool homogeneous, bool normalized)
 {
+    MARK_CALL_IF(&vel == var.vel, var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::VelocityBC, var, 0.0)) return;
 #endif
@@ -1261,6 +1264,7 @@ static double platen_average(const Variables& var, const array_t& field, bool we
 
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel)
 {
+    MARK_CALL(var);
     if (param.bc.vbc_z1 != 8) return;
     const double v = platen_average(var, vel, true);
 #ifndef ACC
@@ -2342,6 +2346,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 
 void restore_surface_porosity(const Variables& var, const double_vec& surface_pores)
 {
+    MARK_CALL(var);
     // Encode the mixed pore fractions against the receiving material, after refreshing it.
     for (int i = 0; i < var.ntop_elems; ++i) {
         const int e = (*var.top_elems)[i];
@@ -2526,7 +2531,7 @@ void correct_pending_markers(const Param& param, Variables& var)
             mix_surface_sediment(var, i, (*var.top_elems)[i], 1., pores.data(), false, 0., false, 0, 0, true);
     correct_boundary_markers(param, var, *var.top_elems, *var.volume, var.markersets, *var.elemmarkers,
                              *var.markers_in_elem);
-    var.mat->refresh_elem_cache();
+    refresh_materials(var);
     if (var.pore_strain) restore_surface_porosity(var, pores);
 }
 
@@ -2578,9 +2583,12 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
                        int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                        double *pore_volume_fractions)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Surface, var, 0.0)) return;
 #endif
+    if (var.pore_strain && param.control.surface_process_option != 0)
+        mark_stale(var, {CALL(restore_surface_porosity)});
 
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 

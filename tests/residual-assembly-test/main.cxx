@@ -196,6 +196,15 @@ static void run_update_force(Fixture& m) {
     update_force(m.param, m.var, m.force, m.force_residual, m.tmp_result);
 #else
     update_force(m.param, m.var, m.force, m.force_residual, m.tmp_result, &m.force_undamped);
+    // The residual is the undamped force, bit for bit.
+    for (int n=0; n<m.var.nnode; ++n)
+        for (int d=0; d<NDIMS; ++d) {
+            const double r = m.force_residual[n][d], u = m.force_undamped[n][d];
+            if (std::memcmp(&r, &u, sizeof(double))) {
+                ++nfail;
+                std::printf("FAIL residual differs from the undamped force at %d,%d\n", n, d);
+            } else ++npass;
+        }
     // Supplying force_undamped must not change force or force_residual: reevaluate
     // the same assembly with the default null argument and compare exact bits.
     std::vector<double> force_before, residual_before;
@@ -231,30 +240,14 @@ static void test_cancellation() {
 
     run_update_force(*m);
 
-    // BASE records force_residual at the shared node, which each incident element
-    // overwrites: it equals the last element's term, not the assembled sum, so
-    // with identical stress in both elements it is nonzero while the true
-    // assembled internal force is exactly 0.
-#ifdef BASE
-    {
-        std::printf("  [measure] legacy force_residual@shared = (%.17g", m->force_residual[0][0]);
-        for (int d = 1; d < NDIMS; ++d)
-            std::printf(", %.17g", m->force_residual[0][d]);
-        std::printf(")\n");
-        bool residual_nonzero = false;
-        for (int d = 0; d < NDIMS; ++d)
-            if (!close(m->force_residual[0][d], 0.0)) residual_nonzero = true;
-        if (!residual_nonzero) {
-            ++nfail;
-            std::printf("FAIL cancel legacy-residual-nonzero: expected nonzero legacy defect, got ~0\n");
-        } else { ++npass; }
-    }
-#endif
-
+    // The residual at the shared node is the assembled sum, not one element's
+    // term: with identical stress in both elements it is 0, as the force is.
     for (int d = 0; d < NDIMS; ++d) {
         char name[64];
         snprintf(name, sizeof name, "cancel f0[%d]", d);
         check(name, m->force[0][d], 0.0);
+        snprintf(name, sizeof name, "cancel r0[%d]", d);
+        check(name, m->force_residual[0][d], 0.0);
 #ifdef B0
         snprintf(name, sizeof name, "cancel u0[%d]", d);
         check(name, m->force_undamped[0][d], 0.0);
@@ -1228,6 +1221,7 @@ static void test_material_trials() {
                 delete flags; delete normals;
             }
             delete baseline; delete heat; delete pending_heat;
+            delete m->var.plastic_volume_strain_increment; delete m->var.recoverable_dilation;
         }
     }
 }

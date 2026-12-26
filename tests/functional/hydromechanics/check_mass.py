@@ -1353,6 +1353,9 @@ def check_mixed_checkpoint(exe, out, cfg, model, old_strain, old_cell_mass, time
     # Invalid input must fail before any pressure correction.
     invalid = saved.copy()
     invalid[0] = -saved[0]
+    import h5py
+    with h5py.File(str(checkpoint) + '.vtkhdf', 'r+') as stream:
+        stream.attrs.modify('restart_revision', 2)
     edit_checkpoint(checkpoint, drop=['mixture version'], replace={
         'pore closure version': 1, 'pore strain': old_strain, 'fluid mass': invalid})
     expect_exit(exe, out, 'invalid-mass', restart, 22, timeout=timeout,
