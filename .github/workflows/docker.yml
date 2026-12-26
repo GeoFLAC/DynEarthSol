@@ -26,6 +26,7 @@ on:
       # read by the tests below, as is examples/defaults.cfg: not listed, because
       # each new parameter edits it; the weekly run tests it
       - 'gospl_driver/**'
+      - 'tests/functional/check_gospl.py'
       - '!**.md'
   push:
     branches: [ "master" ]
@@ -38,6 +39,7 @@ on:
       - '.github/workflows/docker.yml'
       - '.github/workflows/scripts/docker-cache-prune.sh'
       - 'gospl_driver/**'
+      - 'tests/functional/check_gospl.py'
   # Weekly, without the cache: catches a new Ubuntu or conda package that
   # breaks an image before a user does.
   schedule:
@@ -170,6 +172,8 @@ jobs:
           cd runs
           ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
+          python ../tests/functional/check_gospl.py ../dynearthsol-gospl check-gospl \
+            || { tail -40 check-gospl/gospl.log; exit 1; }
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;
