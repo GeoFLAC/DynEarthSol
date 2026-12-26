@@ -291,7 +291,7 @@ def check_unsaturated_material(exe, out, dim):
                      pore_pressure_option='2', pore_pressure_value='-15000')
     bulk, shear, fluid_bulk = 1e7, 1e7, 2.17e9
     cfg['mat'].update(num_materials='2', rho0='[2650]', bulk_modulus=f'[{bulk}]',
-                      shear_modulus=f'[{shear}]', fluid_bulk_modulus=f'[{fluid_bulk}]',
+                      shear_modulus=f'[{shear}]', fluid_bulk_modulus=repr(fluid_bulk),
                       biot_coeff='[1]', hydraulic_perm=json.dumps(permeability.tolist()),
                       pore_saturation_option='[3, 3]', pore_saturation_alpha='[5e-5, 1.5e-4]',
                       pore_saturation_residual='[.05, .25]', pore_saturation_storage_option='1')

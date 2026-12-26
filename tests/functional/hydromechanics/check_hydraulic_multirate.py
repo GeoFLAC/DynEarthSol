@@ -107,7 +107,7 @@ def wave_limited(exe, folder, dim):
     cfg = saturated_block(dim)
     cfg['control'].update(is_quasi_static='false', has_moving_mesh='false',
                           is_using_mixed_stress='false', damping_option='0')
-    cfg['mat'].update(hydraulic_perm='[5e-13]', fluid_visc='[1e-3]')
+    cfg['mat'].update(hydraulic_perm='[5e-13]', fluid_visc='1e-3')
     cfg['bc'].update(vbc_z1='3', vbc_val_z1='-0.01', hbc_z1='2', hbc_val_z1='1000')
     steps, output_interval = 1024, 64
     default = run(exe, folder/'default', cfg, steps, output_interval=output_interval)

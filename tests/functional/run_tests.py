@@ -3,7 +3,8 @@
 
     run_tests.py 2|3 [--jobs N] [--only TEXT] [--list]
 
-Needs dynearthsol2d or dynearthsol3d in the repository root. To add a test, add a row to TESTS.
+Needs dynearthsol2d or dynearthsol3d in the repository root, built with fieldcheck=1 as in CI. To
+add a test, add a row to TESTS.
 The rows start in the order of the table, --jobs at a time: put a long test near the top. A test
 runs in tests/functional on one thread, and writes only to a temporary folder or to {out}, a path
 of its own that does not exist yet. A test that needs more threads or other make variables is a
@@ -55,6 +56,9 @@ TESTS = [
     ('2', 'coupled RSF shear heat and pore pressure',
      'python3 hydromechanics/check_heat_restart.py {exe} {out} --study --coupled'),
     ('2', 'hydraulic input', 'python3 hydromechanics/check_hydraulic_input.py {exe}'),
+    ('23', 'mixed rock stiffness and flow',
+     'python3 hydromechanics/check_mixed_hydraulics.py {exe} {out} --ndims {nd}'),
+    ('23', 'reference fluid density', 'python3 hydromechanics/check_reference_density.py {exe} {out}'),
 
     # Duvaut-Lions leaves the stress above the yield limits for a time tau, and shear heating counts
     # that overstress work. A restart from every frame, frame 0 and the frames around each remesh
@@ -121,6 +125,8 @@ TESTS = [
      'python3 plane_strain_elastic/run_plane_strain_viscous.py {exe}'),
     ('2', 'plane-strain phase changes read the mean of the three normal stresses',
      'python3 plane_strain_elastic/run_plane_strain_phase_pressure.py {exe}'),
+    ('23', 'dynamic step capped by the stiffest P-wave',
+     'python3 check_dynamic_dt_cap.py {exe} {out} --ndims {nd}'),
     ('2', 'stress of surface elements follows their volume change and growth',
      'python3 surface_volume/check_surface_volume.py {exe}'),
     ('2', 'markers after a restart with another mesh check interval',
@@ -161,7 +167,7 @@ def main():
         print('\n'.join(name for name, _ in tests))
         return 0
     exe = HERE.parents[1] / f'dynearthsol{args.ndims}d'
-    assert exe.is_file(), f'{exe} does not exist: build it with make ndims={args.ndims}'
+    assert exe.is_file(), f'{exe} does not exist: build it with make ndims={args.ndims} fieldcheck=1'
 
     work = Path(tempfile.mkdtemp(prefix='des-tests-'))
     start, failed = time.time(), []

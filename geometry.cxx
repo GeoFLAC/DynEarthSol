@@ -15,6 +15,7 @@
 #include "utils.hpp"
 #include "geometry.hpp"
 #include "remesh-scratch.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "hydraulics.hpp"
 #include "bc.hpp"
@@ -232,8 +233,15 @@ void barycentric_point(const Variables &var, int e, const double *w, double x[ND
     }
 }
 
+void update_volume(const Variables &var)
+{
+    MARK_CALL(var);
+    compute_volume(*var.coord, *var.connectivity, *var.volume);
+}
+
 void update_element_volumes(Variables &var)
 {
+    MARK_CALL(var);
     std::swap(var.volume, var.volume_old);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Volume, var)) return;
@@ -243,6 +251,7 @@ void update_element_volumes(Variables &var)
 
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Dvoldt, var, 0.0)) return;
 #endif
@@ -293,6 +302,7 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 void compute_edvoldt(const Variables &var, double_vec &dvoldt,
                      double_vec &edvoldt)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Edvoldt, var, 0.0)) return;
 #endif
@@ -327,6 +337,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
                 double_vec *stressyy)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 : 0)) return;
 #endif
@@ -1361,6 +1372,7 @@ void update_ref_pressure_e(const Param &param, const Variables &var, double_vec 
 void update_ref_pressure_e(const Param &param, const Variables &var,
                            const SurfaceReference &surface, double_vec &ref_pressure_e)
 {
+    MARK_CALL_IF(&ref_pressure_e == var.ref_pressure_e, var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // A host loop: it runs once per frame write, remesh or restart, so it needs no device copy of
     // the local surface.
@@ -1425,7 +1437,7 @@ static const double_vec* remesh_pore_excess(const Param &param, const Variables 
 {
     if (!param.control.has_hydraulic_diffusion) return nullptr;
 
-    const double weight = param.mat.fluid_rho0[hydraulic_reference_material(param)] * param.control.gravity;
+    const double weight = param.mat.fluid_rho0 * param.control.gravity;
     const double head = param.ic.hydrostatic_head;
     // A pressure step after mechanics leaves dp = p_used - p_current.
     const bool lagged = !hydraulic_strain_form(param);
@@ -1461,6 +1473,7 @@ static double remesh_pore_load(const Variables &var, const double_vec &excess, i
 void center_stress_to_ref(const Param &param, const Variables &var,
                           const SurfaceReference &surface, RemeshScratch &rs)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Transfer the stress relative to the reference pressure (rock and loading water) and excess
     // pore load.
@@ -1503,6 +1516,7 @@ void spr_elem_to_node(const Param &param, const Variables &var,
                       const tensor_t &stress, const double_vec *stressyy,
                       tensor_t *stress_n, double_vec *stressyy_n)
 {
+    MARK_CALL(var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Step A: recover smooth NODAL stresses from the element-centroid stresses of
     // the OLD mesh, after center_stress_to_ref removed the reference loads.
@@ -1685,6 +1699,9 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                              const SurfaceReference &surface, const RemeshScratch &rs,
                              tensor_t *stress, double_vec *stressyy, bool averaged)
 {
+    // With a force-balanced remap, correct_remapped_stress() finishes the stress.
+    if (!averaged && !rs.force_balanced_stress_remap)
+        mark_carried(var, {FIELD(stress), FIELD(stressyy)});
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Restore total stress using the reference loads of the receiving elements.
     // The window average already contains the pore load of each sample in time.
@@ -1742,8 +1759,43 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
+double_vec dynamic_step_inputs(const Param& param)
+{
+    const Mat& m = param.mat;
+    double_vec v = {static_cast<double>(m.mattype_ref)};
+    for (int i = 0; i < m.nmat; ++i) {
+        v.push_back(m.bulk_modulus[i]);
+        v.push_back(m.shear_modulus[i]);
+        v.push_back(m.rho0[i]);
+        v.push_back(m.alpha[i]);
+    }
+    return v;
+}
+
+bool sediment_limits_dt(const Param& param)
+{
+    return param.control.fixed_dt == 0 && param.mat.rheol_type == MatProps::rh_maxwell &&
+        (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+}
+
+
+bool can_deposit(const Param& param, const Variables& var, int step)
+{
+    return (var.material_fractions && param.control.surface_process_option != 0) ||
+        step % param.mesh.quality_check_step_interval == 0;
+}
+
+
+bool can_choose_dt(const Param& param, const Variables& var, int step)
+{
+    return chooses_dt_every_step(param) || step % slow_updates_interval == 0 ||
+        (sediment_limits_dt(param) && param.control.has_moving_mesh && can_deposit(param, var, step));
+}
+
+
 double compute_dt(const Param& param, Variables& var)
 {
+    MARK_CALL(var);
     const bool fixed_step = param.control.fixed_dt != 0;
     if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 
@@ -1795,16 +1847,18 @@ double compute_dt(const Param& param, Variables& var)
     // Global max velocity for elements
     double global_max_vem = 0.0;
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
+    // Dynamic runs: half the P-wave crossing time of the stiffest element, which caps the step.
+    double dt_pwave = std::numeric_limits<double>::max();
     int nan_elem_count = 0;
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
+    #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, dt_pwave) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) \
         default(none) shared(param, var) firstprivate(rsf_dtheta_max,drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min) \
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection, global_dt_min, dt_pwave) \
         reduction(max: global_max_vem, hydro_diffusivity) reduction(+: nan_elem_count) async firstprivate(drained_wave_limit,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
@@ -1910,12 +1964,17 @@ double compute_dt(const Param& param, Variables& var)
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, *var.mat, e);
+        if (!param.control.is_quasi_static) {
+            double bulk, shear;
+            var.mat->elastic_moduli(e,bulk,shear);
+            dt_pwave = std::min(dt_pwave, 0.5*minh/std::sqrt((bulk + 4.0/3.0*shear)/dry_density));
+        }
 
         if (hydraulic && param.control.has_darcy_heat_advection) {
             double q[NDIMS], norm = 0;
             hydraulic_element_flux(param, var, e, q);
             for (int d = 0; d < NDIMS; ++d) norm += q[d]*q[d];
-            const double speed = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+            const double speed = var.mat->rho_fluid_reference()*var.mat->cp_fluid()*
                 std::sqrt(norm)/var.mat->vol_heat_capacity(e);
             if (speed > 0)
                 dt_thermal_advection = std::min(dt_thermal_advection, 0.5*minh/speed);
@@ -1973,11 +2032,13 @@ double compute_dt(const Param& param, Variables& var)
     if (var.mpi && var.mpi->in_kernel()) {
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
-                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection};
+                               dt_hydro_wave, hydro_wave_length, hydro_wave_floor, dt_thermal_advection,
+                               dt_pwave};
             var.mpi->minimum(limits, std::size(limits));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; dt_hydro_wave=limits[5];
             hydro_wave_length=limits[6]; hydro_wave_floor=limits[7]; dt_thermal_advection=limits[8];
+            dt_pwave=limits[9];
         }
         double maxima[] = {global_max_vem, hydro_diffusivity};
         var.mpi->maximum(maxima, fixed_step ? 1 : 2);
@@ -2034,7 +2095,7 @@ double compute_dt(const Param& param, Variables& var)
         dt_advection = 0.5 * minl / global_max_vem;
         dt_elastic = (param.control.is_quasi_static) ?
         0.5 * minl / (global_max_vem * param.control.inertial_scaling) :
-        0.5 * minl / std::sqrt(param.mat.bulk_modulus[0] / param.mat.rho0[0]);
+        0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
         dt_elastic = std::max(dt_elastic, global_dt_min);
     }
     else
@@ -2044,6 +2105,10 @@ double compute_dt(const Param& param, Variables& var)
         0.5 * minl / (max_vbc_val * param.control.inertial_scaling) :
         0.5 * minl / std::sqrt(param.mat.bulk_modulus[param.mat.mattype_ref] / param.mat.rho0[param.mat.mattype_ref]);
     }
+    // The reference material's estimate can exceed the crossing time of a stiffer element, and
+    // the floor above can raise it further; the P-wave limit has the last word.
+    if (!param.control.is_quasi_static)
+        dt_elastic = std::min(dt_elastic, dt_pwave);
 
 #ifndef ACC
     if (uses_ti)
@@ -2083,6 +2148,7 @@ void compute_mass(const Param &param, const Variables &var,
                   elem_cache &tmp_result, bool rebuild_hydraulics)
 
 {
+    MARK_CALL_BUT(rebuild_hydraulics ? -1 : FIELD(nodal_pressure_storage), var);
 #ifdef USEMPI
     const MpiOp op = rebuild_hydraulics ? MpiOp::Mass : MpiOp::MassFixedHydraulics;
     if (var.mpi && var.mpi->dispatch(op, var, max_vbc_val)) return;

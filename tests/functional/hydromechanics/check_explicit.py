@@ -108,7 +108,7 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
     speed, rho_s, rho_f = .01, 2650., 1000.
     cfg['bc'].update(vbc_z1='3', vbc_val_z1=repr(-speed))
     cfg['mat'].update(rheology_type=rheology, bulk_modulus='[1e7]', shear_modulus='[6e6]', alpha='[0]',
-                      rho0=f'[{rho_s}]', fluid_rho0=f'[{rho_f}]', hydraulic_perm=f'[{permeability}]')
+                      rho0=f'[{rho_s}]', fluid_rho0=repr(rho_f), hydraulic_perm=f'[{permeability}]')
     if rheology == 'viscous':
         cfg['mat'].update(min_viscosity='5e5', max_viscosity='5e5')
     if source is not None:

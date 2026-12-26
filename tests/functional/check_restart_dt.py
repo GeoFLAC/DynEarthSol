@@ -60,7 +60,7 @@ def expected_dt(cfg, height):
     if fixed:
         return fixed
     speed = (characteristic_speed(cfg)*c.getfloat('inertial_scaling')
-             if c.getboolean('is_quasi_static') else math.sqrt(BULK/DENSITY))
+             if c.getboolean('is_quasi_static') else math.sqrt((BULK + 4*SHEAR/3)/DENSITY))
     return .5*height/speed*c.getfloat('dt_fraction')
 
 

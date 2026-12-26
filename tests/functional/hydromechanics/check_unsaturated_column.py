@@ -59,8 +59,8 @@ def column(ndims, res, tend, dt, *, law_options, table=-1.0, flux=0.9 * KS, flui
     cfg['bc'].update(vbc_x1='1', hbc_x1='0', hbc_z0='2', hbc_z1='3',
                      hbc_val_z1=repr(-flux))
     cfg['ic'].update(hydrostatic_head=repr(table), porosity_by_mattype='[0.4]')
-    cfg['mat'].update(hydraulic_perm=f'[{PERM!r}]', fluid_visc=f'[{MU!r}]',
-                      fluid_bulk_modulus=f'[{fluid_bulk!r}]', **law_options)
+    cfg['mat'].update(hydraulic_perm=f'[{PERM!r}]', fluid_visc=repr(MU),
+                      fluid_bulk_modulus=repr(fluid_bulk), **law_options)
     return cfg
 
 

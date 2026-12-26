@@ -107,8 +107,8 @@ def config(ndims, h, law, steps):
     cfg['ic']['porosity_by_mattype'] = each(COLUMN['phi'])
     cfg['mat'].update(num_materials=str(n), rho0=each(2650.0), bulk_modulus=each(COLUMN['bulk']),
                       shear_modulus=each(COLUMN['shear']), biot_coeff=each(COLUMN['biot']),
-                      bulk_modulus_s=each(GRAIN), fluid_bulk_modulus=each(FLUID_BULK),
-                      hydraulic_perm=each(PERM), fluid_visc=each(MU), fluid_rho0=each(RHO), fluid_alpha=each(0.0),
+                      bulk_modulus_s=each(GRAIN), fluid_bulk_modulus=repr(FLUID_BULK),
+                      hydraulic_perm=each(PERM), fluid_visc=repr(MU), fluid_rho0=repr(RHO), fluid_alpha=repr(0.0),
                       **pore_saturation_options(*(LAWS[k] for k in laws)))
     return cfg
 

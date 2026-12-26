@@ -42,6 +42,11 @@ Three cadences therefore exist: every step, every 10 steps (the "slow" updates: 
 changes and, when no other branch has chosen it, the next time step), and every quality
 check (surface marker correction, remeshing and the end of an averaging window).
 
+`dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
+fields that each one changes, and for each field the steps in which it can change. A build with
+`fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
+step or a call that the field's row does not name; see [field-table.md](field-table.md).
+
 ## 2.1 Equation of motion
 
 The momentum balance (C13-1) is solved in Lagrangian form on linear triangles (2D) or
@@ -59,7 +64,7 @@ as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $
 today. With pore fluid, the body force of an element uses the bulk density of its solid and
 water, and only the saturated share of the water weight in partly saturated pores. An elastic
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
-their boundary forces.
+their boundary forces. The force before damping is kept as the residual force.
 
 ### 2.1.1 Damping
 
@@ -128,7 +133,8 @@ $$
 
 with $h_{\min}$ the smallest element height. The terms are the scaled elastic wave (in
 dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat.mattype_ref`,
-or of material 0 under global velocity scaling; with transversely isotropic elasticity, also the
+capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
+stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
 time, thermal diffusion, the hydraulic diffusion and wave limits (the diffusion limit times
 `control.hydraulic_dt_multiplier` when the pressure is subcycled), the change of the
@@ -313,6 +319,12 @@ water), Darcy heat advection by the pore fluid
 (`control.has_darcy_heat_advection`), and point heat sources.
 
 ## 2.6 Pore fluid
+
+All rocks share one fluid. Its reference density, thermal expansivity,
+bulk modulus, viscosity and specific heat each take one value. At a given
+nodal pressure and temperature, the mass solve uses the same density in
+all incident elements. Their storage and saturation depend on the solid
+and the local pore geometry.
 
 With `control.has_hydraulic_diffusion`, the pore pressure $p$ on the nodes obeys Biot's
 poroelasticity,
