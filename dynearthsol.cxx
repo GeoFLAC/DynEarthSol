@@ -1183,15 +1183,24 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Incomplete timestep controls in checkpoint.");
         int version = 0;
         bin.read_scalar(version, "dt controls version");
-        if (version != 1 && version != dt_controls_version)
+        if (version < 1 || version > dt_controls_version)
             die(EXIT_IO_RESTART, "Unsupported timestep-controls checkpoint version.");
-        const double_vec current = dt_controls(param);
-        double_vec saved(version == 1 ? dt_controls_v1_size : current.size());
+        const double_vec current = dt_controls_with_materials(param);
+        double_vec saved(version == 1 ? dt_controls_v1_size :
+                         version == 2 ? dt_controls_v2_size : current.size());
         bin.read_array(saved, "dt controls");
-        saved.resize(current.size(), 0.0);
         if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
             die(EXIT_IO_RESTART, "Invalid timestep controls in checkpoint.");
-        dt_controls_changed = saved != current;
+        // The controls as before; older checkpoints count the missing ones as zero.
+        double_vec controls(saved.begin(), saved.begin() + std::min<std::size_t>(saved.size(), dt_controls_v2_size));
+        controls.resize(dt_controls_v2_size, 0.0);
+        dt_controls_changed = !std::equal(controls.begin(), controls.end(), current.begin());
+        // An automatic dynamic step is capped by the stiffest element's P-wave. Before version 3
+        // the saved step had no cap, and with other materials it has another one.
+        if (!param.control.is_quasi_static && param.control.fixed_dt == 0)
+            dt_controls_changed |= version < 3 ||
+                !std::equal(saved.begin() + dt_controls_v2_size, saved.end(),
+                            current.begin() + dt_controls_v2_size, current.end());
     } else {
         // The old PT clock identifies PT checkpoints without saved dt controls.
         dt_controls_changed = (!param.control.has_PT && bin.has_array("PT output start time")) ||

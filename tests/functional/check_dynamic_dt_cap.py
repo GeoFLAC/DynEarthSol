@@ -7,9 +7,16 @@ and off. The automatic dynamic step comes from the reference material, so it
 needs the cap at half the P-wave crossing time of the stiffest element. Each
 run checks that every step stays at or below that time for the elements that
 hold only the stiff material, and that the velocity does not grow.
+
+Restarts without global velocity scaling keep the saved step unless its controls
+changed. Three restart cases check that the cap still holds: a run resumed with
+stiffer materials, a checkpoint written before the cap (version 2 of the saved
+controls, with an uncapped step), and an unchanged continuation on a moving mesh,
+which must stay bit for bit.
 """
 
 import argparse
+import copy
 import math
 from pathlib import Path
 import sys
@@ -21,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT/'tests/functional'))
 from Dynearthsol import Dynearthsol
-from des_test_utils import read_config, run_des
+from des_test_utils import compare_continuation, read_config, run_des
 
 STIFF = dict(rho=2700., bulk=65e9, shear=40e9)
 SOFT = dict(rho=2400., bulk=5e9, shear=3e9)
@@ -100,6 +107,91 @@ def check(exe, dim, out, stiff_first, gvs):
     return not failures
 
 
+def stiff_bound(model, frame, dim, stiff_id):
+    x = model.read_field(frame, 'coordinate')
+    conn = model.read_field(frame, 'connectivity')
+    material = model.read_field(frame, 'material')
+    z = x[conn][:, :, -1]
+    side = np.sign(np.mean(z[material == stiff_id]) + INTERFACE_DEPTH)
+    pure = np.all(np.sign(z + INTERFACE_DEPTH) == side, axis=1) & (material == stiff_id)
+    assert pure.any(), 'no element holds only the stiff material'
+    cp = math.sqrt((STIFF['bulk'] + 4*STIFF['shear']/3)/STIFF['rho'])
+    return 0.5*heights(x, conn, dim)[pure].min()/cp
+
+
+def resume(exe, folder, cfg, name, steps, source=None):
+    cfg = copy.deepcopy(cfg)
+    cfg['sim'].update(modelname=name, max_steps=str(steps), is_restarting=str(source is not None).lower())
+    if source is not None:
+        cfg['sim'].update(restarting_from_modelname=str(source), restarting_from_frame='1')
+    run_des(exe, folder, name, cfg)
+    return Dynearthsol(str(folder/name))
+
+
+def first_step(folder, name):
+    """The time from frame 1, where the run resumed, to frame 2: the first resumed step."""
+    t = []
+    for k in (1, 2):
+        with h5py.File(folder/f'{name}.save.{k:06d}.vtkhdf', 'r') as f:
+            t.append(float(np.asarray(f['VTKHDF/grid/time_sec'][()]).ravel()[0]))
+    return t[1] - t[0]
+
+
+def check_restarts(exe, dim, out):
+    ok = True
+    cfg, stiff_id = config(True, False, dim)
+
+    # 1. Resumed with stiffer materials: the fresh run had the soft material in both layers.
+    folder = out/f'{dim}d-restart-stiffer'
+    soft = copy.deepcopy(cfg)
+    soft['mat'].update(rho0=f"[{SOFT['rho']},{SOFT['rho']}]", bulk_modulus=f"[{SOFT['bulk']},{SOFT['bulk']}]",
+                       shear_modulus=f"[{SOFT['shear']},{SOFT['shear']}]")
+    resume(exe, folder, soft, 'fresh', 2)
+    model = resume(exe, folder, cfg, 'resumed', 4, folder/'fresh')
+    ok &= report(f'{dim}D restart with stiffer materials', first_step(folder, 'resumed'),
+                 stiff_bound(model, 1, dim, stiff_id))
+
+    # 2. A checkpoint from before the cap: version 2 of the controls, and an uncapped step.
+    folder = out/f'{dim}d-restart-old'
+    resume(exe, folder, cfg, 'fresh', 2)
+    with h5py.File(folder/'fresh.save.000001.vtkhdf', 'r+') as f:
+        # Each checkpoint value is also a virtual dataset at the root; rewrite both copies.
+        old = dict(version=np.array([2], dtype=f['Checkpoint/dt controls version'].dtype),
+                   controls=np.asarray(f['Checkpoint/dt controls'][()]).ravel()[:13],
+                   dt=np.asarray(f['Checkpoint/dt'][()])*4.6)
+        for name, value in (('dt controls version', old['version']), ('dt controls', old['controls']),
+                            ('dt', old['dt'])):
+            for path in (f'Checkpoint/{name}', name):
+                if path in f:
+                    del f[path]
+                    f[path] = value
+    model = resume(exe, folder, cfg, 'resumed', 4, folder/'fresh')
+    ok &= report(f'{dim}D restart from a pre-cap checkpoint', first_step(folder, 'resumed'),
+                 stiff_bound(model, 1, dim, stiff_id))
+
+    # 3. An unchanged continuation on a moving mesh stays bit for bit.
+    folder = out/f'{dim}d-restart-continue'
+    moving = copy.deepcopy(cfg)
+    moving['control']['has_moving_mesh'] = 'true'
+    resume(exe, folder, moving, 'fresh', 12)
+    resumed = resume(exe, folder, moving, 'resumed', 12, folder/'fresh')
+    try:
+        payloads = compare_continuation(folder, 'fresh', resumed)
+        print(f'PASS {dim}D unchanged moving-mesh continuation: {payloads} payloads match')
+    except AssertionError as e:
+        print(f'FAIL {dim}D unchanged moving-mesh continuation: {str(e)[:300]}')
+        ok = False
+    return ok
+
+
+def report(name, step, bound):
+    if step > bound*(1 + 1e-12):
+        print(f'FAIL {name}: first step {step:.6e} s above the stiff P-wave bound {bound:.6e} s')
+        return False
+    print(f'PASS {name}: first step {step:.4e} s <= {bound:.4e} s')
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe')
@@ -109,6 +201,7 @@ def main():
     out = Path(args.out)/'dynamic_dt_cap'
     ok = all([check(args.exe, args.ndims, out, stiff_first, gvs)
               for stiff_first in (True, False) for gvs in (True, False)])
+    ok = check_restarts(args.exe, args.ndims, out) and ok
     return 0 if ok else 1
 
 

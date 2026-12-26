@@ -1742,6 +1742,18 @@ double_vec dt_controls(const Param& param)
             static_cast<double>(c.has_darcy_thermal_buoyancy)};
 }
 
+double_vec dt_controls_with_materials(const Param& param)
+{
+    double_vec v = dt_controls(param);
+    const Mat& m = param.mat;
+    for (int i = 0; i < m.nmat; ++i) {
+        v.push_back(m.bulk_modulus[i]);
+        v.push_back(m.shear_modulus[i]);
+        v.push_back(m.rho0[i]);
+    }
+    return v;
+}
+
 double compute_dt(const Param& param, Variables& var)
 {
     const bool fixed_step = param.control.fixed_dt != 0;

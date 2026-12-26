@@ -767,7 +767,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   with exit 0. The bulk sound speed is also that of `mat.mattype_ref` now with
   `control.use_global_velocity_scaling`, instead of material 0. Dynamic runs
   take shorter steps (27 % in `test-tiny` run dynamically); quasi-static runs
-  and `control.fixed_dt` do not change ([#239]).
+  and `control.fixed_dt` do not change. A dynamic run restarted from a
+  checkpoint written before this, or with other material moduli or densities,
+  recomputes its first step instead of reusing the saved one ([#239]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only

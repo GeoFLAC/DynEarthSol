@@ -214,9 +214,14 @@ void restore_stress_from_ref(const Param& param, const Variables& var,
                              const SurfaceReference& surface, const RemeshScratch& rs,
                              tensor_t* stress, double_vec* stressyy, bool averaged = false);
 
-constexpr int dt_controls_version = 2;
+constexpr int dt_controls_version = 3;
 constexpr int dt_controls_v1_size = 11;
+// Version 2 is the controls alone; version 3 appends each material's bulk and shear
+// modulus and density, which set the P-wave cap of a dynamic step.
+constexpr int dt_controls_v2_size = 13;
 double_vec dt_controls(const Param& param);
+// What a version-3 checkpoint saves: the controls, then K, G and rho0 of each material.
+double_vec dt_controls_with_materials(const Param& param);
 
 double compute_dt(const Param& param, Variables& var);
 

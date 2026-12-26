@@ -857,7 +857,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         if (param_.bc.vbc_z1 == 8)
             bin.write_scalar(1, "rigid top platen");
     }
-    const double_vec controls = dt_controls(param_);
+    const double_vec controls = dt_controls_with_materials(param_);
     bin.write_scalar(dt_controls_version, "dt controls version");
     bin.write_aux_array(controls, "dt controls");
     const MonitorCheckpoint monitor = monitor_checkpoint(param_, var);
