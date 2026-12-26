@@ -3571,6 +3571,17 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
 }
 
 
+const char *repair_or_adapt_mesh(const Param &param, const Variables &var, bool needs_adaptation,
+                                 const MMGInput &in, MMGOutput &out,
+                                 std::vector<char> &req_node, std::vector<char> &req_elem)
+{
+    if (param.mesh.mmg_local_repair && !needs_adaptation && try_local_mesh_repair(param,var,in,out))
+        return "local repair";
+
+    mmg_adapt_quality_gated(param, in, out, req_node, req_elem);
+    return "MMG";
+}
+
 void load_adapted_mesh(Variables &var, MMGOutput &mmg_out)
 {
     var.nnode = mmg_out.nnode;
@@ -3617,10 +3628,10 @@ void prepare_adapt_boundary(const Param &param, const uint_vec &old_bcflag, doub
     }
 }
 
-void optimize_mesh(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node, const FieldSizeLimits &field_size)
+const char *optimize_mesh(const Param &param, Variables &var, int bad_quality,
+                          const array_t &original_coord, const conn_t &original_connectivity,
+                          const segment_t &original_segment, const segflag_t &original_segflag,
+                          std::vector<char> &affected_old_node, const FieldSizeLimits &field_size)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
@@ -3726,11 +3737,11 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
 
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, nullptr, 0, split_node.data() };
     MMGOutput mmg_out;
-    if (!param.mesh.mmg_local_repair || adapt || collapse_needed ||
-        !try_local_mesh_repair(param,var,mmg_in,mmg_out))
-        mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
+    const char *engine = repair_or_adapt_mesh(param, var, adapt || collapse_needed,
+                                              mmg_in, mmg_out, req_node, req_elem);
 
     load_adapted_mesh(var, mmg_out);
+    return engine;
 }
 
 #else
@@ -3810,10 +3821,10 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
 
 } // anonymous namespace
 
-void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
-              const array_t &original_coord, const conn_t &original_connectivity,
-              const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node, const FieldSizeLimits &field_size)
+const char *optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
+                             const array_t &original_coord, const conn_t &original_connectivity,
+                             const segment_t &original_segment, const segflag_t &original_segflag,
+                             std::vector<char> &affected_old_node, const FieldSizeLimits &field_size)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
@@ -4042,9 +4053,8 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
 
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data() };
     MMGOutput mmg_out;
-    if (!param.mesh.mmg_local_repair || adapt || collapse_needed ||
-        !try_local_mesh_repair(param,var,mmg_in,mmg_out))
-        mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
+    const char *engine = repair_or_adapt_mesh(param, var, adapt || collapse_needed,
+                                              mmg_in, mmg_out, req_node, req_elem);
     // Use the same fold test as check_mesh_tangle() before calling lift_to_unfold().
     auto out_measure = [&](int e, double &m, double &tol) {
         const double *x = mmg_out.coord.data();
@@ -4062,19 +4072,21 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
         double max_lift;
         const int nlifted = lift_to_unfold(mcoord, mconn1, mnode, melem, mseg1, mseg, max_lift);
         if (nlifted > 0) {
-            std::cout << "      [fold] MMG returned a folded mesh; lifted " << nlifted
+            std::cout << "      [fold] " << engine << " returned a folded mesh; lifted " << nlifted
                       << " interior node(s) of the inverted input triangle(s), by up to "
                       << max_lift << " m, and re-ran MMG.\n";
             mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
+            engine = "MMG";
         }
         else
-            std::cout << "      [fold] MMG returned a folded mesh, and "
+            std::cout << "      [fold] " << engine << " returned a folded mesh, and "
                       << (nlifted == 0 ? "the input has no inverted triangle"
                                        : "no interior node lift unfolds the input, or the "
                                          "passes ran out") << ".\n";
     }
 
     load_adapted_mesh(var, mmg_out);
+    return engine;
 }
 #endif  // end of if THREED
 
@@ -7560,9 +7572,8 @@ void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const
     rs.affected_old_node.assign(old_nnode, 0);
 #ifdef THREED
     if (param.mesh.meshing_elem_shape == 0) {
-        remesh_engine = "MMG";
-        optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                old.segment, old.segflag, rs.affected_old_node, field_size);
+        remesh_engine = optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
+                                      old.segment, old.segflag, rs.affected_old_node, field_size);
     } else if (param.mesh.meshing_elem_shape == 1) {
         remesh_engine = "uniform regular";
         new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -7573,9 +7584,8 @@ void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const
     }
 #else  // if 2d
     if (param.mesh.meshing_elem_shape == 0) {
-        remesh_engine = "MMG";
-        optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
-            old.segment, old.segflag, rs.affected_old_node, field_size);
+        remesh_engine = optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
+                                         old.segment, old.segflag, rs.affected_old_node, field_size);
     } else if (param.mesh.meshing_elem_shape == 1) {
         remesh_engine = "uniform regular";
         new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
