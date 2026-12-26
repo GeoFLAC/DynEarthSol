@@ -46,8 +46,9 @@ static void check_owners(const array_t &donor, const array_t &points)
 int main(int argc, char **argv)
 {
     const std::string_view mode = argc > 1 ? argv[1] : "";
-    const bool first_moments = mode == "--first-moments" || mode == "--both" || mode == "--visit";
-    const bool products = mode != "--first-moments";
+    const bool hint = mode == "--hint";
+    const bool first_moments = hint || mode == "--first-moments" || mode == "--both" || mode == "--visit";
+    const bool products = !hint && mode != "--first-moments";
     array_t old(NODES_PER_ELEM), current(NODES_PER_ELEM);
     int nodes[NODES_PER_ELEM];
     for (int j = 0; j < NODES_PER_ELEM; ++j) nodes[j] = j;
@@ -108,13 +109,14 @@ int main(int argc, char **argv)
                 });
             continue;
         }
-        if (mode == "--visit") {
+        if (mode == "--visit" || hint) {
+            const int_vec nearest = {0};
             conn_t cell(1);
             for (int j=0; j<NODES_PER_ELEM; ++j) cell[0][j] = j;
             visit_cell_overlaps(old,cell,current,cell,products,first_moments,
                 [&](int, const std::vector<CellOverlap> &rows, double) {
                     if (!rows.empty()) result = rows.front().intersection;
-                });
+                }, hint ? &nearest : nullptr);
         } else {
             result = simplex_overlap(old.view_const(nodes),current.view_const(nodes),products,first_moments);
         }
