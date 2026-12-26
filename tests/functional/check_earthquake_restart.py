@@ -6,7 +6,8 @@ Usage: check_earthquake_restart.py EXECUTABLE OUTPUT_DIRECTORY
 Weak rock with rate-and-state friction slips from the first steps to the end of the run, so one
 earthquake lasts all the time, with a frame every 7 steps. A run restarted from one of these
 frames, or from a regular frame between two of them, must write the same frames with the same data,
-the seismic moment included.
+the seismic moment included. Its first frame repeats the friction coefficient of the frame that it
+reads: that of the stress update, which used the velocity of the start of the step.
 
 A frame of restart revision 2 lacks the earthquake tracker. DES refuses it and names the converter.
 The converted frame restarts, outside an earthquake.
@@ -66,6 +67,9 @@ def check_continuation(exe, out):
         resumed = Dynearthsol(str(folder/'resumed'))
         assert [row['steps'] for row in scan_frames(resumed.modelname)] == steps[frame:]
         payloads += compare_continuation(folder, 'fresh', resumed)
+        friction = [checkpoint_array(folder/f'{name}.save.{frame:06d}', 'dynamic friction coefficient')
+                    for name in ('fresh', 'resumed')]
+        np.testing.assert_array_equal(*friction)
     return payloads
 
 

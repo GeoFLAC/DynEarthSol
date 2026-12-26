@@ -793,25 +793,6 @@ void check_remesh(const Param& param, const Variables& var)
 }
 
 
-// Compares a field that restart() rebuilt with the frame's.
-template <class Saved, class T>
-static void check_rebuilt_value(HDF5Input& bin, int field, const char *dataset, const std::vector<T>& rebuilt)
-{
-    const field_table::Row& row = field_table::member_rows[field];
-    const bool only_warns = row.kind.at_frame == field_table::GAP;
-    if (!bin.has_array(dataset) || !(field_table::field_check || only_warns)) return;
-    std::vector<Saved> saved(rebuilt.size());
-    bin.read_array(saved, dataset);
-    if (std::equal(rebuilt.begin(), rebuilt.end(), saved.begin(),
-                   [](T a, Saved b) { return a == static_cast<T>(b); })) return;
-    if (!only_warns)
-        field_table::stop("The restart rebuilt ", row.name, " to another value than '", dataset,
-                          "' of the frame.");
-    std::cerr << "Warning: the restart rebuilds " << row.name << " to another value than the frame's "
-                 "(known gap).\n";
-}
-
-
 void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
                    const HDF5Input& markers)
 {
@@ -828,9 +809,6 @@ void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
         any_thermal_expansion(param) && has_temperature_transport(param))
         std::cerr << "Warning: the restart rebuilds the masses from the present temperature; the run can "
                      "have those of an earlier one (known gap).\n";
-    if (member_rows[FIELD(dyn_fric_coeff)].held(param, var))
-        check_rebuilt_value<double>(bin, FIELD(dyn_fric_coeff), "dynamic friction coefficient",
-                                    *var.dyn_fric_coeff);
     if (!field_check) return;
 
     std::set<std::string> unread;
@@ -854,7 +832,13 @@ void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
         if ((*var.stale_fields)[i] && member_rows[i].held(param, var))
             stop("The restart did not rebuild ", member_names[i], ".");
     // A saved and rebuilt field. max_vbc_val is not here: a restart can change the speed.
-    check_rebuilt_value<int>(bin, FIELD(bcflag), "bcflag", *var.bcflag);
+    if (bin.has_array("bcflag")) {
+        int_vec saved(var.nnode);
+        bin.read_array(saved, "bcflag");
+        if (!std::equal(saved.begin(), saved.end(), var.bcflag->begin(),
+                        [](int a, uint b) { return static_cast<uint>(a) == b; }))
+            stop("The restart rebuilt bcflag to another value than 'bcflag' of the frame.");
+    }
 }
 
 
