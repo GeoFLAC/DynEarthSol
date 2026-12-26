@@ -7224,6 +7224,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         restore_side_fields(param, var, side_inflow, rs.node_outside, rs.averages);
         var.volume->resize(var.nelem);
         compute_volume(*var.coord, *var.connectivity, *var.volume);
+        #pragma acc wait   // the host reads the volumes below
         if (bottom_inlet.swept && (bottom_inlet.sensible_heat || bottom_inlet.radiogenic_power)) {
             swept_bottom.resize(var.nelem);
             visit_cell_overlaps(bottom_geometry.first,bottom_geometry.second,*var.coord,*var.connectivity,false,true,
