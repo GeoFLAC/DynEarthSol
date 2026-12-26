@@ -1463,7 +1463,7 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
                          uint clamp_side_bits, FreezeMask &m)
 {
     // activity = |dh|/dt * tau (dh: see SURFACE-MOTION ANTICIPATION); zero, so the lid stays pinned,
-    // without dh (surface_process_option not 1 or 102), at tau = 0 and while dh = 0 after a remesh.
+    // without dh (surface_process_option 0 or 11), at tau = 0 and while dh = 0 after a remesh.
     std::vector<char> top_active(nnode, 0);
 #ifndef THREED
     const double tau = var.time - var.last_remesh_time;
@@ -6911,6 +6911,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
 #endif
 
     PROFILE_RANGE(__FUNCTION__);
+    correct_pending_markers(param, var);
     // Where the sources sit in the material, to place them again on the new mesh.
     const SourcePositions sources = source_positions(var);
 

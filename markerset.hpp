@@ -32,8 +32,9 @@ public:
     static void random_eta_seed(T, int);
     static void random_eta_seed_surface(double*, int);
     void check_marker_elem_consistency(const Variables &var) const;
-    void correct_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
-                                const double_vec& dhacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    void correct_boundary_marker(const Param& param, const Variables& var, const int_vec& elems,
+                                 const double_vec& volume, const double_vec& dhacc,
+                                 int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
                             int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void remap_marker(const Variables &var, const double *m_coord, const int e, int &new_elem, double *new_eta, int &inc);
