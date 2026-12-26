@@ -6,12 +6,20 @@ mode ?= B0
 backend ?= serial
 ROOT := ../..
 TARGET := residual-$(ndims)d-$(backend)-$(mode)
-CPPFLAGS += -I$(ROOT) -I$(ROOT)/nanoflann/include -DGPP1X -DSOA -D$(mode)
+CPPFLAGS += -I$(ROOT) -I$(ROOT)/nanoflann/include -DSOA -D$(mode)
+# As in the root Makefile: g++ 8 and older reject a const variable in an OpenMP shared() clause.
+GCCVERSION = $(shell $(CXX) --version | grep g++ | sed 's/^.* //g' | cut -d. -f1)
+ifneq (,$(findstring clang,$(shell $(CXX) --version)))
+CPPFLAGS += -DGPP1X
+else ifeq ($(shell expr $(GCCVERSION) \> 8),1)
+CPPFLAGS += -DGPP1X
+endif
 ifeq ($(ndims),3)
 CPPFLAGS += -DTHREED
 endif
 include ../build_flags.mk
-CXXFLAGS += -std=c++17 -O0 -g -ffunction-sections -fdata-sections
+# -pthread: nanoflann starts threads, and glibc before 2.34 keeps them in a library of its own.
+CXXFLAGS += -std=c++17 -O0 -g -ffunction-sections -fdata-sections -pthread
 LDFLAGS += $(GC_LDFLAGS)
 ifeq ($(backend),omp)
 CXXFLAGS += $(OMP_CXXFLAGS)
