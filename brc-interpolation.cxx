@@ -1,6 +1,6 @@
 #include "algorithm"
 #include "iostream"
-#include "unordered_set"
+#include <cstdio>
 #include <memory>
 #include <numeric>
 #include <limits>
@@ -90,16 +90,38 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 }
 
 
+// Each worker reuses its queue. It records all visited elements, including
+// the one that ended the previous search early.
+struct ElementSearch {
+    int_vec queue;
+    bool_vec visited;
+
+    void start(const int *patch, int count, int nelem)
+    {
+        if (visited.empty()) visited.resize(nelem);
+        for (int e : queue) visited[e] = false;
+        queue.assign(patch, patch + count);
+        for (int e : queue) visited[e] = true;
+    }
+
+    bool enqueue_if_unseen(int e)
+    {
+        if (visited[e]) return false;
+        visited[e] = true;
+        queue.push_back(e);
+        return true;
+    }
+};
+
 // The old element that encloses new node i at q, with q's barycentric coordinates in r: one
 // around q's nearest old node nn (at squared distance dd), then a capped search outward, else
-// the element of nn with nn's own coordinates and notify outside_node.
+// defer interior misses for a geometric search. Exterior points use the nearest node.
 template<class OutsideNode>
 int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool interior,
                           const Barycentric_transformation &bary,
                           const array_t &old_coord, const conn_t &old_connectivity,
                           const Support &old_support,
-                          const std::vector<char> *affected_old_node,
-                          const OutsideNode &outside_node, double r[NDIMS])
+                          const OutsideNode &outside_node, double r[NDIMS], ElementSearch &search)
 {
     int e;
     // elements surrounding nn
@@ -121,46 +143,24 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
     for (int j=0; j<nn_nelem; j++) {
         e = nn_elem[j];
         bary.transform(q, e, r);
-        if (bary.is_inside(r)) {
-        // std::cout << e << " ";
-        // print(std::cout, r, NDIMS);
-        // std::cout << '\n';
-            return e;
-        }
+        if (bary.is_inside(r)) return e;
     }
 
-    /* not_found */
-
+    // On a graded mesh the containing element can lie beyond the nearest node's patch.
     {
-        /* Situation: q is in the upper element, but its nearest point is o!
-        * we won't find the enclosing element with the method above
-        *     x
-        *    / \   <-- this is a large triangle
-        *   / q                            \
-        *  x---- x
-        *   \-o-/   <-- this is a small triangle
-        *
-        * True Breadth-First Search (BFS) outward from nn's element support,
-        * expanding level by level.
-        * The one-level expansion above fails when q lies in a large old element
-        * whose nearest node nn is not one of its vertices (common after aggressive
-        * 3D remeshing that places new nodes far from any existing node).
-        * BFS visits neighbors level-by-level (capped by MAX_LAYERS below) and will
-        * typically find the enclosing element even after aggressive remeshing. If
-        * the capped search does not find q, it may be outside the old domain and
-        * will fall through to the nearest-node fallback below.
-        */
-        std::unordered_set<int> visited(nn_elem, nn_elem + nn_nelem);
-        int_vec frontier(nn_elem, nn_elem + nn_nelem);
+        search.start(nn_elem, nn_nelem, old_connectivity.size());
+        auto &queue = search.queue;
         // Track the element where q is least outside (highest min bary coord).
         // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
         int    best_e_bfs    = (nn_nelem == 0) ? 0 : nn_elem[0];
         double best_min_bary = -1e30;
 
         const int MAX_LAYERS = 3;
-        for (int layer = 0; layer < MAX_LAYERS && !frontier.empty(); layer++) {
-            int_vec next_frontier;
-            for (int ee : frontier) {
+        std::size_t head = 0;
+        for (int layer = 0; layer < MAX_LAYERS && head < queue.size(); ++layer) {
+            const std::size_t end = queue.size();
+            for (; head < end; ++head) {
+                const int ee = queue[head];
                 ConstConnAccessor conn = old_connectivity[ee];
                 for (int m=0; m<NODES_PER_ELEM; m++) {
                     // np is a node close to q
@@ -169,7 +169,7 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
                     const int* np_elem = old_support.patch(np);
                     for (int jj=0; jj<np_nelem; jj++) {
                         int candidate = np_elem[jj];
-                        if (!visited.insert(candidate).second) continue;
+                        if (!search.enqueue_if_unseen(candidate)) continue;
                         bary.transform(q, candidate, r);
                         // min bary coord = how far inside (negative means outside)
                         double min_bary = r[0];
@@ -182,15 +182,10 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
                             best_min_bary = min_bary;
                             best_e_bfs = candidate;
                         }
-                        if (bary.is_inside(r)) {
-                            e = candidate;
-                            return e;
-                        }
-                        next_frontier.push_back(candidate);
+                        if (bary.is_inside(r)) return candidate;
                     }
                 }
             }
-            frontier = std::move(next_frontier);
         }
         // BFS exhausted without finding q.
         // best_min_bary > -1e-10: q is numerically on a face (FP tolerance
@@ -200,26 +195,53 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
             bary.transform(q, e, r);
             return e;
         }
-        // Otherwise the nearest-node fallback below is used. Warn only for an interior
-        // node whose nearest old node is not flagged in affected_old_node: a boundary
-        // node may sit just outside the old mesh after remeshing (a restored wall, a
-        // regenerated top or bottom).
-        const bool near_affected_old_node =
-            affected_old_node && nn >= 0 && nn < (int)affected_old_node->size()
-            && (*affected_old_node)[nn];
-        if (interior && !near_affected_old_node) {
-            printf("Warning: prepare_interpolation: interior node %d (bcflag=0) "
-                   "not found after capped BFS (MAX_LAYERS=%d; %zu/%d elements searched), "
-                   "best_min_bary=%.3e. Mesh connectivity may be broken.\n",
-                   i, MAX_LAYERS, visited.size(), (int)old_connectivity.size(), best_min_bary);
-        }
     }
+    if (interior) return -1;
     e = nn_elem[0];
     bary.transform(old_coord[nn], e, r);
     outside_node(i, nn, e);
     return e;
 }
 
+
+void store_barycentric_weights(brc_t &brc, int i, const double *r)
+{
+    double sum = 0.;
+    for (int d=0; d<NDIMS; ++d) {
+        brc[i][d] = r[d];
+        sum += r[d];
+    }
+    brc[i][NODES_PER_ELEM-1] = 1. - sum;
+}
+
+template<class OutsideNode>
+void locate_interior_nodes(const int_vec &missing, const array_t &coord,
+                           const Barycentric_transformation &bary, const array_t &old_coord,
+                           const conn_t &old_conn, const Support &old_support, brc_t &brc, int_vec &el,
+                           const std::vector<char> *affected, const OutsideNode &outside_node)
+{
+    array_t points(missing.size());
+    for (std::size_t k=0; k<missing.size(); ++k)
+        for (int d=0; d<NDIMS; ++d)
+            points[k][d] = coord[missing[k]][d];
+    const auto owner = bary.find_containing_elements(points,old_coord,old_conn);
+    for (std::size_t k=0; k<missing.size(); ++k) {
+        const int i = missing[k];
+        double r[NDIMS];
+        if (owner[k] >= 0) {
+            el[i] = owner[k];
+            bary.transform(points[k],el[i],r);
+        } else {
+            const int nn = -1 - el[i];
+            el[i] = old_support.patch(nn)[0];
+            bary.transform(old_coord[nn],el[i],r);
+            if (!affected || nn >= (int)affected->size() || !(*affected)[nn])
+                std::printf("Warning: prepare_interpolation: interior node %d outside the old mesh.\n",i);
+            outside_node(i,nn,el[i]);
+        }
+        store_barycentric_weights(brc,i,r);
+    }
+}
 
 template<class OutsideNode>
 void prepare_interpolation(const Variables &var,
@@ -270,6 +292,7 @@ void prepare_interpolation(const Variables &var,
         }
     }
 
+    int unresolved = 0;
     array_t block_queries;
 
     // bary's coeff_ is filled by an async ACC kernel; it is read on the host below
@@ -294,9 +317,10 @@ void prepare_interpolation(const Variables &var,
 
         neighbor* neighbors = kdtree.search(block_queries, (end - start), max_el);
 
+        ElementSearch search;
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   affected_old_node, outside_node)
+                   outside_node) private(search) reduction(+:unresolved)
         for (int i = start; i < end; i++) {
             
             int local_i = i - start;
@@ -314,26 +338,27 @@ void prepare_interpolation(const Variables &var,
 
             double r[NDIMS];
             const int e = enclosing_old_element(i, q, nn, dd, (*var.bcflag)[i] == 0, bary, old_coord,
-                                                old_connectivity, old_support, affected_old_node,
-                                                outside_node, r);
-            el[i] = e;
-            double sum = 0;
-            for (int d=0; d<NDIMS; d++) {
-                brc[i][d] = r[d];
-                sum += r[d];
+                                                old_connectivity, old_support, outside_node, r, search);
+            if (e < 0) {
+                // Save the nearest node before the next KNN batch reuses the buffer.
+                el[i] = -1 - nn;
+                ++unresolved;
+            } else {
+                el[i] = e;
+                store_barycentric_weights(brc,i,r);
             }
-            brc[i][NODES_PER_ELEM-1] = 1 - sum;
         }
     }
 
     if (nblocks > 1) printf("\n");
-
-    // print(std::cout, *var.coord);
-    // std::cout << '\n';
-    // print(std::cout, el);
-    // std::cout << '\n';
-    // print(std::cout, bar);
-    // std::cout << '\n';
+    if (unresolved) {
+        int_vec missing;
+        missing.reserve(unresolved);
+        for (int i=0; i<var.nnode; ++i)
+            if (el[i] < 0) missing.push_back(i);
+        locate_interior_nodes(missing,*var.coord,bary,old_coord,old_connectivity,old_support,
+                              brc,el,affected_old_node,outside_node);
+    }
 }
 
 // Squared distance to the facet, and its linearly interpolated reference

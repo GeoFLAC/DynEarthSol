@@ -442,6 +442,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- Single-GPU remeshing reduces the cost of locating samples in the old mesh.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
@@ -775,6 +776,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   leaks with Apple's `leaks` tool ([#181]).
 
 ### Fixed
+
+- After remeshing, DES checks unresolved markers and interior nodes against the
+  mesh before dropping markers or copying a nearby node in stretched cells.
 
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
