@@ -232,8 +232,7 @@ constexpr int slow_updates_interval = 10;
  F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT),            ALWAYS,                                     "viscosity") \
  F(old_mean_stress,                  scratch(STEP, RESET),                                                           param.control.has_hydraulic_diffusion,      "") \
  F(radiogenic_source,                state(INIT|REMESH, FRAME, NEAREST),                                             ALWAYS,                                     "radiogenic source") \
- F(dyn_fric_coeff,                   derived("refresh_rsf_friction", STEP, "run_physical_step_pt, update_stress", NEAREST).saved_in(FRAME).holds(GAP), \
-                                                                                                                     param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
+ F(dyn_fric_coeff,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
  F(state_variable,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "friction state variable") \
  F(porosity,                         state(SURFACE, "surface_processes", FRAME, INTEGRAL),                           var.porosity && !var.pore_strain,           "porosity") \
  F(pending_shear_heat,               state(STEP, "update_temperature, accumulate_shear_heat, HydraulicStep::advance", FRAME|CHKPT, INTEGRAL), \

@@ -1208,28 +1208,26 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (*var.plstrain_remesh)[e] += (*var.plstrain)[e] - old_plstrain[e];
     }
 
-    // Restore the RSF state variable when available, then rebuild the derived
-    // dynamic friction coefficient from the restored state and current fields.
+    // Restore the RSF state, the friction and the earthquake. A frame of a run without RSF holds none
+    // of them: the friction then follows from the initial state and the current fields, and the run
+    // starts outside an earthquake.
     if (param.mat.rheol_type & MatProps::rh_rsf) {
-        bool restored_state_variable = false;
         if (has_records(bin, {"friction state variable", "dynamic friction coefficient",
                               "earthquake in progress", "earthquake last output step", "earthquake moment"})) {
             bin.read_array(*var.state_variable, "friction state variable");
-            restored_state_variable = true;
+            // That of the stress update, which read the velocity of the start of its step.
+            bin.read_array(*var.dyn_fric_coeff, "dynamic friction coefficient");
             read_earthquake_state(param, bin, *var.earthquake);
         } else {
-            initial_state_variable(param, var, *var.state_variable);
-        }
-
-        if (!restored_state_variable) {
             std::cout << "  RSF restart fallback applied for missing state variable dataset.\n";
+            initial_state_variable(param, var, *var.state_variable);
+            if (param.control.rsf_slip_rate_projection_option ==
+                rsf_slip_rate_projection_total_strain_rate) {
+                update_strain_rate(var, *var.strain_rate);
+                #pragma acc wait
+            }
+            refresh_rsf_friction(param, var, *var.dyn_fric_coeff, *var.state_variable);
         }
-        if (param.control.rsf_slip_rate_projection_option ==
-            rsf_slip_rate_projection_total_strain_rate) {
-            update_strain_rate(var, *var.strain_rate);
-            #pragma acc wait
-        }
-        refresh_rsf_friction(param, var, *var.dyn_fric_coeff, *var.state_variable);
     }
 
     bool dt_controls_changed = false;
