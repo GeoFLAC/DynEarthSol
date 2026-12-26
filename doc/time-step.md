@@ -539,7 +539,10 @@ coarsening. The criteria do not trigger a remesh.
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of
-sample points that falls in each. The stress of rheologies with a viscous part is instead
+sample points that falls in each. On a single GPU the search for a sample
+owner starts with the nearest centroids and retries misses and distance
+ties with the full candidate list. Counts are accumulated in sample order.
+The stress of rheologies with a viscous part is instead
 recovered by superconvergent patch recovery through the nodes. Experimental options
 (`mesh.conservative_plstrain_remap`, `_material_remap`, `_radiogenic_remap`,
 `_temperature_remap`) replace these by the conservative overlap transfer of
