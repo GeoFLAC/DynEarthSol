@@ -107,9 +107,18 @@ static double tetrahedron_volume(ConstArrayAccessor d0,
     double z12 = d1[2] - d2[2];
     double z23 = d2[2] - d3[2];
 
+#if defined(ACC) && defined(USEMPI)
+    // Restart uses the management CPU, motion uses the device. Make the
+    // order of contractions and the final scaling the same on both.
+    const double a = std::fma(y23,z12,-y12*z23);
+    const double b = std::fma(y01,z23,-y23*z01);
+    const double c = std::fma(y12,z01,-y01*z12);
+    return std::fma(x23,c,std::fma(x12,b,x01*a)) * (1./6.);
+#else
     return (x01*(y23*z12 - y12*z23) +
             x12*(y01*z23 - y23*z01) +
             x23*(y12*z01 - y01*z12)) / 6;
+#endif
 }
 
 #pragma acc routine seq
@@ -146,7 +155,12 @@ static double triangle_area(ConstArrayAccessor a,
 
 #ifndef THREED
     // area = norm(cross product of ab and ac) / 2
+#if defined(ACC) && defined(USEMPI)
+    // Match the contraction on root and on the moving device mesh.
+    return std::fabs(std::fma(ab0,ac1,-ab1*ac0)) / 2;
+#else
     return std::fabs(ab0*ac1 - ab1*ac0) / 2;
+#endif
 #else
     double ab2, ac2;
     ab2 = b[2] - a[2];
@@ -239,13 +253,38 @@ void update_element_volumes(Variables &var)
     compute_volume(*var.coord, *var.connectivity, *var.volume, mpi_element_end(var));
 }
 
+static void lump_element_values(const Variables &var, double_vec &nodal, double_vec &weighted)
+{
+    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
+    mpi_sync(var, weighted, MpiEntity::Element);
+
+#ifndef ACC
+    #pragma omp parallel for default(none)      \
+        shared(var,nodal,weighted) firstprivate(mpi_nb,mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_nb,mpi_ne)
+    for (int n=mpi_nb; n<mpi_ne;n++) {
+        const int npatch = var.support.size(n);
+        const int* patch = var.support.patch(n);
+        double acc = 0.;
+        for (int i=0; i<npatch; ++i)
+            acc += weighted[patch[i]];
+        nodal[n] = acc / (*var.volume_n)[n];
+    }
+}
+
+void project_wave_field_to_nodes(const Variables &var, double_vec &weighted)
+{
+    lump_element_values(var,*var.ntmp,weighted);
+    mpi_sync(var,*var.ntmp,MpiEntity::Node);
+}
+
 void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 {
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Dvoldt, var, 0.0)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
     /* dvoldt is the volumetric strain rate, weighted by the element volume,
@@ -255,9 +294,9 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
 
 #ifndef ACC
     #pragma omp parallel for default(none)      \
-        shared(var, etmp) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        shared(var, etmp) firstprivate(mpi_eb,mpi_ee)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
     for (int e=mpi_eb; e<mpi_ee;e++) {
         ConstTensorAccessor strain_rate = (*var.strain_rate)[e];
         // TODO: try another definition:
@@ -266,22 +305,7 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt, double_vec &etmp)
         etmp[e] = dj * (*var.volume)[e];
     }
 
-    mpi_sync(var, etmp, MpiEntity::Element);
-
-#ifndef ACC
-    #pragma omp parallel for default(none)      \
-        shared(var,dvoldt,etmp) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-    for (int n=mpi_nb; n<mpi_ne;n++) {
-        const int npatch = var.support.size(n);
-        const int* patch = var.support.patch(n);
-        double acc = 0.;
-        for (int i=0; i<npatch; ++i)
-            acc += etmp[patch[i]];
-        dvoldt[n] = acc / (*var.volume_n)[n];
-    }
-
+    lump_element_values(var,dvoldt,etmp);
     // std::cout << "dvoldt:\n";
     // print(std::cout, dvoldt);
     // std::cout << "\n";
@@ -308,13 +332,7 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
-        ConstConnAccessor conn = (*var.connectivity)[e];
-        double dj = 0;
-        for (int i=0; i<NODES_PER_ELEM; ++i) {
-            int n = conn[i];
-            dj += dvoldt[n];
-        }
-        edvoldt[e] = dj / NODES_PER_ELEM;
+        edvoldt[e] = element_mean((*var.connectivity)[e],dvoldt);
     }
     // std::cout << "edvoldt:\n";
     // print(std::cout, edvoldt);
@@ -329,7 +347,6 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
     if (var.mpi && var.mpi->dispatch(MpiOp::Nmd, var, stressyy ? 1 : 0)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
     // dp_nd is the pressure change, weighted by the element volume,
@@ -343,20 +360,7 @@ void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, doubl
         etmp[e] = (*var.dpressure)[e] * (*var.volume)[e];
     }
 
-    mpi_sync(var, etmp, MpiEntity::Element);
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var,dp_nd,etmp) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-    for (int n=mpi_nb; n<mpi_ne;n++) {
-        const int npatch = var.support.size(n);
-        const int* patch = var.support.patch(n);
-        double acc = 0;
-        for (int i=0; i<npatch; ++i)
-            acc += etmp[patch[i]];
-        dp_nd[n] = acc / (*var.volume_n)[n];
-    }
+    lump_element_values(var,dp_nd,etmp);
 
     // dp_el is the averaged (i.e. smoothed) dp_nd on the element.
     mpi_sync(var, dp_nd, MpiEntity::Node);
@@ -1850,13 +1854,143 @@ static double min_projected_altitude_squared(const Variables& var, int e, int fa
 }
 #endif
 
-double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled)
+static bool supports_local_waves(const Param &param)
+{
+    // The wave correction uses the isotropic elastic or Maxwell tangent.
+    const auto &mat = param.mat;
+    return (mat.rheol_type == MatProps::rh_elastic || mat.rheol_type == MatProps::rh_maxwell) &&
+        mat.ti_stiffness.empty() && mat.ti_viscosity_ratios.empty() &&
+        !param.control.has_highpass_damping && param.control.damping_option <= 2 &&
+        param.bc.vbc_z1 != 8;
+}
+
+// Taylor coefficients of T_p(delta+z), via T_j = 2 (delta+z) T_{j-1} - T_{j-2}.
+// Ratios give the nested force correction without subtracting nearly equal forces.
+// The two-step scheme retains its original, unstabilized polynomial.
+static double compute_wave_stability_factor(int steps, double *weight)
+{
+    constexpr double stabilization = .01;
+    const double delta = 1. + (steps == 2 ? 0. : stabilization/(steps*steps));
+    double previous[5] = {1.}, current[5] = {delta,1.};
+    for (int j=2; j<=steps; ++j) {
+        for (int k=j; k>=0; --k) {
+            const double next = 2*(delta*current[k] + (k ? current[k-1] : 0.))-previous[k];
+            previous[k] = current[k];
+            current[k] = next;
+        }
+    }
+    const double omega = 2*current[1]/current[0];
+    for (int k=1; k<steps; ++k) weight[k-1] = current[k+1]/(omega*current[k]);
+    return .5*std::sqrt((1+delta)*omega);
+}
+
+// Count all eligible partitions in one traversal and one collective. Every
+// rank must choose the same physical interval, even across a graded interface.
+static int select_local_substep_count(const Variables &var, double cutoff, double state_limit,
+                                 double third, double fourth, double factor3, double factor4)
+{
+    const auto &plan = var.local_step;
+    const double *state_dt = state_limit > 0 ? plan.rsf_step_limit.data() : nullptr;
+    const double *height = plan.element_height.data();
+    const int count = mpi_element_end(var);
+    int fine2 = 0, fine3 = 0, fine4 = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) firstprivate(height,cutoff,count,state_dt,state_limit,third,fourth) reduction(+:fine2,fine3,fine4)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) deviceptr(height,state_dt) reduction(+:fine2,fine3,fine4)
+    for (int e=0; e<count; ++e) {
+        fine2 += height[e] < cutoff || (state_dt && state_dt[e] < state_limit);
+        fine3 += height[e] < third;
+        fine4 += height[e] < fourth;
+    }
+    double work[] = {double(count),double(fine2),double(fine3),double(fine4)};
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel()) var.mpi->sum(work,4);
+#endif
+    if (2*work[1] >= work[0]) return 1;
+    int best = 2;
+    double cost = (work[0]+work[1])/2;
+    for (int p=3; p<=4; ++p) {
+        const double factor = p == 3 ? factor3 : factor4;
+        if (!factor || p*work[p-1] >= work[0]) continue;
+        const double trial = (work[0]+(p-1)*work[p-1])/factor;
+        if (trial < cost) { best = p; cost = trial; }
+    }
+    return best;
+}
+
+// An accepted outer step ends at a common physical time. Only rates
+// with an explicit local treatment may exceed their single-rate bound.
+static double schedule_local_steps(const Param &param, Variables &var, double dt,
+                                   double shortest, double wave, double heat,
+                                   double surface, double state, double coupled)
+{
+    auto &plan = var.local_step;
+    plan.clear_schedule();
+    if (!(dt > 0 && param.control.dt_fraction > 0)) return dt;
+    double interval = 2*dt;
+    const double limit = interval/param.control.dt_fraction;
+    const bool waves = wave < limit;
+    if (heat < limit || state < limit) return dt;
+    const bool conduction = heat < limit;
+    const bool diffusion = surface < limit;
+    const bool friction = state < limit;
+    if (!std::isfinite(limit) || limit > coupled) return dt;
+    // With f <= 1 an aging-law Euler substep stays on the same side of
+    // D_c/V as its starting state, so the second half has no tighter limit.
+    if (friction && param.control.rsf_dtheta_max > 1.) return dt;
+    if (param.control.use_global_velocity_scaling && !friction) return dt;
+    if (waves && !supports_local_waves(param)) return dt;
+    if (conduction && (var.mat->has_conductivity_shape || param.heat_point_sources.enabled))
+        return dt;
+    if (diffusion && param.control.surface_process_option != 1) return dt;
+    if (!(waves || conduction || diffusion || friction)) return dt;
+
+    double wave_height_cutoff = waves ? shortest*(limit/wave) : 0.;
+    const double heat_height_cutoff = conduction ? shortest*std::sqrt(limit/heat) : 0.;
+    int steps = 2;
+    if (waves || conduction || friction) {
+        double factor[5] = {}, cutoff[5] = {};
+        const double fraction = param.control.dt_fraction;
+        if (waves && !param.control.use_global_velocity_scaling && fraction <= 1.) {
+            const double other = std::min({coupled,heat,surface,state});
+            for (int p=3; p<=param.control.local_wave_max_substeps; ++p) {
+                const double gain = std::min(double(p),compute_wave_stability_factor(p,plan.wave_stage_weights)/fraction);
+                if (gain*dt/fraction > other) break;
+                factor[p] = gain;
+                cutoff[p] = shortest*((gain*dt/fraction)/wave);
+            }
+        }
+        steps = select_local_substep_count(var,std::max(wave_height_cutoff,heat_height_cutoff),friction ? limit : 0.,
+                                      cutoff[3],cutoff[4],factor[3],factor[4]);
+        if (steps == 1) return dt;
+        if (steps > 2) {
+            interval = factor[steps]*dt;
+            wave_height_cutoff = cutoff[steps];
+        }
+    }
+    if (waves) {
+        plan.wave_substeps = steps;
+        compute_wave_stability_factor(steps,plan.wave_stage_weights);
+        mpi_sync(var,plan.element_height,MpiEntity::Element);
+    }
+    plan.single_step_dt = dt;
+    plan.subcycle_state = friction;
+    plan.wave_height_cutoff = wave_height_cutoff;
+    plan.heat_height_cutoff = heat_height_cutoff;
+    if (param.debug.dt && mpi_reports(var))
+        std::printf("Local steps at step %d: wave=%d heat=%d surface=%d friction=%d dt=%.17g s wave_steps=%d\n",
+                    var.steps,waves,conduction,diffusion,friction,interval,plan.wave_substeps);
+    return interval;
+}
+
+double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled, bool schedule_local)
 {
     const bool fixed_step = param.control.fixed_dt != 0;
     if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, coupled ? 1.0 : 0.0)) {
+    if (var.mpi && var.mpi->dispatch(schedule_local ? MpiOp::LocalTimeStep : MpiOp::TimeStep, var, coupled ? 1.0 : 0.0)) {
         const double dt = var.mpi->result();
         // The op reports a NaN velocity or dt <= 0 below and returns a non-positive
         // dt. The error frame gathers every field to rank zero, and die() stops the workers.
@@ -1914,18 +2048,20 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double global_max_vem = 0.0;
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
     int nan_elem_count = 0;
+    if (schedule_local) var.local_step.element_height.resize(var.nelem);
+    double *height = schedule_local ? var.local_step.element_height.data() : nullptr;
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min) \
         reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
         reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, start) firstprivate(estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
+        default(none) shared(param, var, start) firstprivate(height,estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min) \
         reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
-        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) deviceptr(height) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -2033,6 +2169,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             hydro_bound = std::max(hydro_bound,
                 var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) / storage);
         }
+        if (height) height[e] = minh;
         minl = std::min(minl, minh);
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, bulk, shear);
@@ -2264,6 +2401,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         die(EXIT_RUNTIME_NAN);
     }
     
+    if (schedule_local)
+        return schedule_local_steps(param,var,dt,minl,dt_elastic,dt_diffusion,dt_surface,dt_rsf,
+                                    std::min({dt_maxwell,dt_advection,dt_hydro_global,
+                                              dt_hydro_wave,dt_thermal_advection}));
     return dt;
 }
 

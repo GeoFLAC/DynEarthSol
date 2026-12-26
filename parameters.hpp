@@ -249,6 +249,8 @@ struct Mesh {
 };
 
 struct Control {
+    bool local_time_stepping;
+    int local_wave_max_substeps;
     double gravity;
     double characteristic_speed;
     double inertial_scaling;
@@ -1116,7 +1118,33 @@ enum CheckpointStage {
     checkpoint_after_remesh = 2
 };
 
+// Rank-local scratch rebuilt from the current mesh, never remapped or checkpointed.
+struct LocalTimeStep {
+    double single_step_dt = 0.;   // safe interval without subcycling, zero when inactive
+    double wave_height_cutoff = 0.;
+    int wave_substeps = 0;
+    double wave_stage_weights[3] = {};
+    bool partition_ready = false;
+    int_vec is_fine_wave_node;
+    double heat_height_cutoff = 0.;
+    double_vec element_height;
+    double_vec rsf_step_limit;
+    bool subcycle_state = false;
+
+    bool active() const { return single_step_dt > 0.; }
+
+    void clear_schedule()
+    {
+        single_step_dt = wave_height_cutoff = heat_height_cutoff = 0.;
+        wave_substeps = 0;
+        partition_ready = false;
+        subcycle_state = false;
+    }
+};
+
+
 struct Variables {
+    LocalTimeStep local_step;
 #ifdef USEMPI
     MpiSimulation *mpi = nullptr; // owned by main; null in ordinary serial builds
 #endif

@@ -564,6 +564,21 @@ traction plus $p_r n$ with outward normal $n$. Pressure is positive in
 compression. The ordinary transfer of stress relative to the reference
 column restores it on the new mesh. Fluid pressure remains independent.
 
+`control.local_time_stepping` allows a common interval for eligible explicit
+waves. The default is off. At two substeps the correction to force $F$ is
+$-H^2 K P M^{-1}F/16$, using the tangent stiffness, the free fine-node
+projector and the diagonal mass. The mesh and tangent are frozen for this
+correction. For a mode confined to the fine region with squared frequency
+$\lambda$, write $z=H^2\lambda$. The two-step polynomial $z(1-z/16)$
+reaches 4 at $z=8$. The leapfrog amplification factors then coincide
+at $-1$, so perturbations can grow even without exponential instability.
+Reduce the interval when testing sensitivity near this resonance.
+Three and four substeps use the [stabilized Chebyshev recurrence](https://arxiv.org/abs/2005.13350)
+with shift $1+0.01/p^2$ for $p$ substeps. This modal argument assumes
+a frozen, linear system with no damping.
+Other stability limits still apply. Rebuild the selection after remeshing
+or restart. Step counters advance once per common interval.
+
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of

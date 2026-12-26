@@ -1176,6 +1176,219 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 }
 
 
+
+// Project the force onto free fine-node components. Intermediate stages
+// reuse the displacement storage and leave the physical force unchanged.
+static void compute_local_wave_displacement(const Param &param, Variables &var, array_t &u, int stage)
+{
+    auto &plan = var.local_step;
+    const int nodes = mpi_node_end(var);
+    const double cutoff = plan.wave_height_cutoff;
+    const double *height = plan.element_height.data();
+    const bool first = stage == plan.wave_substeps-1;
+    const bool classify = !plan.partition_ready;
+    int *is_fine_wave_node = plan.is_fine_wave_node.data();
+    const double scale = var.dt*var.dt*plan.wave_stage_weights[stage-1];
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var,u) firstprivate(nodes,height,cutoff,scale,first,is_fine_wave_node,classify)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(height,is_fine_wave_node)
+    for (int n=0; n<nodes; ++n) {
+        bool fine = false;
+        if (classify) {
+            const int *patch = var.support.patch(n);
+            for (int i=0; i<var.support.size(n); ++i)
+                fine |= height[patch[i]] < cutoff;
+            is_fine_wave_node[n] = fine;
+        } else {
+            fine = is_fine_wave_node[n];
+        }
+        if (!fine) {
+            u[n] = 0.;
+            continue;
+        }
+        const double weight = scale/(*var.mass)[n];
+        for (int d=0; d<NDIMS; ++d)
+            u[n][d] = weight*(first ? (*var.force)[n][d] : u[n][d]);
+    }
+    plan.partition_ready = true;
+    apply_vbcs(param,var,u,true,true);
+    mpi_sync(var,u,MpiEntity::Node);
+}
+
+// The slot following the tensor marks nonzero support until traction assembly.
+static constexpr int wave_active = NSTR;
+
+// Store the symmetric gradient and its volume-weighted trace for
+// the same anti-locking projection used by update_stress().
+static void compute_local_wave_strain(Variables &var, const array_t &u, bool distributed)
+{
+    const int count = mpi_element_end(var);
+    const int *is_fine_wave_node = distributed ? nullptr : var.local_step.is_fine_wave_node.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var,u) firstprivate(count,is_fine_wave_node)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(is_fine_wave_node)
+    for (int e=0; e<count; ++e) {
+        const auto conn = (*var.connectivity)[e];
+        auto strain = (*var.tmp_result)[e];
+        bool active = false;
+        if (is_fine_wave_node) {
+            for (int i=0; i<NODES_PER_ELEM; ++i) active |= is_fine_wave_node[conn[i]] != 0;
+        } else {
+            // Halo displacements have already been exchanged.
+            for (int i=0; i<NODES_PER_ELEM; ++i)
+                for (int d=0; d<NDIMS; ++d) active |= u[conn[i]][d] != 0.;
+        }
+        strain[wave_active] = active;
+        if (!active) {
+            (*var.etmp)[e] = 0.;
+            continue;
+        }
+        double g[NDIMS][NODES_PER_ELEM], gradient[NDIMS][NDIMS] = {};
+        get_shape_gradients(var,e,g);
+        for (int i=0; i<NODES_PER_ELEM; ++i)
+            for (int d=0; d<NDIMS; ++d)
+                for (int j=0; j<NDIMS; ++j)
+                    gradient[d][j] += u[conn[i]][d]*g[j][i];
+        int k = NDIMS;
+        double trace = 0.;
+        for (int d=0; d<NDIMS; ++d) {
+            trace += gradient[d][d];
+            strain[d] = gradient[d][d];
+            for (int j=d+1; j<NDIMS; ++j)
+                strain[k++] = .5*(gradient[d][j]+gradient[j][d]);
+        }
+        (*var.etmp)[e] = trace*(*var.volume)[e];
+    }
+}
+
+static void compute_local_wave_stress(const Param &param, Variables &var)
+{
+    const int count = mpi_element_end(var);
+    const bool maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
+    const bool plane = param.mat.is_plane_strain;
+    const bool mixed = param.control.is_using_mixed_stress;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(count,maxwell,plane,mixed)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e=0; e<count; ++e) {
+        auto s = (*var.tmp_result)[e];
+        const double dilation = element_mean((*var.connectivity)[e],*var.ntmp);
+        if (!s[wave_active]) {
+            if (dilation == 0.) continue;
+            for (int j=0; j<NSTR; ++j) s[j] = 0.;
+            s[wave_active] = 1.;
+        }
+        double bulk, shear;
+        var.mat->elastic_moduli(e,bulk,shear);
+        if (maxwell) shear /= 1+.5*var.dt*shear/(*var.viscosity)[e];
+        double trace = 0.;
+        for (int d=0; d<NDIMS; ++d) trace += s[d];
+        // In plane strain the out-of-plane stress participates in
+        // the mixed pressure. Only the in-plane traction is needed.
+        const double mean = dilation/(plane || !maxwell ? 3 : NDIMS);
+        const double normal = (dilation-trace)/NDIMS - mean;
+        for (int d=0; d<NDIMS; ++d) s[d] += normal;
+        for (int j=0; j<NSTR; ++j) s[j] *= 2*shear;
+        double pressure = bulk*dilation;
+        if (!plane) {
+            const double offset = 2*shear*(dilation/NDIMS-mean);
+            pressure += offset;
+            for (int d=0; d<NDIMS; ++d) s[d] -= offset;
+        }
+        (*var.etmp)[e] = mixed ? pressure*(*var.volume)[e] : pressure;
+    }
+}
+
+static void assemble_wave_tractions(Variables &var, bool mixed, bool distributed)
+{
+    const int count = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(count,mixed,distributed)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e=0; e<count; ++e) {
+        auto row = (*var.tmp_result)[e];
+        const double pressure = mixed ? element_mean((*var.connectivity)[e],*var.ntmp) : (*var.etmp)[e];
+        const bool active = pressure != 0. || row[wave_active];
+        // Reuse the pressure slot as a local activity mask. Distributed
+        // meshes exchange zero tractions instead of a second halo mask.
+        if (!distributed) (*var.etmp)[e] = active;
+        if (!active) {
+            if (distributed) row = 0.;
+            continue;
+        }
+        if (!row[wave_active])
+            for (int j=0; j<NSTR; ++j) row[j] = 0.;
+        double g[NDIMS][NODES_PER_ELEM], stress[NDIMS][NDIMS];
+        get_shape_gradients(var,e,g);
+        int k = NDIMS;
+        for (int d=0; d<NDIMS; ++d) {
+            stress[d][d] = row[d]+pressure;
+            for (int j=d+1; j<NDIMS; ++j) stress[d][j] = stress[j][d] = row[k++];
+        }
+        for (int d=0; d<NDIMS; ++d)
+            for (int i=0; i<NODES_PER_ELEM; ++i) {
+                double traction = 0.;
+                for (int j=0; j<NDIMS; ++j) traction += stress[d][j]*g[j][i];
+                row[d*NODES_PER_ELEM+i] = traction*(*var.volume)[e];
+            }
+    }
+    mpi_sync(var,*var.tmp_result,MpiEntity::Element,NDIMS*NODES_PER_ELEM);
+}
+
+static void gather_wave_force(Variables &var, array_t &u, bool last, bool distributed)
+{
+    const int nodes = mpi_node_end(var);
+    const int *is_fine_wave_node = last ? nullptr : var.local_step.is_fine_wave_node.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var,u) firstprivate(nodes,last,distributed,is_fine_wave_node)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(is_fine_wave_node)
+    for (int n=0; n<nodes; ++n) {
+        if (!last && !is_fine_wave_node[n]) continue;
+        const int *patch = var.support.patch(n), *local = var.support.local(n);
+        double correction[NDIMS] = {};
+        for (int k=0; k<var.support.size(n); ++k) {
+            if (!distributed && !(*var.etmp)[patch[k]]) continue;
+            const auto row = (*var.tmp_result)[patch[k]];
+            for (int d=0; d<NDIMS; ++d)
+                correction[d] += row[d*NODES_PER_ELEM+local[k]];
+        }
+        for (int d=0; d<NDIMS; ++d) {
+            const double force = (*var.force)[n][d]-correction[d];
+            if (last) (*var.force)[n][d] = force;
+            else u[n][d] = force;
+        }
+    }
+}
+
+void integrate_local_waves(const Param &param, Variables &var, array_t &displacement)
+{
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::LocalWaves,var)) return;
+#endif
+    bool distributed = false;
+#ifdef USEMPI
+    distributed = var.mpi && var.mpi->in_kernel();
+#endif
+    displacement.resize(var.nnode,false);
+    const int steps = var.local_step.wave_substeps;
+    var.local_step.is_fine_wave_node.resize(mpi_node_end(var));
+    for (int stage=steps-1; stage>0; --stage) {
+        compute_local_wave_displacement(param,var,displacement,stage);
+        compute_local_wave_strain(var,displacement,distributed);
+        project_wave_field_to_nodes(var,*var.etmp);
+        compute_local_wave_stress(param,var);
+        if (param.control.is_using_mixed_stress)
+            project_wave_field_to_nodes(var,*var.etmp);
+        assemble_wave_tractions(var,param.control.is_using_mixed_stress,distributed);
+        gather_wave_force(var,displacement,stage == 1,distributed);
+    }
+}
+
 void update_velocity(const Param& param, const Variables& var, array_t& vel)
 {
 #ifdef USEMPI
