@@ -1594,22 +1594,24 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 }
 
 
-void MarkerSet::correct_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
-                                      const double_vec& dhacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var, const int_vec& elems,
+                                        const double_vec& volume, const double_vec& dhacc,
+                                        int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    Barycentric_transformation bary(*var.top_elems, *var.coord, *var.connectivity, volume);
+    const int n = elems.size();
+    Barycentric_transformation bary(elems, *var.coord, *var.connectivity, volume);
 
-    array_t coord0s(var.ntop_elems*NODES_PER_ELEM, 0.);
+    array_t coord0s(n*NODES_PER_ELEM, 0.);
 
     int_vec delete_marker;
     int nchange = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,coord0s,dhacc)
+    #pragma omp parallel for default(none) shared(var,elems,coord0s,dhacc) firstprivate(n)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int i=0;i<var.ntop_elems;i++) {
-        ConstConnAccessor tnodes = (*var.connectivity)[(*var.top_elems)[i]];
+    for (int i=0;i<n;i++) {
+        ConstConnAccessor tnodes = (*var.connectivity)[elems[i]];
         ConstArrayIndirectAccessor coord = var.coord->view_const(tnodes);
 
         ArrayAccessor c00 = coord0s[i*NODES_PER_ELEM];
@@ -1639,11 +1641,11 @@ void MarkerSet::correct_surface_marker(const Param& param, const Variables& var,
     }
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,coord0s,bary,markers_in_elem) reduction(+:nchange)
+    #pragma omp parallel for default(none) shared(var,elems,coord0s,bary,markers_in_elem) firstprivate(n) reduction(+:nchange)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nchange) async
-    for (int i=0; i<var.ntop_elems;i++) {
-        int e = (*var.top_elems)[i];
+    for (int i=0; i<n;i++) {
+        int e = elems[i];
         int_vec &markers = markers_in_elem[e];
         int nmarker = markers.size();
         for (int j=0; j<nmarker;j++) {
@@ -1671,17 +1673,17 @@ void MarkerSet::correct_surface_marker(const Param& param, const Variables& var,
     if (nchange > 0) {
         delete_marker.reserve(nchange);
 
-        EMI_vec markers_in_elem_info(var.ntop_elems);
+        EMI_vec markers_in_elem_info(n);
         MU_vec updates;
 
-        #pragma omp parallel default(none) shared(param, var, coord0s, markers_in_elem, \
-                updates, elemmarkers, markers_in_elem_info)
+        #pragma omp parallel default(none) shared(param, var, elems, coord0s, markers_in_elem, \
+                updates, elemmarkers, markers_in_elem_info) firstprivate(n)
         {
             MU_vec local_updates;
 
             #pragma omp for nowait
-            for (int i=0; i<var.ntop_elems;i++) {
-                int e = (*var.top_elems)[i];
+            for (int i=0; i<n;i++) {
+                int e = elems[i];
                 int_vec &markers = markers_in_elem[e];
                 for (int j=0; j<(int)markers.size();++j) {
                     int m = markers[j];
@@ -1720,11 +1722,11 @@ void MarkerSet::correct_surface_marker(const Param& param, const Variables& var,
                     #pragma omp atomic update
                     --elemmarkers[e][mat];
                 }
-                int n = markers_in_elem_info[i].nmarker;
-                if (n > 1) {
-                    markers_in_elem_info[i].value /= n;
+                int nm = markers_in_elem_info[i].nmarker;
+                if (nm > 1) {
+                    markers_in_elem_info[i].value /= nm;
                     for (int d=0; d<NDIMS; ++d) {
-                        markers_in_elem_info[i].coord[d] /= n;
+                        markers_in_elem_info[i].coord[d] /= nm;
                     }
                 }
             }
@@ -1751,8 +1753,8 @@ void MarkerSet::correct_surface_marker(const Param& param, const Variables& var,
         remove_markers(param, var, delete_marker, markers_in_elem);
 
         int_pair_vec unplenished_elems;
-        for (int i=0; i<var.ntop_elems; i++) {
-            int e = (*var.top_elems)[i];
+        for (int i=0; i<n; i++) {
+            int e = elems[i];
             int  nmarkers = markers_in_elem[e].size();
 
             if (nmarkers < param.markers.min_num_markers_in_element)

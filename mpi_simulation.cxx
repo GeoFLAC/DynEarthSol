@@ -1103,9 +1103,9 @@ struct MpiSimulation::Impl {
     void correct_surface() {
         Variables& var = local;
         if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);
-        correct_surface_element(param, var, *var.volume, *var.stress, *var.strain, *var.strain_rate,
-                                *var.plstrain, surface_pores.empty() ? nullptr : surface_pores.data());
-        restore_top_volumes(var, *var.volume);
+        correct_boundary_elements(param, var, *var.top_elems, *var.volume, *var.stress, *var.strain, *var.strain_rate,
+                                  *var.plstrain, surface_pores.empty() ? nullptr : surface_pores.data());
+        restore_boundary_volumes(var, *var.top_elems, *var.volume);
         if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
@@ -1414,7 +1414,7 @@ struct MpiSimulation::Impl {
             }
             break;
         case MpiOp::SurfaceTopography:
-            save_surface_element_volumes(var, *var.volume_old);
+            save_boundary_volumes(var, *var.top_elems, *var.volume_old);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
@@ -1423,7 +1423,9 @@ struct MpiSimulation::Impl {
                 if (rank == 0) {
                     root_coord.add(master->coord);
                     AccOffloadScope host(false);
-                    update_surface_topography(param, *master, *master->coord, master->surfinfo);
+                    compute_surface_dh(param, *master);
+                    correct_boundary_nodes(*master, *master->coord);
+                    update_max_surface_speed(param, *master, master->dt, master->surfinfo);
                 }
                 scatter_rows(true, true, root_coord, local_coord);
             } else {
@@ -1435,13 +1437,14 @@ struct MpiSimulation::Impl {
                     elem_cache* terms = var.tmp_result;
                     var.etmp = &surface_etmp;
                     var.tmp_result = &surface_terms;
-                    compute_surface_dh(param, var, *var.coord);
+                    compute_surface_dh(param, var);
                     #pragma acc wait
                     var.etmp = etmp;
                     var.tmp_result = terms;
                 }
                 share_surface_dh();
-                apply_surface_dh(var, *var.coord, var.surfinfo);
+                correct_boundary_nodes(var, *var.coord);
+                update_max_surface_speed(param, var, var.dt, var.surfinfo);
                 allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;

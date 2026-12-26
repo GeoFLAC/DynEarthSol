@@ -423,6 +423,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** A surface process of your own
+  (`control.surface_process_option = 101`, `custom_surface_processes()` in
+  `bc.cxx`) sets the change of each top node in `surfinfo.dh`, in the order of
+  `surfinfo.top_nodes` (by x), and no longer moves the nodes itself. The
+  markers, the timestep and the remesh now take that change into account
+  ([#241]).
 - **Breaking** With `control.porosity_evolution_option = 2`, `porosity` now
   gives the physical pore fraction and `structural porosity` tracks the
   plastic history used for permeability. In older frames containing
@@ -746,6 +752,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 - On GPU, remeshing a moving bottom boundary could intermittently stop
   with exit 42 or transfer the wrong amount of heat into the new mesh.
+- **Breaking.** With GoSPL, erosion now removes the markers above the new
+  surface, and deposits get markers of `mat.mattype_sediment` (default 0): set
+  it when the model has more than one material. Before, the old markers moved
+  with the surface. The timestep now also counts GoSPL's surface change,
+  averaged over the coupling interval. Results of coupled runs change ([#241]).
+- A restart with another `mesh.quality_check_step_interval` keeps the markers
+  in the rock. Before, a remesh at the restarted step could leave them off by
+  the surface change since the last mesh check ([#241]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only
@@ -1487,3 +1501,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
+[#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241

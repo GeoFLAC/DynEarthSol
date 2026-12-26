@@ -235,6 +235,8 @@ scheme.
    - DES surface velocities (vx, vy, vz) are IDW-interpolated onto the GoSPL mesh via `set_surface_velocity()`.
    - `run_and_get_erosion(dt)` advances GoSPL by one step of length `dt`. Internally: horizontal advection (vx, vy), vertical uplift (vz via `upsub`), SPL erosion, and hillslope diffusion are applied to GoSPL's `hGlobal`. The returned `delta_h` contains **only the erosion and diffusion component** — the uplift (`upsub * dt`) is subtracted before returning because DES already applied the same displacement through its Lagrangian mechanical solver. Returning the full delta_h would double-count the tectonic uplift.
    - DES adds `delta_h` (erosion + diffusion only) to its surface node z-coordinates. `delta_h` is not `Δcoord_z`: the latter is DES's tectonic displacement, the former the surface-process change added on top of it.
+   - At the next mesh quality check, DES removes the markers above the new surface. Where the deposit on a surface facet has reached the volume of one marker, it adds a marker of `mat.mattype_sediment` (default 0): set it when the model has more than one material.
+   - `delta_h` divided by the coupling interval is the speed of the surface until the next event. It limits the DES timestep as the speeds of the other surface processes do (`doc/time-step.md`, section 2.1.3).
 3. GoSPL **owns** the topography between coupling events and accumulates its drainage network state continuously. DES remeshing does **not** reset GoSPL's elevation or drainage state, so drainage divides survive mesh adaptation.
 4. **Padded GoSPL mesh**: the GoSPL mesh extends beyond the DES domain by `gospl_mesh_padding` on each side, keeping DES surface nodes away from GoSPL's boundary artifacts.
 
@@ -255,6 +257,8 @@ scheme.
 ### Known Limitations
 
 - **Coupling interval is a trigger, not a clamp.** In `gospl_coupling_mode = time`, `gospl_coupling_interval_in_yr` only gates *when* coupling fires (`accumulated_dt >= gospl_coupling_interval_in_yr`); the `dt` actually passed to GoSPL is `accumulated_dt` itself. If DES's adaptive `dt` exceeds the configured interval, coupling fires every DES step and GoSPL's Δt silently becomes DES's `dt` instead of the configured value — there is no sub-stepping or truncation back to the nominal interval.
+
+- **GoSPL keeps the hillslope operator of its first step.** GoSPL 2026.7.14 builds it for the interval of the first coupling event and reuses it after that (`_hillMat` in `gospl/sed/hillslope.py`), so each later event diffuses for the length of the first. In `steps` mode the interval follows the DES timestep. When the timestep falls, the diffusion is then too strong and the surface too fast, which lowers the timestep again: with `hillslopeKa` of 100 m²/yr or more it ran down to zero in tests. Use `time` mode with an interval well above the timestep: the interval then hardly changes.
 
 - **Remeshing mid-interval.** The coupling clock (`accumulated_dt`/`step_counter`) is time-based and unaffected by DES remeshing — a remesh occurring between two coupling events does not skip or reset the coupling schedule, and GoSPL's elevation state is not reseeded from DES after a remesh (consistent with "GoSPL owns the topography" above). A remesh renumbers the nodes, so the coupling event after one uses the instantaneous velocity instead of the time-averaged one, and the log says so: `GoSPL: instantaneous velocity at t=... yr: remeshed since the last coupling (surface nodes N0 -> N1)`.
 
