@@ -151,7 +151,9 @@ def check_dry_mixture(exe, folder, dim):
     cfg = configuration(False, dim)
     cfg['control'].update(has_hydraulic_diffusion='false', is_quasi_static='false', fixed_dt='1e-4')
     cfg['ic'].update(porosity_by_mattype='[0,0]', mattype_layer_depths='[.21]')
-    cfg['mat'].update(bulk_modulus='[3.2e7,1.6e7]', shear_modulus='[2.4e7,1.2e7]')
+    # Different Poisson ratios distinguish the coupled solution from geometric means at 50:50.
+    k, g = [32e9, 40e9], [24e9, 8e9]
+    cfg['mat'].update(bulk_modulus=str(k), shear_modulus=str(g))
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
     cfg['bc']['vbc_val_z1'] = '-.1'
     run_des(exe, folder, 'input', cfg)
@@ -164,7 +166,7 @@ def check_dry_mixture(exe, folder, dim):
     mixed = (fraction > 0) & (fraction < 1)
     assert np.any(mixed & (dilation != 0))
     weights = np.column_stack((1-fraction, fraction))
-    bulk, shear, _ = spherical_mixture(weights, [3.2e7,1.6e7], [2.4e7,1.2e7], [0])
+    bulk, shear, _ = spherical_mixture(weights, k, g, [0])
     expected = 2*shear[:, None]*strain
     expected[:, :dim] += ((bulk-2*shear/3)*dilation)[:, None]
     np.testing.assert_allclose(stress, expected, rtol=0, atol=1e-6)

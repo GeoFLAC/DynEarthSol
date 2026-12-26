@@ -179,6 +179,25 @@ def check_reversible_frame(exe, folder, initial, timeout, retention=None):
                                    rtol=0,atol=tol)
 
 
+def check_rigidity_limit(exe, folder, initial, timeout):
+    """Open a drained frame through its rigidity limit in two tensile steps."""
+    cfg = copy.deepcopy(initial)
+    cfg['sim'].update(modelname='stretch', max_steps='2', output_step_interval='1')
+    cfg['mat']['hydraulic_perm'] = '[0]'
+    reset_boundaries(cfg['bc'], hbc='2', hbc_val='0')
+    cfg['bc']['vbc_val_z1'] = '0.1'
+    expect_exit(exe, folder, 'stretch', cfg, 50, timeout,
+                message='Accepted pore state outside the DEM rigidity range')
+    model = Dynearthsol(str(folder/'stretch'))
+    assert model.frames == [0, 1]
+    phi = model.read_field(1, 'porosity')
+    assert np.all((model.read_field(0, 'porosity') < phi) & (phi < .5))
+    factor = (1-2*phi)**2
+    for field, solid in [('drained bulk modulus', 5e7), ('drained shear modulus', 3.75e7)]:
+        np.testing.assert_allclose(model.read_field(1, field), solid*factor, rtol=1e-10, atol=0)
+    np.testing.assert_allclose(model.read_field(1, 'Biot coefficient'), 1-factor, rtol=0, atol=1e-14)
+
+
 def check_material_reference(exe, folder, timeout):
     """One sealed rock measured at different porosities. For G/K = 3/4,
     both moduli follow (1-phi/limit)^2 exactly. Use limit=.5, Ks=50 MPa.
@@ -219,6 +238,7 @@ def check_material_reference(exe, folder, timeout):
         for field, solid in [('drained bulk modulus',5e7), ('drained shear modulus',3.75e7)]:
             np.testing.assert_allclose(soft.read_field(f,field), solid*factor, rtol=1e-11)
     assert soft.read_field(f,'porosity').max() < .499
+    check_rigidity_limit(exe, folder, cfg, timeout)
 
     cfg['ic']['porosity_by_mattype'] = '[0.2]'
     check_reversible_frame(exe, folder/'cycle', cfg, timeout)
