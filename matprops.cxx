@@ -211,8 +211,30 @@ double loading_water_pressure(const Param& param, double z_surf)
 }
 
 
+// Piecewise linear density and its exact depth integral, with constant
+// endpoint densities outside the table. Pressure is positive in compression.
+#pragma acc routine seq
+static double hydrostatic_column_value(const Param& param, double depth, bool return_pressure)
+{
+    const auto &rho = param.control.hydrostatic_density;
+    const int last = int(rho.size())-1;
+    const double h = last ? param.mesh.zlength / last : param.mesh.zlength;
+    const int i = depth <= 0. ? 0 : depth >= param.mesh.zlength ? last :
+                  std::min(last, int(depth/h));
+    const double dz = depth - i*h;
+    const double change = depth <= 0. || i == last ? 0. : (rho[i+1]-rho[i]) * (dz/h);
+    if (!return_pressure) return rho[i] + change;
+    return param.control.hydrostatic_pressure[i] + param.control.gravity * dz * (rho[i] + .5*change);
+}
+
+double hydrostatic_density(const Param& param, double z)
+{
+    return hydrostatic_column_value(param,-z,false);
+}
+
 double ref_pressure(const Param& param, double z)
 {
+    if (!param.control.hydrostatic_density.empty()) return hydrostatic_column_value(param,-z,true);
     // Get pressure at this depth
     double depth = -z;
     double p = 0;

@@ -553,6 +553,17 @@ isotropic mesh with one nonplastic material. It preserves boundary nodes.
 With `mesh.mmg_recover_altitude`, a second bounded trial tries to recover
 the previous shortest altitude. Rejecting it keeps the quality-checked mesh.
 
+The `force` output records the assembled nodal force, including any damping.
+With a reference column, boundary forces are relative to that column.
+Use the full stress tensor and the outward normal for absolute traction.
+
+With `control.hydrostatic_density`, the reference pressure $p_r$ is the depth
+integral of gravity times a piecewise linear reference density $\rho_r$.
+The force assembly uses $\sigma+p_r I$, $\rho-\rho_r$ and the applied
+traction plus $p_r n$ with outward normal $n$. Pressure is positive in
+compression. The ordinary transfer of stress relative to the reference
+column restores it on the new mesh. Fluid pressure remains independent.
+
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of

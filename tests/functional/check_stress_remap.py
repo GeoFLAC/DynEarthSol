@@ -20,7 +20,7 @@ GRAVITY = 10.
 DT = 4e-4
 CONTACT = -.43
 CASES = ('lithostat', 'elastic-contact', 'maxwell-contact', 'yield-affine', 'accelerating',
-         'free-surface', 'elastic-high', 'all-free', 'fully-prescribed', 'uniform-pressure', 'platen')
+         'free-surface', 'elastic-high', 'all-free', 'fully-prescribed', 'uniform-pressure', 'platen', 'column')
 ELASTIC_SHEAR = 80000.
 COHESION = 17000.  # yield cases: zero friction angle, so the yield limit is a Mohr radius
 YIELD_TOLERANCE = 1e-6  # the remapped stress's yield excess, a fraction of the shear strength
@@ -453,6 +453,50 @@ def check_fully_prescribed(exe, reference, folder, dim):
     return dict(pre_yield_excess=pre_excess, post_yield_excess=post_excess, rebuilt_cells=int(rebuilt.sum()))
 
 
+def check_column(exe, reference, folder, dim):
+    """Use an analytic column to check the sign and integral of the reference load."""
+    report = {}
+    for label, slope in [('constant', 0.), ('linear', .1*RHO)]:
+        cfg = seed_config('lithostat', .22)
+        cfg['control'].update(hydrostatic_density=json.dumps([RHO, RHO+slope] if slope else [RHO]),
+                              ref_pressure_option='0')
+        cfg['sim']['modelname'] = label
+        run_des(exe, folder, label, cfg)
+        model = Dynearthsol(str(folder/label))
+        assert model.ndims == dim
+        x, cells, stress = (model.read_field(0, k) for k in ('coordinate', 'connectivity', 'stress'))
+        depth = -x[cells, -1].mean(axis=1)
+        pressure = GRAVITY*depth*(RHO + .5*slope*depth)
+        np.testing.assert_allclose(stress[:, :dim], np.broadcast_to(-pressure[:, None], (len(cells),dim)),
+                                   rtol=1e-11, atol=1e-10)
+        if slope == 0.:
+            velocity = model.read_field(1, 'velocity')
+            np.testing.assert_allclose(velocity, 0., atol=1e-11, rtol=0.)
+        report[label] = float(np.max(abs(stress[:, 0]+pressure)))
+    # A uniform column has zero perturbation both before and after remeshing.
+    # Projecting the perturbation must not hide an unbalanced reference load.
+    for project in (False, True):
+        label = 'column-project' if project else 'column-remap'
+        cfg = seed_config('lithostat', .22)
+        cfg['control'].update(hydrostatic_density=json.dumps([RHO]), ref_pressure_option='0',
+                              has_moving_mesh='true')
+        cfg['mesh']['force_balanced_stress_remap'] = str(project)
+        cfg['sim'].update(modelname=label, max_steps='2')
+        log = run_des(exe, folder, label, cfg).stdout
+        assert 'Remeshing finished.' in log
+        model = Dynearthsol(str(folder/label))
+        error = 0.
+        for frame in model.frames:
+            x, cells, stress = (model.read_field(frame, k) for k in ('coordinate', 'connectivity', 'stress'))
+            reference_stress = RHO * GRAVITY * x[cells, -1].mean(axis=1)
+            error = max(error, float(np.max(abs(stress[:, :dim]-reference_stress[:, None]))))
+            np.testing.assert_allclose(stress[:, dim:], 0., atol=1.e-9, rtol=0.)
+            np.testing.assert_allclose(model.read_field(frame,'velocity'), 0., atol=1.e-11, rtol=0.)
+        assert error < 1.e-10*RHO*GRAVITY, (label, error)
+        report[label] = error
+    return report
+
+
 def check_uniform_pressure(exe, reference, folder, dim):
     # Constant pressure is in equilibrium with zero gravity and a fixed wall.
     # Individual cell loads still set the accuracy of force cancellation.
@@ -588,7 +632,8 @@ def main():
         assert args.ndims == 2
         print(json.dumps(check_startup_boundary(args.exe, args.output.resolve())))
         return
-    standalone_checks = {'fully-prescribed': check_fully_prescribed,
+    standalone_checks = {'column': check_column,
+                         'fully-prescribed': check_fully_prescribed,
                          'uniform-pressure': check_uniform_pressure,
                          'platen': check_rigid_platen}
     if args.case in standalone_checks:

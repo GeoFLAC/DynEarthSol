@@ -260,6 +260,7 @@ struct Control {
     double highpass_damping_rate;
     double highpass_averaging_time;
     int ref_pressure_option;
+    double_vec hydrostatic_density, hydrostatic_pressure;
     bool is_using_mixed_stress;
     int iterative_return_mapping_option;
 

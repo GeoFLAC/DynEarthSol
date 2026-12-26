@@ -1016,16 +1016,17 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
     const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation && !var.fixed_stress_buffer;
 
+    const bool balance = !param.control.hydrostatic_density.empty();
     PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
+    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial,balance)
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial,balance)
         for (int e=mpi_eb; e<mpi_ee;e++) {
 #ifdef THREED
             double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
@@ -1038,21 +1039,29 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             double vol = (*var.volume)[e];
             ElemCacheAccessor tr = tmp_result[e];
 
-            double buoy = 0;
+            double reference = 0., buoy = 0.;
             if (param.control.gravity != 0) {
-                const double density = element_bulk_density(param, var, e, partial);
+                double density = element_bulk_density(param, var, e, partial);
+                if (balance) {
+                    const auto nodes = (*var.connectivity)[e];
+                    double z = 0.;
+                    for (int i=0; i<NODES_PER_ELEM; ++i) z += (*var.coord)[nodes[i]][NDIMS-1];
+                    z /= NODES_PER_ELEM;
+                    density -= hydrostatic_density(param,z);
+                    reference = ref_pressure(param,z);
+                }
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
 #ifdef THREED
-                tr[i] = (s[0]*shpdx[i] + s[3]*shpdy[i] + s[4]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[3]*shpdx[i] + s[1]*shpdy[i] + s[5]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy) * vol;
+                tr[i] = ((s[0]+reference)*shpdx[i] + s[3]*shpdy[i] + s[4]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM] = (s[3]*shpdx[i] + (s[1]+reference)*shpdy[i] + s[5]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + (s[2]+reference)*shpdz[i] + buoy) * vol;
 #else
-                tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy) * vol;
+                tr[i] = ((s[0]+reference)*shpdx[i] + s[2]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + (s[1]+reference)*shpdz[i] + buoy) * vol;
 #endif
             }
         }
