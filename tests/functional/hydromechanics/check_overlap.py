@@ -134,6 +134,9 @@ def check_overlap_moments(dimension, exe, unit, pairs, expected):
     np.testing.assert_allclose(product, transpose.swapaxes(1, 2), rtol=1e-9, atol=2e-12)
     first = overlap_output(exe, pairs, '--first-moments')
     both = overlap_output(exe, pairs, '--both')
+    # Discarding separated candidate pairs must preserve the integrated moments.
+    visited = overlap_output(exe, pairs, '--visit')
+    np.testing.assert_allclose(visited, both, rtol=2e-10, atol=2e-12)
     n = dimension+1
     np.testing.assert_array_equal(first[:, 0], volume)
     np.testing.assert_array_equal(both[:, :1+n*n], np.column_stack((volume, product.reshape(-1, n*n))))
