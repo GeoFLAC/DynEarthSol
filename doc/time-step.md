@@ -521,8 +521,11 @@ distance of the bottom (and, for 13, the side walls) from their initial planes a
 check interval of motion before it is restored. When a test fails, the boundaries are restored
 to their planes, nodes too close to a restored plane are deleted, and a new mesh is built, with
 Triangle or TetGen as in the 2013 paper or with MMG, which adapts the element size to a metric
-(for example finer where plastic strain localizes). Under option 13, material entering through
-a side wall gets the structure recorded at that wall.
+(for example finer where plastic strain localizes). By default, MMG holds quiet top and bottom
+nodes in place during boundary adaptation. Setting `mesh.mmg_remesh_pin_surface` to false
+allows redistribution away from side walls and includes top elements in size recovery.
+It does not change the prescribed velocities. Under option 13, material entering through a
+side wall gets the structure recorded at that wall.
 
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps

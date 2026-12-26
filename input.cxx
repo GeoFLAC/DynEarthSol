@@ -482,7 +482,7 @@ static void declare_parameters(opt::Registry &cfg,
          "mesh that restoring a boundary squashed or collapsed or that merging a short boundary "
          "segment (see smallest_size) reshaped. Elements far "
          "from their size target are freed (see mmg_remesh_size_recovery_ratio), as is the band beside "
-         "a receiving or outward-drifting restored wall (remeshing_option 13). Boundary nodes stay "
+         "a receiving or outward-drifting restored wall (remeshing_option 13). By default, boundary nodes stay "
          "pinned except the free-surface nodes a surface process moves by more than 1% of resolution "
          "per remesh interval (2D only, surface_process_option 1, 101 or 102), the off-bottom nodes of "
          "unrestored side walls and slant boundaries, the nodes of repaired elements and the band "
@@ -509,8 +509,12 @@ static void declare_parameters(opt::Registry &cfg,
          "min_quality remesh trigger instead of triggering another remesh a few steps later. The "
          "trigger itself stays at min_quality. Must be finite and >= 1 (1: repair only below the trigger). "
          "Default 1.5, heuristic.")
+        ("mesh.mmg_remesh_pin_surface", opt::value<bool>(&p.mesh.mmg_remesh_pin_surface)->default_value(true),
+         "If false, allow MMG to redistribute top and bottom nodes away from side walls "
+         "and include top elements in size recovery. Default true.")
         ("mesh.mmg_remesh_size_recovery_ratio", opt::value<double>(&p.mesh.mmg_remesh_size_recovery_ratio)->default_value(1.4),
-         "Size recovery in MMG remeshing. A quiet element (e.g. one that entered at ~resolution "
+         "Size recovery in MMG remeshing. The top and bottom restrictions below apply when "
+         "mmg_remesh_pin_surface is true. A quiet element (e.g. one that entered at ~resolution "
          "through a restored inflow wall and advected inland) is freed to coarsen when it is finer "
          "by more than this factor than the gradation envelope, the smallest size MMG's gradation "
          "(hgrad) allows there given every intentionally fine size target; an element at least 2x "
