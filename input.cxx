@@ -735,6 +735,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.hydrostatic_density", opt::list()->default_value("[]"),
          "Hydrostatic reference densities in kg/m^3 at equal depths from zero to mesh.zlength. "
          "One value gives a constant density. An empty list uses the ordinary body force.")
+        ("control.local_wave_max_substeps", opt::value<int>(&p.control.local_wave_max_substeps)->default_value(2),
+         "Maximum local wave steps per explicit interval (2 to 4). Other local rates keep their own clocks.")
+        ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
+         "Use local explicit steps where the wave limit varies across the mesh.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -3487,6 +3491,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     die(EXIT_CONFIG_VALUE, "Non-finite pressure in control.hydrostatic_density.");
             }
         }
+        if (p.control.local_wave_max_substeps < 2 || p.control.local_wave_max_substeps > 4)
+            die(EXIT_CONFIG_VALUE, "control.local_wave_max_substeps must be between 2 and 4.");
+        if (p.control.local_time_stepping && p.control.has_PT)
+            die(EXIT_CONFIG_VALUE, "control.local_time_stepping requires explicit mechanics.");
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {

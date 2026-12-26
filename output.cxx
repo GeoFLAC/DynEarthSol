@@ -831,7 +831,8 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     if (var.side_reference)
         bin.write_aux_array(var.side_reference->pack(), "side wall support reference");
     bin.write_scalar(var.bottom_temperature, "bottom_temperature");
-    bin.write_scalar(var.dt, "dt");
+    // A restart can disable subcycling. Rebuild the local partition on the restored mesh.
+    bin.write_scalar(var.local_step.active() ? var.local_step.single_step_dt : var.dt, "dt");
     bin.write_scalar(var.max_vbc_val, "max_vbc_val");
     write_pore_model(bin, param_, var);
     bin.write_scalar(var.motion_dt, "motion dt");

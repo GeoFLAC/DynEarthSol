@@ -86,6 +86,16 @@ int covering_donor(const std::vector<CellOverlap> &overlaps, double volume);
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value);
 
+// Gather element values times volume into the shared nodal scratch.
+void project_wave_field_to_nodes(const Variables &var, double_vec &weighted);
+#pragma acc routine seq
+inline double element_mean(ConstConnAccessor conn, const double_vec &nodal)
+{
+    double sum = 0.;
+    for (int i=0; i<NODES_PER_ELEM; ++i) sum += nodal[conn[i]];
+    return sum/NODES_PER_ELEM;
+}
+
 void compute_dvoldt(const Variables &var, double_vec &dvoldt,
                     double_vec &etmp);
 
@@ -227,7 +237,8 @@ double_vec dt_controls(const Param& param);
 double max_surface_diffusivity(const Param& param);
 
 class HydraulicStep;
-double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled = nullptr);
+double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled = nullptr,
+                  bool schedule_local = false);
 
 
 void compute_mass(const Param &param, const Variables &var,

@@ -535,6 +535,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(StrainRate);
         OP_NAME(Stress);
         OP_NAME(Force);
+        OP_NAME(LocalWaves);
         OP_NAME(Velocity);
         OP_NAME(Coordinate);
         OP_NAME(Rotation);
@@ -545,6 +546,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Mass);
         OP_NAME(MassFixedHydraulics);
         OP_NAME(TimeStep);
+        OP_NAME(LocalTimeStep);
         OP_NAME(OldMeanStress);
         OP_NAME(VelocityBC);
         OP_NAME(Residual);
@@ -658,6 +660,7 @@ struct MpiSimulation::Impl {
     double scalar = 0, measurements[2] = {};
     PTResult pt;
     HydraulicStep hydraulic_step;
+    array_t wave_displacement;
     ShearHeatReport heat_report;
     std::uint64_t version = 0, root_version = 0, surface_version = ~std::uint64_t(0);
     std::uint64_t calls[int(MpiOp::Count)] = {}, payload_bytes = 0, state_bytes = 0, root_bytes = 0, all_payload_bytes = 0;
@@ -1378,6 +1381,9 @@ struct MpiSimulation::Impl {
         case MpiOp::Force:
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
             break;
+        case MpiOp::LocalWaves:
+            integrate_local_waves(param,var,wave_displacement);
+            break;
         case MpiOp::Velocity:
             update_velocity(param, var, *var.vel);
             exchange(MpiEntity::Node, {{var.vel->data(), NDIMS}});
@@ -1410,7 +1416,13 @@ struct MpiSimulation::Impl {
             update_old_mean_stress(param, var, *var.stress, *var.old_mean_stress);
             break;
         case MpiOp::TimeStep:
-            scalar = compute_dt(param, var, arg ? &hydraulic_step : nullptr);
+        case MpiOp::LocalTimeStep:
+            scalar = compute_dt(param, var, arg ? &hydraulic_step : nullptr, op == MpiOp::LocalTimeStep);
+            if (rank == 0 && op == MpiOp::LocalTimeStep) {
+                master->local_step.single_step_dt = var.local_step.single_step_dt;
+                master->local_step.wave_substeps = var.local_step.wave_substeps;
+                master->local_step.wave_height_cutoff = var.local_step.wave_height_cutoff;
+            }
             if (rank == 0) {
                 master->max_global_vel_mag = var.max_global_vel_mag;
                 master->global_dt_min = var.global_dt_min;
@@ -1590,6 +1602,7 @@ struct MpiSimulation::Impl {
         case MpiOp::Average:
         case MpiOp::Metrics:
         case MpiOp::TimeStep:
+        case MpiOp::LocalTimeStep:
         case MpiOp::Residual:
         case MpiOp::Report:
             break;
