@@ -68,8 +68,8 @@ void init_var(const Param& param, Variables& var)
     var.output_next_regular_frame = 1;
     var.output_schedule_restored = false;
     var.checkpoint_stage = checkpoint_regular;
-    // fixed_dt returns before compute_dt fills these diagnostics. Initialize
-    // them explicitly for heap-backed GPU state as well as static CPU state.
+    // compute_dt() leaves global_dt_min with fixed_dt. Initialize both explicitly
+    // for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
 

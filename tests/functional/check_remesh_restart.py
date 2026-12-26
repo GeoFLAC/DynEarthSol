@@ -403,6 +403,26 @@ def check_gvs_fixed_restart(exe, out):
         assert checkpoint['motion dt'][()].item() == 0
 
 
+def check_fixed_dt_speed(exe, out):
+    # The frame of a slow step, which calls compute_dt(), holds the largest element-mean speed.
+    cfg = configuration()
+    cfg['sim'].update(modelname='speed', max_steps='10', output_step_interval='10',
+                      has_output_during_remeshing='no')
+    cfg['mesh']['quality_check_step_interval'] = '100'
+    floor = 1e-6
+    cfg['control'].update(use_global_velocity_scaling='no', characteristic_speed=str(floor))
+    assert float(cfg['control']['fixed_dt']) > 0
+    run_des(exe, out, 'input', cfg)
+    model = Dynearthsol(str(out/'speed'))
+    velocity = model.read_field(1, 'velocity')[model.read_field(1, 'connectivity')].mean(axis=1)
+    with h5py.File(out/'speed.save.000001.vtkhdf', 'r') as frame:
+        assert frame['steps'][()].item() == 10
+        speed = frame['max_global_vel_mag'][()].item()
+    expected = np.linalg.norm(velocity, axis=1).max()
+    assert expected > 100*floor     # the speed is not that of the floor
+    np.testing.assert_allclose(speed, expected, atol=0, rtol=1e-14)
+
+
 def creeping_remesh(exponent=3., coefficient=6e-20):
     """A viscous run with one remesh, at its last step. The creep law has no activation energy or
     volume, so it needs only the strain rate. No element reaches a viscosity limit."""
@@ -466,6 +486,7 @@ def main():
     check_gvs_isostasy(exe, out/'gvs-isostasy')
     check_mixed_stress_isostasy(exe, out/'mixed-stress-isostasy')
     check_gvs_fixed_restart(exe, out/'gvs-fixed-restart')
+    check_fixed_dt_speed(exe, out/'fixed-dt-speed')
     cases = 'explicit/GVS'
     if ndims == 2:  # The wall velocity profile and the peaked-top .poly file are 2D only.
         check_remesh_viscosity(exe, out/'remesh-viscosity')
