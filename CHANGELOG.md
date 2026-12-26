@@ -750,6 +750,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- On GPU, remeshing a moving bottom boundary could intermittently stop
+  with exit 42 or transfer the wrong amount of heat into the new mesh.
 - **Breaking.** With GoSPL, erosion now removes the markers above the new
   surface, and deposits get markers of `mat.mattype_sediment` (default 0): set
   it when the model has more than one material. Before, the old markers moved

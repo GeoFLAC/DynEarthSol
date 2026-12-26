@@ -41,8 +41,9 @@ you cannot infer from the tree.
   `apply_vbcs()`, `update_mesh()`, `compute_mass()`, `compute_dt()`,
   `compute_dvoldt()`, `compute_edvoldt()`, `NMD_stress()`, `update_stress()`,
   `rotate_stress()`, `update_temperature()`, `update_pore_pressure()`,
-  `HydraulicStep::advance()`, `update_porosity()`, `run_physical_step_pt()`, `surface_processes()`,
-  `phase_changes()`, `remesh_if_needed()` and `remesh()`. A new option that changes one of them
+  `HydraulicStep::advance()`, `update_porosity()`, `run_physical_step_explicit()`,
+  `run_physical_step_pt()`, `surface_processes()`, `phase_changes()`,
+  `remesh_if_needed()` and `remesh()`. A new option that changes one of them
   gets its line in the matching section. A change that leaves every stage's
   equations and the order unchanged, such as a refactor, does not.
 - When a user asks to learn DES, to be tutored, or to set up a case themselves
