@@ -72,7 +72,9 @@ def check(exe, out, dim):
     last = next(r for r in scan_frames(str(out/'remeshed')) if r['frame'] == frame)
     assert last['steps'] == 2
 
-    cfg['mesh'].update(min_quality='.01', smallest_size='.01')
+    # The replay needs one mesh throughout, but erosion shrinks the cells at the crests, and the
+    # smallest cell that MMG makes depends on the platform: keep the tiny-cell trigger far below it.
+    cfg['mesh'].update(min_quality='.01', smallest_size='.001')
     cfg['control']['surface_process_option'] = '1'
     cfg['sim'].update(modelname='surface', max_steps=str(last['steps'] + STEPS),
                       restarting_from_modelname='remeshed', restarting_from_frame=str(last['frame']))
