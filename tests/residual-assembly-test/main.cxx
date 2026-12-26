@@ -26,6 +26,7 @@
 #include "utils.hpp"
 #include <limits>
 #include "matprops.hpp"
+#include "thermal-remap.hpp"
 #include "geometry.hpp"
 #include "3x3-C/dsyevh3.h"
 
@@ -217,6 +218,64 @@ static void run_update_force(Fixture& m) {
             } else ++npass;
         }
 #endif
+}
+
+// Two equal-volume cells exchange fractions of donors at mean +/- spread.
+// Start both cells at the upper bound, where the mass and heat gradients
+// are parallel. Conservation fixes the two cell means up to a permutation.
+static void check_bounded_heat_remap(double bias)
+{
+    auto *m = new Fixture;
+    build_mesh(*m);
+    const int count = m->var.nnode;
+    const double alpha = 1.e-4, mass = 2600.*m->volume[0], cp = 1000.;
+    const double mean = 300., spread = 20.;
+    const double reference = sensible_heat_reference;
+    HeatTargets heat;
+    heat.fixed.assign(count,0);
+    heat.cells = heat.index = {0,1};
+    heat.laws.assign(2,{mass,mass*alpha,mass*cp,mass*cp*alpha});
+    heat.target.assign(2,mass*cp*(mean-alpha*(mean*mean+spread*spread)));
+    double_vec target_mass(2,mass*(1.-alpha*mean));
+    for (int e : heat.cells) {
+        const double shift = (e ? bias : -bias)*spread;
+        target_mass[e] -= mass*alpha*shift;
+        heat.target[e] += mass*cp*(1.-2.*alpha*mean)*shift;
+    }
+    const std::vector<TemperatureCell> cells(2);
+    m->param.mat.alpha = {alpha};
+    m->var.temperature = &m->temperature;
+    const double radius = spread*NODES_PER_ELEM/NDIMS;
+    heat.lower.assign(count,reference+mean-radius);
+    heat.upper.assign(count,reference+mean+radius);
+    heat.base.assign(count,reference+mean+radius);
+    for (int n=0; n<count; ++n) heat.free_nodes.push_back(n);
+    m->temperature = heat.base;
+    balance_remapped_heat(m->param,m->var,heat,cells,target_mass);
+    double total_mass = 0., total_heat = 0.;
+    for (int e : heat.cells) {
+        double u = 0.;
+        for (int j=0; j<NODES_PER_ELEM; ++j) {
+            const int n = m->connectivity[e][j];
+            const double t = m->temperature[n];
+            check("bounded temperature", t>=heat.lower[n] && t<=heat.upper[n], 1);
+            u += (t-reference)/NODES_PER_ELEM;
+        }
+        const double cell_mass = mass*(1.-alpha*u);
+        total_mass += cell_mass;
+        total_heat += cp*cell_mass*u;
+        check("donor temperature spread", std::fabs(std::fabs(u-mean)-spread) < 1.e-7, 1);
+    }
+    check("bounded patch mass",total_mass,target_mass[0]+target_mass[1]);
+    check("bounded patch heat",total_heat,heat.target[0]+heat.target[1]);
+    delete m;
+}
+
+
+static void test_bounded_heat_remap()
+{
+    check_bounded_heat_remap(0.);   // Both cells receive equal shares.
+    check_bounded_heat_remap(.25);  // Unequal shares give a donor slope.
 }
 
 // Case 1: identical constant stress in both elements -> net internal force at shared node 0 is 0.
@@ -4402,6 +4461,7 @@ int main(int argc, char** argv) {
     test_darcy_gravity_limit();
     test_pt_norm();
     test_material_trials();
+    test_bounded_heat_remap();
     test_material_cache();
     test_mixture_tangents();
     test_mixture_energy();

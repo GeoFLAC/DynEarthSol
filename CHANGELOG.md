@@ -17,6 +17,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.conservative_mass_remap` lets dry mixtures conserve solid mass and sensible heat together during remeshing.
+
 - MMG can refine by temperature difference and bulk density contrast, alone
   or together with plastic strain. Size recovery allows coarsening after a
   front passes. Plastic strain remains the default.

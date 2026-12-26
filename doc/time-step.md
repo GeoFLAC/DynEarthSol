@@ -552,6 +552,14 @@ $$
 \chi'_q = \frac{1}{\Omega_q}\sum_{p}\chi_p\,\Omega_{p\cap q} . \tag{13}
 $$
 
+For dry material, `mesh.conservative_mass_remap` adds a mass constraint to
+the temperature correction on each connected patch. At cell mean temperature
+$u$ above 273 K, each component contributes $m_i=V w_i \rho_{0i}(1-\alpha_i u)$
+and sensible heat $m_i c_i u$. The two sums use the same volume fractions $w_i$.
+The correction respects fixed temperatures and local bounds. When both targets
+cannot be met, DES gives heat priority and reports residuals. At zero thermal
+expansion the volume fractions already determine the mass.
+
 Temperature, under its option, and the pore water, whenever hydraulic diffusion is on, are
 nodal and conserved instead. The transfer integrates the sensible heat, and the fluid content or mass, with
 shape-function weights over the overlaps, then corrects the nodal temperatures and recovers
