@@ -52,6 +52,10 @@ def column(ndims, res, tend, dt, *, law_options, table=-1.0, flux=0.9 * KS, flui
     width = repr(2 * res)
     cfg['mesh'].update(xlength=width, ylength=width, zlength='1', resolution=repr(res),
                        largest_size=repr(res), smallest_size=repr(res))
+    if ndims == 3:
+        # An unstructured mesh depends on the platform: one thin cell in it can multiply
+        # the explicit hydraulic substeps.
+        cfg['mesh']['meshing_elem_shape'] = '1'
     # Above the water table the soil weighs less than the saturated lithostatic
     # initial stress assumes; the initial PT equilibrium removes that imbalance.
     cfg['control'].update(gravity=repr(G), fixed_dt=repr(dt), has_thermal_diffusion='false',
@@ -222,7 +226,7 @@ def sharp_front(exe, out, ndims):
     In 2D both errors must fall under refinement, to at most dz/2 on the
     finest mesh, and between the frames the front must move at the wave's
     speed within 1%. 3D runs the 5 cm mesh only, as the next one takes
-    hours; its four spacings per frame interval hold both errors within
+    hours; its five spacings per frame interval hold both errors within
     dz/2 and the speed within 2%. The solid is stiff, so the dilatation
     term of the content stays below 1e-6 of the front's gain.
     """
