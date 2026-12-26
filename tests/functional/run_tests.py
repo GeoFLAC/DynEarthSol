@@ -109,6 +109,7 @@ TESTS = [
     ('23', 'Darcy flux output', 'python3 hydromechanics/check_darcy_flux.py {exe}'),
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
+    ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
     ('2', 'prescribed-slip surface displacement', 'python3 check_slip_surface.py {exe} {out}'),
     # The Duvaut-Lions update against the Laghost simple-shear recursion, six relaxation times.
     ('2', 'Duvaut-Lions simple shear against Laghost',

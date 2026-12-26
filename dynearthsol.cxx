@@ -68,6 +68,10 @@ void init_var(const Param& param, Variables& var)
     var.output_next_regular_frame = 1;
     var.output_schedule_restored = false;
     var.checkpoint_stage = checkpoint_regular;
+    if (param.mat.rheol_type & MatProps::rh_rsf) {
+        var.earthquake = new EarthquakeState;
+        init_earthquake_state(param, *var.earthquake);
+    }
     // compute_dt() leaves global_dt_min with fixed_dt. Initialize both explicitly
     // for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
@@ -383,30 +387,56 @@ static const char *no_free_normal_side_wall(const Param &param)
     return nullptr;
 }
 
-// The earlier restart revisions that a restart reads, each with what the run's keys must allow
-// (the function returns why they do not, or nullptr). Others need utils/convert_checkpoint.py.
-struct AcceptedRevision {
-    int revision;
+static const char *no_rate_state_friction(const Param &param)
+{
+    return param.mat.rheol_type & MatProps::rh_rsf ? "the rheology has rate-and-state friction" : nullptr;
+}
+
+// What the frames of the earlier restart revisions from 1 on lack: the last revision without the
+// record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
+// records it does not need. Others need utils/convert_checkpoint.py.
+struct MissingRecord {
+    int last_revision;
     const char *(*refusal)(const Param &param);
 };
-static const AcceptedRevision accepted_revisions[] = {
+static const MissingRecord missing_records[] = {
     {1, no_free_normal_side_wall},
+    {2, no_rate_state_friction},
 };
 
 // Dies unless a restart of this run reads the file path, of restart revision rev.
 static void check_restart_revision(const Param &param, const std::string &path, int rev)
 {
     if (rev == RESTART_REVISION) return;
-    for (const AcceptedRevision &a : accepted_revisions) {
-        if (a.revision != rev) continue;
-        if (const char *why = a.refusal(param))
-            die_error(EXIT_IO_RESTART, path, " is of restart revision ", rev, ", and ", why,
-                      ". Convert it with utils/convert_checkpoint.py.");
+    if (rev >= 1 && rev < RESTART_REVISION) {
+        for (const MissingRecord &record : missing_records) {
+            if (rev > record.last_revision) continue;
+            if (const char *why = record.refusal(param))
+                die_error(EXIT_IO_RESTART, path, " is of restart revision ", rev, ", and ", why,
+                          ". Convert it with utils/convert_checkpoint.py.");
+        }
         return;
     }
     die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file ", path, "\n  Expect: ", FILE_REVISION,
               ".", RESTART_REVISION, "  Got: ", FILE_REVISION, ".", rev,
               "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
+}
+
+static void read_earthquake_state(const Param &param, HDF5Input &bin, EarthquakeState &state)
+{
+    // A run without rate-and-state friction had no tracker: this one then starts outside an earthquake.
+    if (!bin.has_array("earthquake in progress")) return;
+    int in_progress = 0;
+    bin.read_scalar(in_progress, "earthquake in progress");
+    state.in_earthquake_mode = in_progress != 0;
+    bin.read_scalar(state.last_output_step, "earthquake last output step");
+    // One value per material of the frame's run; a new material has none yet. A frame converted from an
+    // earlier revision has no value at all.
+    double_vec &moment = state.cumulative_moment_by_mat;
+    moment.resize(bin.rows("earthquake moment"));
+    if (moment.empty()) bin.mark_read("earthquake moment");
+    else bin.read_array(moment, "earthquake moment");
+    moment.resize(param.mat.nmat, 0.);
 }
 
 static void read_pending_shear_heat(HDF5Input &bin, Variables &var)
@@ -878,11 +908,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         update_ref_pressure_e(param, var, *var.ref_pressure_e);
         // The side-wall support below the initial surface (init()). utils/convert_checkpoint.py
         // gives a checkpoint of an earlier version, which lacks that surface, an empty one: the
-        // support is then built below the checkpoint's own surface, as for a frame of an accepted
-        // earlier revision without the record (accepted_revisions), to the same bits.
+        // support is then built below the checkpoint's own surface, as for a frame of an
+        // earlier revision without the record (missing_records), to the same bits.
         if (param.control.gravity != 0) {
             const bool direct = !bin.has_array("side wall support reference");
-            if (direct && bin.restart_revision() == RESTART_REVISION)
+            if (direct && bin.restart_revision() >= 2)
                 die_error(EXIT_IO_RESTART, filename_save, " holds no \"side wall support reference\", "
                           "as its run had no gravity. utils/convert_checkpoint.py adds an empty one: the "
                           "support is then built below this frame's surface.");
@@ -1185,6 +1215,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             #pragma acc wait
         }
         refresh_rsf_friction(param, var, *var.dyn_fric_coeff, *var.state_variable);
+        read_earthquake_state(param, bin, *var.earthquake);
     }
 
     bool dt_controls_changed = false;
@@ -1261,6 +1292,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
 void end(Variables& var) {
     delete var.output;
+    delete var.earthquake;
     delete var.material_fractions;
 
     for (size_t i=0; i<var.markersets.size(); i++)
@@ -1734,9 +1766,7 @@ int main(int argc, const char* argv[])
     }
 
     const int first_step = var.steps;  // a restart resumes the step count
-    EarthquakeState earthquake;
     ShearHeatReport heat_report;
-    init_earthquake_state(param, earthquake);
     HydraulicStep hydraulic_step;
     const bool finite_density = param.control.fluid_mass_option == 1;
 
@@ -1901,10 +1931,10 @@ int main(int argc, const char* argv[])
         if (param.sim.is_outputting_averaged_fields)
             var.output->average_fields(var);
 
-        update_earthquake_tracking(param, var, earthquake);
+        if (var.earthquake) update_earthquake_tracking(param, var);
 
         if (param.control.use_global_velocity_scaling) {
-            handle_ats_output(param, var, *var.output, earthquake, next_regular_frame);
+            handle_ats_output(param, var, *var.output, next_regular_frame);
         } else {
             if (regular_output_is_due(param, var, next_regular_frame, false)) {
                 // A step frame held back past later targets (averaged output) counts them too.

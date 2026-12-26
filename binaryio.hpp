@@ -21,9 +21,10 @@
 // new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
-#define RESTART_REVISION 2
+// 3: the earthquake tracker of a run with rate-and-state friction.
+#define RESTART_REVISION 3
 // A file of an earlier restart revision opens too: restart() reads it or refuses it
-// (accepted_revisions in dynearthsol.cxx).
+// (missing_records in dynearthsol.cxx).
 // utils/convert_checkpoint.py holds both for the Python tools and tests; a bump goes there too,
 // with the record it gives an earlier frame (tests/functional/restart_every_frame.py checks it).
 

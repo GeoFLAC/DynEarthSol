@@ -16,6 +16,7 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "earthquake_state.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
@@ -474,6 +475,17 @@ static std::uint64_t sum_of(const SideProfile (&profiles)[NSIDEWALL])
         checksum.add(profile.node_reldepth);
         checksum.add(profile.wall_shift);
         checksum.add(profile.top_rise);
+    }
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(EarthquakeState *const& earthquake)
+{
+    field_table::Checksum checksum;
+    if (earthquake) {
+        checksum.add(earthquake->in_earthquake_mode);
+        checksum.add(earthquake->last_output_step);
+        checksum.add(earthquake->cumulative_moment_by_mat);
     }
     return checksum.sum;
 }
@@ -1493,6 +1505,11 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_cell_array(*var.delta_plstrain, "plastic strain increment");
     bin.write_scalar(var.max_global_vel_mag, "max_global_vel_mag");
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
+    if (var.earthquake) {
+        bin.write_scalar(int(var.earthquake->in_earthquake_mode), "earthquake in progress");
+        bin.write_scalar(var.earthquake->last_output_step, "earthquake last output step");
+        bin.write_aux_array(var.earthquake->cumulative_moment_by_mat, "earthquake moment");
+    }
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
     {

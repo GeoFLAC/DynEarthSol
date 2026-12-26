@@ -23,6 +23,8 @@ A checkpoint without max_surf_vel gets it as zero.
 A checkpoint without side wall support reference gets it empty: a restart with gravity then
 builds the support of the free-normal side walls below the checkpoint's surface, as the
 initial surface that a later build keeps is not in such a checkpoint.
+A checkpoint with a friction state variable but without the earthquake tracker gets one outside
+an earthquake: an earthquake in progress then starts again, and its moment lacks the part before.
 The frame, and a marker file copied with it, get the restart revision that DES checks
 (the restart_revision attribute). A checkpoint frame or marker file of a restart revision
 above RESTART_REVISION, as a later build writes, is refused.
@@ -56,7 +58,7 @@ HEADERLEN = 4096    # the ASCII header of a des-binary file
 # pair has PAIR_REVISION. A "Serves:" line above a helper for some revisions only names them.
 PAIR_REVISION = 4       # the layout of a .save/.chkpt pair, in both formats
 FILE_REVISION = 5       # one frame holds the checkpoint
-RESTART_REVISION = 2    # the data that a restart reads
+RESTART_REVISION = 3    # the data that a restart reads
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 
@@ -250,6 +252,20 @@ def add_side_support(path):
     return ', added an empty side wall support reference'
 
 
+# Serves: a pair and a frame of 5.0 to 5.2 of a run with rate-and-state friction; its frame holds
+# the records from restart revision 3 on.
+def add_earthquake_tracker(path):
+    '''Add the earthquake tracker, which a restart with rate-and-state friction reads, to a frame
+    of such a run that lacks it: outside an earthquake, with no moment. Returns a note.'''
+    with h5py.File(path, 'r+') as f:
+        if 'friction state variable' not in f or 'earthquake in progress' in f:
+            return ''
+        for name in ('earthquake in progress', 'earthquake last output step'):
+            f.create_dataset(name, data=np.zeros(1, I4))
+        f.create_dataset('earthquake moment', data=np.zeros(0, F8))
+    return ', added an earthquake tracker outside an earthquake'
+
+
 # Serves: every converted frame and marker file; a pair and a frame of 5.0 lack restart_revision.
 def set_restart_revision(path):
     '''Mark the file at PATH as one that a restart of RESTART_REVISION reads.'''
@@ -441,7 +457,8 @@ def build_frame(kind, src, out, model, frame):
     is_pair = kind != 'checkpoint frame'
     sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
              if is_pair else '')
-    note = add_element_sizes(out) + sizes + add_surface_speed(out) + add_side_support(out)
+    note = (add_element_sizes(out) + sizes + add_surface_speed(out) + add_side_support(out)
+            + add_earthquake_tracker(out))
     set_restart_revision(out)
     return note
 

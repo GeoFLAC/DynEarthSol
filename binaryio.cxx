@@ -784,7 +784,7 @@ void HDF5Input::read_header()
     // A file without the attribute is of a build before RESTART_REVISION: 0.
     const int restart_revision = H5Aexists(file_id, "restart_revision") > 0 ?
         read_int_attribute(file_id, "restart_revision") : 0;
-    // An earlier restart revision is restart()'s to read or refuse (accepted_revisions).
+    // An earlier restart revision is restart()'s to read or refuse (missing_records).
     if (revision != FILE_REVISION || restart_revision > RESTART_REVISION) {
         die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file\n", "  Expect: ",
                   FILE_REVISION, ".", RESTART_REVISION, "  Got: ", revision, ".", restart_revision,

@@ -261,7 +261,7 @@ convergence for every material/loading combination.
   The existing incremental Mohr–Coulomb return is preserved; nonsmooth behavior
   is not a reason to change that algorithm within this refactor.
 - Checkpoint tests cover the regular output schedule with unchanged output controls.
-  Earthquake-event history and averaged-output accumulators are outside that scope.
+  Averaged-output accumulators are outside that scope.
 - Dry GPU mechanical correctness and dry remesh/restart have scoped coverage;
   full hydraulic GPU qualification and realistic-size GPU performance are not
   claimed. Small-mesh launch overhead remains a known cost.
