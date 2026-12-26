@@ -3268,18 +3268,25 @@ void create_top_elems(Variables& var)
 void create_boundary_elems(const Param& param, Variables& var)
 {
     if (!param.bc.has_winkler_bottom_restore) return;
-    std::set<int> bottom;
+    // Not a std::set: small vectors that the host fills in each step took the memory of its freed
+    // nodes, beside these lists, and in each step the shared pages left the GPU and came back
+    // (profile of a 2D run with 414,000 elements, nvc++ 25.7).
+    int_vec bottom;
     for (int n : *var.bnodes[iboundz0])
-        bottom.insert(var.support.patch(n), var.support.patch(n) + var.support.size(n));
-    renew(var.boundary_elems, *var.top_elems);
-    for (int e : bottom) {
+        bottom.insert(bottom.end(), var.support.patch(n), var.support.patch(n) + var.support.size(n));
+    std::sort(bottom.begin(), bottom.end());
+    bottom.erase(std::unique(bottom.begin(), bottom.end()), bottom.end());
+    for (int e : bottom)
         // The volume of such an element gives one growth for two moves.
         if (std::binary_search(var.top_elems->begin(), var.top_elems->end(), e))
             die_error(EXIT_MESH_QUALITY, "bc.has_winkler_bottom_restore needs at least two layers of "
                       "elements: element ", e, " touches the top and the bottom.");
-        var.boundary_elems->push_back(e);
-    }
+    renew(var.boundary_elems, var.top_elems->size() + bottom.size());
+    std::copy(bottom.begin(), bottom.end(),
+              std::copy(var.top_elems->begin(), var.top_elems->end(), var.boundary_elems->begin()));
     renew(var.bottom_strain_jump, bottom.size(), 0.);
+    var.nboundary_elems = var.boundary_elems->size();
+    var.nbottom_nodes = var.bnodes[iboundz0]->size();
 }
 
 // Inverse of elem_and_nodes, which the caller must have filled. Same two passes

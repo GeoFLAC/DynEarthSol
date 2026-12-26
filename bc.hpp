@@ -48,11 +48,11 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 // Intersecting supports must leave the top nodes' vertical motion free.
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel);
 void apply_platen_force(const Param& param, const Variables& var, array_t& force);
-// save_boundary_volumes(var, elems, *var.volume_old) goes before a boundary moves and
-// restore_boundary_volumes after correct_boundary_elements, which reads the saved volumes:
-// correct_boundaries and the MPI surface steps.
-void save_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume);
-void restore_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume);
+// save_boundary_volumes(var, elems, n, *var.volume_old) goes before a boundary moves and
+// restore_boundary_volumes after the correction of its elements, which reads the saved volumes
+// (boundary_growth): correct_boundaries and the MPI surface steps. Both take the first n of elems.
+void save_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume);
+void restore_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume);
 void restore_surface_porosity(const Variables& var, const double_vec& surface_pores);
 void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
                                tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,

@@ -1181,9 +1181,13 @@ struct Variables {
 
     int_vec *top_elems = nullptr;   // create_top_elems fills it
     int ntop_elems;
-    // With bc.has_winkler_bottom_restore, else null; create_boundary_elems makes both.
+    // With bc.has_winkler_bottom_restore, else null and 0; create_boundary_elems sets the four. The
+    // counts are here because a host read of a vector's size takes its page off the GPU, and the
+    // next kernel waits for it.
     int_vec *boundary_elems = nullptr;  // top_elems, then the elements that touch the bottom
     tensor_t *bottom_strain_jump = nullptr;  // of the latter, by this step's restore of the bottom
+    int nboundary_elems = 0;
+    int nbottom_nodes = 0;
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()

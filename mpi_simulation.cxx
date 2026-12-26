@@ -1105,7 +1105,7 @@ struct MpiSimulation::Impl {
         if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);
         correct_boundary_elements(param, var, *var.top_elems, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                   *var.plstrain, surface_pores.empty() ? nullptr : surface_pores.data());
-        restore_boundary_volumes(var, *var.top_elems, *var.volume);
+        restore_boundary_volumes(var, *var.top_elems, var.ntop_elems, *var.volume);
         if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
@@ -1414,7 +1414,7 @@ struct MpiSimulation::Impl {
             }
             break;
         case MpiOp::SurfaceTopography:
-            save_boundary_volumes(var, *var.top_elems, *var.volume_old);
+            save_boundary_volumes(var, *var.top_elems, var.ntop_elems, *var.volume_old);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
