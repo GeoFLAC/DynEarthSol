@@ -867,8 +867,11 @@ static void declare_parameters(opt::Registry &cfg,
          "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
-         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability. "
-         "Both evolving models retain elastic water storage. Initially zero porosity requires "
+         "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability, 3 compaction flow. "
+         "Model 3 gives each element a fluid pressure (output field 'fluid pressure') beside its porosity, "
+         "from the start that ic.porosity_option and ic.pore_pressure_option set. Known limit: the fluid "
+         "does not move and does not load the solid. "
+         "Models 1 and 2 retain elastic water storage, and with them initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
          "Repeated remeshing can broaden a wet/dry front even without Darcy flow. "
@@ -1419,11 +1422,27 @@ static void declare_parameters(opt::Registry &cfg,
          "Legacy alias for ic.undrained_uniaxial_load.")
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
          "Initial pressure: 0 hydrostatic plus the undrained response to ic.undrained_uniaxial_load, "
-         "1 linear over the mesh x extent between prescribed face pressures, 2 uniform.")
+         "1 linear over the mesh x extent between prescribed face pressures, 2 uniform, "
+         "3 lithostatic: the reference pressure of the solid. Compaction flow takes 0 or 3, and hangs the "
+         "hydrostatic column from the surface, below the loading water, without ic.hydrostatic_head or "
+         "ic.undrained_uniaxial_load; 3 is for compaction flow only.")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
          "Uniform initial pressure in Pa for pore_pressure_option=2.")
-        ("ic.porosity_option", opt::value<int>()->default_value(0),
-         "Porosity initialization: 0 by material type.")
+        ("ic.porosity_option", opt::value<int>(&p.ic.porosity_option)->default_value(0),
+         "Porosity initialization: 0 by material type, 1 by material type plus a Gaussian blob, "
+         "amplitude*exp(-r^2/(2*sigma^2)), for compaction flow only.")
+        // The blob defaults are untuned.
+        ("ic.porosity_blob_amplitude", opt::value<double>(&p.ic.porosity_blob_amplitude)->default_value(0.1),
+         "Porosity that the blob of ic.porosity_option = 1 adds at its center. The sum with each "
+         "ic.porosity_by_mattype must lie in [0, 1).")
+        ("ic.porosity_blob_x_center", opt::value<double>(&p.ic.porosity_blob_x_center)->default_value(0.5),
+         "Center of the porosity blob in x, as a fraction of the mesh extent from its low side.")
+        ("ic.porosity_blob_y_center", opt::value<double>(&p.ic.porosity_blob_y_center)->default_value(0.5),
+         "Center of the porosity blob in y (3D only), as ic.porosity_blob_x_center.")
+        ("ic.porosity_blob_z_center", opt::value<double>(&p.ic.porosity_blob_z_center)->default_value(0.5),
+         "Center of the porosity blob in z, as a fraction of the mesh height from the bottom.")
+        ("ic.porosity_blob_radius", opt::value<double>(&p.ic.porosity_blob_radius)->default_value(0.15),
+         "Standard deviation sigma of the porosity blob, as a fraction of the mesh height.")
         ("ic.porosity_by_mattype", opt::list()->default_value("[0.0]"),
          "Initial pore volume fraction, one value for all materials or one per material. "
          "Defaults to mat.reference_porosity when supplied, otherwise zero.")
@@ -2378,7 +2397,7 @@ static double reference_dilation(double start, double end, double psi0, double p
 static void resolve_dilation_limits(Param &p)
 {
     Mat &mat = p.mat;
-    const bool active = p.control.porosity_evolution_option && (mat.rheol_type & MatProps::rh_plastic);
+    const bool active = p.control.hydraulic_porosity_evolves() && (mat.rheol_type & MatProps::rh_plastic);
     bool signed_flow = false;
     for (int m = 0; m < mat.nmat; ++m) {
         double &limit = mat.critical_state_porosity[m];
@@ -2899,9 +2918,13 @@ static void parse_point_source(const opt::Registry &vm, const Param &p,
 
 static void read_pressure_boundaries(const opt::Registry &vm, Param &p)
 {
-    if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 2 ||
+    if (p.ic.pore_pressure_option < 0 || p.ic.pore_pressure_option > 3 ||
         !std::isfinite(p.ic.pore_pressure_value) || !std::isfinite(p.ic.hydrostatic_head))
         die(EXIT_CONFIG_VALUE, "Invalid initial pressure option/value.");
+    if (p.ic.pore_pressure_option != 0 &&
+        p.control.is_compaction_flow() != (p.ic.pore_pressure_option == 3))
+        die(EXIT_CONFIG_VALUE, "Compaction flow (control.porosity_evolution_option = 3) takes only "
+            "ic.pore_pressure_option 0 and 3, and only it takes 3.");
     if (p.ic.pore_pressure_option == 1 &&
         (p.bc.hbc_type[iboundx0] != hbc_prescribed_pressure ||
          p.bc.hbc_type[iboundx1] != hbc_prescribed_pressure || !(p.mesh.xlength > 0)))
@@ -2959,8 +2982,9 @@ static void read_wells(const opt::Registry &vm, Param &p)
 static bool read_reference_porosity(const opt::Registry &vm, Param &p, const char *nmat_key)
 {
     const bool legacy_porosity = !vm.defaulted("mat.porosity");
-    if (vm.as<int>("ic.porosity_option") != 0)
-        die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type).");
+    if (p.ic.porosity_option != 0 && !(p.ic.porosity_option == 1 && p.control.is_compaction_flow()))
+        die(EXIT_CONFIG_VALUE, "ic.porosity_option must be 0 (by material type), or 1 (with a blob) for "
+            "compaction flow.");
     if (legacy_porosity && !vm.defaulted("ic.porosity_by_mattype"))
         die(EXIT_CONFIG_VALUE, "Specify only ic.porosity_by_mattype or mat.porosity.");
     auto &reference = p.mat.permeability_reference_porosity;
@@ -3015,6 +3039,27 @@ static void read_pore_properties(const opt::Registry &vm, Param &p, const char *
     }
 }
 
+// control.porosity_evolution_option = 3
+static void check_compaction_flow(const Param &p)
+{
+    for (double value : {p.mat.fluid_rho0, p.mat.fluid_visc, p.mat.fluid_bulk_modulus})
+        if (!(value > 0 && std::isfinite(value)))
+            die(EXIT_CONFIG_VALUE, "Compaction flow requires positive finite mat.fluid_rho0, mat.fluid_visc and "
+                "mat.fluid_bulk_modulus.");
+
+    const bool blob = p.ic.porosity_option == 1;
+    for (double phi : p.ic.porosity) {
+        const double peak = blob ? phi + p.ic.porosity_blob_amplitude : phi;
+        if (!(phi < 1 && peak >= 0 && peak < 1))
+            die(EXIT_CONFIG_VALUE, "Compaction flow requires each ic.porosity_by_mattype, and its sum with "
+                "ic.porosity_blob_amplitude under ic.porosity_option = 1, in [0, 1).");
+    }
+    if (blob && !(p.ic.porosity_blob_radius > 0 && std::isfinite(p.ic.porosity_blob_radius) &&
+                  std::isfinite(p.ic.porosity_blob_x_center) && std::isfinite(p.ic.porosity_blob_y_center) &&
+                  std::isfinite(p.ic.porosity_blob_z_center)))
+        die(EXIT_CONFIG_VALUE, "The porosity blob requires a positive ic.porosity_blob_radius and a finite center.");
+}
+
 static void read_strength_coupling(const opt::Registry &vm, Param &p, const char *nmat_key)
 {
     get_numbers(vm, "mat.failure_pressure_coeff", p.mat.failure_pressure_coeff, p.mat.nmat, nmat_key, true);
@@ -3042,10 +3087,10 @@ static void check_hydraulic_coupling(const Param &p, bool remap_deposition)
     if (p.control.has_thermal_pressurization &&
         !(p.control.has_hydraulic_diffusion && p.control.has_thermal_diffusion))
         die(EXIT_CONFIG_VALUE, "Thermal pressurization requires hydraulic and thermal diffusion.");
-    if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 2 ||
+    if (p.control.porosity_evolution_option < 0 || p.control.porosity_evolution_option > 3 ||
         p.mat.permeability_evolution_option < 0 || p.mat.permeability_evolution_option > 2)
-        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1 or 2; mat.permeability_evolution_option must be 0, 1 or 2.");
-    if (p.mat.permeability_evolution_option && !p.control.porosity_evolution_option)
+        die(EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3; mat.permeability_evolution_option must be 0, 1 or 2.");
+    if (p.mat.permeability_evolution_option && !p.control.hydraulic_porosity_evolves())
         die(EXIT_CONFIG_VALUE, "Evolving permeability requires control.porosity_evolution_option=1 or 2.");
     if (p.control.porosity_evolution_option == 2 && !(p.mat.rheol_type & MatProps::rh_plastic))
         std::cerr << "Plastic transport porosity stays fixed for a nonplastic rheology.\n";
@@ -3078,7 +3123,7 @@ static void check_hydraulic_coupling(const Param &p, bool remap_deposition)
                   p.mat.heat_capacity[m] >= 0 && std::isfinite(p.mat.heat_capacity[m])))
                 die(EXIT_CONFIG_VALUE,"Finite-density content requires positive solid density and nonnegative solid expansivity and heat capacity.");
     }
-    if (p.control.porosity_evolution_option && !p.control.has_hydraulic_diffusion)
+    if (p.control.hydraulic_porosity_evolves() && !p.control.has_hydraulic_diffusion)
         die(EXIT_CONFIG_VALUE, "Evolving hydraulic properties require has_hydraulic_diffusion=true.");
 }
 
@@ -4368,6 +4413,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         read_pore_properties(vm, p, nmat_key);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);
+        if (p.control.is_compaction_flow()) check_compaction_flow(p);
         read_strength_coupling(vm, p, nmat_key);
         resolve_hydraulic_materials(vm, p, nmat_key, has_reference_porosity);
 

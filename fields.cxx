@@ -53,18 +53,20 @@ static void allocate_pore_fields(const Param &param, Variables &var, bool saved_
                     [](double h) { return h > 0; }))
         var.matrix_pressure = new double_vec(e, 0);
     if (param.control.has_thermal_pressurization ||
-        (param.control.porosity_evolution_option && param.control.fluid_mass_option == 0 &&
+        (param.control.hydraulic_porosity_evolves() && param.control.fluid_mass_option == 0 &&
          has_temperature_transport(param)))
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
     }
-    if (param.control.porosity_evolution_option)
+    if (param.control.is_compaction_flow())
+        var.fluid_pressure = new double_vec(e, 0);
+    if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
         var.structural_porosity = new double_vec(e,0);
-    if (param.control.porosity_evolution_option &&
+    if (param.control.hydraulic_porosity_evolves() &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {
         var.new_porosity_at_vertex = new double_vec(e*NODES_PER_ELEM,0);
         var.water_saturation_in_new_pores = new double_vec(n,0);

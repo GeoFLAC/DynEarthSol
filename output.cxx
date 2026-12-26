@@ -795,7 +795,7 @@ void check_remesh(const Param& param, const Variables& var)
     MPI_NODE_VECTORS(PER_NODE) MPI_NODE_ARRAYS(PER_NODE)
     MPI_ELEMENT_VECTORS(PER_ELEMENT) MPI_ELEMENT_ARRAYS(PER_ELEMENT)
     MPI_ELEMENT_CORNERS(PER_CORNER) MPI_IMMUTABLE_ELEMENT_TABLES(PER_ELEMENT)
-    PER_NODE(bcflag) PER_NODE(vel_highpass_mean) PER_NODE(surfinfo.dhacc)
+    PER_NODE(bcflag) PER_NODE(vel_highpass_mean) PER_ELEMENT(fluid_pressure) PER_NODE(surfinfo.dhacc)
     PER_NODE(surfinfo.total_dx) PER_NODE(surfinfo.total_slope) PER_NODE(ntmp)
     PER_ELEMENT(connectivity) PER_ELEMENT(ref_pressure_e) PER_ELEMENT(elemmarkers)
     PER_ELEMENT(markers_in_elem) PER_ELEMENT(etmp) PER_ELEMENT(etmp_int) PER_ELEMENT(tmp_result)
@@ -994,6 +994,8 @@ static void write_pore_fields(HDF5Output &bin, const Param &param, const Variabl
 {
     if (var.porosity && !var.pore_strain)
         bin.write_cell_array(*var.porosity, "porosity");
+    if (var.fluid_pressure)
+        bin.write_cell_array(*var.fluid_pressure, "fluid pressure");
     if (var.matrix_pressure)
         bin.write_cell_array(*var.matrix_pressure, "matrix pressure");
     write_saturation_fields(bin, param, var);

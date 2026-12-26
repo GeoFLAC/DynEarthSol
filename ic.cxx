@@ -8,6 +8,7 @@
 #include "parameters.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
+#include "geometry.hpp"
 #include "matprops.hpp"
 #include "markerset.hpp"
 
@@ -489,6 +490,65 @@ void initial_stress_state_1d_load(const Param &param, const Variables &var,
 
     compensation_pressure = ref_pressure(param, -param.mesh.zlength);
 }
+
+// ic.porosity_option = 1: adds amplitude*exp(-r^2/(2*sigma^2)) to the porosity of the materials, with r
+// the distance of the element centroid from the center (a circle in 2D, a sphere in 3D). The input check
+// keeps the sum in [0, 1).
+void initial_porosity_blob(const Param &param, const Variables &var, double_vec &porosity)
+{
+    MARK_CALL(var);
+    const IC &ic = param.ic;
+    double lo[NDIMS], hi[NDIMS];
+    for (int d=0; d<NDIMS; ++d) lo[d] = hi[d] = (*var.coord)[0][d];
+    for (int n=1; n<var.nnode; ++n)
+        for (int d=0; d<NDIMS; ++d) {
+            lo[d] = std::min(lo[d], (*var.coord)[n][d]);
+            hi[d] = std::max(hi[d], (*var.coord)[n][d]);
+        }
+#ifdef THREED
+    const double fraction[NDIMS] = {ic.porosity_blob_x_center, ic.porosity_blob_y_center, ic.porosity_blob_z_center};
+#else
+    const double fraction[NDIMS] = {ic.porosity_blob_x_center, ic.porosity_blob_z_center};
+#endif
+    const double sigma = ic.porosity_blob_radius * (hi[NDIMS-1] - lo[NDIMS-1]);
+    for (int e=0; e<var.nelem; ++e) {
+        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
+        double r2 = 0;
+        for (int d=0; d<NDIMS; ++d) {
+            double center = 0;
+            for (int i=0; i<NODES_PER_ELEM; ++i) center += coord[i][d];
+            const double distance = center / NODES_PER_ELEM - (lo[d] + fraction[d] * (hi[d] - lo[d]));
+            r2 += distance * distance;
+        }
+        porosity[e] += ic.porosity_blob_amplitude * portable::exp(-r2 / (2 * sigma * sigma));
+    }
+}
+
+
+// The fluid pressure of compaction flow at the element centroids. Hydrostatic: a fluid column hung from
+// the rock surface, under the loading water above it. Lithostatic (ic.pore_pressure_option = 3): the
+// reference pressure of the solid, toward which a compacting solid brings the fluid.
+void initial_fluid_pressure(const Param &param, const Variables &var,
+                            const SurfaceReference &surface, double_vec &fluid_pressure)
+{
+    MARK_CALL(var);
+    if (param.ic.pore_pressure_option == 3) {
+        fluid_pressure = *var.ref_pressure_e;
+        return;
+    }
+    const double fluid_weight = param.mat.fluid_rho0 * param.control.gravity;
+    const double water_weight = param.bc.sea_water_density * param.control.gravity;
+    for (int e=0; e<var.nelem; ++e) {
+        ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[e]);
+        double center[NDIMS] = {0};
+        for (int i=0; i<NODES_PER_ELEM; ++i)
+            for (int d=0; d<NDIMS; ++d) center[d] += coord[i][d] / NODES_PER_ELEM;
+        // water.elev() is the water depth, 0 without water loading.
+        fluid_pressure[e] = fluid_weight * (surface.rock.elev(center) - center[NDIMS-1]) +
+                            water_weight * surface.water.elev(center);
+    }
+}
+
 
 // The weak zone on any mesh: sets plstrain of the elements whose centroid lies in the zone and leaves
 // the others untouched.

@@ -234,7 +234,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
 inline bool chooses_dt_every_step(const Param& param)
 {
     return param.control.use_global_velocity_scaling || param.control.fluid_mass_option == 1 ||
-           param.control.porosity_evolution_option != 0 ||
+           param.control.hydraulic_porosity_evolves() ||
            (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0);
 }
 // Whether new sediment can introduce a faster Maxwell mode between the slow updates.

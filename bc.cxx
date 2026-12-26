@@ -2348,7 +2348,8 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 
         // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
         // settles unsheared and unstrained at the load of the surface: an isotropic stress
-        // -load. Its stress, strain and plastic strain become the volume averages of the two.
+        // -load, with the fluid of compaction flow at that load. Its stress, strain, plastic strain and
+        // fluid pressure become the volume averages of the two.
         // A viscous element rebuilds its stress from its strain in each step, so there the load
         // lasts only as the pore load of a porous element.
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
@@ -2388,6 +2389,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
         const double shift = load * ((rdv - 1) / rdv);   // the deposited share carries -load
         for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
         if (plane_strain) (*var.stressyy)[e] -= shift;
+        if (var.fluid_pressure) (*var.fluid_pressure)[e] = (*var.fluid_pressure)[e] / rdv + shift;
     }
 
 }

@@ -443,7 +443,8 @@ calls it on the deformed elements before erosion and deposition. Otherwise the m
 calls it after any mesh motion. In either form the porosity follows
 `control.porosity_evolution_option`: 0, fixed; 1, Eulerian Biot porosity from the volumetric
 strain, the pressure and the temperature, with the plastic pore-volume change; 2, the same with a
-porosity from the plastic strain that sets the permeability.
+porosity from the plastic strain that sets the permeability. Option 3, compaction flow, holds a
+fluid pressure per element in place of the nodal one; no stage of the step moves this fluid.
 
 **Inside a finite-density step.** `HydraulicStep::advance()` assembles the Darcy
 fluxes and local limits for the remaining time. It selects a method, advances the
@@ -494,8 +495,10 @@ After the nodes move, the surface processes (`control.surface_process_option`) c
 elevation of the top nodes: diffusion, sediment deposition, or coupling to the landscape model
 GoSPL. GoSPL runs once per coupling interval, and the change of the whole interval is applied in
 that one step. The top elements then receive their volume change, and new sediment dilutes their
-accumulated plastic strain by the ratio of old to new volume. Markers in the top elements are
-corrected for the surface change, and sediment markers are created, at each quality check.
+accumulated plastic strain by the ratio of old to new volume. The fluid pressure of compaction
+flow becomes the volume average of the old one and the load on the surface. Markers in the top
+elements are corrected for the surface change, and sediment markers are created, at each quality
+check.
 
 With finite-density water, the only supported surface process is diffusion
 (`control.surface_process_option = 1`), on a moving mesh. Only deformation of the
@@ -568,8 +571,10 @@ a side wall gets the structure recorded at that wall.
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of
-sample points that falls in each. The stress of rheologies with a viscous part is instead
-recovered by superconvergent patch recovery through the nodes. Experimental options
+sample points that falls in each. The fluid pressure of compaction flow moves this way as its
+difference from the reference pressure, and the porosity by the overlaps of (13). The stress of
+rheologies with a viscous part is instead recovered by superconvergent patch recovery through
+the nodes. Experimental options
 (`mesh.conservative_plstrain_remap`, `_material_remap`, `_radiogenic_remap`,
 `_temperature_remap`, off by default) replace these by the conservative overlap transfer of
 (C13-43)–(C13-45) on exact simplex intersections. With several materials, finite-density

@@ -190,6 +190,7 @@ void init(const Param& param, Variables& var)
     // and the boundary temperatures follow the final materials.
     if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
     if (refresh_materials(var)) initialize_porosity(param, var);
+    if (param.ic.porosity_option == 1) initial_porosity_blob(param, var, *var.porosity);
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     if (var.structural_porosity)
@@ -199,6 +200,7 @@ void init(const Param& param, Variables& var)
         SurfaceReference surface;
         surface.build(param, var);
         update_ref_pressure_e(param, var, surface, *var.ref_pressure_e);
+        if (var.fluid_pressure) initial_fluid_pressure(param, var, surface, *var.fluid_pressure);
         // A free-normal side wall is supported by the reference the interior starts on, kept
         // under gravity whether or not a wall is free, as a restart may free one.
         if (param.control.gravity != 0)
@@ -775,7 +777,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
-    if (!param.control.porosity_evolution_option && bin.has_array("porosity")) {
+    if (!param.control.hydraulic_porosity_evolves() && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),
@@ -1014,6 +1016,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.radiogenic_source, "radiogenic source");
         read_pending_shear_heat(bin, var);
         bin.read_array(*var.ppressure, "pore pressure");
+        if (var.fluid_pressure)
+            read_required(bin, *var.fluid_pressure, "fluid pressure",
+                          "The frame holds no fluid pressure, as its run had no compaction flow.",
+                          "Invalid fluid pressure in the restart frame.", finite_pore_value);
         if (!var.matrix_pressure && bin.has_array("matrix pressure"))
             die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
         if (param.control.has_hydraulic_diffusion) {

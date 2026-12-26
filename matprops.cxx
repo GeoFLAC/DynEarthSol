@@ -189,7 +189,7 @@ void initialize_porosity(const Param &param, Variables &var)
 {
     if (!var.porosity) {
         const auto &initial = param.ic.porosity;
-        if (!param.control.has_hydraulic_diffusion &&
+        if (!param.control.has_hydraulic_diffusion && !param.control.is_compaction_flow() &&
             std::none_of(initial.begin(), initial.end(), [](double phi) { return phi != 0; }))
             return;
         var.porosity = new double_vec;

@@ -368,7 +368,7 @@ constexpr int slow_updates_interval = 10;
  F(tmp_result,                  scratch(STEP, RESET),                                                      ALWAYS,                                "")
 
 // Rank zero alone: mesh management, markers, surface processes, output and the run's record.
-// An MPI build refuses high-pass damping, mesh.is_restoring_bottom_every_step and NPROF.
+// An MPI build refuses high-pass damping, compaction flow, mesh.is_restoring_bottom_every_step and NPROF.
 #define RANK_ZERO_FIELDS(F) \
  /* field                        kind                                                                 held when                         datasets */ \
  /* mesh */ \
@@ -411,6 +411,8 @@ constexpr int slow_updates_interval = 10;
                                                                                                                                         "") \
  F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "bottom inflow") \
+ /* compaction flow */ \
+ F(fluid_pressure,               state(SURFACE, "surface_processes", FRAME, RECOVERED),               param.control.is_compaction_flow(), "fluid pressure") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
@@ -645,6 +647,8 @@ constexpr bool names_members(const FieldList& list)
  F(create_boundary_normals,    INIT,           true) \
  F(apply_vbcs,                 INIT,           true) \
  F(initial_temperature,        INIT,           true) \
+ F(initial_porosity_blob,      INIT,           param.ic.porosity_option == 1) \
+ F(initial_fluid_pressure,     INIT,           param.control.is_compaction_flow()) \
  F(initial_stress_state,       INIT,           true) \
  F(initial_hydrostatic_state,  INIT,           param.control.has_hydraulic_diffusion) \
  F(initial_weak_zone,          INIT,           true) \

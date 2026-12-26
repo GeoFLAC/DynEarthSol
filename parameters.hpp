@@ -287,6 +287,12 @@ struct Control {
     bool has_hydraulic_diffusion;
     int fluid_mass_option = 0;
     int porosity_evolution_option = 0;
+    // A fluid at its own element pressure (Variables::fluid_pressure) in a solid that can compact.
+    // It has none of the Biot pore state.
+    bool is_compaction_flow() const { return porosity_evolution_option == 3; }
+    // The Biot pore volume evolves (Variables::pore_strain).
+    bool hydraulic_porosity_evolves() const
+    { return porosity_evolution_option == 1 || porosity_evolution_option == 2; }
     int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
@@ -566,7 +572,11 @@ struct IC {
     int pore_pressure_option;
     double pore_pressure_value;
     double hydrostatic_head;
+    int porosity_option = 0;    // 0 by material, 1 with a Gaussian blob on top (initial_porosity_blob)
     double_vec porosity = {0.0};
+    // Fractions of the mesh extents, the radius of the vertical one.
+    double porosity_blob_amplitude, porosity_blob_radius;
+    double porosity_blob_x_center, porosity_blob_y_center, porosity_blob_z_center;
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;
@@ -1265,6 +1275,9 @@ struct Variables {
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element
     double_vec *ppressure = nullptr; // pore pressure
+    // Element fluid pressure of compaction flow [Pa], positive in compression. Null otherwise: the
+    // nodal ppressure belongs to the Biot model, which compaction flow excludes.
+    double_vec *fluid_pressure = nullptr;
     double_vec *pending_pressure_drop = nullptr; // previous minus current pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
     double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step

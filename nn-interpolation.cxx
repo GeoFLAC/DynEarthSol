@@ -622,6 +622,14 @@ namespace {
             double_vec *new_stressyy = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.stressyy, *new_stressyy, e);
 
+            if (var.fluid_pressure) {   // centered like the stress
+                double_vec *new_fluid_pressure = new double_vec(e);
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.fluid_pressure, *new_fluid_pressure, e);
+                #pragma acc wait
+                delete var.fluid_pressure;
+                var.fluid_pressure = new_fluid_pressure;
+            }
+
             // Deborah-blend weight (computed on the old mesh in spr_elem_to_node):
             // ride it through the remesh so spr_node_to_elem can blend per new
             // element. Null when remesh() switched the SPR chain off.
