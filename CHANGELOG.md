@@ -36,6 +36,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
+- Optional `bc.has_winkler_bottom_restore` (default no) puts a Winkler bottom
+  back on z = -`mesh.zlength` in every step: rock crosses the bottom, which no
+  longer drifts or causes a remesh. It needs `mesh.remeshing_option` 1 or 13
+  and is not available with hydraulic diffusion, the viscous rheology or MPI
+  ([#258]).
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs. The damping rate is derived from the model unless set; the averaging
@@ -1502,3 +1507,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
+[#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
