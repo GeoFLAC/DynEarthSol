@@ -1854,16 +1854,6 @@ static double min_projected_altitude_squared(const Variables& var, int e, int fa
 }
 #endif
 
-static bool supports_local_waves(const Param &param)
-{
-    // The wave correction uses the isotropic elastic or Maxwell tangent.
-    const auto &mat = param.mat;
-    return (mat.rheol_type == MatProps::rh_elastic || mat.rheol_type == MatProps::rh_maxwell) &&
-        mat.ti_stiffness.empty() && mat.ti_viscosity_ratios.empty() &&
-        !param.control.has_highpass_damping && param.control.damping_option <= 2 &&
-        param.bc.vbc_z1 != 8;
-}
-
 // Taylor coefficients of T_p(delta+z), via T_j = 2 (delta+z) T_{j-1} - T_{j-2}.
 // Ratios give the nested force correction without subtracting nearly equal forces.
 // The two-step scheme retains its original, unstabilized polynomial.
@@ -1928,22 +1918,20 @@ static double schedule_local_steps(const Param &param, Variables &var, double dt
     auto &plan = var.local_step;
     plan.clear_schedule();
     if (!(dt > 0 && param.control.dt_fraction > 0)) return dt;
-    double interval = 2*dt;
+    // Only rates with their own local integrator may cross a single-step bound.
+    const bool local_friction = !param.control.has_moving_mesh && param.control.rsf_dtheta_max <= 1.;
+    const bool local_heat = !var.mat->has_conductivity_shape && !param.heat_point_sources.enabled;
+    const double ceiling = std::min({coupled, local_friction ? HUGE_VAL : state,
+                                     local_heat ? HUGE_VAL : heat,
+                                     param.control.surface_process_option == 1 ? HUGE_VAL : surface});
+    double interval = std::min(2*dt, param.control.dt_fraction*ceiling);
+    if (!(interval > dt)) return dt;
     const double limit = interval/param.control.dt_fraction;
     const bool waves = wave < limit;
-    if (heat < limit || (state < limit && param.control.has_moving_mesh)) return dt;
-    const bool conduction = heat < limit;
-    const bool diffusion = surface < limit;
-    const bool friction = state < limit;
-    if (!std::isfinite(limit) || limit > coupled) return dt;
-    // With f <= 1 an aging-law Euler substep stays on the same side of
-    // D_c/V as its starting state, so the second half has no tighter limit.
-    if (friction && param.control.rsf_dtheta_max > 1.) return dt;
-    if (param.control.use_global_velocity_scaling && !friction) return dt;
-    if (waves && !supports_local_waves(param)) return dt;
-    if (conduction && (var.mat->has_conductivity_shape || param.heat_point_sources.enabled))
-        return dt;
-    if (diffusion && param.control.surface_process_option != 1) return dt;
+    const bool conduction = local_heat && heat < limit;
+    const bool diffusion = param.control.surface_process_option == 1 && surface < limit;
+    // An Euler aging update with fraction <= 1 stays on the same side of D_c/V.
+    const bool friction = local_friction && state < limit;
     if (!(waves || conduction || diffusion || friction)) return dt;
 
     double wave_height_cutoff = waves ? shortest*(limit/wave) : 0.;
@@ -1984,9 +1972,129 @@ static double schedule_local_steps(const Param &param, Variables &var, double dt
     return interval;
 }
 
+// A fine displacement reaches every cell of a fine node, then spreads
+// through the nodal dilation projection. Trace both supports, including
+// ghost cells, once per fixed mesh.
+static void classify_wave_support(Variables &var, double cutoff)
+{
+    auto &plan = var.local_step;
+    const double *height = plan.element_height.data();
+    const int nodes = mpi_node_end(var);
+    const int elements = mpi_element_end(var);
+    plan.is_fine_wave_node.resize(nodes);
+    int *is_fine_wave_node = plan.is_fine_wave_node.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(nodes,height,cutoff,is_fine_wave_node)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) deviceptr(height,is_fine_wave_node) async
+    for (int n=0; n<nodes; ++n) {
+        const int *patch = var.support.patch(n);
+        bool fine = false;
+        for (int i=0; i<var.support.size(n); ++i) fine |= height[patch[i]] < cutoff;
+        is_fine_wave_node[n] = fine;
+        (*var.ntmp)[n] = fine;
+    }
+    mpi_sync(var,*var.ntmp,MpiEntity::Node);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(elements)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) async
+    for (int e=0; e<elements; ++e)
+        (*var.etmp)[e] = element_mean((*var.connectivity)[e],*var.ntmp) > 0.;
+    mpi_sync(var,*var.etmp,MpiEntity::Element);
+
+    // A single maximum also tells the heat integrator whether any opening
+    // exists outside the wave patch. An opening anywhere takes precedence.
+    enum { dry_patch, porous_patch, existing_opening };
+    int support = dry_patch;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(nodes) reduction(max:support)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) reduction(max:support) async
+    for (int n=0; n<nodes; ++n) {
+        bool active = false, porous = false, opened = false;
+        const int *patch = var.support.patch(n);
+        for (int i=0; i<var.support.size(n); ++i) {
+            const int e = patch[i];
+            active |= (*var.etmp)[e] != 0.;
+            porous |= hydraulic_element(*var.mat,e);
+            if (var.new_porosity_at_vertex &&
+                (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+var.support.local(n)[i]] > 0.)
+                opened = true;
+        }
+        // Classify locally before the reduction. A lane must not branch
+        // on a running maximum shared with other iterations.
+        const int node_support = opened ? existing_opening : (active && porous ? porous_patch : dry_patch);
+        support = std::max(support,node_support);
+    }
+    // Keep the classification on the same queue as the element marks.
+    // The host and MPI need the reduced support before choosing a clock.
+    #pragma acc wait
+    support = mpi_any(var,support);
+    plan.openings_stay_closed = support != existing_opening;
+    plan.wave_support = support == dry_patch ? LocalTimeStep::WaveSupport::dry
+                                             : LocalTimeStep::WaveSupport::coupled;
+    plan.partition_ready = true;
+}
+
+// Frozen geometry and material support can reuse the complete projection.
+// With evolving support the pressure kernel tests the current corner weights,
+// so a newly filled cell needs no new topological search.
+static bool wave_partition_is_reusable(const Param &param, const Variables &var)
+{
+    const auto &c = param.control;
+    return c.has_hydraulic_diffusion && !c.has_moving_mesh && !c.fixed_dt &&
+        !c.use_global_velocity_scaling && !param.mat.phase_change_option &&
+        (!var.mat->has_opening_material || param.mat.rheol_type == MatProps::rh_elastic) &&
+        param.bc.vbc_z1 != 8 &&
+        param.mat.ti_stiffness.empty() && param.mat.ti_viscosity_ratios.empty();
+}
+
+static void prepare_wave_partition(const Param &param, Variables &var)
+{
+    using Support = LocalTimeStep::WaveSupport;
+    auto &plan = var.local_step;
+    const bool reusable = wave_partition_is_reusable(param,var);
+    if (reusable && plan.wave_support != Support::unknown) {
+        plan.partition_ready = true;
+        return;
+    }
+    mpi_sync(var,plan.element_height,MpiEntity::Element);
+    const bool pressure = hydraulic_explicit_coupling(param) &&
+        (param.control.fluid_mass_option == 1 || param.control.has_poroelastic_pressure_feedback);
+    plan.openings_stay_closed = false;
+    if (pressure && reusable)
+        classify_wave_support(var,plan.wave_height_cutoff);
+    else
+        plan.wave_support = pressure ? Support::coupled : Support::dry;
+    if (plan.needs_pressure_tangent() && !var.fixed_stress_buffer)
+        plan.linear_pressure_storage.resize(mpi_node_end(var));
+}
+
+// Increase only the elastic interval. Storage, transport and constitutive
+// limits stay in physical time, including on a user-prescribed interval.
+static double schedule_coupled_wave_steps(const Param &param, Variables &var, double single,
+                                      double shortest, double wave, double density_ratio,
+                                      double pressure_time_squared, double other)
+{
+    auto &plan = var.local_step;
+    plan.clear_schedule();
+    const double fixed = param.control.fixed_dt;
+    const double coarse = coupled_wave_step(2*wave,density_ratio,pressure_time_squared);
+    const double ceiling = param.control.dt_fraction*std::min(coarse,other);
+    const double interval = fixed ? fixed : std::min(2*single,ceiling);
+    if (!(interval > single && interval <= ceiling && interval <= 2*single))
+        return fixed ? fixed : single;
+    plan.single_step_dt = fixed ? fixed : single;
+    plan.wave_substeps = 2;
+    plan.wave_height_cutoff = 2*shortest;
+    compute_wave_stability_factor(plan.wave_substeps,plan.wave_stage_weights);
+    return interval;
+}
+
 double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled, bool schedule_local)
 {
-    const bool fixed_step = param.control.fixed_dt != 0;
+    const bool fixed_step = param.control.fixed_dt != 0 && !schedule_local;
     if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 
 #ifdef USEMPI
@@ -2048,11 +2156,15 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double global_max_vem = 0.0;
     double global_dt_min = std::numeric_limits<double>::max(); // based on length and S wave velocity
     int nan_elem_count = 0;
-    if (schedule_local) var.local_step.element_height.resize(var.nelem);
-    const bool local_state = schedule_local && rsf_step_fraction > 0.;
+    const bool wave_only = schedule_local && (param.control.has_hydraulic_diffusion ||
+        param.control.fixed_dt || !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
+    const bool collect_height = schedule_local && (!wave_partition_is_reusable(param,var) ||
+        var.local_step.wave_support == LocalTimeStep::WaveSupport::unknown);
+    if (collect_height) var.local_step.element_height.resize(var.nelem);
+    const bool local_state = schedule_local && !wave_only && rsf_step_fraction > 0.;
     if (local_state) var.local_step.rsf_step_limit.resize(mpi_ee);
     double *state_dt = local_state ? var.local_step.rsf_step_limit.data() : nullptr;
-    double *height = schedule_local ? var.local_step.element_height.data() : nullptr;
+    double *height = collect_height ? var.local_step.element_height.data() : nullptr;
 
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
@@ -2216,7 +2328,9 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             const double speed = param.control.is_quasi_static
                 ? pseudo_speed * std::sqrt(ti_modulus / bulk)
                 : std::sqrt(ti_modulus / dry_density);
-            global_dt_min = std::min(global_dt_min, minh / speed / 5.0);
+            const double directional_dt = minh / speed / 5.0;
+            if (height) height[e] = directional_dt;
+            global_dt_min = std::min(global_dt_min, directional_dt);
         } else
 #endif
             global_dt_min = std::min(
@@ -2332,8 +2446,15 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     }
 
 #ifndef ACC
-    if (uses_ti)
+    if (uses_ti) {
         dt_elastic = std::min(dt_elastic, global_dt_min);
+        if (height) {
+            // Classify a fast direction by its own travel time.
+            const double length_per_time = minl/dt_elastic;
+            #pragma omp parallel for default(none) firstprivate(height,mpi_ee,length_per_time)
+            for (int e=0; e<mpi_ee; ++e) height[e] *= length_per_time;
+        }
+    }
 #endif
     double dt_hydro_wave = std::numeric_limits<double>::max();
     const bool has_pressure_stiffness = param.control.is_quasi_static ?
@@ -2366,17 +2487,32 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
                           dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_surface}) *
                 param.control.dt_fraction;
-    const double ceiling = dt;
-    constexpr double target = 0.05;
-    if (adaptive && hydro_bound > 0) {
-        const double single = 0.5 * param.control.dt_fraction / hydro_bound;
-        dt = inventory_step(dt,single,opening_rate,relative_mass_rate,estimate && var.new_porosity_at_vertex,target);
-    }
-    double stress_ratio = 0, volume_ratio = 0;
-    if (estimate) {
-        stress_ratio = normal > 0 ? correction/normal : 0;
-        volume_ratio = rate_scale > 0 ? rate_change/rate_scale : 0;
-        dt = std::min(dt,coupling_step(ceiling,var.dt,std::max(stress_ratio,volume_ratio),target));
+    if (wave_only)
+        dt = schedule_coupled_wave_steps(param,var,dt,minl,dt_elastic,min_bulk_to_dry_density_ratio,
+                                    pressure_wave_time_squared,std::min({dt_maxwell,dt_rsf,dt_advection,
+                                    dt_diffusion,dt_hydro_global,dt_thermal_advection,dt_surface}));
+    const double stress_ratio = estimate && normal > 0 ? correction/normal : 0;
+    const double volume_ratio = estimate && rate_scale > 0 ? rate_change/rate_scale : 0;
+    const auto limit_coupled_interval = [&](double ceiling) {
+        constexpr double target = 0.05;
+        double accepted = ceiling;
+        if (adaptive && hydro_bound > 0) {
+            const double single = 0.5 * param.control.dt_fraction / hydro_bound;
+            accepted = inventory_step(ceiling,single,opening_rate,relative_mass_rate,
+                                      estimate && var.new_porosity_at_vertex,target);
+        }
+        if (estimate)
+            accepted = std::min(accepted,coupling_step(ceiling,var.dt,std::max(stress_ratio,volume_ratio),target));
+        return accepted;
+    };
+    double ceiling = dt;
+    dt = limit_coupled_interval(ceiling);
+    if (wave_only && var.local_step.has_waves() && dt < ceiling) {
+        // The cutback has its own scale. Re-evaluate it on the ordinary
+        // ceiling so a rejected extension cannot lengthen the next step.
+        ceiling = var.local_step.single_step_dt;
+        var.local_step.clear_schedule();
+        dt = limit_coupled_interval(ceiling);
     }
     if (param.debug.dt && mpi_reports(var)) {
         std::cout << "step #" << var.steps << "  dt: " << dt_maxwell << " "
@@ -2403,7 +2539,9 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         die(EXIT_RUNTIME_NAN);
     }
     
-    if (schedule_local)
+    if (wave_only && var.local_step.has_waves())
+        prepare_wave_partition(param,var);
+    if (schedule_local && !wave_only)
         return schedule_local_steps(param,var,dt,minl,dt_elastic,dt_diffusion,dt_surface,dt_rsf,
                                     std::min({dt_maxwell,dt_advection,dt_hydro_global,
                                               dt_hydro_wave,dt_thermal_advection}));

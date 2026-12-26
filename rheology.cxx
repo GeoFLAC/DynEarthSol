@@ -726,6 +726,21 @@ static void apply_kelvin_increment(TensorAccessor s, double& syy, const KelvinVe
     s[2] += inv_sqrt2*ds[4];
 #endif
 }
+
+// The local wave sees the derivative at fixed material history. A zero
+// old stress removes the affine Maxwell relaxation from the increment.
+void ti_wave_stress(const Variables &var, int e, ElemCacheAccessor strain, double dilation)
+{
+    double trace = 0.;
+    for (int d=0; d<NDIMS; ++d) trace += strain[d];
+    for (int d=0; d<NDIMS; ++d) strain[d] += (dilation-trace)/NDIMS;
+    double viscosity = 0., syy = 0.;
+    const auto ds = var.mat->ti_stress_increment(e,kelvin_components(strain,0.),KelvinVector{},
+                                                var.dt,0.,viscosity,nullptr);
+    TensorAccessor stress(strain.ptr_,strain.stride_);
+    stress = 0.;
+    apply_kelvin_increment(stress,syy,ds);
+}
 #endif
 
 // The stored plastic history is also the independent variable of hardening.

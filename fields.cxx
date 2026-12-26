@@ -11,6 +11,7 @@
 #include "geometry.hpp"
 #include "mpi_simulation.hpp"
 #include "hydraulics.hpp"
+#include "rheology.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
 
@@ -478,20 +479,24 @@ static double prepare_heat_sources(const Param &param, const Variables &var, dou
 template <bool advect>
 static void temperature_step(const Param &param, const Variables &var,
                              double_vec &temperature, elem_cache &tmp_result,
-                             double dt, double time, const ThermalOperator *prepared)
+                             double dt, double time, const ThermalOperator *prepared,
+                             double fine_height = 0.)
 {
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const double inflow_heat_capacity = prepare_heat_sources(param, var, dt, time);
+    const double *height = fine_height > 0 ? var.local_step.element_height.data() : nullptr;
     PROFILE_RANGE(__FUNCTION__);
 #ifndef ACC
-    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,dt,inflow_heat_capacity,prepared)
+    #pragma omp parallel default(none) shared(param,var,temperature,tmp_result) firstprivate(mpi_eb,mpi_ee,dt,inflow_heat_capacity,prepared,height,fine_height)
 #endif
     {
 #ifndef ACC
         #pragma omp for
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) deviceptr(prepared)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,fine_height) deviceptr(prepared,height)
         for (int e=mpi_eb; e<mpi_ee;e++) {
+            // Reuse the entire slow simplex flux on the second half.
+            if (height && height[e] >= fine_height) continue;
             // Each element contributes heat leaving each node minus its sources.
             ConstConnAccessor conn = (*var.connectivity)[e];
             ElemCacheAccessor heat_residual = tmp_result[e];
@@ -641,7 +646,8 @@ void update_temperature(const Param &param, const Variables &var,
     std::unique_ptr<ThermalOperator[]> operators;
     if (advect_heat && !hydraulic_buoyancy(param))
         operators.reset(new ThermalOperator[mpi_element_end(var)]);
-    if (advect_heat || check_fixed_conduction || tensor_conduction) {
+    double fine_height = var.local_step.heat_height_cutoff;
+    if (advect_heat || check_fixed_conduction || tensor_conduction || fine_height > 0) {
         // A short inflow pulse can be faster than its whole-step mean.
         if (var.injected_volume_rate) assemble_inflow(param, var, -var.dt, 0, true);
         if (advect_heat)
@@ -655,6 +661,10 @@ void update_temperature(const Param &param, const Variables &var,
             steps = explicit_substeps(var.dt, var.thermal_step_limit,
                                       "Thermal timestep needs too many explicit substeps.");
     }
+    // A distorted simplex can have a stricter assembled row bound
+    // than the altitude estimate. In that case refresh every flux.
+    if (steps > 1) fine_height = 0.;
+    else if (fine_height > 0) steps = 2;
     const double dt = var.dt / steps;
     for (int i = 0; i < steps; ++i) {
         // Each substep reads its neighbours' ghost temperatures; the dispatcher exchanges the last.
@@ -662,7 +672,8 @@ void update_temperature(const Param &param, const Variables &var,
         if (advect_heat)
             temperature_step<true>(param, var, temperature, work, dt, -(steps-i-1)*dt, operators.get());
         else
-            temperature_step<false>(param, var, temperature, work, dt, -(steps-i-1)*dt, nullptr);
+            temperature_step<false>(param, var, temperature, work, dt, -(steps-i-1)*dt, nullptr,
+                                    i == 0 ? 0. : fine_height);
     }
     if (operators || var.pending_shear_heat) {
         #pragma acc wait
@@ -1187,10 +1198,11 @@ static void compute_local_wave_displacement(const Param &param, Variables &var, 
     const double *height = plan.element_height.data();
     const bool first = stage == plan.wave_substeps-1;
     const bool classify = !plan.partition_ready;
+    const bool platen = param.bc.vbc_z1 == 8;
     int *is_fine_wave_node = plan.is_fine_wave_node.data();
     const double scale = var.dt*var.dt*plan.wave_stage_weights[stage-1];
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,u) firstprivate(nodes,height,cutoff,scale,first,is_fine_wave_node,classify)
+    #pragma omp parallel for default(none) shared(var,u) firstprivate(nodes,height,cutoff,scale,first,is_fine_wave_node,classify,platen)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async deviceptr(height,is_fine_wave_node)
     for (int n=0; n<nodes; ++n) {
@@ -1199,6 +1211,8 @@ static void compute_local_wave_displacement(const Param &param, Variables &var, 
             const int *patch = var.support.patch(n);
             for (int i=0; i<var.support.size(n); ++i)
                 fine |= height[patch[i]] < cutoff;
+            // A platen's vertical motion is a single degree of freedom.
+            fine |= platen && ((*var.bcflag)[n] & BOUNDZ1);
             is_fine_wave_node[n] = fine;
         } else {
             fine = is_fine_wave_node[n];
@@ -1213,11 +1227,13 @@ static void compute_local_wave_displacement(const Param &param, Variables &var, 
     }
     plan.partition_ready = true;
     apply_vbcs(param,var,u,true,true);
+    if (platen) apply_platen_velocity(param,var,u);
     mpi_sync(var,u,MpiEntity::Node);
 }
 
 // The slot following the tensor marks nonzero support until traction assembly.
 static constexpr int wave_active = NSTR;
+static constexpr int wave_mean_stress = NSTR+1;
 
 // Store the symmetric gradient and its volume-weighted trace for
 // the same anti-locking projection used by update_stress().
@@ -1263,26 +1279,62 @@ static void compute_local_wave_strain(Variables &var, const array_t &u, bool dis
     }
 }
 
-static void compute_local_wave_stress(const Param &param, Variables &var)
+// Linear storage uses the element mean Bishop coefficient in the
+// strain source. Finite density weights the individual corners below.
+#pragma acc routine seq
+static double wave_volume_change(const Param &param, const Variables &var, int e, double dilation)
+{
+    if (dilation == 0.) return 0.;
+    if (var.fixed_stress_buffer)
+        return effective_fluid_volume(param,var,e)*dilation/NODES_PER_ELEM;
+    double coupling = var.mat->alpha_biot(e);
+    if (var.mat->active_retention && coupling != 0.) {
+        double chi = 0.;
+        const auto conn = (*var.connectivity)[e];
+        for (int i=0; i<NODES_PER_ELEM; ++i)
+            chi += element_effective_saturation(*var.mat,e,(*var.ppressure)[conn[i]]);
+        coupling *= chi/NODES_PER_ELEM;
+    }
+    return (*var.volume)[e]*coupling*dilation/NODES_PER_ELEM;
+}
+
+static void compute_local_wave_stress(const Param &param, Variables &var, bool undrained)
 {
     const int count = mpi_element_end(var);
     const bool maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
+    const bool viscous = param.mat.rheol_type == MatProps::rh_viscous;
     const bool plane = param.mat.is_plane_strain;
     const bool mixed = param.control.is_using_mixed_stress;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(count,maxwell,plane,mixed)
+    const bool directional = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
+    #pragma omp parallel for default(none) shared(var,param) firstprivate(count,maxwell,viscous,plane,mixed,undrained,directional)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<count; ++e) {
         auto s = (*var.tmp_result)[e];
         const double dilation = element_mean((*var.connectivity)[e],*var.ntmp);
         if (!s[wave_active]) {
-            if (dilation == 0.) continue;
+            if (dilation == 0.) {
+                if (undrained) s[wave_mean_stress] = 0.;
+                continue;
+            }
             for (int j=0; j<NSTR; ++j) s[j] = 0.;
             s[wave_active] = 1.;
         }
+#ifndef ACC
+        if (directional) {
+            ti_wave_stress(var,e,s,dilation);
+            s[wave_mean_stress] = 0.;
+            (*var.etmp)[e] = undrained ? wave_volume_change(param,var,e,dilation) : 0.;
+            continue;
+        }
+#endif
+        // Plastic return and frictional work belong to the physical step.
+        // Only recoverable strain drives the wave, including the bulk
+        // constraint of a purely viscous material.
         double bulk, shear;
         var.mat->elastic_moduli(e,bulk,shear);
+        if (viscous) shear = 0.;
         if (maxwell) shear /= 1+.5*var.dt*shear/(*var.viscosity)[e];
         double trace = 0.;
         for (int d=0; d<NDIMS; ++d) trace += s[d];
@@ -1298,20 +1350,116 @@ static void compute_local_wave_stress(const Param &param, Variables &var)
             pressure += offset;
             for (int d=0; d<NDIMS; ++d) s[d] -= offset;
         }
-        (*var.etmp)[e] = mixed ? pressure*(*var.volume)[e] : pressure;
+        if (undrained) {
+            s[wave_mean_stress] = pressure;
+            (*var.etmp)[e] = wave_volume_change(param,var,e,dilation);
+        } else
+            (*var.etmp)[e] = mixed ? pressure*(*var.volume)[e] : pressure;
     }
 }
 
-static void assemble_wave_tractions(Variables &var, bool mixed, bool distributed)
+// The two pressure potentials have different derivatives. Linear
+// storage uses Se p. Finite-density storage uses the integral of S.
+#pragma acc routine seq
+static double wave_coupling(const Variables &var, int e, int i, int n)
+{
+    double alpha = var.mat->host_coupling(e);
+    if (var.mat->active_retention && alpha != 0.) {
+        const double p = (*var.ppressure)[n];
+        if (!var.fixed_stress_buffer) {
+            double slope;
+            const double chi = element_effective_saturation(*var.mat,e,p,nullptr,nullptr,nullptr,&slope);
+            return alpha*(chi+p*slope);
+        }
+        double saturation;
+        element_effective_saturation(*var.mat,e,p,&saturation);
+        alpha *= saturation;
+    }
+    // A vented opening takes up volume at constant pressure until filled.
+    if (var.new_porosity_at_vertex && (*var.water_saturation_in_new_pores)[n] == 1.) {
+        const double pore = (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i];
+        if (pore > 0.) alpha += var.mat->opened_biot(e,pore);
+    }
+    return alpha;
+}
+
+// Apply the frozen fluid tangent without changing mass or pressure.
+// For a free node the pressure drop is the mass change at fixed
+// pressure divided by the same positive slope as in the mass inverse.
+static void project_wave_pressure(Variables &var)
+{
+    mpi_sync(var,*var.etmp,MpiEntity::Element);
+    const int nodes = mpi_node_end(var);
+    const bool finite_density = var.fixed_stress_buffer;
+    const double *storage = finite_density ? var.nodal_pressure_storage->data() :
+                                            var.local_step.linear_pressure_storage.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(nodes,storage,finite_density)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) async deviceptr(storage)
+    for (int n=0; n<nodes; ++n) {
+        const double slope = storage[n];
+        double content = 0.;
+        if (slope > 0.) {
+            const int *patch = var.support.patch(n), *local = var.support.local(n);
+            for (int i=0; i<var.support.size(n); ++i) {
+                const int e = patch[i];
+                const double volume = (*var.etmp)[e];
+                if (volume == 0.) continue;
+                const double coupling = finite_density ? wave_coupling(var,e,local[i],n) : 1.;
+                if (coupling == 0.) continue;
+                const double density = finite_density ? fluid_density(*var.mat,e,(*var.ppressure)[n],
+                    (*var.temperature)[n],var.fluid_reference_temperature) : 1.;
+                content += volume*coupling*density;
+            }
+        }
+        (*var.ntmp)[n] = slope > 0. ? content/slope : 0.;
+    }
+    mpi_sync(var,*var.ntmp,MpiEntity::Node);
+}
+
+#pragma acc routine seq
+static double wave_pressure_load(const Variables &var, int e)
+{
+    const auto conn = (*var.connectivity)[e];
+    if (!var.mat->active_retention && !var.new_porosity_at_vertex)
+        return var.mat->host_coupling(e)*element_mean(conn,*var.ntmp);
+    double load = 0.;
+    for (int i=0; i<NODES_PER_ELEM; ++i) {
+        const int n = conn[i];
+        const double drop = (*var.ntmp)[n];
+        if (drop != 0.) load += wave_coupling(var,e,i,n)*drop;
+    }
+    return load/NODES_PER_ELEM;
+}
+
+// Smooth the total mean stress, including the pressure correction, just
+// as NMD_stress does on the accepted state. The pressure halo is current.
+static void project_mixed_wave_stress(Variables &var)
 {
     const int count = mpi_element_end(var);
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(count,mixed,distributed)
+    #pragma omp parallel for default(none) shared(var) firstprivate(count)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) async
+    for (int e=0; e<count; ++e) {
+        const double mean = (*var.tmp_result)[e][wave_mean_stress]+wave_pressure_load(var,e);
+        (*var.etmp)[e] = mean*(*var.volume)[e];
+    }
+    project_wave_field_to_nodes(var,*var.etmp);
+}
+
+static void assemble_wave_tractions(Variables &var, bool mixed, bool distributed, bool undrained)
+{
+    const int count = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(count,mixed,distributed,undrained)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e=0; e<count; ++e) {
         auto row = (*var.tmp_result)[e];
-        const double pressure = mixed ? element_mean((*var.connectivity)[e],*var.ntmp) : (*var.etmp)[e];
+        const double pressure = mixed ? element_mean((*var.connectivity)[e],*var.ntmp) :
+            undrained ? row[wave_mean_stress]+wave_pressure_load(var,e) : (*var.etmp)[e];
         const bool active = pressure != 0. || row[wave_active];
         // Reuse the pressure slot as a local activity mask. Distributed
         // meshes exchange zero tractions instead of a second halo mask.
@@ -1376,38 +1524,46 @@ void integrate_local_waves(const Param &param, Variables &var, array_t &displace
 #endif
     displacement.resize(var.nnode,false);
     const int steps = var.local_step.wave_substeps;
+    const bool undrained = var.local_step.needs_pressure_tangent();
     var.local_step.is_fine_wave_node.resize(mpi_node_end(var));
     for (int stage=steps-1; stage>0; --stage) {
         compute_local_wave_displacement(param,var,displacement,stage);
         compute_local_wave_strain(var,displacement,distributed);
         project_wave_field_to_nodes(var,*var.etmp);
-        compute_local_wave_stress(param,var);
-        if (param.control.is_using_mixed_stress)
-            project_wave_field_to_nodes(var,*var.etmp);
-        assemble_wave_tractions(var,param.control.is_using_mixed_stress,distributed);
+        compute_local_wave_stress(param,var,undrained);
+        if (undrained) project_wave_pressure(var);
+        if (param.control.is_using_mixed_stress) {
+            if (undrained) project_mixed_wave_stress(var);
+            else project_wave_field_to_nodes(var,*var.etmp);
+        }
+        assemble_wave_tractions(var,param.control.is_using_mixed_stress,distributed,undrained);
         gather_wave_force(var,displacement,stage == 1,distributed);
     }
+    if (param.bc.vbc_z1 == 8) apply_platen_force(param,var,*var.force);
 }
 
-void update_velocity(const Param& param, const Variables& var, array_t& vel)
+void update_velocity(const Param& param, const Variables& var, array_t& vel, double fraction)
 {
 #ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Velocity, var, 0.0)) return;
+    if (var.mpi && var.mpi->dispatch(MpiOp::Velocity, var, fraction)) return;
 #endif
     const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
     const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
 
     PROFILE_RANGE(__FUNCTION__);
+    const double dt = fraction*var.dt;
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, vel) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma omp parallel for default(none) shared(var, vel) firstprivate(dt,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) async firstprivate(dt,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int i=mpi_nb; i<mpi_ne; ++i)
         for (int j=0;j<NDIMS;j++)
-            vel[i][j] += var.dt * (*var.force)[i][j] / (*var.mass)[i];
+            vel[i][j] += dt * (*var.force)[i][j] / (*var.mass)[i];
 
     apply_platen_velocity(param, var, vel);
+    // A half kick feeds the drift or completes the step before the next MPI exchange.
+    if (fraction != 1.) apply_vbcs(param, var, vel);
 }
 
 void update_coordinate(const Variables& var, array_t& coord)

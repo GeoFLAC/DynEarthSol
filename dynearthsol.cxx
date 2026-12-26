@@ -731,6 +731,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_scalar(var.compensation_pressure, "compensation_pressure");
         bin.read_scalar(var.bottom_temperature, "bottom_temperature");
         bin.read_scalar(var.dt, "dt");
+        var.local_step.resume_local_waves = bin.has_array("local wave interval");
         var.motion_dt = param.control.has_moving_mesh ? var.dt : 0.0;
         const bool has_motion_dt = bin.has_array("motion dt");
         if (has_motion_dt)
@@ -1291,7 +1292,7 @@ struct MeshUpdate {
     bool flow_advanced_before_surface_diffusion;
 };
 
-static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep *flow = nullptr)
+static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep *flow = nullptr, bool local_steps = false)
 {
     PROFILE_RANGE(__FUNCTION__);
 
@@ -1360,7 +1361,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
     if (result.flow_advanced_before_surface_diffusion) flow->surface_exchange(param,var);
 
     if (!flow) {
-        if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
+        if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var, nullptr, local_steps);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                      *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
     }
@@ -1424,33 +1425,24 @@ void isostasy_adjustment(const Param &param, Variables &var)
 }
 
 
-// Complete the mesh stage after an accepted physical step. Regular checkpoints precede
-// this stage, so a restart at a quality-check boundary must also execute it.
-// resumes_before_remesh: the restart read the frame written before this remesh, so it does
-// not write that frame again. Its state is the regular state of the step, so a restart with
-// other mesh settings may also not remesh.
-static bool use_local_steps(const Param &param)
-{
-    const Control &control = param.control;
-    if (!control.local_time_stepping || control.fixed_dt != 0 || control.has_hydraulic_diffusion)
-        return false;
-    if ((param.mat.nmat > 1 && param.mat.phase_change_option) || param.source.slip_option) return false;
-
-    // A moving GVS mesh uses the previous motion interval for strain.
-    // Local aging requires state and strain to share the same interval.
-    if (control.use_global_velocity_scaling)
-        return !control.has_moving_mesh && control.rsf_dtheta_max > 0.;
-    return true;
-}
-
 static void initialize_local_steps(const Param &param, Variables &var)
 {
-    if (!use_local_steps(param)) return;
+    if (!param.control.local_time_stepping) return;
+    // Start with the ordinary coupled interval until an accepted step
+    // supplies the error estimate. A restart may already have that approval.
+    const bool resume = var.local_step.resume_local_waves;
+    var.local_step.resume_local_waves = false;
+    if (hydraulic_coupling_control(param,var) && !resume) return;
     // Keep the saved interval when the restored mesh needs no local steps.
     const double interval = compute_dt(param, var, nullptr, true);
     if (var.local_step.active()) var.dt = interval;
 }
 
+// Complete the mesh stage after an accepted physical step. Regular checkpoints precede
+// this stage, so a restart at a quality-check boundary must also execute it.
+// resumes_before_remesh: the restart read the frame written before this remesh, so it does
+// not write that frame again. Its state is the regular state of the step, so a restart with
+// other mesh settings may also not remesh.
 static double remesh_if_needed(const Param& param, Variables& var, bool resumes_before_remesh = false)
 {
     double min_quality = 1.0;
@@ -1465,6 +1457,7 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
 
             monitor_before_remesh(param, var);
             var.local_step.clear_schedule();
+            var.local_step.wave_support = LocalTimeStep::WaveSupport::unknown;
             remesh(param, var, quality_is_bad);
             initialize_local_steps(param,var);
             monitor_remesh_update(param, var);
@@ -1477,27 +1470,38 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
     return min_quality;
 }
 
-static void prepare_next_coupled_step(const Param &param, Variables &var, HydraulicStep &hydraulic_step)
+static void prepare_next_coupled_step(const Param &param, Variables &var, HydraulicStep &hydraulic_step,
+                                      bool local_steps)
 {
     const bool automatic = hydraulic_coupling_control(param,var);
-    var.dt = compute_dt(param,var,automatic ? &hydraulic_step : nullptr);
+    var.dt = compute_dt(param,var,automatic ? &hydraulic_step : nullptr,local_steps);
     compute_mass(param,var,var.max_vbc_val,*var.volume_n,*var.mass,*var.tmass,
                  *var.nodal_pressure_storage,*var.ymass,*var.tmp_result);
 }
 
-static inline void update_explicit_motion(const Param &param, Variables &var, bool apply_velocity_bc, array_t &wave_displacement)
+static void update_explicit_motion(const Param &param, Variables &var, array_t &wave_displacement,
+                                   bool after_flow)
 {
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-    if (var.local_step.wave_height_cutoff > 0.) integrate_local_waves(param,var,wave_displacement);
-    update_velocity(param, var, *var.vel);
-    if (apply_velocity_bc)
-        apply_vbcs(param, var, *var.vel);
+    if (var.local_step.has_waves()) {
+        if (param.debug.dt)
+            std::printf("Local wave substeps at step %d: %d\n",var.steps,var.local_step.wave_substeps);
+        integrate_local_waves(param,var,wave_displacement);
+    }
+    const bool finish_half_step = after_flow && var.local_step.has_waves();
+    update_velocity(param, var, *var.vel, finish_half_step ? .5 : 1.);
+    if (after_flow && !finish_half_step) apply_vbcs(param, var, *var.vel);
     var.l2_residual = calculate_residual_force(var, *var.force_residual);
 }
 
 static void run_physical_step_explicit(const Param &param, Variables &var,
                                        bool correct_motion_after_flow, array_t &wave_displacement)
 {
+    // A coupled wave interval starts from the last accepted force.
+    // Advance the free velocities to the midpoint before straining the
+    // skeleton and changing water storage. Finish with the new load.
+    if (correct_motion_after_flow && var.local_step.has_waves())
+        update_velocity(param, var, *var.vel, .5);
     update_strain_rate(var, *var.strain_rate);
     compute_dvoldt(var, *var.ntmp, *var.etmp);
     compute_edvoldt(var, *var.ntmp, *var.edvoldt);
@@ -1521,10 +1525,11 @@ static void run_physical_step_explicit(const Param &param, Variables &var,
         NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                    param.mat.is_plane_strain ? var.stressyy : nullptr);
 
-    // Finite-density flow corrects the motion after pressure recovery.
-    // A moving mesh still needs a velocity before that correction.
-    if (!correct_motion_after_flow || param.control.has_moving_mesh)
-        update_explicit_motion(param, var, /*apply_velocity_bc=*/false,wave_displacement);
+    // A centered step already has its drift velocity. Only the ordinary
+    // moving-mesh update needs a separate predictor before pressure recovery.
+    const bool predict_motion = param.control.has_moving_mesh && !var.local_step.has_waves();
+    if (!correct_motion_after_flow || predict_motion)
+        update_explicit_motion(param, var, wave_displacement, /*after_flow=*/false);
 }
 
 int main(int argc, const char* argv[])
@@ -1798,7 +1803,7 @@ int main(int argc, const char* argv[])
             var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
     }
 
-    const bool local_steps = use_local_steps(param);
+    const bool local_steps = param.control.local_time_stepping;
     array_t wave_displacement;
     const int first_step = var.steps;  // a restart resumes the step count
     EarthquakeState earthquake;
@@ -1889,15 +1894,16 @@ int main(int argc, const char* argv[])
         var.last_step_dt = var.dt;   // the frame's plastic strain rate divides by it
         const bool update_inertia = param.control.use_global_velocity_scaling ||
             (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0.0);
-        if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);
+        const bool centered_motion = correct_motion_after_flow && var.local_step.has_waves();
+        if (!param.control.has_PT && !centered_motion) apply_vbcs(param, var, *var.vel);
         // After the boundary conditions, so the mean relaxes toward the velocity the step keeps.
-        update_highpass_mean(var);
+        if (!centered_motion) update_highpass_mean(var);
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         // Whether this step already chose the next dt from the accepted state.
         bool dt_chosen = false;
         MeshUpdate mesh_update = {};
         if (param.control.has_moving_mesh) {
-            mesh_update = update_mesh(param, var, finite_density ? &hydraulic_step : nullptr);
+            mesh_update = update_mesh(param, var, finite_density ? &hydraulic_step : nullptr, local_steps);
             dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
         }
         else if (!finite_density && update_inertia) {
@@ -1916,7 +1922,7 @@ int main(int argc, const char* argv[])
                          *var.tmp_result);
         }
         if (var.pore_strain && !finite_density && !dt_chosen) {
-            var.dt = compute_dt(param, var);
+            var.dt = compute_dt(param, var, nullptr, local_steps);
             dt_chosen = true;
         }
         if (finite_density) {
@@ -1926,9 +1932,10 @@ int main(int argc, const char* argv[])
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr);
-                update_explicit_motion(param, var, /*apply_velocity_bc=*/true,wave_displacement);
+                update_explicit_motion(param, var, wave_displacement, /*after_flow=*/true);
+                if (centered_motion) update_highpass_mean(var);
             }
-            prepare_next_coupled_step(param, var, hydraulic_step);
+            prepare_next_coupled_step(param, var, hydraulic_step, local_steps);
             dt_chosen = true;
         }
 
@@ -1960,8 +1967,8 @@ int main(int argc, const char* argv[])
         const bool new_ti_limit = mesh_update.surface_material_changed && param.control.fixed_dt == 0 &&
             param.mat.rheol_type == MatProps::rh_maxwell &&
             (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
-        const bool refresh_local = var.local_step.subcycle_state ||
-            (var.local_step.active() && param.control.has_moving_mesh);
+        const bool refresh_local = local_steps && (var.local_step.subcycle_state ||
+            param.control.has_moving_mesh || phase_change_step || param.control.has_hydraulic_diffusion);
         if (!dt_chosen && (slow_step || new_ti_limit || refresh_local))
             var.dt = compute_dt(param, var, nullptr, local_steps);
 

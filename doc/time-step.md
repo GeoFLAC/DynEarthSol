@@ -461,9 +461,10 @@ hydraulic time scales differ.
   with a local exponential update of the linearized response. The remaining modes
   still obey their step limits.
 
-Local stepping, RKL2 and exponential integration require isothermal flow with
-constant pressure or sealed boundaries and no wells or point sources. Only explicit
-mechanics uses the last two methods. A failed stage can trigger a shorter hydraulic
+Local stepping requires constant pressure or sealed boundaries and no wells
+or point sources. Thermal transport can share these intervals when
+`control.local_time_stepping` is enabled. RKL2 and exponential integration
+require isothermal flow and explicit mechanics. A failed stage can trigger a shorter hydraulic
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.
 
@@ -584,6 +585,72 @@ $H$ with each element's state limit. In fast elements only, take two
 half increments of state and stress at the same slip rate. Apply the
 Duvaut–Lions weight with the duration of each return. Sum the two
 dissipated energies before dividing by the outer interval.
+
+For local conduction, reuse each slow element's complete flux on the
+second half step. If the assembled row bound is stricter, recompute all
+fluxes at the required substeps. Finite-density transport uses its own
+hydraulic partition within the mechanical interval. The smaller of the
+mass and heat limits sets each node's clock. Each Darcy pair transports
+the donor's enthalpy over the same interval as its mass. Timed sources
+and newly opening pores keep the fine thermal update. The pressure-only
+midpoint predictor and stabilized cycles stay off during heat transport.
+
+The wave correction acts on recoverable deformation. Use the current
+elastic stiffness for a plastic frame, the Maxwell increment at fixed old
+stress for a relaxing frame and the bulk response for a viscous frame.
+The directional CPU path uses the same Kelvin stiffness as the stress
+update. Return mapping, phase changes, prescribed slip and frictional
+work keep their own update times. They are never applied again to a
+trial displacement. A rigid platen has one normal degree of freedom.
+
+With finite-density flow, first advance velocity by half of the old
+impulse. Use that midpoint velocity for strain and mesh motion. Recover
+pressure, apply the stress correction and assemble the new force. Apply
+the local wave correction to that force, then complete the second half
+impulse. The checkpoint carries the accepted force. Linear Biot flow
+keeps the ordinary full velocity update.
+
+For a trial volumetric strain $\delta\epsilon_e$ after the nodal dilation
+projection, let $V_e$ be the current volume, $N$ the number of corners and
+$C_i$ the derivative of stored mass or volume with respect to pressure.
+At a free node the pressure drop and the extra tensile stress are
+
+$$
+\delta p_i^{\rm drop} =
+\frac{\sum_{e\ni i} V_e a_{ei} \delta\epsilon_e}{N C_i},
+\qquad
+\delta\sigma_e^{\rm fluid} =
+\frac{I}{N}\sum_{i\in e} b_{ei}\delta p_i^{\rm drop}.
+$$
+
+- For water mass, $C_i=\partial_p m_i$, $a_{ei}=\rho_{ei} b_{ei}$ and
+  the host contribution to $b_{ei}$ is $\alpha_e S_{ei}$. An opening
+  contributes its current Biot coefficient once it is full. Until then
+  it fills at vent pressure.
+- For linear storage, $C_i$ includes the retention slope. Use the same
+  element source $a_{ei}=\alpha_e\overline{S_e}$ as the pressure step,
+  where the bar averages effective saturation over the corners. The load
+  derivative is $b_{ei}=\alpha_e(S_e+p_i\partial_p S_e)$ at the node.
+  In saturation both coefficients reduce to $\alpha_e$.
+
+A prescribed pressure or a node with no storage gives zero drop. Smooth
+the total mean stress after adding the pressure load when mixed stress
+is enabled. These trial quantities only change the force. The transport
+step alone advances the water and heat inventories.
+
+For coupled waves, double only the dry travel time in the CFL estimate.
+Keep the pressure stiffness and all other limits. Automatic coupling
+starts with an ordinary interval and tests extensions with the existing
+error controller. A rejected extension uses the ordinary ceiling for
+the cutback. A prescribed `fixed_dt` is never extended. It uses two wave
+steps only if it exceeds the ordinary interval and fits the coupled
+two-step ceiling. A larger prescribed interval retains the user's fixed
+step and has no added stability guarantee. Pseudo-transient equilibrium
+has no physical wave interval.
+
+Reuse the fine-node selection on a fixed mesh with unchanged material
+support and wave speeds. Rebuild it after mesh motion, a change of phase,
+remeshing or restart. Evolving openings use current corner weights.
 
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps

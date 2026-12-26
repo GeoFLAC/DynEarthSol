@@ -17,9 +17,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Share local intervals between Darcy mass and heat fluxes and reuse slow conductive fluxes.
+
 - Allow local rate-and-state updates on a fixed mesh with explicit local stepping.
 
-- `control.local_time_stepping` lets eligible elastic and Maxwell cells use smaller explicit wave steps. The default is off.
+- `control.local_time_stepping` lets explicit waves take smaller steps on fixed and moving meshes.
+  It includes linear Biot and finite-density pressure feedback, mixed stress and opening pores. The default is off.
 
 - `control.hydrostatic_density` balances a reference density column in the stress, body force and boundary loads.
 

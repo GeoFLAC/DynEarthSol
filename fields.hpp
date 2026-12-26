@@ -133,7 +133,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 void apply_damping(const Param& param, const Variables& var, array_t& force);
 double calculate_residual_force(const Variables& var, array_t& force_residual);
 void integrate_local_waves(const Param &param, Variables &var, array_t &displacement);
-void update_velocity(const Param& param, const Variables& var, array_t& vel);
+void update_velocity(const Param& param, const Variables& var, array_t& vel, double fraction = 1.);
 void init_highpass_damping(const Param& param, Variables& var);
 void update_highpass_mean(Variables& var);
 void update_coordinate(const Variables& var, array_t& coord);
