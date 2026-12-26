@@ -22,9 +22,10 @@
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
 // 3: mixture version and the mixed-frame pore coordinate.
-#define RESTART_REVISION 3
+// 4: the earthquake tracker of a run with rate-and-state friction.
+#define RESTART_REVISION 4
 // A file of an earlier restart revision opens too: restart() reads it or refuses it
-// (accepted_revisions in dynearthsol.cxx).
+// (missing_records in dynearthsol.cxx).
 // utils/convert_checkpoint.py holds both for the Python tools and tests; a bump goes there too,
 // with the record it gives an earlier frame (tests/functional/restart_every_frame.py checks it).
 

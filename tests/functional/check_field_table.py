@@ -45,7 +45,7 @@ WITHOUT_ROW = set("""
     run_physical_step_explicit update_explicit_motion update_mesh remesh_if_needed
     compute_mass refresh_materials build_serpentinization_grid
 
-    calculate_residual_force monitor_write_if_due update_earthquake_tracking handle_ats_output write
+    calculate_residual_force monitor_write_if_due handle_ats_output write
     regular_output_is_due last_frame_step warn print_time_ns get_nanoseconds
 
     mark_due check_calls require_pt_convergence check_saturation_phase_change
