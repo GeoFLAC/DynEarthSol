@@ -416,6 +416,10 @@ static void declare_parameters(opt::Registry &cfg,
          "inherits the interpolated or restored source and the receiving cell density. "
          "Specific heating is recovered using the new density.\n")
 
+        ("mesh.mmg_recover_altitude", opt::value<bool>(&p.mesh.mmg_recover_altitude)->default_value(false),
+         "Try to recover the previous minimum altitude by moving interior vertices after MMG output repair.")
+        ("mesh.mmg_repair_output", opt::value<bool>(&p.mesh.mmg_repair_output)->default_value(false),
+         "Repair dry single-material, nonplastic MMG output before remapping. Keep all boundary vertices fixed.")
         ("mesh.mmg_local_repair", opt::value<bool>(&p.mesh.mmg_local_repair)->default_value(false),
          "Try fixed-connectivity interior repair before MMG. Required size changes, protected interfaces "
          "and failed repairs use normal adaptation.")
@@ -3911,6 +3915,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
         if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
             die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
+
+        if (p.mesh.mmg_recover_altitude && !p.mesh.mmg_repair_output)
+            die(EXIT_CONFIG_VALUE, "mesh.mmg_recover_altitude requires mesh.mmg_repair_output.");
 
         if (p.mesh.conservative_mass_remap) {
             if (!p.mesh.conservative_temperature_remap || p.control.has_hydraulic_diffusion)

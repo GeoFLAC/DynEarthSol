@@ -8,7 +8,7 @@ import h5py
 import numpy as np
 
 from check_remesh_restart import configuration
-from des_test_utils import edit_checkpoint, fields, physical_differences, run_des
+from des_test_utils import edit_checkpoint, fields, physical_differences, run_des, simplex_heights, simplex_volumes
 from Dynearthsol import Dynearthsol, scan_frames
 
 
@@ -100,6 +100,66 @@ def check_density_front(exe, out, ndims):
         print(state, 'density front', counts)
 
 
+def check_output_volume_margin(exe, out, ndims):
+    # A refined thermal front contains cells above the remesh trigger but
+    # below the retry threshold. Interior motion should suffice on this box.
+    cfg = anomaly(ndims)
+    mesh = cfg['mesh']
+    mesh.update(mmg_refinement_criteria='[temperature-difference]',
+                mmg_repair_output='yes', mmg_recover_altitude='yes',
+                smallest_size='.35' if ndims == 2 else '.02',
+                mmg_remesh_defensive_tiny_ratio='1.5')
+    cfg['control']['has_thermal_diffusion'] = 'yes'
+    cfg['mat'].update(therm_cond='[0]', heat_capacity='[1000]')
+    log = run_des(exe, out, 'input', cfg).stdout
+    assert log.count('Remeshing starts') == 1, log
+    assert 'MMG attempt ' not in log and '[quality] WARNING' not in log, log
+
+    model = Dynearthsol(str(out/cfg['sim']['modelname']))
+    frame = scan_frames(model.modelname)[-1]['frame']
+    x, cells, quality = (model.read_field(frame, key)
+                         for key in ('coordinate', 'connectivity', 'mesh quality'))
+    # DES uses twice the triangle area or six times the tetrahedron volume
+    # internally. Check the physical measure directly from the saved mesh.
+    sizefactor = .433 if ndims == 2 else .118
+    trigger = float(mesh['smallest_size'])*sizefactor*float(mesh['resolution'])**ndims
+    ratio = simplex_volumes(x, cells).min()/trigger
+    assert ratio >= np.sqrt(float(mesh['mmg_remesh_defensive_tiny_ratio']))*(1.-1.e-12), ratio
+    assert quality.min() >= float(mesh['min_quality'])**(1 if ndims == 2 else 3)
+    print('minimum cell volume / remesh trigger', ratio)
+
+
+def check_altitude_recovery(exe, out, ndims):
+    # The first refinement needs small elements. On the next adaptation
+    # there is room to recover the shortest altitude by interior motion.
+    cfg = anomaly(ndims)
+    cfg['sim']['max_steps'] = '2'
+    cfg['mesh'].update(mmg_refinement_criteria='[temperature-difference]',
+                       mmg_repair_output='yes', smallest_size='.01')
+    cfg['control']['has_thermal_diffusion'] = 'yes'
+    cfg['mat'].update(therm_cond='[0]', heat_capacity='[1000]')
+
+    def adapt(option):
+        cfg['mesh']['mmg_recover_altitude'] = option
+        folder = out/option
+        _, rows = run(exe, folder, cfg, ndims)
+        model = Dynearthsol(str(folder/cfg['sim']['modelname']))
+        heights = []
+        for row in rows:
+            x, cells = (model.read_field(row['frame'], k) for k in ('coordinate','connectivity'))
+            heights.append(simplex_heights(x, cells).min())
+        fixed = x[model.read_field(rows[-1]['frame'],'bcflag').ravel() != 0]
+        return heights, simplex_volumes(x,cells).sum(), fixed[np.lexsort(fixed.T)]
+
+    before, volume, boundary = adapt('no')
+    after, recovered, fixed = adapt('yes')
+    np.testing.assert_allclose(after[1], before[1], rtol=1.e-10)
+    assert after[1] < after[0] and after[2] >= after[1]*(1.-1.e-7), (before,after)
+    np.testing.assert_allclose(recovered,volume,rtol=1.e-12)
+    np.testing.assert_array_equal(fixed,boundary)
+    print('minimum altitude without/with recovery', before, after)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('exe', type=Path)
@@ -121,6 +181,8 @@ def main():
     for criterion in ('temperature-difference', 'density-contrast'):
         check_recovery(args.exe, out/criterion, ndims, criterion, rows[-1]['nelem'])
 
+    check_output_volume_margin(args.exe, out/'margin', ndims)
+    check_altitude_recovery(args.exe, out/'altitude', ndims)
     check_density_front(args.exe, out/'fronts', ndims)
     combined, _ = first_remesh('combined', 'plastic-strain, temperature-difference, density-contrast')
     reversed_order, _ = first_remesh('reverse', 'density-contrast, temperature-difference, plastic-strain')
