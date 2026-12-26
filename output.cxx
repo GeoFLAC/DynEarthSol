@@ -1349,10 +1349,13 @@ void Output::average_fields(Variables& var)
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Average, var)) return;
 #endif
-    average_fields(var, average_interval, time0, coord0, strain0, stress_avg, delta_plstrain_avg);
     // The restore of the bottom is no flow: its moves and strain jumps go to the window's start.
-    // The step that opens the window has them there already.
-    if (param_.mesh.is_restoring_bottom_every_step && coord0.size() > 0 && var.steps % average_interval != 1) {
+    // The step that opens the window has them there already. The size is read before the kernels
+    // below start: they use coord0, and a host read then takes its page off the GPU.
+    const bool correct_start = param_.mesh.is_restoring_bottom_every_step && coord0.size() > 0 &&
+                               var.steps % average_interval != 1;
+    average_fields(var, average_interval, time0, coord0, strain0, stress_avg, delta_plstrain_avg);
+    if (correct_start) {
         const int nbot = var.nbottom_nodes, ntop = var.ntop_elems, nelem = var.nboundary_elems;
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var) firstprivate(nbot) if(nbot >= min_threaded_loop)

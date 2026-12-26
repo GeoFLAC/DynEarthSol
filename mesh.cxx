@@ -3273,22 +3273,17 @@ void create_boundary_elems(const Param& param, Variables& var)
 {
     MARK_CALL(var);
     if (!param.mesh.is_restoring_bottom_every_step) return;
-    // Not a std::set: small vectors that the host fills in each step took the memory of its freed
-    // nodes, beside these lists, and in each step the shared pages left the GPU and came back
-    // (profile of a 2D run with 414,000 elements, nvc++ 25.7).
-    int_vec bottom;
+    std::set<int> bottom;
     for (int n : *var.bnodes[iboundz0])
-        bottom.insert(bottom.end(), var.support.patch(n), var.support.patch(n) + var.support.size(n));
-    std::sort(bottom.begin(), bottom.end());
-    bottom.erase(std::unique(bottom.begin(), bottom.end()), bottom.end());
-    for (int e : bottom)
+        bottom.insert(var.support.patch(n), var.support.patch(n) + var.support.size(n));
+    renew(var.boundary_elems, *var.top_elems);
+    for (int e : bottom) {
         // The volume of such an element gives one growth for two moves.
         if (std::binary_search(var.top_elems->begin(), var.top_elems->end(), e))
             die_error(EXIT_MESH_QUALITY, "mesh.is_restoring_bottom_every_step needs at least two layers of "
                       "elements: element ", e, " touches the top and the bottom.");
-    renew(var.boundary_elems, var.top_elems->size() + bottom.size());
-    std::copy(bottom.begin(), bottom.end(),
-              std::copy(var.top_elems->begin(), var.top_elems->end(), var.boundary_elems->begin()));
+        var.boundary_elems->push_back(e);
+    }
     renew(var.bottom_strain_jump, bottom.size(), 0.);
     renew(var.bottom_inflow, var.nnode, 0.);
     var.nboundary_elems = var.boundary_elems->size();

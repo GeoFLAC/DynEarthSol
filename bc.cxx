@@ -2275,11 +2275,7 @@ static inline void correct_bottom_rock(const Variables& var, int i, int e, doubl
     for (int d = 0; d < NDIMS; ++d) stress[e][d] += pressure_drop;
     if (plane_strain) (*var.stressyy)[e] += pressure_drop;
 
-    if (!(rdv > 1.)) {
-        for (int j = 0; j < NSTR; ++j) (*var.bottom_strain_jump)[i][j] = 0;
-        return;
-    }
-    const double kept = 1. / rdv;   // share of the volume
+    const double kept = rdv > 1. ? 1. / rdv : 1.;   // share of the volume
     plstrain[e] *= kept;
     (*var.plstrain_remesh)[e] *= kept;   // the remesh reads the growth since then
     for (int j = 0; j < NSTR; ++j) {
