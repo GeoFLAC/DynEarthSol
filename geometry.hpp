@@ -55,6 +55,11 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
 void corner_overlaps(ConstArrayIndirectAccessor old_coordinate, ConstArrayIndirectAccessor new_coordinate,
                      double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM]);
 
+inline bool overlap_exceeds_cell_volume(double covered, double volume)
+{
+    return covered - volume > 1e-9 * volume;
+}
+
 // Visit each target cell with its intersections and their total volume.
 // The intersection list is reused between calls.
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,

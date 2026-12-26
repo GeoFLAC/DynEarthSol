@@ -7288,6 +7288,14 @@ static void check_uncovered_weights(const Variables &var, int e, double volume, 
     }
 }
 
+static void report_overlap_cell(const char *kind, int id, ConstArrayIndirectAccessor x, double contribution)
+{
+    std::fprintf(stderr, "%s %d %.17g", kind, id, contribution);
+    for (int j=0; j<NODES_PER_ELEM; ++j)
+        for (int d=0; d<NDIMS; ++d) std::fprintf(stderr, " %.17g", x[j][d]);
+    std::fputc('\n', stderr);
+}
+
 void ContentRemap::project_cell(const Param &param, Variables &var, DonorFields &donors, const CellTransfer &transfer_cells,
                                 int e, const std::vector<CellOverlap> &overlaps, double covered_volume, std::vector<PoreOverlap> &pores)
 {
@@ -7298,9 +7306,16 @@ void ContentRemap::project_cell(const Param &param, Variables &var, DonorFields 
     const bool transfer_porosity = !donors.porosity.empty();
     pores.clear();
     const double volume = (*var.volume)[e];
-    if ((transfer_porosity || transfer_cells || transfer_heat || transfer_plastic) && covered_volume - volume > 1e-9 * volume)
-        die(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
-                                                : "Overlapping donor cells in field remapping.");
+    if ((transfer_porosity || transfer_cells || transfer_heat || transfer_plastic) &&
+        overlap_exceeds_cell_volume(covered_volume, volume)) {
+        report_overlap_cell("Target", e, var.coord->view_const((*var.connectivity)[e]), volume);
+        for (const auto &row : overlaps)
+            report_overlap_cell("Donor", row.donor, donors.coordinates.view_const(donors.connectivity[row.donor]),
+                                row.intersection.volume);
+        die_error(EXIT_MESH_QUALITY, transfer_porosity ? "Overlapping donor cells in porosity remapping."
+                                                      : "Overlapping donor cells in field remapping.",
+                  " Target ", e, ", donors ", overlaps.size(), ", relative excess ", (covered_volume-volume)/volume, ".");
+    }
     const double uncovered = std::max(volume - covered_volume, 0.0);
     if (transfer_matrix_fluid) dual_porosity_overlap[e].uncovered_volume = uncovered;
     const auto porosity = project_porosity(param, var, donors, transfer_cells, e, overlaps, covered_volume, uncovered, pores);
