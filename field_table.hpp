@@ -405,6 +405,8 @@ constexpr int slow_updates_interval = 10;
                                                                                                                                         "") \
  F(bottom_strain_jump,           scratch(STEP, RESET),                                                param.bc.has_winkler_bottom_restore, \
                                                                                                                                         "") \
+ F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.bc.has_winkler_bottom_restore, \
+                                                                                                                                        "bottom inflow") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \

@@ -18,7 +18,8 @@
 #define FILE_REVISION 5
 // Revision of the data that a restart reads, within one FILE_REVISION: each file's
 // "restart_revision" attribute, which only a restart checks. Bump it when a restart reads a
-// new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
+// new record, or another meaning from one, but not for a record that only an optional feature
+// writes and whose absence means that it was off; a new FILE_REVISION sets it back to 0.
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
 // 3: mixture version and the mixed-frame pore coordinate.

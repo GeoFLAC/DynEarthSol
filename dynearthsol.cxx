@@ -1087,7 +1087,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         // for surface marker correction after surface processes
         bin.read_array(*var.surfinfo.dhacc, "dhacc");
-        if (!param.bc.has_winkler_bottom_restore)
+        if (var.bottom_inflow) {
+            // The frame of a run without the restored bottom holds none.
+            if (bin.has_array("bottom inflow")) bin.read_array(*var.bottom_inflow, "bottom inflow");
+        } else
             for (int n : *var.bnodes[iboundz0])
                 if ((*var.surfinfo.dhacc)[n] != 0. && !((*var.bcflag)[n] & BOUNDZ1))
                     die(EXIT_IO_RESTART, "The markers have not followed the restored bottom of this frame yet. "

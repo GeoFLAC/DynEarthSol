@@ -1596,6 +1596,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(ids, "dv surface acc facets");
     }
     bin.write_point_array(*var.surfinfo.dhacc, "dhacc");
+    if (var.bottom_inflow) bin.write_point_array(*var.bottom_inflow, "bottom inflow");
 
     bin.write_cell_array(*var.volume_old, "volume_old");
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");

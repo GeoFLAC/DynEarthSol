@@ -1623,6 +1623,7 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const int n = elems.size();
+    const double plane = -param.mesh.zlength;   // of the restored bottom
     Barycentric_transformation bary(elems, *var.coord, *var.connectivity, volume);
 
     array_t coord0s(n*NODES_PER_ELEM, 0.);
@@ -1664,7 +1665,7 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
     }
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,elems,coord0s,bary,markers_in_elem) firstprivate(n) reduction(+:nchange)
+    #pragma omp parallel for default(none) shared(var,elems,coord0s,bary,markers_in_elem) firstprivate(n,plane) reduction(+:nchange)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nchange) async
     for (int i=0; i<n;i++) {
@@ -1673,16 +1674,28 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
         int nmarker = markers.size();
         for (int j=0; j<nmarker;j++) {
             int m = markers[j];
-            (*_tmp)[m] = 0.;
+            (*_tmp)[m] = 0.;    // 1: no longer in this element; 2: its rock has left the domain
             double m_coord[NDIMS], new_eta[NDIMS];
             for (int k=0; k<NDIMS; k++) {
                 m_coord[k] = 0.;
                 for (int l=0; l<NODES_PER_ELEM; l++)
                     m_coord[k] += (*_eta)[m][l] * coord0s[i*NODES_PER_ELEM+l][k];
             }
+            // A marker below the top of the rock that entered last is in rock that has left. The bottom
+            // nodes of the element give that top; where rock enters at one and leaves at another, it is
+            // slightly too high.
+            double above = 0;
+            for (int l=0; l<NODES_PER_ELEM; l++) {
+                const int n0 = (*var.connectivity)[e][l];
+                if (var.bottom_inflow && ((*var.bcflag)[n0] & BOUNDZ0))
+                    above += (*_eta)[m][l] * (m_coord[NDIMS-1] - plane - (*var.bottom_inflow)[n0]);
+            }
             // check if the marker is still in original element
             bary.transform(m_coord,i,new_eta);
-            if (bary.is_inside(new_eta)) {
+            if (above < 0) {
+                (*_tmp)[m] = 2.;
+                ++nchange;
+            } else if (bary.is_inside(new_eta)) {
                 set_eta(m, new_eta);
             } else {
                 ++(*_tmp)[m];
@@ -1720,10 +1733,10 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
                             m_coord[k] += (*_eta)[m][l] * coord0s[i*NODES_PER_ELEM+l][k];
                     }
 
-                    int inc, new_elem;
+                    int inc = 0, new_elem = e;
                     int mat = (*_mattype)[m];
-                    // find new element of the marker
-                    remap_marker(var,m_coord,e,new_elem,new_eta,inc);
+                    // find new element of the marker, unless its rock has left
+                    if ((*_tmp)[m] < 2.) remap_marker(var,m_coord,e,new_elem,new_eta,inc);
 
                     local_updates.emplace_back(m, e, new_elem, inc);
 
@@ -1794,7 +1807,7 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
 }
 
 
-void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volume, const double_vec& dhacc,
+void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volume,
                                    int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -1805,7 +1818,7 @@ void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volum
         double rise = 0;
         for (int k = 0; k < NODES_PER_FACET; ++k) {
             nodes[k] = conn[NODE_OF_FACET[f][k]];
-            rise -= dhacc[nodes[k]] / NODES_PER_FACET;
+            rise += (*var.bottom_inflow)[nodes[k]] / NODES_PER_FACET;
         }
         if (rise <= 0) continue;
         ConstArrayIndirectAccessor facet = var.coord->view_const(nodes);

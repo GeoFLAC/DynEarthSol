@@ -2519,8 +2519,8 @@ static bool is_inverted(ConstArrayIndirectAccessor c)
 // and the temperature of the rock now at its place. With outflow they come from the element above the
 // node; rock that enters has the node's displacement and temperature. An insulated bottom takes the
 // temperature of a remesh instead (legacy_bottom_temperature). The moves go to var.ntmp, for this
-// step's element correction, and to dhacc, for the markers. volume_old must hold the present volumes
-// of the elements (save_boundary_volumes).
+// step's element correction, and to dhacc and bottom_inflow, for the markers. volume_old must hold the
+// present volumes of the elements (save_boundary_volumes).
 static void restore_bottom_nodes(const Param& param, const Variables& var)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -2582,6 +2582,8 @@ static void restore_bottom_nodes(const Param& param, const Variables& var)
             ConstElemCacheAccessor change = (*var.tmp_result)[i];
             (*var.coord)[n][NDIMS-1] = plane;
             (*var.surfinfo.dhacc)[n] += (*var.ntmp)[n];
+            // Rock that leaves takes the rock that entered last with it.
+            (*var.bottom_inflow)[n] = std::max(0., (*var.bottom_inflow)[n] - (*var.ntmp)[n]);
             for (int d = 0; d < NDIMS; ++d) (*var.coord0)[n][d] += change[d];
             double fixed;
             if (prescribed_temperature(param, var, n, fixed)) continue;
@@ -2646,9 +2648,9 @@ static bool boundary_moves_pending(const Variables& var)
 }
 
 // At a mesh check or before a remesh: puts the markers of the boundary elements back at their places
-// in the rock, from the moves that dhacc accumulates, deletes those left outside, and adds markers for
-// the new rock: sediment for the deposited volume, which edvacc_surf accumulates, and the inflow at
-// the bottom.
+// in the rock, from the moves that dhacc accumulates, deletes those whose rock is or was outside, and
+// adds markers for the new rock: sediment for the deposited volume, which edvacc_surf accumulates, and
+// the inflow at the bottom (bottom_inflow).
 static void correct_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
                                      const double_vec& volume, std::vector<MarkerSet*> &markersets,
                                      int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
@@ -2671,7 +2673,7 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
         markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                          edvacc, elemmarkers, markers_in_elem);
     if (param.bc.has_winkler_bottom_restore) {
-        markersets[0]->add_inflow_markers(var, volume, dhacc, elemmarkers, markers_in_elem);
+        markersets[0]->add_inflow_markers(var, volume, elemmarkers, markers_in_elem);
         // Not before: the rock that entered takes the marker density of its element.
         markersets[0]->replenish_boundary_markers(param, var, elems, var.ntop_elems, var.nboundary_elems);
     }
@@ -2680,8 +2682,10 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
         #pragma omp parallel for default(none) shared(var, dhacc) if(var.nnode >= min_threaded_loop)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-        for (int n=0; n<var.nnode; n++)
+        for (int n=0; n<var.nnode; n++) {
             dhacc[n] = 0.;
+            if (var.bottom_inflow) (*var.bottom_inflow)[n] = 0.;
+        }
     }
 }
 

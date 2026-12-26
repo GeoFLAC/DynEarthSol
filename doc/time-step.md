@@ -426,8 +426,16 @@ with the element density $\rho_e$ of the Winkler traction, which keeps the nodal
 lithostatic column in balance. Rock that enters dilutes the total and the plastic strain by the ratio
 of old to new volume. At each quality check, the markers of these elements are corrected with those
 of the surface: a marker below the plane is deleted, and the rock that entered gets markers of its
-element's material at its element's marker density (`add_inflow_markers()`). The averaged velocity
-and strain rate of a frame leave out the moves and the dilution by the restore.
+element's material at its element's marker density (`add_inflow_markers()`). Where rock leaves and
+then enters between two checks, the rock that enters is new for the markers too, as for the strain:
+each bottom node keeps the thickness of the rock that entered last,
+
+$$
+h \leftarrow \max(0,\, h - d) ,
+$$
+
+and the check replaces the markers in that layer. The averaged velocity and strain rate of a frame
+leave out the moves and the dilution by the restore.
 
 Every 10 steps, the phase changes convert the material of markers that cross a
 pressure–temperature reaction boundary (for example, oceanic crust to eclogite, or mantle to

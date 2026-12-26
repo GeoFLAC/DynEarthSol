@@ -3290,6 +3290,7 @@ void create_boundary_elems(const Param& param, Variables& var)
     std::copy(bottom.begin(), bottom.end(),
               std::copy(var.top_elems->begin(), var.top_elems->end(), var.boundary_elems->begin()));
     renew(var.bottom_strain_jump, bottom.size(), 0.);
+    renew(var.bottom_inflow, var.nnode, 0.);
     var.nboundary_elems = var.boundary_elems->size();
     var.nbottom_nodes = var.bnodes[iboundz0]->size();
 }

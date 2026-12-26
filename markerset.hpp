@@ -37,9 +37,9 @@ public:
                                  int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
                             int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
-    // Markers for the rock that entered through the restored bottom since the last mesh check, whose
-    // thickness is -DHACC at the bottom nodes. Goes after correct_boundary_marker().
-    void add_inflow_markers(const Variables& var, const double_vec& volume, const double_vec& dhacc,
+    // Markers for the rock that entered through the restored bottom since the last mesh check
+    // (var.bottom_inflow). Goes after correct_boundary_marker(), which deletes the others there.
+    void add_inflow_markers(const Variables& var, const double_vec& volume,
                             int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     // Refills those of the elements FIRST to LAST-1 of ELEMS that hold fewer than
     // markers.min_num_markers_in_element. EMI: the deleted sediment markers of each top element.

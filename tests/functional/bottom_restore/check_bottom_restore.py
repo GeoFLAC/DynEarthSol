@@ -4,9 +4,9 @@
     check_bottom_restore.py EXE OUT --ndims 2|3
 
 The side walls of the box of box.cfg move apart, so rock enters through the bottom, or together, so
-rock leaves. Its plastic strain is 1 everywhere at the start. A restore that inverts an element must
-stop the run. In 2D also: the walls turn around between two mesh checks, and a run is restarted
-there, with the same mesh check interval and with one that puts a mesh check on the restarted step.
+rock leaves, or turn around between two mesh checks. Its plastic strain is 1 everywhere at the start. A
+restore that inverts an element must stop the run. In 2D also: a run is restarted between two mesh
+checks, with the same mesh check interval and with one that puts a mesh check on the restarted step.
 """
 import argparse
 from pathlib import Path
@@ -38,7 +38,8 @@ def config(name, dim, **changes):
 def frame(out, name, number, dim):
     data = checkpoint_arrays(out/f'{name}.save.{number:06d}', (
         'coordinate', 'connectivity', 'coord0', 'velocity averaged', 'strain-rate averaged', 'plastic strain',
-        'dhacc', 'markerset.id', 'markerset.elem', 'markerset.genesis', 'markerset.coord'))
+        'stress', 'dhacc', 'bottom inflow', 'markerset.id', 'markerset.elem', 'markerset.genesis', 'markerset.mattype',
+        'markerset.coord'))
     for key in ('coordinate', 'coord0', 'velocity averaged', 'markerset.coord'):
         data[key] = data[key].reshape(-1, dim)
     data['connectivity'] = data['connectivity'].reshape(-1, dim+1)
@@ -47,6 +48,23 @@ def frame(out, name, number, dim):
     data['bottom'] = np.abs(x[:, -1]+DEPTH) < 1
     data['volume'] = simplex_volumes(x, data['connectivity'])
     return data
+
+
+def check_deviator(data, dim, speed):
+    """The deviatoric stress of the pure shear, 2 eta times the strain rate, holds in every element."""
+    stress = data['stress'].reshape(len(data['connectivity']), -1)
+    deviator = 4*1e20*2*speed/np.ptp(data['coordinate'][:, 0])
+    found = stress[:, 0]-stress[:, dim-1]
+    assert np.allclose(found, deviator, rtol=.03, atol=0), (found.min(), found.max(), deviator)
+
+
+def bottom_markers(data, dim):
+    """The markers of the whole box at the density of the elements at the bottom."""
+    conn = data['connectivity']
+    cell = np.flatnonzero(data['bottom'][conn].sum(axis=1) == dim)
+    area = facet_areas(data['coordinate'][[row[data['bottom'][row]] for row in conn[cell]]])
+    density = np.bincount(data['markerset.elem'], minlength=len(conn))[cell]/data['volume'][cell]
+    return np.average(density, weights=area)*data['volume'].sum()
 
 
 def check_flow(exe, out, dim, name, speed):
@@ -60,7 +78,7 @@ def check_flow(exe, out, dim, name, speed):
     rate = 2*speed/length
 
     assert bottom.sum() > dim and np.all(x[bottom, -1] == -DEPTH)
-    assert last['dhacc'].any() == False     # the last step is a mesh check
+    assert not last['dhacc'].any() and not last['bottom inflow'].any()  # the last step is a mesh check
     # The averages hold the flow, and nothing of the restore. After a remesh the box bobs a little on
     # its foundation, so the velocity is that against the top.
     upward = last['velocity averaged'][:, -1]
@@ -68,6 +86,7 @@ def check_flow(exe, out, dim, name, speed):
     assert np.allclose(flow, rate*DEPTH, rtol=.03, atol=0), (flow.min(), flow.max(), rate*DEPTH)
     strain_rate = last['strain-rate averaged'][:, dim-1]
     assert np.allclose(strain_rate, -rate, rtol=.03, atol=0), (strain_rate.min(), strain_rate.max(), -rate)
+    check_deviator(last, dim, speed)
     # The rock at the bottom came from there. Rock that enters keeps the height it entered with in
     # coord0, so it lacks the strain that the rock below the box would have had.
     height = -DEPTH*(np.log(stretch) if speed > 0 else stretch-1)
@@ -86,11 +105,7 @@ def check_flow(exe, out, dim, name, speed):
     # Genesis 1 is also that of the few markers with which a remesh refills an element.
     height = last['markerset.coord'][last['markerset.genesis'] == 1, -1]
     layer = height[height < -DEPTH/stretch+PLACE]
-    conn = first['connectivity']
-    cell = np.flatnonzero(first['bottom'][conn].sum(axis=1) == dim)
-    area = facet_areas(first['coordinate'][[row[first['bottom'][row]] for row in conn[cell]]])
-    density = np.bincount(first['markerset.elem'], minlength=len(conn))[cell]/first['volume'][cell]
-    expected = np.average(density, weights=area)*first['volume'].sum()*max(stretch-1, 0)
+    expected = bottom_markers(first, dim)*max(stretch-1, 0)
     assert abs(len(layer)-expected) <= .1*expected and len(height)-len(layer) < 1e-3*len(start), \
         (len(height), len(layer), expected)
     plastic = [(f['plastic strain']*f['volume']).sum() for f in (first, last)]
@@ -211,29 +226,48 @@ def check_few_markers(exe, out, dim):
     assert refilled > 0 and entered[1] == entered[4], entered
 
 
-def check_turn(exe, out):
-    """In and out again before the mesh check: the elements see both, the markers the net move."""
-    steps = 10000
-    cfg = config('turn', 2, sim__max_steps=steps, sim__output_step_interval=steps, sim__info_display_step_interval=steps,
-                 mesh__quality_check_step_interval=steps, control__fixed_dt=8e7)
-    half = steps/2*8e7
-    year = 365.2422*86400
-    for wall in ('x0', 'x1'):
-        cfg['bc'].update({f'num_vbc_period_{wall}': '2', f'vbc_period_{wall}_time_in_yr': f'[{half/year}, {half/year}]',
-                          f'vbc_period_{wall}_ratio': '[1, -1]'})
-    run_des(exe, out, 'turn', cfg)
-    first, last = frame(out, 'turn', 0, 2), frame(out, 'turn', 1, 2)
+def check_turn(exe, out, dim, name, first_speed):
+    """The walls turn around halfway to the only mesh check: rock enters and leaves again, or leaves and other
+    rock enters. The lowest 200 m are of a second material with the same properties."""
+    steps, dt = 10000, 8e7
+    cfg = config(name, dim, sim__max_steps=steps, sim__output_step_interval=steps, sim__info_display_step_interval=steps,
+                 mesh__quality_check_step_interval=steps, control__fixed_dt=dt, ic__mattype_option='1',
+                 ic__num_mattype_layers='2', ic__layer_mattypes='[0, 1]', ic__mattype_layer_depths='[0.99]',
+                 mat__num_materials='2')
+    turn_around(cfg, steps*dt, first_speed)
+    run_des(exe, out, name, cfg)
+    first, last = frame(out, name, 0, dim), frame(out, name, 1, dim)
     x, conn = last['coordinate'], last['connectivity']
     assert np.isclose(np.ptp(x[:, 0]), LENGTH, rtol=1e-3), np.ptp(x[:, 0])
     assert np.all(x[last['bottom'], -1] == -DEPTH)
-    rise = DEPTH*np.log(1+2*SPEED*half/LENGTH)
+    check_deviator(last, dim, -first_speed)
+    turn = 1+first_speed*steps*dt/LENGTH    # the stretch halfway
+    # Each element saw the rock that entered, first or last.
     height = simplex_gradients(x, conn)[:, :, -1]*last['bottom'][conn]      # d(growth)/d(rise)
-    expected = np.exp(height.sum(axis=1)*rise)
-    print(f'2D turn: {rise:.0f} m of rock in and out, plastic strain {last["plastic strain"].min():.3f} '
-          f'(exact {expected.min():.3f}), markers {len(first["markerset.id"])} -> {len(last["markerset.id"])}')
+    expected = np.exp(height.sum(axis=1)*DEPTH*abs(np.log(turn)))
     assert expected.min() < .9 and np.allclose(last['plastic strain'], expected, rtol=0, atol=.02)
-    kept = np.isin(first['markerset.id'], last['markerset.id']).sum()
-    assert kept > .99*len(first['markerset.id']), kept
+    # The rock that left is gone, and what entered last is new, though the net move is zero.
+    plane = -DEPTH*min(turn, 1)
+    start = first['markerset.coord'][:, -1]
+    kept = np.isin(first['markerset.id'], last['markerset.id'])
+    new = last['markerset.genesis'] == 1
+    entered = bottom_markers(first, dim)*(1-min(turn, 1))
+    second = first['markerset.mattype'] == 1
+    print(f'{dim}D {name}: {DEPTH*abs(turn-1):.0f} m of rock, plastic strain {last["plastic strain"].min():.3f} (exact '
+          f'{expected.min():.3f}), markers {len(start)} -> {kept.sum()} + {new.sum()} (exact {(start > plane).sum()} + '
+          f'{entered:.0f}), {(kept & second).sum()} of {second.sum()} in the lowest layer')
+    wrong = kept != (start > plane)
+    assert not np.any(wrong & (abs(start-plane) > PLACE)), start[wrong]
+    assert abs(new.sum()-entered) <= .05*entered+1e-3*len(start), (new.sum(), entered)
+    assert (last['markerset.mattype'] == 1).sum() == (kept & second).sum()
+
+
+def turn_around(cfg, time, speed):
+    """Let the walls move apart at SPEED for the first half of TIME, and together for the second."""
+    half = time/2/(365.2422*86400)
+    for wall, sign in (('x0', -1), ('x1', 1)):
+        cfg['bc'].update({f'vbc_val_{wall}': str(sign*speed), f'num_vbc_period_{wall}': '2',
+                          f'vbc_period_{wall}_time_in_yr': f'[{half}, {half}]', f'vbc_period_{wall}_ratio': '[1, -1]'})
 
 
 def check_restart(exe, out):
@@ -252,8 +286,23 @@ def check_restart(exe, out):
         assert not different, different
     print(f'2D restart with {-pending:.1f} m pending: the same bytes, {log.count("Remeshing starts")} remeshes')
 
-    resumed['bc']['has_winkler_bottom_restore'] = 'no'
-    run = run_des(exe, out, 'resumed', resumed, check=False)
+
+def check_restart_turn(exe, out):
+    """The same after rock has left, while other rock enters, up to a mesh check at zero net move."""
+    steps, dt = 6000, 8e7
+    cfg = config('back', 2, sim__is_outputting_averaged_fields='no', sim__max_steps=steps, sim__output_step_interval=1500,
+                 mesh__quality_check_step_interval=steps, control__fixed_dt=dt)
+    turn_around(cfg, steps*dt, -SPEED)
+    run_des(exe, out, 'back', cfg)
+    cfg['sim'].update(modelname='resumed-back', is_restarting='yes', restarting_from_modelname='back',
+                      restarting_from_frame='3')
+    run_des(exe, out, 'resumed-back', cfg)
+    different = physical_differences(*(fields(out/f'{n}.save.000004') for n in ('back', 'resumed-back')))
+    assert not different, different
+    print('2D restart while other rock enters: the same bytes')
+
+    cfg['bc']['has_winkler_bottom_restore'] = 'no'
+    run = run_des(exe, out, 'resumed-back', cfg, check=False)
     assert run.returncode == 22 and 'have not followed the restored bottom' in run.stdout, run.returncode
 
 
@@ -322,8 +371,10 @@ if __name__ == '__main__':
     check_flow(exe, out, args.ndims, 'apart', SPEED)
     check_flow(exe, out, args.ndims, 'together', -SPEED)
     check_few_markers(exe, out, args.ndims)
+    check_turn(exe, out, args.ndims, 'in-out', SPEED)
+    check_turn(exe, out, args.ndims, 'out-in', -SPEED)
     check_inverted(exe, out, args.ndims)
     if args.ndims == 2:
-        check_turn(exe, out)
         check_restart(exe, out)
+        check_restart_turn(exe, out)
         check_restart_remesh(exe, out)
