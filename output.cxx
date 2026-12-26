@@ -885,7 +885,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     write_pore_history(bin, param_, var);
     if (param_.control.has_hydraulic_diffusion)
         bin.write_point_array(*var.pending_pressure_drop, "pending pore pressure increment");
-    if (param_.control.hydraulic_dt_multiplier > 1)
+    if (param_.control.hydraulic_dt_multiplier != 1)
         bin.write_scalar(param_.control.hydraulic_dt_multiplier, "hydraulic timestep ratio");
     write_prescribed_slip_checkpoint(param_, var, bin);
     if (param_.control.has_PT) {

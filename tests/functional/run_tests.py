@@ -50,7 +50,7 @@ TESTS = [
     ('2', 'mass: repeated-remap', MASS + 'repeated-remap'),
     ('23', 'recovery of the pores', 'python3 hydromechanics/check_recovery.py {exe} {out}'),
     *(('23', f'mass: {case}', MASS + case) for case in (
-        'unsaturated-remap', 'long-substeps', 'pore-cycle', 'mass', 'surface', 'biot-limit', 'opening-heat', 'opening',
+        'unsaturated-remap', 'long-substeps', 'pore-cycle', 'mass', 'surface', 'local-steps', 'biot-limit', 'opening-heat', 'opening',
         'unsaturated', 'relaxed-opening', 'unsaturated-flux')),
     ('2', 'coupled RSF shear heat and pore pressure',
      'python3 hydromechanics/check_heat_restart.py {exe} {out} --study --coupled'),

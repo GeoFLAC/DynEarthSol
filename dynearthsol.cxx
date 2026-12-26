@@ -1216,7 +1216,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     int saved_ratio = 1;
     if (bin.has_array("hydraulic timestep ratio"))
         bin.read_scalar(saved_ratio, "hydraulic timestep ratio");
-    if (saved_ratio < 1) die(EXIT_IO_RESTART, "Invalid hydraulic timestep ratio in checkpoint.");
+    if (saved_ratio < 0) die(EXIT_IO_RESTART, "Invalid hydraulic timestep ratio in checkpoint.");
     dt_controls_changed |= saved_ratio != param.control.hydraulic_dt_multiplier;
 
     const bool has_saved_speed = bin.has_array("max_vbc_val");
@@ -1238,9 +1238,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     const bool wave_limit_changed = saved_drained_limit != hydraulic_uses_drained_wave_limit(param);
 
     // Build the mass with the same velocity scale used to select the next interval.
-    if (dt_controls_changed || velocity_boundary_changed || hydraulic_order_changed || wave_limit_changed ||
-        (param.control.use_global_velocity_scaling && !param.control.has_PT)) {
+    if (dt_controls_changed || velocity_boundary_changed || hydraulic_order_changed || wave_limit_changed) {
         var.dt = compute_dt(param, var);
+    }
+    else if (param.control.use_global_velocity_scaling && !param.control.has_PT) {
+        // Refresh the velocity scale without losing a cutback selected by
+        // the previous coupled step. Its transient rates are no longer live.
+        const double limit = compute_dt(param, var);
+        var.dt = hydraulic_adaptive_step(param,var) ? std::min(var.dt,limit) : limit;
     }
     else if ((!has_saved_speed || old_mixture) && param.control.fixed_dt == 0) {
         // The velocity scale or the mixed stiffness may have changed.
@@ -1437,6 +1442,14 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
         }
     }
     return min_quality;
+}
+
+static void prepare_next_coupled_step(const Param &param, Variables &var, HydraulicStep &hydraulic_step)
+{
+    const bool automatic = hydraulic_coupling_control(param,var);
+    var.dt = compute_dt(param,var,automatic ? &hydraulic_step : nullptr);
+    compute_mass(param,var,var.max_vbc_val,*var.volume_n,*var.mass,*var.tmass,
+                 *var.nodal_pressure_storage,*var.ymass,*var.tmp_result);
 }
 
 static inline void update_explicit_motion(const Param &param, Variables &var, bool apply_velocity_bc)
@@ -1879,9 +1892,7 @@ int main(int argc, const char* argv[])
                                param.mat.is_plane_strain ? var.stressyy : nullptr);
                 update_explicit_motion(param, var, /*apply_velocity_bc=*/true);
             }
-            var.dt = compute_dt(param,var);
-            compute_mass(param,var,var.max_vbc_val,*var.volume_n,*var.mass,*var.tmass,
-                         *var.nodal_pressure_storage,*var.ymass,*var.tmp_result);
+            prepare_next_coupled_step(param, var, hydraulic_step);
             dt_chosen = true;
         }
 

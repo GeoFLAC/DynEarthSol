@@ -32,7 +32,7 @@ from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from unsaturated_reference import SaturationLaw, retention_pressure
 from des_case import expect_exit, reset_boundaries, run_des, run_model, write_json, write_poly
 from des_test_utils import (compare_continuation, edit_checkpoint, facet_areas, lumped_volumes,
-                            probe_interpolation, simplex_gradients, simplex_volumes)
+                            probe_interpolation, simplex_gradients, simplex_heights, simplex_volumes)
 
 
 def write_summary(output, result):
@@ -57,6 +57,321 @@ def configuration():
                       alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',
                       therm_cond='[0]',hydraulic_perm='[0]')
     return cfg
+
+
+def local_steps_check(exe, out, timeout=600):
+    """Check both explicit integrators against independent P1 mass transport."""
+    out.mkdir()
+    results = {'automatic': layered_timestep(exe, out, timeout)}
+    for name in ('fast-block', 'isolated', 'separated', 'connected', 'small-gradient', 'drift',
+                 'hydrostatic-drift'):
+        results[name] = fast_pressure_check(exe, out, timeout, name)
+    results['coupled'] = coupled_timestep(exe, out/'coupled', timeout)
+    for name, dt in [('local', '.0015'), ('stabilized', '.005')]:
+        results[name] = layered_transport(exe, out, name, dt, timeout)
+    # A constant pressure needs no transient damping.
+    results['steady'] = layered_transport(exe, out, 'steady', '.004', timeout, jump=0)
+    # Smaller pressure perturbation, same diffusion operator and mechanical step.
+    results['smooth'] = layered_transport(exe, out, 'smooth', '.005', timeout, jump=1000)
+    results['settled'] = layered_transport(exe, out, 'settled', '.004', timeout, jump=1000)
+    results['stiff'] = layered_transport(exe, out, 'stiff', '.020', timeout, jump=1000)
+    # Hydrostatic pressure across the column equals one fluid bulk modulus.
+    results['gravity'] = layered_transport(exe, out, 'gravity', '.020', timeout, jump=1000, gravity=1000.)
+    results['wave-flow'] = layered_transport(exe, out, 'wave-flow', '0', timeout, jump=1000)
+    draining_history(exe, out/'draining', timeout)
+    check_opening_tip(exe, out/'startup', timeout, stiff=True)
+    # With less supply, the 2D corner stays vented and the 3D corner
+    # fills during Euler startup without a rejected polynomial.
+    check_opening_tip(exe, out/'slower-inlet', timeout, stiff=True, slower=True)
+    return write_summary(out, results)
+
+
+def fast_pressure_check(exe, out, timeout, name='fast-block'):
+    """A small saturated diffusion block with two fixed pressure reservoirs."""
+    cfg = configuration()
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5')
+    cfg['control'].update(fixed_dt='.01', has_PT='false')
+    cfg['debug'] = {'dt': 'true'}
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='50000')
+    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]')
+    cfg['bc'].update(hbc_x0='2', hbc_val_x0='30000', hbc_x1='2', hbc_val_x1='60000')
+    gravity = 0.
+    if name == 'hydrostatic-drift':
+        # Perturb a one-metre hydrostatic column by 100 Pa at its base.
+        gravity = 1000.
+        bulk = literal_eval(cfg['mat']['fluid_bulk_modulus'])[0]
+        density = literal_eval(cfg['mat']['fluid_rho0'])[0]
+        bottom = -bulk*math.log1p(-density*gravity/bulk)
+        cfg['control'].update(gravity=str(gravity), fixed_dt='.2', characteristic_speed='1e-12')
+        cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='0')
+        cfg['bc'].update(hbc_x0='0', hbc_x1='0', hbc_val_x0='0', hbc_val_x1='0',
+                         hbc_z0='2', hbc_val_z0=str(bottom+100), hbc_z1='2', hbc_val_z1='0')
+    if name == 'drift':
+        # Density upwinding restricts the explicit residual even without
+        # gravity. A long interval requires repeated local windows.
+        cfg['control']['fixed_dt'] = '5'
+    if name == 'small-gradient':
+        # Keep the same fast diffusion with a nearly linear density response.
+        cfg['bc'].update(hbc_val_x0='49990', hbc_val_x1='50020')
+    if name == 'connected':
+        # One connected free region larger than the dense stencil budget.
+        cfg['mesh'].update(resolution='.125', smallest_size='.125', largest_size='.125')
+        cfg['control']['fixed_dt'] = '.000625'
+    if name == 'separated':
+        # Two saturated aquifers with distinct decay times. The zero
+        # conductance layer separates their free pressure unknowns.
+        cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
+        cfg['ic'].update(mattype_option='1', num_mattype_layers='3',
+                         layer_mattypes='[0,1,2]', mattype_layer_depths='[.25,.75]')
+        cfg['mat'].update(num_materials='3', hydraulic_perm='[1e-8,0,3e-9]')
+    if name == 'isolated':
+        # A no-flow buffer gives every conducting node the same saturated
+        # storage stencil, even with an initially intact bottom layer.
+        cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
+        cfg['ic'].update(mattype_option='1', num_mattype_layers='3', layer_mattypes='[0,1,2]',
+                         mattype_layer_depths='[.25,.75]', porosity_by_mattype='[.25,.25,0]')
+        cfg['mat'].pop('bulk_modulus_s')
+        cfg['mat'].update(num_materials='3', hydraulic_perm='[1e-8,0,0]', biot_coeff='[.98,.98,0]')
+    model = run_model(exe, out, cfg, name, timeout=timeout)
+    log = (out/f'{name}.log').read_text()
+    report = re.search(r'Hydraulic exponential stages at step 1: (\d+)', log)
+    assert report, log[-1600:]
+    updates = int(report[1])
+    if name == 'drift':
+        # This interval exceeded the former seven windows of eight stages.
+        assert updates > 7*8, updates
+    if name == 'small-gradient':
+        # Include a nonlinear flux refresh, without paying for seven RKL cycles.
+        assert 1 < updates < 7, updates
+    ref = Transport(model, model.read_field(0,'permeability')[:,None])
+    if name == 'hydrostatic-drift':
+        z = ref.x[:,-1]
+        ref.fixed = np.isclose(z,-1) | np.isclose(z,0)
+        # The common gravity load must not dictate many local windows.
+        assert updates <= 7*8 and 'retry at step' not in log, updates
+    if name == 'connected':
+        assert 'Hydraulic matrix-free degree' in log, log[-1600:]
+    if name in ('separated', 'connected'):
+        blocks = re.search(r'Hydraulic exponential stages at step 1: \d+ \((\d+) rows\) in (\d+) blocks', log)
+        active = np.unique(ref.conn[model.read_field(0,'permeability') > 0])
+        expected = 2 if name == 'separated' else 1
+        assert blocks and int(blocks[2]) == expected, log[-1600:]
+        assert int(blocks[1]) == np.count_nonzero(~ref.fixed[active])
+    if name == 'isolated':
+        active = np.unique(ref.conn[model.read_field(0,'permeability') > 0])
+        assert np.any(ref.phi0 == 0)
+        np.testing.assert_array_equal(ref.phi0[np.isin(ref.conn,active).any(axis=1)], .25)
+        ref.fixed |= ~np.isin(np.arange(ref.nn), active)
+    assert np.count_nonzero(~ref.fixed) >= 2
+    def rhs(t, p):
+        _, slope, _, motion = ref.state(p, ref.t0, t/ref.duration)
+        _, flux = ref.darcy_fluxes(p, ref.t0, gravity=gravity)
+        rate = (ref.scatter(-flux.sum(axis=2))-motion)/slope
+        rate[ref.fixed] = 0
+        return rate
+    pattern = None
+    if name == 'connected':
+        # Only vertices of a common element enter each reference row.
+        from scipy.sparse import coo_matrix
+        i,j = np.broadcast_arrays(ref.conn[:,:,None],ref.conn[:,None,:])
+        pattern = coo_matrix((np.ones(i.size),(i.ravel(),j.ravel())),shape=(ref.nn,ref.nn)).tocsc()
+    solution = solve_ivp(rhs, (0.,ref.duration), ref.p0, method='Radau', rtol=1e-10, atol=1e-6,
+                         jac_sparsity=pattern)
+    assert solution.success
+    pressure = model.read_field(1,'pore pressure')
+    error = float(np.max(abs(pressure-solution.y[:,-1])))
+    if name == 'hydrostatic-drift':
+        assert error < 1.e-4*100, error
+    else:
+        assert error < 1.e-4*np.ptp(ref.p0[active] if name == 'isolated' else ref.p0), error
+    defect = float(abs(model.read_field(1,'fluid mass balance')[-1]))
+    assert defect < 1e-10*model.read_field(0,'fluid mass').sum()
+    if name == 'separated':
+        # Both graphs persist while pressure changes their EOS tangents.
+        # A restart has no cached labels or response matrices.
+        cfg['sim'].update(max_steps='3', has_marker_output='true')
+        warm = run_model(exe, out, cfg, 'blocks', timeout=timeout)
+        cfg['sim'].update(is_restarting='true', restarting_from_modelname=warm.modelname,
+                          restarting_from_frame='1')
+        cold = run_model(exe, out, cfg, 'resumed', timeout=timeout)
+        assert compare_continuation(out, warm.modelname, cold) > 0
+    return dict(pressure_error_Pa=error, mass_defect=defect, exponential_updates=updates)
+
+
+def layered_timestep(exe, out, timeout):
+    """Place the most permeable layer away from the finest cells."""
+    cfg = configuration()
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    cfg['mesh'].update(meshing_option='2', meshing_elem_shape='0', resolution='.1', smallest_size='.01',
+                       largest_size='10', refined_zonez='[0,.35]')
+    cfg['control'].update(fixed_dt='0', has_PT='false', dt_fraction='1',
+                          characteristic_speed='1e-11', hydraulic_dt_multiplier='4')
+    cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.65]',
+                     num_mattype_layers='2')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-12,1e-10]', fluid_visc='[.001]')
+    model = run_model(exe, out, cfg, 'automatic', timeout=timeout)
+    h = simplex_heights(model.read_field(0,'coordinate'), model.read_field(0,'connectivity'))
+    k = model.read_field(0,'permeability')
+    storage = .25/1e8 + (.98-.25)/1e9
+    rate = k / (.001 * storage * h**2)
+    expected = 4 * .5 / rate.max()
+    separate = 4 * .5 * h.min()**2 * .001 * storage / k.max()
+    assert expected > 1.01*separate, (expected, separate)
+    actual = scan_frames(model.modelname)[1]['time']
+    np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=0)
+
+    # With no prescribed multiplier, the same rock and mesh should reach
+    # the undrained wave limit even when diffusion would stop much sooner.
+    stiffness = 4*2e7 + .25*(model.ndims+1)**2*.98**2/storage
+    speed = 1.e-6
+    wave = h.min()*math.sqrt(2e7/stiffness)/(1e5*speed)
+    assert wave > expected
+    cfg['control'].update(characteristic_speed=repr(speed), hydraulic_dt_multiplier='0')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
+    free = run_model(exe, out, cfg, 'wave', timeout=timeout)
+    np.testing.assert_allclose(free.time[1], wave, rtol=1.e-11, atol=0)
+    log = (out/'wave.log').read_text()
+    substeps = int(re.search(r'Finite-density transport: (\d+) substeps', log)[1])
+    assert substeps > 1
+    return dict(step_s=actual, separate_extrema_s=separate, wave_s=wave, substeps=substeps)
+
+
+def coupled_timestep(exe, out, timeout):
+    """Resolve an imposed traction with two-way pressure feedback."""
+    out.mkdir()
+    cfg = configuration()
+    cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5')
+    cfg['control'].update(has_PT='false', characteristic_speed='.001', damping_option='0',
+                          fixed_dt='0', dt_fraction='1')
+    cfg['bc'].update(vbc_z1='0', stress_bc_z1='3', stress_val_z1='-10000',
+                     hbc_z1='2', hbc_val_z1='0')
+    cfg['mat']['hydraulic_perm'] = '[1e-8]'
+    cfg['sim'].update(max_steps='18', output_step_interval='1', has_marker_output='true')
+    cfg['debug'] = {'dt': 'true'}
+    model = run_model(exe, out, cfg, 'loaded', timeout=timeout)
+    log = (out/'loaded.log').read_text()
+    rows = re.findall(r'Coupled step \d+: h=(\S+) ceiling=(\S+) stress=(\S+) volume=(\S+) next=(\S+)', log)
+    assert len(rows) == 18
+    h, ceiling, stress, volume, selected = np.asarray(rows, float).T
+    np.testing.assert_allclose(np.diff(model.time), h, rtol=1.e-12)
+    np.testing.assert_array_equal(selected[:-1], h[1:])
+    # Initially only the velocity changes. The ratio is the fraction
+    # of the longitudinal modulus supplied by undrained pressure.
+    feedback = .98**2/(.25/1.e8 + (.98-.25)/1.e9)
+    np.testing.assert_allclose(volume[0], feedback/(2.e7 + 4.e7/3 + feedback), rtol=1.e-10)
+    assert stress[0] == 0 and stress[1] > volume[1]
+    ratio = np.maximum(stress, volume)
+    factor = np.sqrt(.1*h/(ceiling*ratio))
+    np.testing.assert_allclose(selected, ceiling*np.clip(factor, .25, 1.), rtol=1.e-12)
+    assert selected[0] < ceiling[0] and np.any(selected[1:] == ceiling[1:])
+
+    # An explicit zero must preserve the default controller's saved cutback.
+    restart = copy.deepcopy(cfg)
+    restart['control']['hydraulic_dt_multiplier'] = '0'
+    restart['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
+                          restarting_from_frame='2', max_steps='4')
+    resumed = run_model(exe, out, restart, 'resumed', timeout=timeout)
+    assert compare_continuation(out, model.modelname, resumed) > 0
+
+    # Resolve the same elapsed time with both fields free to evolve.
+    # Two fixed refinements check the accuracy of the comparison itself.
+    reports = {}
+    for count in (72, 288):
+        cfg['sim'].update(max_steps=str(count), output_step_interval=str(count))
+        cfg['control']['fixed_dt'] = repr(float(model.time[-1]/count))
+        refined = run_model(exe, out, cfg, f'fixed-{count}', timeout=timeout)
+        np.testing.assert_allclose(refined.time[-1], model.time[-1], rtol=1.e-12)
+        reports[count] = refined
+    errors = {}
+    for field in ('pore pressure', 'stress', 'strain', 'velocity'):
+        fine = reports[288].read_field(reports[288].frames[-1], field)
+        scale = np.max(abs(fine))
+        assert scale > 0
+        coarse = reports[72].read_field(reports[72].frames[-1], field)
+        errors[field] = float(np.max(abs(model.read_field(model.frames[-1], field)-fine))/scale)
+        assert np.max(abs(coarse-fine)) < .03*scale and errors[field] < .1, errors
+    return errors
+
+
+def layered_transport(exe, out, name, dt, timeout, jump=30000, gravity=0.):
+    cfg = configuration()
+    steps = 2 if name in ('smooth','settled','stiff') else 1
+    cfg['sim'].update(max_steps=str(steps), output_step_interval='1')
+    cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
+    cfg['control'].update(fixed_dt=dt, has_PT='false')
+    if dt == '0':
+        cfg['control'].update(hydraulic_dt_multiplier='0', dt_fraction='.6')
+    cfg['debug'] = {'dt':'true'}
+    cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.25]',
+                     num_mattype_layers='2', porosity_by_mattype='[.25]', pore_pressure_value='50000')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='[.001]')
+    cfg['bc'].update(hbc_x0='2', hbc_val_x0=str(50000-jump), hbc_x1='2', hbc_val_x1=str(50000+jump))
+    if gravity:
+        cfg['control'].update(gravity=str(gravity), characteristic_speed='1e-12')
+        cfg['mat'].update(fluid_bulk_modulus='[1e6]', hydraulic_perm='[1e-8,1e-10]')
+    model = run_model(exe, out, cfg, name, timeout=timeout)
+    assert model.frames[-1] == steps
+    log = (out/f'{name}.log').read_text()
+    intervals = int(re.search(r'Hydraulic local intervals at step 1: (\d+)', log)[1])
+    assert intervals > 0, name
+    stabilized = re.search(r'Hydraulic RKL2 stages at step 1: [1-9]', log)
+    assert bool(stabilized) == (name != 'local'), name
+    cycles = [int(x) for x in re.findall(r'Hydraulic RKL2 cycles at step \d+: (\d+)', log)]
+    if gravity:
+        # The drift limit applies to each complete Legendre polynomial.
+        assert len(cycles) == 1 and cycles[0] > 7, cycles
+    if steps == 2:
+        # Clock grouping depends on the observed flux curvature and cost.
+        # Reject missing cycles or a return to Euler throughout the step.
+        assert len(cycles) == 2 and min(cycles) > 0, cycles
+        stages = [int(x) for x in re.findall(r'Hydraulic RKL2 stages at step \d+: (\d+)', log)]
+        assert len(stages) == 2 and all(s >= 3*n for s,n in zip(stages, cycles)), stages
+    k = model.read_field(0,'permeability')
+    assert k.max() > 50*k.min() > 0
+    defect = max(float(abs(model.read_field(i,'fluid mass balance')[-1])) for i in range(1, steps+1))
+    assert defect < 1e-10*model.read_field(0,'fluid mass').sum()
+    if jump == 0:
+        actual = model.read_field(1,'pore pressure')
+        assert cycles == [1], cycles
+        np.testing.assert_allclose(actual, 50000, rtol=1e-12)
+        return dict(intervals=intervals, mass_defect=defect)
+    ref = Transport(model,k[:,None])
+    if gravity:
+        ref.cell = Cell(fluid_bulk=1.e6)
+        assert np.max(abs(ref.de)) < 1e-12
+    if steps == 2:
+        # The first stress update starts at rest. All of the measured
+        # strain change therefore belongs to the second interval.
+        np.testing.assert_array_equal(model.read_field(0,'strain'), model.read_field(1,'strain'))
+        ref.duration = model.time[1]
+
+    def rhs(time, pressure):
+        _, slope, _, motion = ref.state(pressure, ref.t0, time/ref.duration)
+        _, flux = ref.darcy_fluxes(pressure, ref.t0, gravity=gravity)
+        rate = (ref.scatter(-flux.sum(axis=2))-motion)/slope
+        rate[ref.fixed] = 0
+        return rate
+    strain = ref.de
+    exact = ref.p0
+    error = 0.
+    for i in range(1, steps+1):
+        ref.de = strain if i == steps else np.zeros_like(strain)
+        solution = solve_ivp(rhs, (0.,ref.duration), exact, method='DOP853',
+                             first_step=ref.duration/256, rtol=1e-10, atol=1e-6)
+        assert solution.success
+        exact = solution.y[:,-1]
+        slow = (~ref.fixed) & (ref.x[:,-1] < -.5)
+        assert np.max(abs(exact[slow]-ref.p0[slow])) > jump/3000
+        actual = model.read_field(i,'pore pressure')
+        error = max(error, float(np.max(abs(actual-exact))))
+    if name == 'stiff':
+        assert cycles[1] < cycles[0] and error < 5e-4*np.ptp(ref.p0), (cycles,error)
+    elif gravity:
+        assert error < 1.e-4*np.ptp(exact), error
+    else:
+        assert error < .01*np.ptp(ref.p0), error
+    return dict(pressure_error_Pa=error, mass_defect=defect, cycles=cycles)
 
 
 def long_substeps_check(exe, out, timeout=600):
@@ -325,6 +640,7 @@ def biot_limit_checks(exe, out, timeout=600):
                                   shear_modulus=repr([shear]),
                                   bulk_modulus_s=repr([cell.grain_bulk]), fluid_bulk_modulus=repr([cell.fluid_bulk]))
                 cfg['bc']['vbc_val_z1'] = repr(sign*magnitude/.1)
+                cfg['debug'] = {'dt': 'true'}
                 model = run_model(exe, folder, cfg, 'column', timeout=timeout)
                 frame = model.frames[-1]
                 strain = sign*magnitude
@@ -332,6 +648,16 @@ def biot_limit_checks(exe, out, timeout=600):
                 linear = -cell.alpha*strain/storage
                 exact,expected,_ = cell.axial(strain,10)
                 np.testing.assert_allclose(pressure, exact, rtol=0, atol=1e-5)
+                # Isolate the first mean stress correction from the
+                # independent axial law, removing deviatoric stress and
+                # the elastic predictor at the initial bulk modulus.
+                eps = strain/10
+                _, axial, y = cell.axial(eps,1)
+                correction = axial - 4*cell.frame(y)[2]*eps/3 - drained*eps
+                log = (folder/'column.log').read_text()
+                impulses = re.findall(r'Coupling impulse defect at step \d+: (\S+) Pa s', log)
+                assert len(impulses) == 10
+                np.testing.assert_allclose(float(impulses[0]),.005*abs(correction),rtol=1e-8,atol=5e-8)
                 if magnitude == 1e-3:
                     # Freezing transport porosity must not remove elastic storage.
                     cfg['control']['porosity_evolution_option'] = '2'
@@ -745,6 +1071,78 @@ def check_remeasured_opening(exe, out, initial, timeout):
                                atol=1e-10, rtol=1e-9)
 
 
+def seed_draining_film(exe, folder, cfg, film, timeout):
+    """A thin top film drains by gravity into a thicker vented layer."""
+    seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+    x, c = (seed.read_field(0, k) for k in ('coordinate', 'connectivity'))
+    volume = lumped_volumes(x, c, simplex_volumes(x, c))
+    fill = np.where(x[:, -1] == x[:, -1].max(), film, .1)
+    water = 1000*.01*volume*fill
+    edit_checkpoint(folder/'seed.save.000000', replace={
+        'structural porosity': np.full(len(c), .01),
+        'created pore volume fractions': np.full(c.size, .01),
+        'created pore saturation': fill, 'fluid mass': water})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname=str(folder/'seed'), restarting_from_frame='0')
+    return seed, x, water
+
+
+def draining_history(exe, folder, timeout=600):
+    """Exhaust the film during an RKL2 cycle and retain the limited flux in later stages."""
+    folder.mkdir()
+    cfg = corner_configuration()
+    cfg['debug'] = dict(dt='true')
+    cfg['control'].update(has_moving_mesh='false', gravity='10')
+    cfg['mat'].update(fluid_bulk_modulus='[1e7]', hydraulic_perm='[1e-5]', fluid_visc='[.001]')
+    seed_draining_film(exe, folder, cfg, 1.e-8, timeout)
+    model = run_model(exe, folder, cfg, 'result', timeout=timeout)
+    x = model.read_field(0, 'coordinate')
+    top = x[:, -1] == x[:, -1].max()
+    before, after = (model.read_field(f, 'fluid mass') for f in (0, 1))
+    assert before[top].min() > 0 and after.min() >= 0
+    assert after[top].sum() < 1.e-10*before[top].sum()
+    np.testing.assert_allclose(after.sum(), before.sum(), rtol=1.e-12)
+    np.testing.assert_array_equal(model.read_field(1, 'pore pressure'), 0.)
+    assert abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-12
+    assert re.search(r'Hydraulic donor-limited RKL2 stages at step 1: [1-9]', (folder/'result.log').read_text())
+    cfg['sim']['modelname'] = 'result'
+    # The stored mass term sums signed nodal changes. A closed system
+    # cancels that sum even when a large amount of water moves.
+    return cfg, float(np.abs(after-before).sum()/model.time[1])
+
+
+def check_draining_retry(exe, folder, timeout):
+    """Compare a rejected thermal step to two explicit half steps on a fixed mesh."""
+    folder.mkdir()
+    cfg = corner_configuration()
+    cfg['control'].update(has_moving_mesh='false', gravity='10', has_thermal_diffusion='true',
+                          has_darcy_heat_advection='true', has_thermal_pressurization='true')
+    cfg['mat'].update(fluid_bulk_modulus='[1e6]', hydraulic_perm='[1e-8]',
+                      fluid_heat_capacity='[4180]', heat_capacity='[1000]', therm_cond='[3e7]')
+    seed, x, water = seed_draining_film(exe, folder, cfg, 1.e-7, timeout)
+    # Remove just over one node's initial sensible energy. A full
+    # Euler prediction is inadmissible. Two halves stay positive
+    # because conduction supplies heat during the second half.
+    dt = float(cfg['control']['fixed_dt'])
+    sink = x[:, -1].argmin()
+    capacity = seed.read_field(0, 'solid heat capacity')[sink]+4180*water[sink]
+    power = -1.002*273*capacity/dt
+    cfg['heat_source'] = dict(num_points='1', point_rate=f'[{power}]',
+                              point_x=f'[{x[sink,0]}]', point_z=f'[{x[sink,-1]}]')
+    if seed.ndims == 3:
+        cfg['heat_source']['point_y'] = f'[{x[sink,1]}]'
+    retry = run_model(exe, folder, cfg, 'retry', timeout=timeout)
+    cfg['control']['fixed_dt'] = repr(.5*dt)
+    cfg['sim']['max_steps'] = '2'
+    split = run_model(exe, folder, cfg, 'split', timeout=timeout)
+    assert 0 < retry.read_field(1, 'temperature')[sink] < 273/2
+    np.testing.assert_array_equal(retry.read_field(1, 'pore pressure'), 0.)
+    for field in ('fluid mass', 'created pore saturation', 'temperature'):
+        np.testing.assert_allclose(retry.read_field(1, field), split.read_field(2, field),
+                                   rtol=2e-12, atol=1e-13)
+    assert abs(retry.read_field(1, 'fluid mass balance')[-1]) < 1.e-12
+    assert abs(retry.read_field(1, 'sensible energy balance')[-1]) < 1.e-12*abs(power)*dt
+
+
 def opening_heat_checks(exe, out, timeout=600):
     """Open dry or at fixed pressure, then seal and heat a confined specimen."""
     out.mkdir()
@@ -807,6 +1205,7 @@ def opening_heat_checks(exe, out, timeout=600):
         resumed = run_model(exe,folder,cfg,'resumed',timeout=timeout)
         assert compare_continuation(folder,sealed.modelname,resumed) > 0
         results[method] = dict(pressure_rise_Pa=float(rise.mean()),inlet_heat=float(supplied))
+    check_draining_retry(exe, out/'draining-retry', timeout)
     return write_summary(out,results)
 
 
@@ -2201,6 +2600,230 @@ def check_corner_limit(exe, folder, timeout):
     assert dt[0] > 0 and .99*dt[0] < dt[1] < 1.01*dt[0], dt
 
 
+def check_relaxed_corner(exe, folder, timeout):
+    """A vanishing storage volume still transmits a P1 pressure field."""
+    folder.mkdir()
+    cfg = corner_configuration()
+    cfg['debug'] = {'dt': 'true'}
+    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='[.001]')
+    seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    x, c = (seed.read_field(0, k) for k in ('coordinate', 'connectivity'))
+    tip = 0
+    # The vent fixes the tip pressure while it is dry or only draining.
+    # A small saturated tangent must not restrict these mass-only updates.
+    for name, head, fraction in [('dry', 0., 0.), ('draining', -1000., .01)]:
+        p = np.full(len(x), head)
+        p[tip] = 0.
+        fill = np.ones(len(x))
+        fill[tip] = fraction
+        corners = np.where(c == tip, 1.e-12, .01)
+        edit_checkpoint(folder/'seed.save.000000', replace={
+            'created pore volume fractions': corners.ravel(),
+            'structural porosity': corners.mean(axis=1),
+            'created pore saturation': fill, 'pore pressure': p})
+        model = run_model(exe, folder, cfg, name, timeout=timeout)
+        log = (folder/(name+'.log')).read_text()
+        assert 'Finite-density transport:' not in log, log[-1500:]
+        assert model.read_field(1, 'pore pressure')[tip] == 0
+        mass = model.read_field(1, 'fluid mass')
+        if fraction:
+            assert 0 <= mass[tip] < model.read_field(0, 'fluid mass')[tip]
+        else:
+            assert mass[tip] == 0
+        assert abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-12*mass.sum()
+
+    # With uniform exterior pressure, both the finite, well-separated
+    # time scale and the vanishing-storage limit give the same pressure.
+    for name, head, fraction, tip_porosity in [
+            ('finite', 1000., 1., 1.e-14), ('wet', 1000., 0., 1.e-23),
+            ('tension', -1000., 1., 1.e-23)]:
+        corners = np.where(c == tip, tip_porosity, .01)
+        p = np.full(len(x), head)
+        p[tip] = 0.
+        fill = np.ones(len(x))
+        fill[tip] = fraction
+        edit_checkpoint(folder/'seed.save.000000', replace={
+            'created pore volume fractions': corners.ravel(),
+            'structural porosity': corners.mean(axis=1),
+            'created pore saturation': fill, 'pore pressure': p})
+        model = run_model(exe, folder, cfg, name, timeout=timeout)
+        assert 'Hydraulic relaxed rows at step 1:' in (folder/(name+'.log')).read_text()
+        # Constant neighbour pressure and zero gravity give exactly zero
+        # steady gradient, irrespective of the simplex aspect ratios.
+        np.testing.assert_allclose(model.read_field(1, 'pore pressure'), head, rtol=0, atol=1.e-5)
+        assert model.read_field(1, 'created pore saturation')[tip] == 1
+        mass = model.read_field(1, 'fluid mass')
+        assert np.all(mass > 0)
+        assert abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-12*mass.sum()
+
+
+    # The Schur complement of the P1 diffusion row is the small-storage
+    # limit. At low pressure the upstream density differs from rho0 by
+    # O(p/Kf). The remaining nodes have finite storage.
+    cfg['mat']['hydraulic_perm'] = '[1e-10]'
+    p = 50.*(1+x[:, 0])
+    p[tip] = 0.
+    edit_checkpoint(folder/'seed.save.000000', replace={
+        'created pore saturation': np.ones(len(x)), 'pore pressure': p})
+    through = run_model(exe, folder, cfg, 'through', timeout=timeout)
+    mobility = through.read_field(0, 'permeability')/.001
+    gradients = simplex_gradients(x, c)
+    blocks = np.einsum('e,eik,ejk->eij', simplex_volumes(x, c)*mobility, gradients, gradients)
+    matrix = np.zeros((len(x), len(x)))
+    for ids, block in zip(c, blocks):
+        matrix[np.ix_(ids, ids)] += block
+    p[tip] = -(matrix[tip] @ p)/matrix[tip, tip]
+    expected = -1000*through.time[1]*(matrix @ p)
+    actual = through.read_field(1, 'fluid mass')-through.read_field(0, 'fluid mass')
+    assert np.max(abs(expected)) > 1.e-11
+    np.testing.assert_allclose(through.read_field(1, 'pore pressure')[tip], p[tip], rtol=3.e-4)
+    np.testing.assert_allclose(actual, expected, atol=3.e-4*np.max(abs(expected)), rtol=0)
+
+
+def check_connected_corners(exe, folder, timeout):
+    """Connected saturated corners approach the zero-storage P1 pressure solution."""
+    folder.mkdir()
+    cfg = corner_configuration()
+    cfg['mesh']['resolution'] = '.4'
+    cfg['debug'] = {'dt': 'true'}
+    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='[.001]')
+    seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    x, c = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
+    incident = [(c == n).any(axis=1) for n in range(len(x))]
+    patch = [set(c[mask].ravel()) for mask in incident]
+    # Find a path with an independent conducting element at its first node.
+    path = next([i, j, k] for i in range(len(x)) for j in sorted(patch[i] - {i})
+                if np.any(incident[i] & ~incident[j]) for k in sorted(patch[j] - patch[i]))
+    gradients = simplex_gradients(x, c)
+    volumes = simplex_volumes(x, c)
+    # Equal conductance scales create mutually coupled pressure rows.
+    # In the graded case, consecutive rows relax on separated time scales.
+    for tips, graded, tip_porosity in (
+            (path[:2], True, 1.e-27), (path, True, 1.e-27),
+            (path, False, 1.e-27), (path, False, 1.e-14)):
+        corners = np.full(c.shape, .01)
+        if graded:
+            for order, n in enumerate(tips):
+                corners[incident[n]] = .01**(order+1)
+        corners[np.isin(c, tips)] = tip_porosity
+        for case, p in [('tension', np.full(len(x), -1000.)), ('gradient', 50.*(1+x[:, 0]))]:
+            name = case + (str(len(tips)) if graded else '-coupled') + f'-{tip_porosity:g}'
+            p[tips] = 0.
+            edit_checkpoint(folder/'seed.save.000000', replace={
+                'created pore volume fractions': corners.ravel(),
+                'structural porosity': corners.mean(axis=1),
+                'created pore saturation': np.ones(len(x)), 'pore pressure': p})
+            model = run_model(exe, folder, cfg, name, timeout=timeout)
+            assert 'Hydraulic relaxed rows at step 1:' in (folder/(name+'.log')).read_text()
+            # Solve the coupled steady rows independently of the relaxation order.
+            mobility = model.read_field(0, 'permeability')/.001
+            blocks = np.einsum('e,eik,ejk->eij', volumes*mobility, gradients, gradients)
+            matrix = np.zeros((len(x), len(x)))
+            for ids, block in zip(c, blocks):
+                matrix[np.ix_(ids, ids)] += block
+            rows = matrix[tips]
+            p[tips] = np.linalg.solve(rows[:, tips], -(rows @ p))
+            actual = model.read_field(1, 'pore pressure')
+            np.testing.assert_allclose(actual, p, rtol=0 if case == 'tension' else 3.e-4, atol=1.e-5)
+            mass = model.read_field(1, 'fluid mass')
+            assert np.all(mass > 0)
+            assert abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-12*mass.sum()
+            if case == 'gradient':
+                # Equilibrium pressure can coexist with through-flow.
+                # Check each signed transfer against the low-pressure P1 limit.
+                expected = -1000*(model.time[1]-model.time[0])*(matrix @ p)
+                delta = mass-model.read_field(0, 'fluid mass')
+                peak = np.max(abs(expected))
+                assert peak > 0
+                np.testing.assert_allclose(delta, expected, rtol=0, atol=3.e-4*peak)
+
+
+def partial_pressure_reference(model, x, cells, corners, pressure, viscosity, bulk):
+    """Freeze the geometry. Open pairs exchange mass using the full P1 gradient."""
+    volumes = simplex_volumes(x, cells)
+    gradients = simplex_gradients(x, cells)
+    mobility = model.read_field(0, 'permeability')/viscosity
+    share = volumes[:, None]*corners/cells.shape[1]
+    pore_volume = np.bincount(cells.ravel(), weights=share.ravel(), minlength=len(x))
+    wet = pore_volume > 0
+    i, j = np.triu_indices(cells.shape[1], 1)
+    opened = (corners[:, i] > 0) & (corners[:, j] > 0)
+    left, right = cells[:, i][opened], cells[:, j][opened]
+    faces = (gradients[:, i]-gradients[:, j])*(volumes*mobility/cells.shape[1])[:, None, None]
+
+    def rate(time, p):
+        gradient = np.einsum('ei,eid->ed', p[cells], gradients)
+        flow = np.einsum('eid,ed->ei', faces, gradient)[opened]
+        # The reference density cancels between flux and storage.
+        rho = np.exp(p/bulk)
+        mass = flow*np.where(flow >= 0, rho[left], rho[right])
+        net = np.bincount(right, weights=mass, minlength=len(x))
+        net -= np.bincount(left, weights=mass, minlength=len(x))
+        net[wet] *= bulk/(rho[wet]*pore_volume[wet])
+        return net
+
+    sol = solve_ivp(rate, (0., model.time[1]-model.time[0]), pressure, method='Radau',
+                    rtol=1.e-9, atol=1.e-7)
+    assert sol.success
+    return sol.y[:, -1]
+
+
+def check_partial_pressure_rows(exe, folder, timeout):
+    """A blocked corner must not impose the clock of another pair on a small pore."""
+    folder.mkdir()
+    cfg = corner_configuration()
+    cfg['mesh']['resolution'] = '.4'
+    cfg['debug'] = {'dt': 'true'}
+    cfg['control']['has_moving_mesh'] = 'false'
+    # Approach the rigid-frame limit so that the independent mass
+    # law depends on liquid compressibility alone.
+    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]',
+                      bulk_modulus='[2e13]', shear_modulus='[1e13]')
+    seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+    x, cells = (seed.read_field(0, k) for k in ('coordinate', 'connectivity'))
+    tip = max(cells[0], key=lambda n: (cells == n).sum())
+    other = next(n for n in cells[0] if n != tip)
+    for case in ('dry-neighbor', 'blocked-tip', 'single-corner', 'rapid-pressure'):
+        pressure = 10.*(1+x[:, 0])
+        fill = np.ones(len(x))
+        corners = np.full(cells.shape, .01)
+        corners[cells == tip] = 1.e-9
+        if case == 'dry-neighbor':
+            # A weak explicit connection next to a fast, intact element.
+            corners[(cells == other).any(axis=1)] = 1.e-4
+            corners[cells == tip] = 1.e-9
+            corners[cells == other] = 0.
+            pressure[other] = fill[other] = 0.
+        elif case == 'blocked-tip':
+            corners[0, cells[0] == tip] = 0.
+        elif case == 'single-corner':
+            corners[0, cells[0] != other] = 0.
+        else:
+            # A separate row is stable at the proposed step but the
+            # density excursion makes a frozen exterior flux inaccurate.
+            slow = np.linalg.norm(x-x[tip], axis=1).argmax()
+            corners[cells == slow] = 1.5e-4
+            pressure.fill(0.)
+            pressure[slow] = -.15*cell_tests.FLUID
+        edit_checkpoint(folder/'seed.save.000000', replace={
+            'created pore volume fractions': corners.ravel(),
+            'structural porosity': corners.mean(axis=1),
+            'created pore saturation': fill, 'pore pressure': pressure})
+        model = run_model(exe, folder, cfg, case, timeout=timeout)
+        log = (folder/(case+'.log')).read_text()
+        if case != 'rapid-pressure':
+            assert 'Hydraulic exponential stages at step 1:' in log and 'retry at step' not in log
+        expected = partial_pressure_reference(model, x, cells, corners, pressure, .001, cell_tests.FLUID)
+        change = np.max(abs(expected-pressure))
+        assert change > 0
+        np.testing.assert_allclose(model.read_field(1, 'pore pressure'), expected, rtol=0, atol=.01*change)
+        mass = model.read_field(1, 'fluid mass')
+        assert np.all(mass >= 0) and abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-12*mass.sum()
+
+
 def check_closure_strength(exe, folder, timeout):
     """Uniaxial strain in an initially intact cell, at rest before loading."""
     folder.mkdir()
@@ -2464,14 +3087,104 @@ def check_tip_feedback(exe, folder, cfg, timeout, tau, model, supply, k, shear, 
     return strain[patch], strain[fixed].mean()
 
 
-def opening_tip_configuration(loading, tau):
+def check_stiff_inlet(model, folder, connectivity, tip, pressure, slower):
+    assert model.read_field(1, 'fluid mass')[tip] > 0
+    saturation = model.read_field(1, 'created pore saturation')[tip]
+    p = model.read_field(1, 'pore pressure')[tip]
+    if not slower:
+        # Use the axial Mohr-Coulomb edge where all other corners
+        # have fixed pressure. At the tip S=0, so the Darcy response
+        # to plastic volume is 1/(D dt). The effective intercept is
+        # negative and a shear-only trial cannot supply this response.
+        x = model.read_field(0, 'coordinate')
+        at_tip = connectivity == tip
+        patch = (at_tip.sum(axis=1) == 1) & np.all(at_tip | (x[connectivity,0] == 0), axis=1)
+        assert patch.any()
+        nodes_per_element = connectivity.shape[1]
+        bulk_modulus = model.read_field(0, 'drained bulk modulus')[patch]
+        shear_modulus = model.read_field(0, 'drained shear modulus')[patch]
+        grad = simplex_gradients(x,connectivity)[patch][at_tip[patch]]
+        mobility = model.read_field(0, 'permeability')[patch]/.001
+        conductance = nodes_per_element*mobility*(grad**2).sum(axis=1)
+        sf = math.sin(math.radians(20))
+        sd = math.sin(math.radians(10))*(1-.01*(nodes_per_element-1)/(nodes_per_element*.1))
+        n, m = (1+sf)/(1-sf), (1+sd)/(1-sd)
+        intercept = 200*math.sqrt(n)-(n-1)*(nodes_per_element-1)*pressure/nodes_per_element
+        assert intercept < 0
+        lame = bulk_modulus-2*shear_modulus/3
+        drive = (2*shear_modulus+(1-n)*lame)*2*model.time[1]-intercept
+        drive += (n-1)*pressure*math.exp(pressure/cell_tests.FLUID)/nodes_per_element
+        feedback = 1/(nodes_per_element*conductance*model.time[1])
+        gamma = drive/(shear_modulus*(2+n*m)+(n-1)*(m-1)*(lame+feedback))
+        # The plastic principal strains are gamma*(-1,m/2,m/2).
+        norm = (1+m/2)/2 if nodes_per_element == 3 else math.sqrt((1+m*m/2-2*(m-1)**2/9)/2)
+        np.testing.assert_allclose(model.read_field(1,'plastic strain')[patch], norm*gamma, rtol=1.e-8)
+    if slower and model.read_field(0,'coordinate').shape[1] == 2:
+        assert 0 < saturation < 1 and p == 0
+    else:
+        assert saturation == 1 and 0 < p < pressure
+        log = (folder/'opening.log').read_text()
+        assert 'Hydraulic Euler startup steps at step 1:' in log
+        assert 'Hydraulic RKL2 stages at step 1:' in log
+
+
+def check_opening_clock(exe, folder, cfg, c, tip, contact, timeout):
+    # The full step crosses yield before the next forecast.
+    cfg['control'].update(fixed_dt='0', dt_fraction='1', characteristic_speed='.1',
+                          inertial_scaling='2000', hydraulic_dt_multiplier='128')
+    cfg['mat']['hydraulic_perm'] = '[1e-4]'
+    first = run_model(exe, folder, cfg, 'first-step', timeout=timeout)
+    assert np.all(contact < first.time[1])
+    assert first.read_field(1, 'fluid mass')[tip] > 0
+    assert abs(first.read_field(1, 'fluid mass balance')[-1]) < 1.e-10
+
+    # Increase the pseudo-wave speed to place contact in the second
+    # nominal step in both dimensions. The first cut must precede wetting.
+    cfg['control']['inertial_scaling'] = '6500'
+    cfg['sim']['max_steps'] = '5'
+    for name, perm in [('vented', '1e-4'), ('filled', '2e-4')]:
+        cfg['mat']['hydraulic_perm'] = '['+perm+']'
+        auto = run_model(exe, folder, cfg, name, timeout=timeout)
+        dt = np.diff(auto.time)
+        assert np.all((dt[0] < contact) & (contact < 2*dt[0]))
+        wet = next(i for i in range(1,6) if auto.read_field(i, 'fluid mass')[tip] > 0)
+        assert 1 < wet < len(dt)
+        np.testing.assert_allclose(dt[1:wet], dt[0]/4, rtol=1.e-4)
+        p = auto.read_field(wet, 'pore pressure')[tip]
+        assert p == 0 if name == 'vented' else p > 0
+        # A vented tip carries no pressure increment. A full tip
+        # still changes its water inventory rapidly after contact.
+        np.testing.assert_allclose(dt[wet], dt[0] if p == 0 else dt[0]/4, rtol=1.e-4)
+        assert abs(auto.read_field(wet, 'fluid mass balance')[-1]) < 1.e-10
+    # Automatic coupling approaches first yield before resolving the
+    # filling transient. The same wave limit applies until the forecast.
+    cfg['control']['hydraulic_dt_multiplier'] = '0'
+    cfg['sim']['max_steps'] = '12'
+    uncapped = run_model(exe, folder, cfg, 'uncapped', timeout=timeout)
+    np.testing.assert_array_equal(uncapped.time[:2], auto.time[:2])
+    wet = next(i for i in range(1,len(uncapped.time))
+               if uncapped.read_field(i, 'fluid mass')[tip] > 0)
+    first = contact[np.any(c == tip,axis=1)].min()
+    assert uncapped.time[wet-1] <= first <= uncapped.time[wet]
+    h = np.diff(uncapped.time)
+    assert np.all((h[1:wet] > 0) & (h[1:wet] <= h[0]/4*(1+1.e-4)))
+    assert h[wet-1] < h[0]/4
+    assert abs(uncapped.read_field(wet, 'fluid mass balance')[-1]) < 1.e-10
+    # Restart from the forecast, before any water enters.
+    cfg['sim'].update(restarting_from_modelname=uncapped.modelname, restarting_from_frame='1')
+    resumed = run_model(exe, folder, cfg, 'resumed', timeout=timeout)
+    assert compare_continuation(folder,uncapped.modelname,resumed) > 0
+
+
+def opening_tip_configuration(loading, tau, stiff, slower):
     cfg = corner_configuration()
-    pressure = 1000
-    if loading == 'shear':
+    pressure = 10000 if stiff else 1000
+    if loading in ('shear', 'reverse'):
         pressure = 100  # Start strictly inside the shear surface.
-    cfg['mat'].update(hydraulic_perm='[1e-14]', rheology_type='elasto-plastic',
+    inlet = '[2e-5]' if slower else '[8e-5]'
+    cfg['mat'].update(hydraulic_perm=inlet if stiff else '[1e-14]', rheology_type='elasto-plastic',
                       dilation_angle0='[10]', dilation_angle1='[10]')
-    cfg['bc'].update(vbc_val_z1='-.2', hbc_x0='2', hbc_val_x0=str(pressure))
+    cfg['bc'].update(vbc_val_z1='-2' if stiff else '-.2', hbc_x0='2', hbc_val_x0=str(pressure))
     if tau is not None:
         # A compressible liquid keeps the explicit filling test short.
         cfg['mat'].update(rheology_type='elasto-duvautlions', duvaut_lions_time=f'[{tau}]',
@@ -2482,25 +3195,41 @@ def opening_tip_configuration(loading, tau):
         tension = 3000
         cfg['bc'].update(vbc_val_z1='.1', vbc_z1='1', stress_bc_z1='0')
         cfg['mat'].update(cohesion0='[1e9]', cohesion1='[1e9]', max_tension=str(tension))
+    if stiff:
+        cfg['debug'] = {'dt': 'true'}
+        if not slower:
+            cfg['mat']['critical_state_porosity'] = '[.1]'
     return cfg, pressure
 
 
-def check_opening_tip(exe, folder, timeout, *, loading=None, tau=None):
+def check_opening_tip(exe, folder, timeout, *, stiff=False, loading=None, slower=False, tau=None):
     """A closed corner admits water in proportion to supply as it opens."""
     if tau is not None and loading != 'shear':
         raise ValueError('The relaxation reference requires shear loading.')
     folder.mkdir()
-    cfg, pressure = opening_tip_configuration(loading, tau)
+    cfg, pressure = opening_tip_configuration(loading, tau, stiff, slower)
     seed, c, tip, fill, corners = seed_opening_tip(exe, folder, cfg, pressure, timeout)
+    if loading == 'reverse':
+        # Start on the extension face. Axial compression first unloads
+        # the cell, then crosses the opposite shear face.
+        sine = math.sin(math.radians(20))
+        n = (1+sine)/(1-sine)
+        axial = (200*math.sqrt(n)-(n-1)*pressure*fill[c].mean(axis=1))/n
+        stress = seed.read_field(0, 'stress').copy()
+        stress[:, int(seed.ndims)-1] = axial
+        edit_checkpoint(folder/'seed.save.000000', replace={'stress': stress})
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed',
-                      restarting_from_frame='0', max_steps='1' if loading else '2')
+                      restarting_from_frame='0', max_steps='1' if stiff or loading else '2')
     model = run_model(exe, folder, cfg, 'opening', timeout=timeout)
     opened = model.read_field(1, 'created pore volume fractions').reshape(c.shape)
     assert np.all(opened[c == tip] > 0)
     assert abs(model.read_field(1, 'fluid mass balance')[-1]) < 1.e-10
+    if stiff:
+        check_stiff_inlet(model, folder, c, tip, pressure, slower)
+        return None
     active = None
     if loading:
-        # Affine loading from zero stress with fixed lateral strain.
+        # Affine loading with fixed lateral strain.
         # Solve the effective stress criterion along the elastic path.
         k = model.read_field(0, 'drained bulk modulus')
         shear = model.read_field(0, 'drained shear modulus')
@@ -2512,11 +3241,16 @@ def check_opening_tip(exe, folder, timeout, *, loading=None, tau=None):
             sine = math.sin(math.radians(20))
             n = (1+sine)/(1-sine)
             margin = 200*math.sqrt(n)-(n-1)*mean_p
+            if loading == 'reverse':
+                margin += axial
             trial = (2*shear+(1-n)*(k-2*shear/3))*.2*model.time[1]
         active = 1-margin/trial
         assert np.all((0 < active) & (active < 1))
     bulk = json.loads(cfg['mat']['fluid_bulk_modulus'])[0]
     supply = check_tip_supply(model, c, tip, corners, fill, pressure, bulk, active)
+    if loading == 'tension':
+        contact = margin/((k+4*shear/3)*.1)
+        check_opening_clock(exe, folder, cfg, c, tip, contact, timeout)
     if tau is not None:
         return check_tip_feedback(exe, folder, cfg, timeout, tau, model, supply,
                                   k, shear, n, trial-margin)
@@ -2554,8 +3288,11 @@ def opening_checks(exe, out, timeout=600):
     check_filling_limit(exe, out/'filling', timeout)
     check_wet_dilation(exe, out/'dilation', timeout)
     check_pressure_faces(exe, out/'pressure-faces', timeout)
+    check_relaxed_corner(exe, out/'relaxation', timeout)
+    check_connected_corners(exe, out/'connected-corners', timeout)
+    check_partial_pressure_rows(exe, out/'partial-rows', timeout)
     check_opening_tip(exe, out/'opening-tip', timeout)
-    for loading in ('tension', 'shear'):
+    for loading in ('tension', 'shear', 'reverse'):
         check_opening_tip(exe, out/('delayed-'+loading), timeout, loading=loading)
     check_vented_front(exe, out/'front', timeout)
     return dict(passed=True)
@@ -2662,6 +3399,7 @@ def main():
         'opening': opening_checks,
         'relaxed-opening': relaxed_opening_checks,
         'surface': surface_checks,
+        'local-steps': local_steps_check,
         'biot-limit': biot_limit_checks,
         'pore-cycle': pore_cycle_checks,
         'opening-heat': opening_heat_checks,

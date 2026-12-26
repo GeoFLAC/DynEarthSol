@@ -475,7 +475,10 @@ from hydraulic exterior facets at the start of the step. Touching the
 boundary at a vertex alone leaves the pressure free.
 The mean of $c_i\delta p_i$ shifts the trial stress and adds a nonnegative
 volumetric modulus. DES removes the prediction before storing stress.
-A filled pore can still sustain negative pressure.
+The pressure correction after transport applies the accepted pressure
+increment once. This is a split update. The local prediction can differ
+from the accepted pressure, so check coupling error by refining the
+mechanical step. A filled pore can still sustain negative pressure.
 
 The drainage condition matters as a pore closes. In a homogeneous
 spherical frame with a trapped liquid, $S/\phi$ tends to
@@ -519,8 +522,12 @@ the applied pressure increment. When $F(1)>0>F(0)$, bracket the zero
 in $[0,1]$ and recompute the principal stresses along the path. A
 secant gives the crossing directly on one affine face. This follows
 the [elastic intersection procedure of Sloan, Abbo and Sheng, §3.1](https://www.newcastle.edu.au/__data/assets/pdf_file/0006/22578/47_a_Refined-explicit-integration-of-elastoplastic-models-with-automatic-error-control.pdf#page=7).
-If the step starts on or outside yield, assume continued loading and
-use $r=1$. PT iterations supply no physical loading path.
+When the step starts on yield, check for elastic unloading before
+assuming continuous plastic flow. The margin is concave along the
+affine path. If a probe finds increasing margin, use an interior
+point to bracket the return to yield closest to the trial stress.
+Use $r=1$ when no elastic interval is resolved. PT iterations supply
+no physical loading path.
 
 Existing pore space carries flow for the entire step. A closed corner
 with no positive plastic volume increment has zero exposure. A newly
@@ -659,6 +666,49 @@ Once full at the end of a physical step, a patch keeps the new space
 saturated, even in extension, until the created volume vanishes. This
 assumes no gas re-entry or cavitation. Gas mass, gas pressure dynamics
 and capillary entry into new pores are outside this approximation.
+
+### Isolated openings with a short relaxation time
+
+An open corner can have very little storage after conservative projection.
+The plastic transport history is an element average and the water occupies
+corner volumes. With a conducting path, the limiting pressure balances net
+inflow while the individual fluxes can remain finite. A zero-volume corner
+still blocks its incident pairs.
+
+For an isolated fast row DES splits off the **whole incident conducting
+simplex**, including opposite pairs that depend on the same P1 gradient.
+The other elements advance on their normal clocks. At the common time,
+freeze the neighbouring pressures and the deformed geometry. Let $F(p)$
+denote net mass inflow including gravity and upstream density, and $M(p)$
+the full patch inventory. Find a restoring zero $p_*$ of $F$. For starting
+pressure $p_0$ and inventory $M_0$, integrate the secant in mass over $h$,
+
+$$
+\tau=\frac{M(p_*)-M_0}{F(p_0)},\qquad
+w=\tau(1-\exp(-h/\tau)),\qquad
+\Delta m_j=w F_j(p_0)+(h-w) F_j(p_*).
+$$
+
+Here $F_j$ is a signed transfer rate. For constant storage and affine
+fluxes this is the exact frozen-neighbour integral. At equilibrium keep
+the steady transfers. The sum of incoming transfers equals the inventory
+change. Compute this change directly to avoid cancellation as $\tau$
+vanishes. The zero-storage limit retains the through-flow of a local
+[Schur complement](https://arxiv.org/pdf/1712.08479#page=10).
+A vented opening can first fill at zero pressure or decompress to zero
+and drain. Split the interval at that event. Use the finite-density
+inverse for the new pressures, including the neighbours.
+
+The Lie split is first order. The selection tests are numerical heuristics.
+The pressure row time must be below $\sqrt{\epsilon_{machine}}$ times
+the physical interval. At each open neighbour the estimated exchange
+for one fluid bulk modulus over that interval must be at most $0.05^2$
+of its water mass. The row estimate only screens candidates. This path
+requires an isolated free pressure in initially intact material, no local
+plastic increment, explicit mechanics and isothermal multirate transport
+without retention, wells, point sources or flux boundaries. Adjacent fast
+candidates remain on the ordinary clock. No pressure or permeability
+cutoff is applied.
 
 ## Explicit limits and parallel work
 

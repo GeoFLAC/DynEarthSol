@@ -1241,7 +1241,10 @@ struct Variables {
     // changes the solid and fluid masses without adding plastic strain.
     double_vec *plastic_volume_strain_increment = nullptr;
     double_vec *pore_closure_strain = nullptr; // frozen closure strain for this physical step
-    double_vec *fixed_stress_buffer = nullptr; // extensive numerical fixed-stress buffer, never water
+    double_vec *fixed_stress_buffer = nullptr; // numerical fixed-stress contribution in mass units
+    // Rank-local rates (1/s) for the next automatic step only. Checkpoints
+    // store the selected dt, so neither estimate is a constitutive history.
+    double opening_rate = 0, max_relative_water_mass_rate = 0;
     bool fluid_pressure_consumed = false; // raw pressure increment already applied to stress
     double_vec *solid_mass = nullptr; // material mass carried by nodes (kg; kg/m in 2D)
     double_vec *solid_capacity = nullptr; // material heat capacity carried by nodes (J/K; J/m/K)

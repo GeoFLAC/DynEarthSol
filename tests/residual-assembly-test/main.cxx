@@ -18,6 +18,7 @@
 #include "parameters.hpp"
 #include "fields.hpp"
 #include "hydraulics.hpp"
+#include "hydraulic_response.hpp"
 #include "point_sources.hpp"
 #include "bc.hpp"
 #include "rheology.hpp"
@@ -3364,6 +3365,132 @@ static void test_strain_pressure(bool scaled = false) {
     delete m->var.mat; delete m;
 }
 
+static void test_fast_pressure_mode() {
+    // Two sealed pairs. K has zero column sums. With F = h C^-1 the
+    // nonzero decay rates are k(F_1+F_2), independently of node order.
+    const int_vec nodes{1,3,4,6}, columns{1,3,1,3,4,6,4,6};
+    const std::vector<std::size_t> row{0,0,2,2,4,6,6,8};
+    double_vec weights{100,-100,-100,100,5,-5,-5,5}, scale{100,1,1,1};
+    const PressureStencil stencil{nodes,columns,row,weights,scale};
+    PressureModes mode;
+    double_vec current(7), older(7);
+    for (double storage_scale : {100.,80.}) {
+        scale[0] = storage_scale;
+        const double rate = 100*(storage_scale+1);
+        double bound = rate;
+        int degree = phi2_chebyshev_degree(bound);
+        const bool selected = separate_pressure_modes(stencil,2,false,degree,bound,mode,current,older);
+        check("isolated pressure mode selected",selected,1);
+        if (!selected) return;
+        check("pressure mode seed reuse",mode.reused_seed,storage_scale != 100.);
+        check("fast mean pressure response",mode.projections.front().response,(rate+std::expm1(-rate))/(rate*rate));
+        check("retained decay rate enclosed",bound >= 10 && bound < rate,1);
+        check("constant pressure preserved",mode.left[0]+mode.left[1],0);
+        check("sealed pair storage preserved",mode.right[0]/storage_scale+mode.right[1],0);
+        check("pressure mode normalization",mode.left[0]*mode.right[0]+mode.left[1]*mode.right[1],1);
+        for (int i : nodes) {
+            for (auto j = row[i]; j < row[i+1]; ++j) {
+                const double remaining = weights[j]-mode.correction[i]*mode.correction[columns[j]];
+                check("only fast block removed",remaining,i < 4 ? 0 : weights[j]);
+            }
+        }
+    }
+    // Equal largest rates leave no spectral saving, even with a cached seed.
+    scale = {1,1,1,1};
+    for (int j = 4; j < 8; ++j) weights[j] *= 20;
+    double bound = 200;
+    int degree = phi2_chebyshev_degree(bound);
+    check("repeated pressure rate rejected",separate_pressure_modes(stencil,2,false,degree,bound,mode,current,older),0);
+    check("original degree after rejection",degree,phi2_chebyshev_degree(200));
+    check("original bound after rejection",bound,200);
+}
+
+static void test_overlapping_pressure_modes() {
+    // Two edges with shared storage and an independent slow pair.
+    // The two nonzero eigenvalues of the path have sum 101(a+b)
+    // and product 10200ab. Deflating the first creates a 0-2 link.
+    const int_vec nodes{0,1,2,3,4}, columns{0,1,0,1,2,1,2,3,4,3,4};
+    const std::vector<std::size_t> row{0,2,5,7,9,11};
+    const double a = 1.e4, b = 100;
+    const double_vec scale{100,1,100,1,1}, weights{a,-a,-a,a+b,-b,-b,b,5,-5,-5,5};
+    const PressureStencil op{nodes,columns,row,weights,scale};
+    const double sum = 101*(a+b);
+    const double gap = std::sqrt(sum*sum-4*10200*a*b);
+    for (bool device : {false,true}) {
+        PressureModes modes;
+        double_vec current(5), older(5);
+        double bound = sum;
+        int degree = phi2_chebyshev_degree(bound);
+        const bool selected = separate_pressure_modes(op,2,device,degree,bound,modes,current,older);
+        check("two pressure modes selected",selected && modes.projections.size() == 2,1);
+        if (!selected || modes.projections.size() != 2) continue;
+        check("remaining rate of slow pair",bound >= 10 && bound < 11,1);
+        double_vec direction(5);
+        for (int k = 0; k < 2; ++k) {
+            const auto &mode = modes.projections[k];
+            const double rate = .5*(sum+(k ? -gap : gap));
+            check("path mode mean",mode.response*rate,1+std::expm1(-rate)/rate);
+            double mass = 0, dot = 0, norm = 0;
+            for (auto j = mode.begin; j < mode.end; ++j) {
+                const int n = modes.support[j];
+                mass += modes.right[j]/scale[n];
+                dot += direction[n]*modes.left[j];
+                direction[n] = modes.right[j];
+                norm += modes.right[j]*modes.left[j];
+            }
+            check("path mode storage",mass,0);
+            check("path modes orthogonal",dot,0);
+            check("path mode unit norm",norm,1);
+        }
+        const int initial_iterations = modes.power_iterations;
+        const int reduced = degree;
+        bound = sum;
+        degree = phi2_chebyshev_degree(bound);
+        check("repeat path split",separate_pressure_modes(op,2,device,degree,bound,modes,current,older),1);
+        check("both mode seeds retained",modes.reused_seed && modes.seeds.size() == 2,1);
+        check("fewer power iterations",modes.power_iterations < initial_iterations,1);
+        check("same repeated path degree",degree,reduced);
+        check("original conductance unchanged",weights[1],-a);
+    }
+}
+
+static void test_pressure_series() {
+    // A two-row block needs six multiplies for one triangular product.
+    check("no pressure doubling",pressure_doubling_work(2,.5),0);
+    check("one pressure doubling",pressure_doubling_work(2,1.),6);
+    check("two pressure doublings",pressure_doubling_work(2,2.),18);
+    check("three pressure doublings",pressure_doubling_work(2,4.),36);
+    // A longer series pays the transform once. Adding a link only
+    // changes the three loads in each repeated row product.
+    const double work = pressure_series_work(4,2,3,5);
+    check("pressure link traffic",pressure_series_work(4,2,3,6)-work,24);
+    check("once per series",2*work-pressure_series_work(4,4,3,5),8);
+    // Sample between interpolation nodes, including the conserved mode
+    // and both parities of the cosine transform.
+    const double eps = std::numeric_limits<double>::epsilon();
+    for (double bound : {0.01, 1., 10., 100., 1000.}) {
+        const int degree = phi2_chebyshev_degree(bound);
+        const double a = -std::log(eps), s = std::acosh(1+2*a/bound);
+        check("pressure series tail",degree > 0 && 4*std::exp(a-(degree+1)*s)/(a*a) <= eps,1);
+        if (degree <= 0) continue;
+        double_vec coeff;
+        phi2_chebyshev_coefficients(bound,degree,coeff);
+        for (int i = 0; i <= 2*degree; ++i) {
+            const double z = 1.-double(i)/degree;
+            const long double x = .5L*bound*(1-z);
+            const long double exact = x == 0 ? .5L : (x+std::expm1(-x))/(x*x);
+            double sum = coeff[0], previous = 1., current = z;
+            for (int k = 1; k <= degree; ++k) {
+                sum += coeff[k]*current;
+                const double next = 2*z*current-previous;
+                previous = current;
+                current = next;
+            }
+            check("mean pressure mode",std::fabs(sum-exact) < 1.e-12L,1);
+        }
+    }
+}
+
 static void test_fluid_heat_transport() {
     std::printf("[Darcy heat transport, mixed capacity and bounded substeps]\n");
     auto* m = new Fixture(); build_mesh(*m);
@@ -4189,6 +4316,9 @@ int main(int argc, char** argv) {
     test_fluid_state();
     test_point_sources();
     test_well_screens();
+    test_pressure_series();
+    test_fast_pressure_mode();
+    test_overlapping_pressure_modes();
     test_fluid_heat_transport();
     test_strain_pressure();
     test_strain_pressure(true);

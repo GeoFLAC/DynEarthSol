@@ -180,7 +180,7 @@ public:
     double ti_min_viscosity_ratio(int e) const;
     // Viscous work, when requested, is per unit volume over dt.
     KelvinVector ti_stress_increment(int e, const KelvinVector& strain, const KelvinVector& stress,
-                                     double dt, double pressure_shift, double& viscosity,
+                                     double dt, double isotropic_stress_increment, double& viscosity,
                                      double* viscous_work) const;
 
     #pragma acc routine seq
@@ -265,7 +265,7 @@ public:
     #pragma acc routine seq
     PoreFrame pore_frame(int e) const { return has_opening_material ? pore_frames[e] : PoreFrame{}; }
     #pragma acc routine seq
-    bool can_open(int e) const { return has_opening_material && pore_frames[e].weight > 0; }
+    bool has_opening_material_fraction(int e) const { return has_opening_material && pore_frames[e].weight > 0; }
     bool has_opening_material = false;
     #pragma acc routine seq
     double created_porosity(int e) const;

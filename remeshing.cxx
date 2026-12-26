@@ -7359,7 +7359,10 @@ void restore_fluid_and_inertia(const Param &param, Variables &var, RemeshScratch
     // A refined mesh needs its smaller dt now, not at the next slow update. compute_mass reads
     // compute_dt's max_global_vel_mag and the thermal mass uses the restored temperature.
     if (var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
-    var.dt = compute_dt(param, var);
+    // A new mesh may lower the CFL ceiling. The last accepted step
+    // still supplies the coupling limit until the next physical update.
+    const double limit = compute_dt(param, var);
+    var.dt = hydraulic_coupling_control(param,var) ? std::min(var.dt,limit) : limit;
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
 
     if (!var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);

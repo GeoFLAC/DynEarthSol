@@ -111,15 +111,16 @@ class Transport:
         moving = self.scatter(weight*rho*alpha*self.de[:,None])/self.duration
         return mass,mp,mt,moving
 
-    def darcy_fluxes(self, p, t, retention=None):
+    def darcy_fluxes(self, p, t, retention=None, gravity=0.):
         local_p = p[self.conn]
         gradient_p = np.einsum('ejd,ej->ed',self.gradient,local_p)
+        rho = self.density(p,t)[self.conn]
+        gradient_p[:,-1] += gravity*rho.mean(axis=1)
         q = -self.mobility*gradient_p
         if retention is not None:
             q *= retention.kr(local_p).mean(axis=1)[:,None]
         delta = self.gradient[:,:,None,:]-self.gradient[:,None,:,:]
         volume_flux = -self.volume[:,None,None]/self.conn.shape[1]*np.einsum('eijd,ed->eij',delta,q)
-        rho = self.density(p,t)[self.conn]
         upwind_rho = np.where(volume_flux>=0,rho[:,:,None],rho[:,None,:])
         return volume_flux, volume_flux*upwind_rho
 

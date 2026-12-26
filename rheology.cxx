@@ -2076,6 +2076,47 @@ static int limit_shear_dilation(const double trial[3], double a1, double a2,
     return 0;
 }
 
+// Extrapolate one elastic increment at frozen strength. The reciprocal
+// time to either surface is a step-size estimate only. The return below
+// still locates actual contact on the accepted loading path.
+#pragma acc routine seq
+template <typename T>
+static double approaching_opening(const Variables& var, const StrengthLaw& law,
+                                  T trial, double yy, bool plane_strain, const double* de,
+                                  double shear, double lambda, double dpp, double fs, double ft)
+{
+    const int e = law.e;
+    if (!law.mat->has_opening_material_fraction(e) || law.mat->phi0(e) > 0 || !hydraulic_element(*law.mat,e))
+        return 0;
+    bool dry = false, wet = false;
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        const int n = (*var.connectivity)[e][i];
+        const double fill = (*var.water_saturation_in_new_pores)[n];
+        dry |= fill == 0 && (*var.new_porosity_at_vertex)[e*NODES_PER_ELEM+i] == 0;
+        wet |= fill > 0;
+    }
+    if (!dry || !wet) return 0;
+    const double shift = lambda*trace(de)+dpp;
+    double s[NSTR], p[3];
+    for (int k = 0; k < NSTR; ++k)
+        s[k] = trial[k]+2*shear*de[k]+(k < NDIMS ? shift : 0);
+#ifdef THREED
+    principal_values3(s,p);
+    p[1] = p[2];
+#else
+    double c, sn;
+    principal_stresses2(s,p,c,sn);
+    if (plane_strain) {
+        p[0] = std::min(p[0],yy+shift);
+        p[1] = std::max(p[1],yy+shift);
+    }
+#endif
+    const auto& st = law.strength;
+    const double shear_margin = p[0]-st.anphi*p[1]+st.amc;
+    const double tension_margin = st.ten_max-p[1];
+    return std::max(0.,std::max((fs-shear_margin)/fs, (ft+tension_margin)/ft))/var.dt;
+}
+
 // Fraction of the step after the elastic predictor reaches the first
 // shear or tensile surface. Follow the tensor path (principal directions
 // need not be fixed). Only an already conducting element with a closed
@@ -2087,7 +2128,7 @@ static double post_yield_time_fraction(const Variables& var, const StrengthLaw& 
                                        double shear, double lambda, double dpp, double end_margin)
 {
     const int e = law.e;
-    if (end_margin >= 0 || !law.mat->can_open(e) || law.mat->phi0(e) > 0 ||
+    if (end_margin >= 0 || !law.mat->has_opening_material_fraction(e) || law.mat->phi0(e) > 0 ||
         !hydraulic_element(*law.mat,e)) return 1;
     bool closed = false;
     for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -2101,8 +2142,7 @@ static double post_yield_time_fraction(const Variables& var, const StrengthLaw& 
         increment[k] = 2*shear*de[k]+(k < NDIMS ? shift : 0);
     // r measures time backwards from the trial. A secant is exact on
     // one affine face. Keep a bracket for rotations and changes of face.
-    double lo = 0, hi = 1, flo = end_margin, fhi = 0, r = 1;
-    for (int it = 0; it < 54; ++it) {
+    const auto margin_at = [&](double r) {
         double s[NSTR], p[3];
         for (int k = 0; k < NSTR; ++k) s[k] = trial[k]-r*increment[k];
 #ifdef THREED
@@ -2119,14 +2159,37 @@ static double post_yield_time_fraction(const Variables& var, const StrengthLaw& 
 #endif
         const double margin = std::min(p[0]-strength.anphi*p[1]+strength.amc,
                                        strength.ten_max-p[1]);
-        if ((!it && margin <= 0) ||
-            std::fabs(margin) <= return_tolerance(p,strength.amc,2)) return r;
+        return std::fabs(margin) <= return_tolerance(p,strength.amc,2) ? 0. : margin;
+    };
+    double lo = 0, hi = 1, flo = end_margin, fhi = margin_at(hi);
+    if (fhi <= 0) {
+        // The margin is concave along an affine stress path. A step
+        // starting on yield may unload and hit a different face.
+        const double probe = 1-std::sqrt(std::numeric_limits<double>::epsilon());
+        const double near = margin_at(probe);
+        if (near <= fhi) return 1;
+        hi = probe;
+        fhi = near;
+        // An initially overstressed state can enter the elastic domain
+        // later. Search for an interior point only on that rare path.
+        double left = 0, right = 1;
+        for (int it = 0; fhi <= 0 && it < 80; ++it) {
+            const double a = left+(right-left)/3, b = right-(right-left)/3;
+            const double fa = margin_at(a), fb = margin_at(b);
+            if (fa > fb) { right = b; hi = a; fhi = fa; }
+            else { left = a; hi = b; fhi = fb; }
+        }
+        if (fhi <= 0) return 1;
+    }
+    for (int it = 0; it < 55; ++it) {
+        const double r = it < 2 ? lo-(hi-lo)*flo/(fhi-flo) : .5*(lo+hi);
+        if (r == lo || r == hi) return r;
+        const double margin = margin_at(r);
+        if (margin == 0) return r;
         if (margin > 0) { hi = r; fhi = margin; }
         else { lo = r; flo = margin; }
-        r = it < 2 ? lo-(hi-lo)*flo/(fhi-flo) : .5*(lo+hi);
-        if (r == lo || r == hi) break;
     }
-    return r;
+    return .5*(lo+hi);
 }
 
 // Local pressure response to dilatancy during an explicit return. The
@@ -2138,6 +2201,48 @@ static double post_yield_time_fraction(const Variables& var, const StrengthLaw& 
 struct DilationResponse {
     double inflow_stress_increment = 0, stress_per_unit_dilation = 0;
 };
+
+// Keep the closed-form return p, depls (if closed_form) where it holds for the
+// whole strength law; otherwise search consistent_return from it, or from 0
+// without one, and set failure_mode to 30. False if the search is rejected,
+// with failure_mode -ReturnRejection.
+#pragma acc routine seq
+static bool law_return(const double trial[3], double a1, double a2, StrengthCurve& curve,
+                       bool plane_strain, int nd, bool closed_form,
+                       double p[3], double& depls, int& failure_mode, const DilationResponse& fluid,
+                       double& dilation)
+{
+    if (!closed_form || !closed_form_applies(curve) ||
+        !closed_form_consistent(curve, p, depls, nd)) {
+        const double guess = closed_form ? depls : 0;
+        const int rejection = consistent_return(trial, a1, a2, curve, plane_strain, nd, guess,
+                                                p, depls);
+        if (rejection) {
+            failure_mode = -rejection;
+            return false;
+        }
+        failure_mode = 30;
+    }
+    if (curve.law.mat->has_dilation_limit() &&
+        (curve.law.strength.anpsi > 1 || (!curve.law.start_angles && strength_at(curve,depls).anpsi > 1))) {
+        const int error = limit_shear_dilation(trial,a1,a2,curve.law,plane_strain,nd,p,depls);
+        if (error) {
+            failure_mode = -error;
+            return false;
+        }
+    }
+    // Store total stress. The actual pressure increment is applied by the
+    // conservative hydraulic update, so remove the predicted shift here.
+    if (fluid.stress_per_unit_dilation != 0 || fluid.inflow_stress_increment != 0) {
+        // Retain the plastic dilation before removing the pressure response.
+        // In a nearly closed pore the total stress can round to its elastic
+        // trial even while the dilation divided by storage stays finite.
+        dilation = returned_volume(trial,p,a1+(nd-1)*a2,nd);
+        for (int i = 0; i < nd; ++i)
+            p[i] += fluid.stress_per_unit_dilation*dilation-fluid.inflow_stress_increment;
+    }
+    return true;
+}
 
 // Trial volume before relaxation or wetting, shared by all vented corners.
 #pragma acc routine seq
@@ -2151,12 +2256,19 @@ static double dry_dilation(const StrengthLaw& law, const double trial[3],
         shear_return(trial,p,increment,a1,a2,st.anphi,st.anpsi,st.amc,hardening,
                      st.ten_max,plane_strain) :
         shear_return2d(trial,p,increment,a1,a2,st.anphi,st.anpsi,st.amc,hardening,st.ten_max);
-    if (!shear) return 0;
+    // A pressure shift can make the yield intercept negative.
+    // The closed form then declines the trial even when the
+    // full effective-stress return admits positive dilation.
+    auto curve = start_curve(law);
+    int mode = 0;
+    double unused = 0;
+    if (!law_return(trial,a1,a2,curve,plane_strain,nd,shear,p,increment,
+                    mode,{},unused)) return 0;
     return returned_volume(trial,p,a1+(nd-1)*a2,nd);
 }
 
 #pragma acc routine seq
-static void apply_trial_pressure_shift(const DilationResponse& fluid, double anphi, int nd,
+static void apply_inflow_stress_predictor(const DilationResponse& fluid, double anphi, int nd,
                                        double *p, double& fs, double& ft)
 {
     for (int i = 0; i < nd; ++i) p[i] += fluid.inflow_stress_increment;
@@ -2172,7 +2284,7 @@ static DilationResponse dilation_response(const Param& param, const Variables& v
 {
     const auto& mat = *law.mat;
     const int e = law.e;
-    if (!mat.can_open(e) || law.strength.anpsi <= 1 || !hydraulic_dilation_predictor(param,var) ||
+    if (!mat.has_opening_material_fraction(e) || law.strength.anpsi <= 1 || !hydraulic_dilation_predictor(param,var) ||
         !hydraulic_element(mat,e)) return {};
     const auto conn = (*var.connectivity)[e];
     const bool no_host = mat.phi0(e) == 0;
@@ -2229,49 +2341,6 @@ static DilationResponse dilation_response(const Param& param, const Variables& v
     return r;
 }
 
-// Keep the closed-form return p, depls (if closed_form) where it holds for the
-// whole strength law; otherwise search consistent_return from it, or from 0
-// without one, and set failure_mode to 30. False if the search is rejected,
-// with failure_mode -ReturnRejection.
-#pragma acc routine seq
-static bool law_return(const double trial[3], double a1, double a2, StrengthCurve& curve,
-                       bool plane_strain, int nd, bool closed_form,
-                       double p[3], double& depls, int& failure_mode, const DilationResponse& fluid,
-                       double& dilation)
-{
-    if (!closed_form || !closed_form_applies(curve) ||
-        !closed_form_consistent(curve, p, depls, nd)) {
-        const double guess = closed_form ? depls : 0;
-        const int rejection = consistent_return(trial, a1, a2, curve, plane_strain, nd, guess,
-                                                p, depls);
-        if (rejection) {
-            failure_mode = -rejection;
-            return false;
-        }
-        failure_mode = 30;
-    }
-    if (curve.law.mat->has_dilation_limit() &&
-        (curve.law.strength.anpsi > 1 || (!curve.law.start_angles && strength_at(curve,depls).anpsi > 1))) {
-        const int error = limit_shear_dilation(trial,a1,a2,curve.law,plane_strain,nd,p,depls);
-        if (error) {
-            failure_mode = -error;
-            return false;
-        }
-    }
-    // Store total stress. The actual pressure increment is applied by the
-    // conservative hydraulic update, so remove the predicted shift here.
-    if (fluid.stress_per_unit_dilation != 0 || fluid.inflow_stress_increment != 0) {
-        // Retain the plastic dilation before removing the pressure response.
-        // In a nearly closed pore the total stress can round to its elastic
-        // trial even while the dilation divided by storage stays finite.
-        dilation = returned_volume(trial,p,a1+(nd-1)*a2,nd);
-        for (int i = 0; i < nd; ++i)
-            p[i] += fluid.stress_per_unit_dilation*dilation-fluid.inflow_stress_increment;
-    }
-    return true;
-}
-
-
 #pragma acc routine seq
 template <typename T>
 static void elasto_plastic(double bulkm, double shearm,
@@ -2279,7 +2348,8 @@ static void elasto_plastic(double bulkm, double shearm,
                            int &failure_mode,
                            bool has_hydraulic_diffusion,
                            double &dpp, const StrengthLaw& law,
-                           const Param& param, const Variables& var, double w, double& dilation)
+                           const Param& param, const Variables& var, double w,
+                           double& opening_rate, double& dilation)
 {
     /* Elasto-plasticity (Mohr-Coulomb criterion)
      *
@@ -2321,6 +2391,9 @@ static void elasto_plastic(double bulkm, double shearm,
         principal_values3(s, pf);
         const double band = yield_prefilter_band(std::fabs(pf[0]), std::fabs(pf[2]), anphi, amc);
         if (pf[0] - pf[2] * anphi + amc > band && pf[2] - ten_max < -band) {
+            if (has_hydraulic_diffusion && hydraulic_adaptive_step(param,var) && var.new_porosity_at_vertex)
+                opening_rate = approaching_opening(var,law,s,0,false,de,shearm,bulkm-2./3*shearm,
+                                                    dpp,pf[0]-pf[2]*anphi+amc,pf[2]-ten_max);
             return;
         }
     }
@@ -2343,6 +2416,8 @@ static void elasto_plastic(double bulkm, double shearm,
     double ft = p[NDIMS-1] - ten_max;
 
     if (fs > 0 && ft < 0) {
+        if (has_hydraulic_diffusion && hydraulic_adaptive_step(param,var) && var.new_porosity_at_vertex)
+            opening_rate = approaching_opening(var,law,s,0,false,de,shearm,bulkm-2./3*shearm,dpp,fs,ft);
         return;
     }
 
@@ -2355,7 +2430,7 @@ static void elasto_plastic(double bulkm, double shearm,
     DilationResponse fluid;
     if (has_hydraulic_diffusion && fs < 0 && law.mat->has_opening_material) {
         fluid = dilation_response(param,var,law,p,a1,a2,shear_hardening,false,w);
-        apply_trial_pressure_shift(fluid,anphi,NDIMS,p,fs,ft);
+        apply_inflow_stress_predictor(fluid,anphi,NDIMS,p,fs,ft);
         if (fs > 0 && ft < 0) return;
     }
 
@@ -2468,7 +2543,8 @@ static void elasto_plastic2d(double bulkm, double shearm,
                              int &failure_mode,
                              bool has_hydraulic_diffusion,
                              double &dpp, const StrengthLaw& law,
-                           const Param& param, const Variables& var, double w, double& dilation)
+                           const Param& param, const Variables& var, double w,
+                           double& opening_rate, double& dilation)
 {
     /* Elasto-plasticity (Mohr-Coulomb criterion) */
 
@@ -2596,13 +2672,15 @@ static void elasto_plastic2d(double bulkm, double shearm,
 #ifndef THREED
     if (has_hydraulic_diffusion && hydraulic_dilation_predictor(param,var)) {
         const double trial[] = {sxx,szz,sxz};
+        if (fs > 0 && ft < 0 && hydraulic_adaptive_step(param,var))
+            opening_rate = approaching_opening(var,law,trial,syy,true,de,shearm,a2,dpp,fs,ft);
         post_yield_fraction(var,law.e) = post_yield_time_fraction(var,law,trial,syy,true,de,shearm,a2,dpp,std::min(fs,-ft));
     }
 #endif
     DilationResponse fluid;
     if (has_hydraulic_diffusion && fs < 0 && law.mat->has_opening_material) {
         fluid = dilation_response(param,var,law,p,a1,a2,shear_hardening,true,w);
-        apply_trial_pressure_shift(fluid,anphi,3,p,fs,ft);
+        apply_inflow_stress_predictor(fluid,anphi,3,p,fs,ft);
         a1 += fluid.stress_per_unit_dilation;
         a2 += fluid.stress_per_unit_dilation;
     }
@@ -2648,15 +2726,15 @@ static void plastic_candidate(bool is_plane_strain, double w, double bulkm, doub
                               const double* de, double& depls, T s, double& syy,
                               int& failure_mode, bool has_hydraulic_diffusion, double& dpp,
                               const StrengthLaw& law, const Param& param, const Variables& var,
-                              double& dilation)
+                              double& opening_rate, double& dilation)
 {
     if (w >= 1) {
         if (is_plane_strain)
             elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                             has_hydraulic_diffusion, dpp, law, param, var, w, dilation);
+                             has_hydraulic_diffusion, dpp, law, param, var, w, opening_rate, dilation);
         else
             elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                           has_hydraulic_diffusion, dpp, law, param, var, w, dilation);
+                           has_hydraulic_diffusion, dpp, law, param, var, w, opening_rate, dilation);
         return;
     }
 
@@ -2671,10 +2749,10 @@ static void plastic_candidate(bool is_plane_strain, double w, double bulkm, doub
 
     if (is_plane_strain)
         elasto_plastic2d(bulkm, shearm, de, depls, s, syy, failure_mode,
-                         has_hydraulic_diffusion, dpp, law, param, var, w, dilation);
+                         has_hydraulic_diffusion, dpp, law, param, var, w, opening_rate, dilation);
     else
         elasto_plastic(bulkm, shearm, de, depls, s, failure_mode,
-                       has_hydraulic_diffusion, dpp, law, param, var, w, dilation);
+                       has_hydraulic_diffusion, dpp, law, param, var, w, opening_rate, dilation);
 
     for (int i=0; i<NSTR; ++i) s[i] = (1 - w) * st[i] + w * s[i];
     if (is_plane_strain) syy = (1 - w) * styy + w * syy;
@@ -2837,6 +2915,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 #endif
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
+    double opening_rate = 0;
     int rejected_returns = 0;
     double first_rejection = std::numeric_limits<double>::max();
     int rejection_reasons = 0;
@@ -2848,13 +2927,13 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                      needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti, \
                      duvaut_lions) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
-        reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
+        reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
-        double dilation = 0;
+        double predicted_rate = 0, dilation = 0;
 
         // Centroid interpolations, each gated on the branch that reads it: ungated they cost
         // 2 + NDIMS nodal gathers per element per step in every run. Absolute pressure
@@ -2875,7 +2954,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             dpp = pressure.equivalent_increment * alpha;
             const double failure = strength ? var.mat->failure_pressure_coeff(e) : alpha;
             pore_pressure_contribution = pressure.equivalent * failure;
-            if (strength && var.mat->can_open(e)) {
+            if (strength && var.mat->has_opening_material_fraction(e)) {
                 const double b = var.mat->pore_frame(e).plastic;
                 double filled_pressure = 0;
                 for (int i = 0; i < NODES_PER_ELEM; ++i)
@@ -2885,7 +2964,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             if (coupled && var.pending_plastic_pore_content) {
                 // The newly opened share already receives its own b*d(eps_p).
                 plastic_pore_coefficient = failure - var.mat->host_coupling(e);
-                if (var.mat->can_open(e)) plastic_pore_coefficient -= var.mat->pore_frame(e).plastic;
+                if (var.mat->has_opening_material_fraction(e)) plastic_pore_coefficient -= var.mat->pore_frame(e).plastic;
             }
             if (shear_heating && strength && coupled) {
                 // The pressure conjugate to plastic volume is the yield
@@ -3050,7 +3129,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
                 plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
-                                  failure_mode, coupled, dpp, law, param, var, dilation);
+                                  failure_mode, coupled, dpp, law, param, var, predicted_rate, dilation);
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
@@ -3080,7 +3159,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
                 plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
-                                  failure_mode, coupled, dpp, law, param, var, dilation);
+                                  failure_mode, coupled, dpp, law, param, var, predicted_rate, dilation);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // The weaker candidate wins: see keeps_maxwell().
@@ -3125,7 +3204,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
                 plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, s, syy,
-                                  failure_mode, coupled, dpp, law, param, var, dilation);
+                                  failure_mode, coupled, dpp, law, param, var, predicted_rate, dilation);
                 if (failure_mode < 0) rejection = -failure_mode;
                 plstrain[e] += depls;
                 delta_plstrain[e] = depls;
@@ -3167,7 +3246,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 int failure_mode;
                 const double w = duvaut_lions ? strain_dt / (var.mat->tau_dl(e) + strain_dt) : 1.0;
                 plastic_candidate(plane_strain, w, bulkm, shearm, de, depls, sp, spyy,
-                                  failure_mode, coupled, dpp, law, param, var, dilation);
+                                  failure_mode, coupled, dpp, law, param, var, predicted_rate, dilation);
                 double spII = plane_strain ? second_invariant2(sp, spyy) : second_invariant2(sp);
 
                 // The weaker candidate wins: see keeps_maxwell().
@@ -3204,7 +3283,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
             double plastic_volume = trace(de) - elastic_volume;
             if (dilation > 0) plastic_volume = dilation;
-            else if (var.mat->can_open(e)) {
+            else if (var.mat->has_opening_material_fraction(e)) {
                 // An isochoric shear return must not connect an intact cell
                 // through cancellation in the difference of stress traces.
                 const double scale = std::fabs(trace(de)) + delta_plstrain[e] +
@@ -3236,6 +3315,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // these reductions on the GPU, and the run would go on without exit 54 or
         // report no element. The key is an exact integer in a double: NVHPC's GPU
         // min reduction of a long long is wrong.
+        opening_rate = std::max(opening_rate,predicted_rate);
         rejected_returns += rejection != 0;
         rejection_reasons |= (rejection != 0) << rejection;
         first_rejection = std::min(first_rejection, double(e)*int(reject_reason_count) + rejection
@@ -3245,6 +3325,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // std::cerr << '\n';
     }
     #pragma acc wait
+    var.opening_rate = opening_rate;
 #ifdef USEMPI
     if (mpi_any(var, rejected_returns != 0) && var.mpi && var.mpi->in_kernel())
         combine_rejected_returns(var, rejected_returns, first_rejection, rejection_reasons);
