@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check bc.has_winkler_bottom_restore against the exact flow of a box in pure shear.
+"""Check mesh.is_restoring_bottom_every_step against the exact flow of a box in pure shear.
 
     check_bottom_restore.py EXE OUT --ndims 2|3
 
@@ -136,7 +136,7 @@ def check_one_move(exe, out, dim, name, speed):
     heat = dict(control__has_thermal_diffusion='yes', bc__tbc_x0='1', bc__tbc_val_x0=cold) if enters else \
         dict(ic__temperature_option='5')
     cfg = config(name, dim, sim__is_outputting_averaged_fields='no', sim__max_steps=steps, sim__output_step_interval=steps,
-                 bc__has_winkler_bottom_restore='no', bc__vbc_val_x0=-speed, bc__vbc_val_x1=speed,
+                 mesh__is_restoring_bottom_every_step='no', bc__vbc_val_x0=-speed, bc__vbc_val_x1=speed,
                  bc__surface_temperature=cold, mesh__quality_check_step_interval=steps+1, mesh__min_quality='.2',
                  mesh__max_boundary_distortion='1', **heat)
     if dim == 2:
@@ -147,7 +147,7 @@ def check_one_move(exe, out, dim, name, speed):
     run_des(exe, out, name, cfg)
     cfg['sim'].update(modelname=name+'-on', is_restarting='yes', restarting_from_modelname=name,
                       restarting_from_frame='1', max_steps=str(steps+1), output_step_interval='1')
-    cfg['bc']['has_winkler_bottom_restore'] = 'yes'
+    cfg['mesh']['is_restoring_bottom_every_step'] = 'yes'
     run_des(exe, out, name+'-on', cfg)
     names = ('coordinate', 'connectivity', 'coord0', 'stress', 'plastic strain', 'temperature', 'dhacc',
              'markerset.elem', 'markerset.genesis')+plane_strain
@@ -203,11 +203,11 @@ def check_few_markers(exe, out, dim):
     """
     steps = 7000
     cfg = config('few', dim, sim__is_outputting_averaged_fields='no', sim__max_steps=steps, sim__output_step_interval=steps,
-                 bc__has_winkler_bottom_restore='no', bc__vbc_val_x0=-4*SPEED, bc__vbc_val_x1=4*SPEED,
+                 mesh__is_restoring_bottom_every_step='no', bc__vbc_val_x0=-4*SPEED, bc__vbc_val_x1=4*SPEED,
                  mesh__quality_check_step_interval=steps+1, mesh__min_quality='.2', mesh__max_boundary_distortion='1.5',
                  markers__markers_per_element='4')
     run_des(exe, out, 'few', cfg)
-    cfg['bc']['has_winkler_bottom_restore'] = 'yes'
+    cfg['mesh']['is_restoring_bottom_every_step'] = 'yes'
     names = ('coordinate', 'connectivity', 'markerset.elem', 'markerset.genesis')
     before = checkpoint_arrays(out/'few.save.000001', names)
     entered = {}
@@ -301,7 +301,7 @@ def check_restart_turn(exe, out):
     assert not different, different
     print('2D restart while other rock enters: the same bytes')
 
-    cfg['bc']['has_winkler_bottom_restore'] = 'no'
+    cfg['mesh']['is_restoring_bottom_every_step'] = 'no'
     run = run_des(exe, out, 'resumed-back', cfg, check=False)
     assert run.returncode == 22 and 'have not followed the restored bottom' in run.stdout, run.returncode
 
@@ -342,12 +342,12 @@ def check_inverted(exe, out, dim):
     The bottom of the frame that it restarts from is more than one element below its plane.
     """
     cfg = config('far', dim, sim__is_outputting_averaged_fields='no', sim__max_steps=3003, sim__output_step_interval=3003,
-                 mesh__quality_check_step_interval=100000, bc__has_winkler_bottom_restore='no',
+                 mesh__quality_check_step_interval=100000, mesh__is_restoring_bottom_every_step='no',
                  bc__vbc_val_x0=20*SPEED, bc__vbc_val_x1=-20*SPEED)
     run_des(exe, out, 'far', cfg)
     cfg['sim'].update(modelname='far-restored', is_restarting='yes', restarting_from_modelname='far',
                       restarting_from_frame='1', max_steps='3004', output_step_interval='1')
-    cfg['bc']['has_winkler_bottom_restore'] = 'yes'
+    cfg['mesh']['is_restoring_bottom_every_step'] = 'yes'
     run = run_des(exe, out, 'far-restored', cfg, check=False)
     assert run.returncode == 42 and 'is inverted' in run.stdout, run.returncode
     assert not (out/'far-restored.save.000002.vtkhdf').exists()

@@ -521,7 +521,7 @@ static bool is_step_of(unsigned cadence, const Param& param, const Variables& va
         ((cadence & SLOW) && step % slow_updates_interval == 0) ||
         ((cadence & CHECK) && step % param.mesh.quality_check_step_interval == 0) ||
         ((cadence & SURFACE) && param.control.has_moving_mesh &&
-         (param.control.surface_process_option != 0 || param.bc.has_winkler_bottom_restore)) ||
+         (param.control.surface_process_option != 0 || param.mesh.is_restoring_bottom_every_step)) ||
         ((cadence & NEW_DT) && can_choose_dt(param, var, step)) ||
         ((cadence & WRITE) && var.output->last_frame_step() == step);
 }
@@ -1352,7 +1352,7 @@ void Output::average_fields(Variables& var)
     average_fields(var, average_interval, time0, coord0, strain0, stress_avg, delta_plstrain_avg);
     // The restore of the bottom is no flow: its moves and strain jumps go to the window's start.
     // The step that opens the window has them there already.
-    if (param_.bc.has_winkler_bottom_restore && coord0.size() > 0 && var.steps % average_interval != 1) {
+    if (param_.mesh.is_restoring_bottom_every_step && coord0.size() > 0 && var.steps % average_interval != 1) {
         const int nbot = var.nbottom_nodes, ntop = var.ntop_elems, nelem = var.nboundary_elems;
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var) firstprivate(nbot) if(nbot >= min_threaded_loop)

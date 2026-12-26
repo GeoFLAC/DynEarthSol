@@ -3272,7 +3272,7 @@ void create_top_elems(Variables& var)
 void create_boundary_elems(const Param& param, Variables& var)
 {
     MARK_CALL(var);
-    if (!param.bc.has_winkler_bottom_restore) return;
+    if (!param.mesh.is_restoring_bottom_every_step) return;
     // Not a std::set: small vectors that the host fills in each step took the memory of its freed
     // nodes, beside these lists, and in each step the shared pages left the GPU and came back
     // (profile of a 2D run with 414,000 elements, nvc++ 25.7).
@@ -3284,7 +3284,7 @@ void create_boundary_elems(const Param& param, Variables& var)
     for (int e : bottom)
         // The volume of such an element gives one growth for two moves.
         if (std::binary_search(var.top_elems->begin(), var.top_elems->end(), e))
-            die_error(EXIT_MESH_QUALITY, "bc.has_winkler_bottom_restore needs at least two layers of "
+            die_error(EXIT_MESH_QUALITY, "mesh.is_restoring_bottom_every_step needs at least two layers of "
                       "elements: element ", e, " touches the top and the bottom.");
     renew(var.boundary_elems, var.top_elems->size() + bottom.size());
     std::copy(bottom.begin(), bottom.end(),

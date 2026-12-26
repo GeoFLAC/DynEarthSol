@@ -55,7 +55,7 @@ enum Cadence {
     STEP = 32,      // any step
     WRITE = 64,     // each step that writes a frame
     NEW_DT = 256,   // each step that chooses a new dt, see can_choose_dt()
-    SURFACE = 512,  // each step of a run with a surface process or bc.has_winkler_bottom_restore
+    SURFACE = 512,  // each step of a run with a surface process or mesh.is_restoring_bottom_every_step
     // Only for functions:
     EVENT = 4,      // when another function makes it due, or needs it
     ISOSTASY = 128  // each step of isostasy_adjustment()
@@ -364,7 +364,7 @@ constexpr int slow_updates_interval = 10;
  F(tmp_result,                  scratch(STEP, RESET),                                                      ALWAYS,                                "")
 
 // Rank zero alone: mesh management, markers, surface processes, output and the run's record.
-// An MPI build refuses high-pass damping, bc.has_winkler_bottom_restore and NPROF.
+// An MPI build refuses high-pass damping, mesh.is_restoring_bottom_every_step and NPROF.
 #define RANK_ZERO_FIELDS(F) \
  /* field                        kind                                                                 held when                         datasets */ \
  /* mesh */ \
@@ -397,15 +397,15 @@ constexpr int slow_updates_interval = 10;
  F(highpass_averaging_time,      state(INIT, CHKPT, KEPT),                                            var.vel_highpass_mean,            "high-pass averaging time") \
  F(vel_highpass_mean_from_chkpt, scratch(INIT, KEPT),                                                 ALWAYS,                           "") \
  /* bottom that each step restores */ \
- F(boundary_elems,               derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
+ F(boundary_elems,               derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "") \
- F(nboundary_elems,              derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
+ F(nboundary_elems,              derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "") \
- F(nbottom_nodes,                derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
+ F(nbottom_nodes,                derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "") \
- F(bottom_strain_jump,           scratch(STEP, RESET),                                                param.bc.has_winkler_bottom_restore, \
+ F(bottom_strain_jump,           scratch(STEP, RESET),                                                param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "") \
- F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.bc.has_winkler_bottom_restore, \
+ F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "bottom inflow") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \

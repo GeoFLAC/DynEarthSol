@@ -182,7 +182,7 @@ The comments beside the enums in `field_table.hpp` define every value.
 | `STEP` | any step |
 | `SLOW` | every step number that `slow_updates_interval` (10) divides |
 | `CHECK` | the steps with a mesh check, every `mesh.quality_check_step_interval` steps |
-| `SURFACE` | any step, but only in a run with a surface process or with `bc.has_winkler_bottom_restore` |
+| `SURFACE` | any step, but only in a run with a surface process or with `mesh.is_restoring_bottom_every_step` |
 | `NEW_DT` | the steps that choose a new time step, see `can_choose_dt()` in `geometry.cxx` |
 | `WRITE` | the steps that write a frame |
 | `INIT` | the start of the run: no step changes it |

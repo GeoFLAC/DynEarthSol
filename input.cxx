@@ -405,6 +405,15 @@ static void declare_parameters(opt::Registry &cfg,
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
+        ("mesh.is_restoring_bottom_every_step", opt::value<bool>(&p.mesh.is_restoring_bottom_every_step)->default_value(false),
+         "Put the bottom nodes back on z = -mesh.zlength in each step, not only at a remesh? Rock then crosses "
+         "the bottom, where without this the bottom moves until a remesh restores it. The rock that enters takes "
+         "the material, the deviatoric stress and the marker density of its element, and no plastic strain; "
+         "markers follow every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
+         "each step the temperature that a remesh gives it. Needs mesh.remeshing_option 1 or "
+         "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "
+         "elements; not available with hydraulic diffusion, the viscous rheology, an elastic foundation, "
+         "mesh.remesh_bottom_material or MPI.")
 
         ("mesh.conservative_plstrain_remap", opt::value<bool>(&p.mesh.conservative_plstrain_remap)->default_value(false),
          "Experimental overlap-weighted transfer of accumulated plastic strain as a cell average. "
@@ -936,15 +945,6 @@ static void declare_parameters(opt::Registry &cfg,
          "code becomes 0, and letters must give the normal as f.")
         ("bc.winkler_delta_rho", opt::value<double>(&p.bc.winkler_delta_rho)->default_value(0),
          "Excess density of the bottom Winkler foundation (in kg/m^3)")
-        ("bc.has_winkler_bottom_restore", opt::value<bool>(&p.bc.has_winkler_bottom_restore)->default_value(false),
-         "Put the bottom nodes back on z = -mesh.zlength in each step? Rock then crosses the bottom, where "
-         "without this the bottom moves until a remesh restores it. The rock that enters takes the material, "
-         "the deviatoric stress and the marker density of its element, and no plastic strain; markers follow "
-         "every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
-         "each step the temperature that a remesh gives it (see mesh.remeshing_option). Needs mesh.remeshing_option 1 or "
-         "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "
-         "elements; not available with hydraulic diffusion, the viscous rheology, an elastic foundation, "
-         "mesh.remesh_bottom_material or MPI.")
 
         ("bc.has_elastic_foundation", opt::value<bool>(&p.bc.has_elastic_foundation)->default_value(false),
          "Using elastic foundation for the bottom boundary?")
@@ -2428,7 +2428,7 @@ static void check_mpi_support(const Param& p)
     const Feature features[] = {
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"control.has_highpass_damping", p.control.has_highpass_damping},
-        {"bc.has_winkler_bottom_restore", p.bc.has_winkler_bottom_restore},
+        {"mesh.is_restoring_bottom_every_step", p.mesh.is_restoring_bottom_every_step},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
     for (const Feature& feature : features) {
@@ -3313,7 +3313,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                                 "bc.has_winkler_foundation");
         free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
 
-        if (bc.has_winkler_bottom_restore) {
+        if (p.mesh.is_restoring_bottom_every_step) {
             const struct { bool conflict; const char *needs; } conditions[] = {
                 {!bc.has_winkler_foundation, "bc.has_winkler_foundation = yes and gravity"},
                 {!p.control.has_moving_mesh, "control.has_moving_mesh = yes"},
@@ -3332,7 +3332,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             };
             for (const auto &condition : conditions)
                 if (condition.conflict)
-                    die_error(EXIT_CONFIG_VALUE, "bc.has_winkler_bottom_restore needs ", condition.needs, ".");
+                    die_error(EXIT_CONFIG_VALUE, "mesh.is_restoring_bottom_every_step needs ", condition.needs, ".");
         }
 
         // A side-wall or z code that sets no component is refused: it left the side free

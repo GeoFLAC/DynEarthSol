@@ -2514,7 +2514,7 @@ static bool is_inverted(ConstArrayIndirectAccessor c)
 #endif
 }
 
-// bc.has_winkler_bottom_restore: the bottom nodes go back to z = -zlength, and rock crosses the
+// mesh.is_restoring_bottom_every_step: the bottom nodes go back to z = -zlength, and rock crosses the
 // bottom. A node keeps its velocity, which is the rock's, and takes the reference position (coord0)
 // and the temperature of the rock now at its place. With outflow they come from the element above the
 // node; rock that enters has the node's displacement and temperature. An insulated bottom takes the
@@ -2596,7 +2596,7 @@ static void restore_bottom_nodes(const Param& param, const Variables& var)
 static void stop_if_inverted(const Param& param, int elem)
 {
     if (elem < 0) return;
-    die_error(EXIT_MESH_QUALITY, "bc.has_winkler_bottom_restore: with the bottom back on z = ", -param.mesh.zlength,
+    die_error(EXIT_MESH_QUALITY, "mesh.is_restoring_bottom_every_step: with the bottom back on z = ", -param.mesh.zlength,
               " m, element ", elem, " is inverted. Lower mesh.quality_check_step_interval or "
               "ic.isostasy_adjustment_time_in_yr, or restart from a frame whose bottom is closer to that plane.");
 }
@@ -2633,7 +2633,7 @@ void update_max_surface_speed(const Param& param, const Variables& var, double d
 // The elements that touch a boundary whose nodes move apart from the rock.
 static const int_vec& moved_elems(const Param& param, const Variables& var)
 {
-    return param.bc.has_winkler_bottom_restore ? *var.boundary_elems : *var.top_elems;
+    return param.mesh.is_restoring_bottom_every_step ? *var.boundary_elems : *var.top_elems;
 }
 
 static bool boundary_moves_pending(const Variables& var)
@@ -2672,7 +2672,7 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
     if (deposit_markers)
         markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                          edvacc, elemmarkers, markers_in_elem);
-    if (param.bc.has_winkler_bottom_restore) {
+    if (param.mesh.is_restoring_bottom_every_step) {
         markersets[0]->add_inflow_markers(var, volume, elemmarkers, markers_in_elem);
         // Not before: the rock that entered takes the marker density of its element.
         markersets[0]->replenish_boundary_markers(param, var, elems, var.ntop_elems, var.nboundary_elems);
@@ -2713,7 +2713,7 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
                                int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                                double *pore_volume_fractions)
 {
-    const bool restore_bottom = param.bc.has_winkler_bottom_restore;
+    const bool restore_bottom = param.mesh.is_restoring_bottom_every_step;
     const int_vec& elems = moved_elems(param, var);
     const int n = restore_bottom ? var.nboundary_elems : var.ntop_elems;
     const bool top_moves = param.control.surface_process_option != 0;

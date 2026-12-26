@@ -3091,8 +3091,8 @@ int majority_sign(const double *xz, const int *conn, int ne)
 // upward to preserve clearance above the restored bottom. The signed area is
 // linear in the lifted coordinate. Return the number of nodes lifted (0: nothing
 // inverted), or -1 if a triangle cannot be unfolded or the pass limit is reached.
-// TODO: Remove this fallback if bc.has_winkler_bottom_restore becomes the only way to restore the
-// bottom: flatten_bottom() then moves nothing.
+// TODO: Remove this fallback if mesh.is_restoring_bottom_every_step becomes the only way to restore
+// the bottom: flatten_bottom() then moves nothing.
 int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, int ns,
                    double &max_lift)
 {
@@ -7303,7 +7303,7 @@ void restore_bottom_conditions(const Param &param, Variables &var)
     if (param.mesh.remeshing_option==1 ||
         param.mesh.remeshing_option==13) {
         /* Reset coord0 of the bottom nodes, unless restore_bottom_nodes() keeps it */
-        const bool reset_reference = !param.bc.has_winkler_bottom_restore;
+        const bool reset_reference = !param.mesh.is_restoring_bottom_every_step;
         const bool reset_bottom_temperature = legacy_bottom_temperature(param);
         int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC

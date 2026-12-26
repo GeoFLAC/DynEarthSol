@@ -408,10 +408,10 @@ This exchange runs every physical step, independently of the marker checks.
 The [surface budget](../benchmarks/poromechanics/pore-storage.md#moving-meshes)
 gives the weights for a node shared by different materials.
 
-With `bc.has_winkler_bottom_restore`, the surface step also moves each bottom node by $d$ back to its plane
-$z=-H$, with $H$ = `mesh.zlength` (`restore_bottom_nodes()`), so rock crosses the bottom and the
-Winkler traction there is the compensation pressure. The node keeps its velocity, which is that of
-the rock. Its displacement reference (`coord0`) and its temperature become those of the rock now
+With `mesh.is_restoring_bottom_every_step`, the surface step also moves each bottom node by $d$ back to its
+plane $z=-H$, with $H$ = `mesh.zlength` (`restore_bottom_nodes()`), so rock crosses the bottom and
+the Winkler traction there is the compensation pressure. The node keeps its velocity, which is that
+of the rock. Its displacement reference (`coord0`) and its temperature become those of the rock now
 at the plane. Below rock that leaves ($d>0$) they come from the element above the node. With rock
 that enters ($d<0$) the reference moves by $d$ too, and the temperature stays. An insulated bottom
 takes the temperature that a remesh would give it (`legacy_bottom_temperature()`). The elements

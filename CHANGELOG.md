@@ -36,11 +36,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
-- Optional `bc.has_winkler_bottom_restore` (default no) puts a Winkler bottom
-  back on z = -`mesh.zlength` in every step: rock crosses the bottom, which no
-  longer drifts or causes a remesh. It needs `mesh.remeshing_option` 1 or 13
-  and is not available with hydraulic diffusion, the viscous rheology or MPI
-  ([#258]).
+- Optional `mesh.is_restoring_bottom_every_step` (default no) puts a Winkler
+  bottom back on z = -`mesh.zlength` in every step: rock crosses the bottom,
+  which no longer drifts or causes a remesh. It needs `mesh.remeshing_option` 1
+  or 13 and is not available with hydraulic diffusion, the viscous rheology or
+  MPI ([#258]).
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs. The damping rate is derived from the model unless set; the averaging
@@ -1219,7 +1219,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A 2D MMG remesh that folds the mesh above a bottom node snapped back to the
   bottom (exit 42) now lifts the interior nodes there and remeshes again; a
   remesh that does not fold is unchanged. This repair is temporary: the full
-  fix, `bc.has_winkler_bottom_restore`, comes in a later release ([#110]).
+  fix, `mesh.is_restoring_bottom_every_step`, comes in a later release
+  ([#110]).
 - `remeshing_option = 12` works with MMG remeshing in 2D; its first remesh used
   to scatter the mesh. With Triangle it deletes only the nodes cut off under
   the slanted x0 wall; it used to delete interior nodes too, coarsening the

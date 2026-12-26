@@ -195,6 +195,7 @@ struct Mesh {
     double min_tet_angle, max_ratio; // for 3D only
     double min_quality;
     double max_boundary_distortion;
+    bool is_restoring_bottom_every_step;
 
     double_pair refined_zonex, refined_zoney, refined_zonez;
     std::string poly_filename;
@@ -359,7 +360,6 @@ struct BC {
 
     double winkler_delta_rho;
     bool has_winkler_foundation;
-    bool has_winkler_bottom_restore;
 
     double elastic_foundation_constant;
     bool has_elastic_foundation;
@@ -1205,8 +1205,8 @@ struct Variables {
 
     int_vec *top_elems = nullptr;   // create_top_elems fills it
     int ntop_elems;
-    // With bc.has_winkler_bottom_restore, else null and 0; create_boundary_elems sets the five. The
-    // counts are here because a host read of a vector's size takes its page off the GPU, and the
+    // With mesh.is_restoring_bottom_every_step, else null and 0; create_boundary_elems sets the five.
+    // The counts are here because a host read of a vector's size takes its page off the GPU, and the
     // next kernel waits for it.
     int_vec *boundary_elems = nullptr;  // top_elems, then the elements that touch the bottom
     tensor_t *bottom_strain_jump = nullptr;  // of the latter, by this step's restore of the bottom

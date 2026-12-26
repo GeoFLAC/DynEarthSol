@@ -1094,7 +1094,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             for (int n : *var.bnodes[iboundz0])
                 if ((*var.surfinfo.dhacc)[n] != 0. && !((*var.bcflag)[n] & BOUNDZ1))
                     die(EXIT_IO_RESTART, "The markers have not followed the restored bottom of this frame yet. "
-                        "Restart with bc.has_winkler_bottom_restore = yes, or from a frame at a mesh check.");
+                        "Restart with mesh.is_restoring_bottom_every_step = yes, or from a frame at a mesh check.");
         bin.read_array(*var.init_elem_size_n, "init_elem_size_n");
         bin.read_array(*var.refined_elem_size_n, "refined_elem_size_n");
         {   // the last surface-process dh, stored per node (Output::write_checkpoint_arrays)
