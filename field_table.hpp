@@ -399,6 +399,10 @@ constexpr int slow_updates_interval = 10;
  /* bottom that each step restores */ \
  F(boundary_elems,               derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
                                                                                                                                         "") \
+ F(nboundary_elems,              derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
+                                                                                                                                        "") \
+ F(nbottom_nodes,                derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.bc.has_winkler_bottom_restore, \
+                                                                                                                                        "") \
  F(bottom_strain_jump,           scratch(STEP, RESET),                                                param.bc.has_winkler_bottom_restore, \
                                                                                                                                         "") \
  /* run and output */ \

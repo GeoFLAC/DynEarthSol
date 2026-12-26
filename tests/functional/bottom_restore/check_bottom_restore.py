@@ -4,9 +4,9 @@
     check_bottom_restore.py EXE OUT --ndims 2|3
 
 The side walls of the box of box.cfg move apart, so rock enters through the bottom, or together, so
-rock leaves. Its plastic strain is 1 everywhere at the start. In 2D also: the walls turn around
-between two mesh checks, and a run is restarted there, with the same mesh check interval and with
-one that puts a mesh check on the restarted step.
+rock leaves. Its plastic strain is 1 everywhere at the start. A restore that inverts an element must
+stop the run. In 2D also: the walls turn around between two mesh checks, and a run is restarted
+there, with the same mesh check interval and with one that puts a mesh check on the restarted step.
 """
 import argparse
 from pathlib import Path
@@ -249,6 +249,24 @@ def check_restart_remesh(exe, out):
     assert (genesis == 2).sum() > 5 and height[genesis == 2].min() > -PLACE, height[genesis == 2]
 
 
+def check_inverted(exe, out, dim):
+    """A restart whose first step inverts elements stops there, before a frame holds them.
+
+    The bottom of the frame that it restarts from is more than one element below its plane.
+    """
+    cfg = config('far', dim, sim__is_outputting_averaged_fields='no', sim__max_steps=3003, sim__output_step_interval=3003,
+                 mesh__quality_check_step_interval=100000, bc__has_winkler_bottom_restore='no',
+                 bc__vbc_val_x0=20*SPEED, bc__vbc_val_x1=-20*SPEED)
+    run_des(exe, out, 'far', cfg)
+    cfg['sim'].update(modelname='far-restored', is_restarting='yes', restarting_from_modelname='far',
+                      restarting_from_frame='1', max_steps='3004', output_step_interval='1')
+    cfg['bc']['has_winkler_bottom_restore'] = 'yes'
+    run = run_des(exe, out, 'far-restored', cfg, check=False)
+    assert run.returncode == 42 and 'is inverted' in run.stdout, run.returncode
+    assert not (out/'far-restored.save.000002.vtkhdf').exists()
+    print(f'{dim}D restore of a far bottom: stops in the first step')
+
+
 def frame_dhacc(path):
     return checkpoint_arrays(path, ('dhacc',))['dhacc'].min()
 
@@ -265,6 +283,7 @@ if __name__ == '__main__':
     check_one_move(exe, out, args.ndims, 'move-down', -SPEED)
     check_flow(exe, out, args.ndims, 'apart', SPEED)
     check_flow(exe, out, args.ndims, 'together', -SPEED)
+    check_inverted(exe, out, args.ndims)
     if args.ndims == 2:
         check_turn(exe, out)
         check_restart(exe, out)

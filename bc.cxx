@@ -2170,12 +2170,11 @@ namespace {
 }
 
 
-// Writes the volume of each element of ELEMS at the present coordinates into VOLUME. Before a
-// boundary moves, volume_old holds it for correct_boundary_elements: volume_old is free for
+// Writes the volume of each of the first N elements of ELEMS at the present coordinates into VOLUME. Before a
+// boundary moves, volume_old holds it for boundary_growth: volume_old is free for
 // this, as update_mesh swaps it into volume, which compute_volume fills.
-void save_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume)
+void save_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume)
 {
-    const int n = elems.size();
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
@@ -2187,11 +2186,10 @@ void save_boundary_volumes(const Variables& var, const int_vec& elems, double_ve
 }
 
 // update_mesh swaps volume into volume_old next, so the volume_old of ELEMS, which the
-// checkpoint stores, is the volume that correct_boundary_elements carried. No rheology reads
+// checkpoint stores, is the volume that boundary_growth carried. No rheology reads
 // volume/volume_old: the stress updates take the volume change from the strain increment.
-void restore_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume)
+void restore_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume)
 {
-    const int n = elems.size();
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
@@ -2277,7 +2275,11 @@ static inline void correct_bottom_rock(const Variables& var, int i, int e, doubl
     for (int d = 0; d < NDIMS; ++d) stress[e][d] += pressure_drop;
     if (plane_strain) (*var.stressyy)[e] += pressure_drop;
 
-    const double kept = rdv > 1. ? 1. / rdv : 1.;   // share of the volume
+    if (!(rdv > 1.)) {
+        for (int j = 0; j < NSTR; ++j) (*var.bottom_strain_jump)[i][j] = 0;
+        return;
+    }
+    const double kept = 1. / rdv;   // share of the volume
     plstrain[e] *= kept;
     (*var.plstrain_remesh)[e] *= kept;   // the remesh reads the growth since then
     for (int j = 0; j < NSTR; ++j) {
@@ -2287,6 +2289,20 @@ static inline void correct_bottom_rock(const Variables& var, int i, int e, doubl
     }
 }
 
+// The growth of boundary element E by the move of its boundary alone. VOLUME_OLD holds the volume
+// before the move (save_boundary_volumes) and then carries the previous volume, scaled by the growth.
+// With finite-density surface diffusion (USE_UPDATED_SURFACE_VOLUME) the material update has already
+// swapped the two: VOLUME holds the volume before the move, and VOLUME_OLD the previous one.
+#pragma acc routine seq
+static inline double boundary_growth(const Variables& var, int e, double_vec& volume, bool use_updated_surface_volume)
+{
+    const double new_volume = compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    const double rdv = new_volume / (use_updated_surface_volume ? volume[e] : (*var.volume_old)[e]);
+    (*var.volume_old)[e] = (use_updated_surface_volume ? (*var.volume_old)[e] : volume[e]) * rdv;
+    volume[e] = new_volume;
+    return rdv;
+}
+
 void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
     double *pore_volume_fractions)
@@ -2294,7 +2310,9 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     const bool use_updated_surface_volume = uses_updated_surface_volume(param, var);
     MARK_CALL_IF(use_updated_surface_volume, var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    const int ntop_elems = var.ntop_elems;   // ELEMS holds the top elements first
+    // The pore index, the sediment mixing and the water load below hold for the top elements only.
+    if (&elems != var.top_elems)
+        die(EXIT_INTERNAL_ASSERT, "correct_boundary_elements() has no rule for elements other than top_elems.");
     const bool hydraulic = param.control.has_hydraulic_diffusion;
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
@@ -2307,35 +2325,24 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     const int nmat = param.mat.nmat;
     const bool water_load = param.bc.has_water_loading;
     const double sea_level = param.control.surf_base_level;
-    const double gravity = param.control.gravity;
-    const double water_weight = param.bc.sea_water_density * gravity;
-    const int n = elems.size();
+    const double water_weight = param.bc.sea_water_density * param.control.gravity;
+    const int n = var.ntop_elems;
 #ifndef ACC
     #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
         shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
-        firstprivate(n, ntop_elems, gravity, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         deviceptr(pore_volume_fractions) \
-        firstprivate(n, ntop_elems, gravity, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<n; i++) {
         const int e = elems[i];
 
-        ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
-        double new_volumes = compute_volume(coord1);
-        // With finite-density flow the material update has already swapped
-        // the volumes. Scale the previous volume by the boundary's growth alone.
-        const double rdv = new_volumes / (use_updated_surface_volume ? volume[e] : (*var.volume_old)[e]);
-        (*var.volume_old)[e] = (use_updated_surface_volume ? (*var.volume_old)[e] : volume[e]) * rdv;
-        volume[e] = new_volumes;
-        if (i >= ntop_elems) {
-            correct_bottom_rock(var, i-ntop_elems, e, rdv, gravity, plane_strain, stress, strain, plstrain);
-            continue;
-        }
+        const double rdv = boundary_growth(var, e, volume, use_updated_surface_volume);
         mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
                              mix_fractions, sediment, nmat, hydraulic);
         if (rdv <= 1.0) continue;
@@ -2519,7 +2526,7 @@ static void restore_bottom_nodes(const Param& param, const Variables& var)
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const double plane = -param.mesh.zlength;
     const bool reset_temperature = legacy_bottom_temperature(param);
-    const int nbot = var.bnodes[iboundz0]->size();
+    const int nbot = var.nbottom_nodes;
 #ifndef ACC
     #pragma omp parallel default(none) shared(param, var) firstprivate(plane, reset_temperature, nbot) \
         if(nbot >= min_threaded_loop)
@@ -2582,23 +2589,14 @@ static void restore_bottom_nodes(const Param& param, const Variables& var)
             else (*var.temperature)[n] += change[NDIMS];
         }
     }
+}
 
-    const int first = var.ntop_elems, last = var.boundary_elems->size();
-    int inverted = -1;
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(first, last) reduction(max:inverted) \
-        if(last - first >= min_threaded_loop)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(first, last) reduction(max:inverted)
-    for (int i = first; i < last; ++i) {
-        const int e = (*var.boundary_elems)[i];
-        if (is_inverted(var.coord->view_const((*var.connectivity)[e]))) inverted = std::max(inverted, e);
-    }
-    #pragma acc wait
-    if (inverted >= 0)
-        die_error(EXIT_MESH_QUALITY, "bc.has_winkler_bottom_restore: with the bottom back on z = ", plane,
-                  " m, element ", inverted, " is inverted. Lower mesh.quality_check_step_interval or "
-                  "ic.isostasy_adjustment_time_in_yr, or restart from a frame whose bottom is closer to that plane.");
+static void stop_if_inverted(const Param& param, int elem)
+{
+    if (elem < 0) return;
+    die_error(EXIT_MESH_QUALITY, "bc.has_winkler_bottom_restore: with the bottom back on z = ", -param.mesh.zlength,
+              " m, element ", elem, " is inverted. Lower mesh.quality_check_step_interval or "
+              "ic.isostasy_adjustment_time_in_yr, or restart from a frame whose bottom is closer to that plane.");
 }
 
 void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo)
@@ -2710,6 +2708,7 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
 {
     const bool restore_bottom = param.bc.has_winkler_bottom_restore;
     const int_vec& elems = moved_elems(param, var);
+    const int n = restore_bottom ? var.nboundary_elems : var.ntop_elems;
     const bool top_moves = param.control.surface_process_option != 0;
     const bool nodes_move = top_moves || restore_bottom;
     const bool marker_step = var.steps != 0 &&
@@ -2718,20 +2717,42 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     // the volume at the present coordinates in volume for the marker updates.
     const bool correct = nodes_move || marker_step;
     const bool use_updated_surface_volume = uses_updated_surface_volume(param, var);
-    if (correct && !use_updated_surface_volume) save_boundary_volumes(var, elems, *var.volume_old);
+    if (correct && !use_updated_surface_volume) save_boundary_volumes(var, elems, n, *var.volume_old);
     if (top_moves) correct_boundary_nodes(var, coord);
     if (restore_bottom) restore_bottom_nodes(param, var);
     if (correct)
-        correct_boundary_elements(param, var, elems, volume, stress, strain, strain_rate, plstrain,
+        correct_boundary_elements(param, var, *var.top_elems, volume, stress, strain, strain_rate, plstrain,
                                   pore_volume_fractions);
+    int inverted = -1;   // a bottom element; the device writes it by the next wait
+    if (restore_bottom) {
+        const int first = var.ntop_elems;
+        const double gravity = param.control.gravity;
+        const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, elems, volume, stress, strain, plstrain) \
+            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted) if(n - first >= min_threaded_loop)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted)
+        for (int i = first; i < n; ++i) {
+            const int e = elems[i];
+            const double rdv = boundary_growth(var, e, volume, false);
+            correct_bottom_rock(var, i-first, e, rdv, gravity, plane_strain, stress, strain, plstrain);
+            if (is_inverted(var.coord->view_const((*var.connectivity)[e]))) inverted = std::max(inverted, e);
+        }
+    }
     // The main loop rebuilds the serpentinization grid on marker maintenance steps.
-    if (marker_step)
+    if (marker_step) {
+        #pragma acc wait
+        stop_if_inverted(param, inverted);
         correct_boundary_markers(param, var, elems, volume, markersets, elemmarkers, markers_in_elem);
-    // Last: the marker updates read the volume after the move.
-    if (correct && !use_updated_surface_volume) restore_boundary_volumes(var, elems, volume);
+    }
+    // Last: the marker updates read the volume after the move. It waits for the device.
+    if (correct && !use_updated_surface_volume) restore_boundary_volumes(var, elems, n, volume);
     if (use_updated_surface_volume) {
         #pragma acc wait   // The host reads the composition and pore targets.
     }
+    stop_if_inverted(param, inverted);
 }
 
 #ifndef THREED
