@@ -638,7 +638,8 @@ static void declare_parameters(opt::Registry &cfg,
          "remeshing_option 13 an element at a receiving wall gets the wall's recorded layering (see "
          "remeshing_option).")
         ("markers.random_seed", opt::value<uint>(&p.markers.random_seed)->default_value(1),
-         "Random seed of marker position. If 0, the current time is used as the seed.")
+         "Random seed of the initial marker positions (0: the current time), of the mattype that "
+         "replenishment_option 1 draws, and of a Geodynamic World Builder world.")
         ;
 
     cfg.add_options()

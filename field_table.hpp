@@ -448,8 +448,6 @@ constexpr int slow_updates_interval = 10;
  F("mpi",                                             derived("main", INIT, KEPT),               ALWAYS,                                        "") \
  F("gospl_driver",                                    lost(STEP),                                param.control.surface_process_option == 11,    "") \
  F("statics of use_gospl()",                          lost(STEP),                                param.control.surface_process_option == 11,    "") \
- F("rand() of the C library",                         lost(REMESH|CHECK),                        param.markers.replenishment_option == 1 && param.mat.nmat > 1, \
-                                                                                                                                                "") \
  F("Output, the open averaging window",               state(STEP, NONE, RESET).holds(WINDOW),    param.sim.is_outputting_averaged_fields,       "") \
  F("Output, the last averaged velocity",              output(CHECK, FRAME, LINEAR),              param.sim.is_outputting_averaged_fields && param.mesh.quality_check_step_interval > 1, \
                                                                                                                                                 "velocity averaged") \

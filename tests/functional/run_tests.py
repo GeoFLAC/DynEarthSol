@@ -110,6 +110,13 @@ TESTS = [
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
     ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
+    # The remeshes leave many elements with too few markers. Where an element holds two materials, that
+    # of the new marker is drawn.
+    ('2', 'restart with new markers of a random material', RESTART_2D + '''
+        --jobs {two} --restarts-only --set sim.max_steps=300 --set sim.output_step_interval=93
+        --set mesh.quality_check_step_interval=100 --set mesh.min_quality=0.99
+        --set mat.num_materials=2 --set ic.mattype_option=1 --set markers.replenishment_option=1
+        --set markers.markers_per_element=4 --set markers.min_num_markers_in_element=6'''),
     ('2', 'prescribed-slip surface displacement', 'python3 check_slip_surface.py {exe} {out}'),
     # The Duvaut-Lions update against the Laghost simple-shear recursion, six relaxation times.
     ('2', 'Duvaut-Lions simple shear against Laghost',
