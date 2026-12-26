@@ -136,6 +136,17 @@ void init_var(const Param& param, Variables& var)
 }
 
 
+// Deposition can create a second material before the first remesh or marker update.
+// Bind its continuous fractions when MatProps is constructed, also on a staged restart.
+static void initialize_surface_fractions(const Param &param, Variables &var)
+{
+    if (!var.material_fractions && param.mat.nmat > 1 && param.control.has_hydraulic_diffusion &&
+        param.control.fluid_mass_option == 1 && param.control.surface_process_option == 1) {
+        var.material_fractions = new double_vec2D;
+        seed_material_fractions(param,var,*var.material_fractions);
+    }
+}
+
 void init(const Param& param, Variables& var)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
@@ -151,6 +162,7 @@ void init(const Param& param, Variables& var)
     // create_neighbor(var);
     create_elemmarkers(param, var);
     create_markers(param, var);
+    initialize_surface_fractions(param,var);
 
     allocate_variables(param, var);
 
@@ -175,6 +187,7 @@ void init(const Param& param, Variables& var)
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     // Use the final initial material classification to seed the pore fraction.
+    if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
     if (var.mat->refresh_elem_cache()) initialize_porosity(param, var);
     if (var.structural_porosity)
         for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
@@ -701,6 +714,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     // Preserve the pore structure even through a stage with zero dilation angles.
     const bool saved_structure = param.control.porosity_evolution_option == 1 &&
                                  bin.has_array("structural porosity");
+    initialize_surface_fractions(param,var);
     allocate_variables(param, var, saved_structure);
     var.init_elem_size_n->resize(var.nnode);
     var.refined_elem_size_n->resize(var.nnode);
@@ -1257,12 +1271,26 @@ void end(Variables& var) {
 }
 
 
-static bool update_mesh(const Param& param, Variables& var, bool assemble_mass = true)
+struct MeshUpdate {
+    bool surface_material_changed;
+    bool flow_advanced_before_surface_diffusion;
+};
+
+static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep *flow = nullptr)
 {
     PROFILE_RANGE(__FUNCTION__);
 
     var.motion_dt = var.dt;
     update_coordinate(var, *var.coord);
+
+    // Complete material deformation and Darcy transport before erosion and deposition.
+    // The latter exchange mass with the surface and must not load the Biot skeleton.
+    MeshUpdate result = {};
+    if (flow && param.control.surface_process_option == 1) {
+        update_element_volumes(var);
+        flow->advance(param,var);
+        result.flow_advanced_before_surface_diffusion = true;
+    }
 
     // option 13: each profiled wall's top rise (SideProfile::top_rise)
     double top_before[NSIDEWALL] = {};
@@ -1300,22 +1328,23 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
         }
     }
 
-    update_element_volumes(var);
+    if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);
 
     // Surface marker maintenance, at a mesh check, and deposition into material
     // volume fractions, at each step, can change the element composition.
-    bool material_changed = false;
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
     if (var.steps != 0 && (deposits_fractions || var.steps % param.mesh.quality_check_step_interval == 0)) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
-            material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
+            result.surface_material_changed = var.mat->refresh_elem_cache(deposits_fractions ? var.top_elems : nullptr);
     }
 
     if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
 
-    if (assemble_mass) {
+    if (result.flow_advanced_before_surface_diffusion) flow->surface_exchange(param,var);
+
+    if (!flow) {
         if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                      *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
@@ -1323,7 +1352,7 @@ static bool update_mesh(const Param& param, Variables& var, bool assemble_mass =
 
     #pragma acc wait
 
-    return material_changed;
+    return result;
 }
 
 
@@ -1817,9 +1846,9 @@ int main(int argc, const char* argv[])
         if (!param.control.has_moving_mesh) var.motion_dt = 0.0;
         // Whether this step already chose the next dt from the accepted state.
         bool dt_chosen = false;
-        bool surface_material_changed = false;
+        MeshUpdate mesh_update = {};
         if (param.control.has_moving_mesh) {
-            surface_material_changed = update_mesh(param, var, !finite_density);
+            mesh_update = update_mesh(param, var, finite_density ? &hydraulic_step : nullptr);
             dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
         }
         else if (!finite_density && update_inertia) {
@@ -1842,7 +1871,8 @@ int main(int argc, const char* argv[])
             dt_chosen = true;
         }
         if (finite_density) {
-            hydraulic_step.advance(param,var);
+            if (!mesh_update.flow_advanced_before_surface_diffusion)
+                hydraulic_step.advance(param,var);
             if (correct_motion_after_flow) {
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
@@ -1880,7 +1910,7 @@ int main(int argc, const char* argv[])
         monitor_write_if_due(param, var);
 
         // Sediment can introduce a faster Maxwell mode between slow updates.
-        const bool new_ti_limit = surface_material_changed && param.control.fixed_dt == 0 &&
+        const bool new_ti_limit = mesh_update.surface_material_changed && param.control.fixed_dt == 0 &&
             param.mat.rheol_type == MatProps::rh_maxwell &&
             (!param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty());
         if ((slow_step || new_ti_limit) && !dt_chosen)

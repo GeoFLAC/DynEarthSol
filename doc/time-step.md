@@ -35,8 +35,8 @@ finite-density water, `update_porosity()` follows the mechanics in every mode.
 | explicit, strain form (`control.fluid_mass_option = 0`, hydraulic diffusion with feedback or dynamic) | before `update_stress()`, which reads the new pressure | step 1 |
 | explicit, reduced quasi-static flow (no feedback) | after the mechanics | step 1 |
 | pseudo-transient, linear (`control.has_PT`, `fluid_mass_option = 0`) | after the solve | step 1 |
-| finite density (`fluid_mass_option = 1`), explicit | `HydraulicStep::advance()` after the mesh update; force and velocity are then recomputed with the new pressure | with the water, in `advance()`, which can use the shear heat accepted in this step |
-| finite density, pseudo-transient | `advance()` after the mesh update; no force recomputation | with the water, in `advance()` |
+| finite density (`fluid_mass_option = 1`), explicit | after deformation, before surface diffusion if enabled. The final force and velocity use the corrected stress | with the water, including the shear heat accepted in this step |
+| finite density, pseudo-transient | once after the solve and any mesh motion, before surface diffusion if enabled. No second force update | with the water |
 
 Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
 changes and, when no other branch has chosen it, the next time step), and every quality
@@ -292,9 +292,13 @@ then the platen and velocity boundary conditions are imposed (`apply_platen_velo
 `apply_vbcs()`). Boundaries can be slant (a frame turned to each facet's normal), and each side
 can prescribe its components independently. On a moving mesh (`control.has_moving_mesh`) the
 node positions follow (C13-37), $\mathbf x_a^{t+\Delta t} = \mathbf x_a^t + \Delta t\,
-\mathbf u_a^{t+\Delta t}$ (`update_coordinate()`), followed by the surface processes
-(section 2.8), the element volumes and the masses of section 2.1.2; the shape-function
-derivatives are computed from the coordinates where they are used.
+\mathbf u_a^{t+\Delta t}$ (`update_coordinate()`). The shape-function derivatives are
+computed from the coordinates where they are used.
+
+With explicit finite-density flow, a predicted velocity moves the mesh.
+After flow and any surface exchange (sections 2.6 and 2.8), DES applies mixed stress
+if enabled and evaluates (11) from the original velocity with the corrected force.
+The coordinates advance only once. The next step uses the updated masses.
 
 ## 2.5 Thermal evolution
 
@@ -334,9 +338,10 @@ from the mean-stress change for a purely elastic run without mixed stress, and o
 strain with the fixed-stress correction above. Without feedback there is no coupling term. The update is explicit and
 can be subcycled (`control.hydraulic_dt_multiplier`). With `control.fluid_mass_option = 1`,
 the finite-density form conserves water mass instead, with partly saturated pores, evolving
-pore volume and local recovery of pressure after remeshing; its transport
-(`HydraulicStep::advance()`) runs after the mesh update, and only the explicit path then
-recomputes force and velocity with the new pressure. In either form the porosity follows
+pore volume and local recovery of pressure after remeshing. `HydraulicStep::advance()`
+transports water and heat once per physical step. With surface diffusion, `update_mesh()`
+calls it on the deformed elements before erosion and deposition. Otherwise the main loop
+calls it after any mesh motion. In either form the porosity follows
 `control.porosity_evolution_option`: 0, fixed; 1, Eulerian Biot porosity from the volumetric
 strain, the pressure and the temperature, with the plastic pore-volume change; 2, the same with a
 porosity from the plastic strain that sets the permeability.
@@ -366,6 +371,27 @@ that one step. The top elements then receive their volume change, and new sedime
 accumulated plastic strain by the ratio of old to new volume. Markers in the top elements are
 corrected for the surface change, and sediment markers are created, at each quality check.
 
+With finite-density water, the only supported surface process is diffusion
+(`control.surface_process_option = 1`), on a moving mesh. Only deformation of the
+solid enters the Biot volume change. The subsequent change in volume as the surface
+moves exchanges material with the domain at the local pressure and temperature.
+
+- Erosion removes the local mixture. The loss of solid mass is weighted by the mass
+  of each contributing element and the loss of heat capacity by its heat capacity.
+- Deposition adds sediment at its initial porosity. In a growing element the fraction
+  of the element occupied by new openings scales by $V_{\rm before}/V_{\rm after}$
+  across surface diffusion. This preserves the volume of the existing openings.
+- After the material fractions and pore volumes are updated, `HydraulicStep::surface_exchange()`
+  recomputes the nodal water mass. For a water mass change $\Delta m_w$ and a solid
+  heat capacity change $\Delta C_s$, the sensible heat exchange is
+  $\Delta Q = T(\Delta C_s + c_f\Delta m_w)$, with $c_f$ the specific heat of water.
+  DES adds the exchanged water and heat to both the change in storage and the net
+  boundary input. Positive values mean material enters the domain.
+
+This exchange runs every physical step, independently of the marker checks.
+The [surface budget](../benchmarks/poromechanics/pore-storage.md#moving-meshes)
+gives the weights for a node shared by different materials.
+
 Every 10 steps, the phase changes convert the material of markers that cross a
 pressure–temperature reaction boundary (for example, oceanic crust to eclogite, or mantle to
 serpentinite, `mat.phase_change_option`), and the element composition is updated from them.
@@ -389,8 +415,10 @@ its values; a changed element averages the old elements that cover it, weighted 
 sample points that falls in each. The stress of rheologies with a viscous part is instead
 recovered by superconvergent patch recovery through the nodes. Experimental options
 (`mesh.conservative_plstrain_remap`, `_material_remap`, `_radiogenic_remap`,
-`_temperature_remap`, all off by default) replace these by the conservative overlap transfer of
-(C13-43)–(C13-45) on exact simplex intersections. For a piecewise-constant cell average, such as
+`_temperature_remap`) replace these by the conservative overlap transfer of
+(C13-43)–(C13-45) on exact simplex intersections. With several materials, finite-density
+surface diffusion requires `mesh.conservative_material_remap`. DES enables it when omitted
+and rejects an explicit `false`. For a piecewise-constant cell average, such as
 plastic strain, material fractions or radiogenic heat, it is
 
 $$

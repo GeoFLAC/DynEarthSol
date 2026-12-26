@@ -190,6 +190,21 @@ storage and transport pore volumes across repeated remeshing and restart.
 The 2D case also covers a mixed material contact, an impermeable barrier
 and plastic compaction.
 
+At a wetting front, a small overlap with an empty opening can vent a
+pressurized node during remeshing. Each changed simplex keeps the geometric
+pore volume of each corner. Where filled openings dominate the overlap and
+the interpolated pressure is positive, DES exchanges the empty volume for
+an equal volume of liquid from the partially filled side of that simplex.
+Water mass and sensible heat move together. The equation of state then
+determines pressure. If the local liquid is insufficient, a material
+interface is reconstructed, or a pressure or temperature boundary constrains
+the simplex, DES keeps the geometric projection. Neither the front position
+nor pressure is guaranteed to remain unchanged on a coarser mesh.
+
+`check_mass.py --cases surface` restores a displaced base across a partially
+filled layer. At the same physical time it checks total pore volume, water
+mass and the excess mass due to compression in the isothermal test.
+
 For evolving porosity with a retention law, set `fluid_mass_option=1`
 and disable heat transport. The water mass is $V\rho_w\phi S_w$, and relative
 permeability multiplies the current intrinsic permeability. The porosity law

@@ -689,6 +689,30 @@ on thread count, hardware and material law.
 
 ## Moving meshes
 
+With `control.fluid_mass_option = 1` and `control.surface_process_option = 1`,
+the step first deforms the skeleton and advances Darcy flow. Surface
+diffusion then removes or adds material at the local pressure and temperature.
+Only deformation enters the Biot volume increment. Erosion exports the
+local mixture. Incoming sediment has its initial porosity and no history of
+plastic opening. In a growing element, multiply the previous opening fraction
+by $V_{\rm before}/V_{\rm after}$ to preserve the volume of existing openings.
+
+Weight erosion by the material in each shrinking element. Let $w_e$ be
+its pre-transport solid mass and $f_e=\max(0,1-V_{after}/V_{before})$
+its eroded fraction after deformation. For each node, remove a fraction
+$\sum_e f_e w_e/\sum_e w_e$ of the carried solid mass. Use $w_e c_{s,e}$
+as the weight for heat capacity. These separate normalizations retain
+the nodal inventory after remeshing. For freshly lumped data the mass
+loss is exactly $\sum_e f_e w_e/(d+1)$. A volume fraction alone would
+erode some of the denser rock even if only light sediment moved.
+
+On each node, recompute the water mass from the new material fractions
+and pore volumes. Its change $\Delta m$ and the sensible heat change
+$T(\Delta C_s+c_f\Delta m)$ enter both the inventory and the surface
+exchange. Here $C_s$ is the lumped solid heat capacity and $c_f$ the
+specific heat capacity of water. Positive exchange adds material to the
+domain. With multiple materials DES uses conservative material remapping.
+
 Remeshing changes the support of a nodal mass. For each simplex, the
 part assigned to corner $i$ is where its barycentric coordinate $N_i$
 is largest. Its volume is $V/(d+1)$ in $d$ dimensions. Intersect these

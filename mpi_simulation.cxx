@@ -532,6 +532,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(PoreStart);
         OP_NAME(Porosity);
         OP_NAME(FluidStep);
+        OP_NAME(SurfaceExchange);
         OP_NAME(ShearHeat);
         OP_NAME(StrainRate);
         OP_NAME(Stress);
@@ -1031,11 +1032,13 @@ struct MpiSimulation::Impl {
 
     // A change confined to one partition can change the width of every
     // hydraulic halo. Agree on it at material updates, outside subcycling.
-    void refresh_retention() {
-        if (!local.mat->has_partial_saturation) return;
-        int active = rank == 0 && master->mat->active_retention;
-        MPI_Bcast(&active, 1, MPI_INT, 0, MPI_COMM_WORLD);
-        local.mat->active_retention = active;
+    void refresh_hydraulic_flags() {
+        if (!local.mat->has_partial_saturation && !(local.new_porosity_at_vertex && param.mat.nmat > 1)) return;
+        int active[] = {rank == 0 && master->mat->active_retention,
+                        rank == 0 && master->mat->has_opening_material};
+        MPI_Bcast(active, 2, MPI_INT, 0, MPI_COMM_WORLD);
+        local.mat->active_retention = active[0];
+        local.mat->has_opening_material = active[1];
     }
 
     // Send every rank root's material counts for the elements it holds, ghosts included.
@@ -1088,10 +1091,12 @@ struct MpiSimulation::Impl {
         fields.add(var.strain);
         fields.add(var.strain_rate);
         if (var.material_fractions && param.control.surface_process_option == 1) {
+            if (var.fixed_stress_buffer) fields.add(var.volume_old);
             fields.add(var.porosity);
             fields.add(var.pore_strain);
             fields.add(var.structural_porosity);
             fields.add(var.recoverable_dilation);
+            if (var.new_porosity_at_vertex) fields.add(var.new_porosity_at_vertex->data(),var.nelem,NODES_PER_ELEM,true);
             fields.add(var.stressyy);
         }
         return fields;
@@ -1105,7 +1110,10 @@ struct MpiSimulation::Impl {
         if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);
         correct_boundary_elements(param, var, *var.top_elems, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                   *var.plstrain, surface_pores.empty() ? nullptr : surface_pores.data());
-        restore_boundary_volumes(var, *var.top_elems, *var.volume);
+        if (!var.fixed_stress_buffer) restore_boundary_volumes(var, *var.top_elems, *var.volume);
+        else {
+            #pragma acc wait
+        }
         if (!surface_pores.empty()) restore_surface_porosity(var, surface_pores);
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
@@ -1322,6 +1330,9 @@ struct MpiSimulation::Impl {
         case MpiOp::Porosity:
             update_porosity(param, var);
             break;
+        case MpiOp::SurfaceExchange:
+            hydraulic_step.surface_exchange(param,var);
+            break;
         case MpiOp::FluidStep:
             hydraulic_step.advance(param, var);
             break;
@@ -1414,7 +1425,7 @@ struct MpiSimulation::Impl {
             }
             break;
         case MpiOp::SurfaceTopography:
-            save_boundary_volumes(var, *var.top_elems, *var.volume_old);
+            if (!var.fixed_stress_buffer) save_boundary_volumes(var, *var.top_elems, *var.volume_old);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
@@ -1483,8 +1494,9 @@ struct MpiSimulation::Impl {
                 scatter_rows(false, true, root_element_fields, surface_element_fields(var));
                 if (surface_fractions) {
                     scatter_material_fractions(true);
-                    var.mat->refresh_elem_cache(var.top_elems);
-                    refresh_retention();
+                    // Owned nodes also use the newly deposited fractions on ghost cells.
+                    var.mat->refresh_elem_cache(&part.surface_elements);
+                    refresh_hydraulic_flags();
                 }
             }
             break;
@@ -1502,7 +1514,7 @@ struct MpiSimulation::Impl {
             // scatter_elemmarkers() refreshes the ranks' property caches from both.
             if (local.material_fractions) scatter_material_fractions();
             scatter_elemmarkers();
-            refresh_retention();
+            refresh_hydraulic_flags();
             break;
         case MpiOp::PrescribedSlip: {
             const bool build = arg != 0;

@@ -2561,11 +2561,107 @@ def opening_checks(exe, out, timeout=600):
     return dict(passed=True)
 
 
+def surface_checks(exe, out, timeout=600):
+    """Surface diffusion exchanges sediment and water without straining stationary rock."""
+    out.mkdir()
+    results = {}
+    for method, thermal, initial, sediment in [('explicit', False, .25, .25),
+                                              ('explicit', True, .25, .25),
+                                              ('pt', True, .25, .35),
+                                              ('explicit', False, 0., .35),
+                                              ('explicit', False, .25, 0.)]:
+        layered = thermal and initial == sediment
+        folder = out/('layered' if layered else 'deposit' if sediment == 0 else 'intact' if initial == 0 else method)
+        folder.mkdir()
+        cfg = cell_tests.moving_surface_configuration(method, 0)
+        cfg['sim'].update(max_steps='4', output_step_interval='1')
+        cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5',
+                           conservative_material_remap='true')
+        cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2',
+                              surface_diffusivity='8', gravity='0', fixed_dt='.001',
+                              has_thermal_diffusion=str(thermal), has_darcy_heat_advection=str(thermal),
+                              has_thermal_pressurization=str(thermal))
+        reset_boundaries(cfg['bc'], tbc='0', hbc='0')
+        cfg['bc'].update(vbc_val_z1='0', surface_temperature='273', mantle_temperature='273')
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0', temperature_option='4',
+                         temperature_background='273', temperature_anomaly_amplitude='0')
+        cfg['mat'].update(fluid_rho0='[1000]', rho0='[2600]', alpha='[0]', fluid_alpha='[0]',
+                          heat_capacity='[800]', fluid_heat_capacity='[4180]', therm_cond='[0]')
+        if layered:
+            cfg['sim']['max_steps'] = '1'
+            cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.5]',
+                             num_mattype_layers='2', porosity_by_mattype='[.25,.25]')
+            cfg['mat'].update(num_materials='2', mattype_sediment='1', biot_coeff='[1,1]',
+                              rho0='[2600,3200]', heat_capacity='[800,1200]')
+        elif initial != sediment:
+            cfg['mat'].update(num_materials='2', mattype_sediment='1',
+                              biot_coeff=repr([int(initial > 0), int(sediment > 0)]))
+            cfg['ic']['porosity_by_mattype'] = repr([initial, sediment])
+        if sediment == 0:
+            # Deposit on only part of the mesh between full MPI redistributions.
+            cfg['mesh'].update(resolution='.125', smallest_size='.125', largest_size='.125',
+                               quality_check_step_interval='10')
+            cfg['control']['surface_diffusivity'] = '.5'
+        seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+        x, c = (seed.read_field(0, name) for name in ('coordinate', 'connectivity'))
+        x[:, -1] += .15*x[:, 0]*(x[:, -1]+1)
+        volumes = simplex_volumes(x, c)
+        dual = lumped_volumes(x, c, volumes)
+        material = seed.read_field(0, 'material').astype(int) if layered else np.zeros(len(c), int)
+        density = np.array([2600., 3200.])[material]
+        heat = np.array([800., 1200.])[material]
+        solid = lumped_volumes(x, c, volumes*(1-initial)*density)
+        capacity = lumped_volumes(x, c, volumes*(1-initial)*density*heat)
+        edit_checkpoint(folder/'seed.save.000000', replace={'coordinate': x, 'coord0': x,
+                        'fluid mass': 1000*initial*dual, 'solid mass': solid,
+                        'solid heat capacity': capacity})
+        cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+        cfg['control']['surface_process_option'] = '1'
+        model = run_model(exe, folder, cfg, 'slope', timeout=timeout)
+        phi = np.full(len(c), initial)
+        for frame in model.frames[1:]:
+            get = lambda key: model.read_field(frame, key)
+            after = simplex_volumes(get('coordinate'), c)
+            dv = after-volumes
+            assert dv.min() < -1e-6 and dv.max() > 1e-6
+            incoming = np.maximum(dv, 0)
+            outgoing = np.minimum(dv, 0)
+            exchange = 1000*(incoming*sediment+outgoing*phi).sum()
+            # Integrate each material's actual swept volume independently.
+            erosion = outgoing*(1-phi)*density
+            deposit = incoming*(1-sediment)*(3200 if layered else 2600)
+            solid += lumped_volumes(x, c, erosion+deposit)
+            capacity += lumped_volumes(x, c, erosion*heat+deposit*(1200 if layered else 800))
+            phi += (sediment-phi)*incoming/after
+            volumes = after
+            np.testing.assert_allclose(get('pore pressure'), 0, atol=1e-6)
+            np.testing.assert_allclose(get('stress'), 0, atol=1e-6)
+            for field in ('porosity', 'structural porosity'):
+                np.testing.assert_allclose(get(field), phi, rtol=0, atol=2e-14)
+            np.testing.assert_allclose(get('solid mass'), solid, rtol=2e-13)
+            np.testing.assert_allclose(get('solid heat capacity'), capacity, rtol=2e-13)
+            np.testing.assert_allclose(get('fluid mass'), 1000*lumped_volumes(x, c, phi*after),
+                                       rtol=2e-13, atol=1e-12)
+            np.testing.assert_allclose(get('fluid mass balance')[[0,3]], exchange, rtol=0, atol=1e-10)
+            if thermal:
+                np.testing.assert_allclose(get('temperature'), 273, rtol=0, atol=1e-10)
+        if layered:
+            assert len(np.unique(material)) == 2
+            results[folder.name] = dict(ndims=int(model.ndims), steps=1)
+            continue
+        cfg['sim'].update(restarting_from_modelname='slope', restarting_from_frame='2')
+        resumed = run_model(exe, folder, cfg, 'resumed', timeout=timeout)
+        assert compare_continuation(folder, 'slope', resumed) > 0
+        results[folder.name] = dict(ndims=int(model.ndims), steps=len(model.frames)-1)
+    return write_summary(out, results)
+
+
 def main():
     checks = {
         'mass': mass_checks,
         'opening': opening_checks,
         'relaxed-opening': relaxed_opening_checks,
+        'surface': surface_checks,
         'biot-limit': biot_limit_checks,
         'pore-cycle': pore_cycle_checks,
         'opening-heat': opening_heat_checks,

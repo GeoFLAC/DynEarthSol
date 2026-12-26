@@ -585,9 +585,9 @@ static void declare_parameters(opt::Registry &cfg,
          opt::value<bool>(&p.mesh.mmg_metric_refine_recover)->default_value(false),
          "no (default): each node keeps the finest plastic-strain size target (see "
          "mmg_metric_refine_coeff) it has had at a remesh, so a refined zone stays refined where the "
-         "target coarsens, chiefly where plastic strain drops (the remap of rebuilt elements, the 2D "
-         "top-element plastic-strain decay, a growing top element); the mesh can then hold more "
-         "elements. Size recovery (mmg_remesh_size_recovery_ratio) measures against the kept size, and "
+         "target coarsens. Plastic strain can drop during remapping or as a top element grows. "
+         "Keeping the finer target can increase the element count. "
+         "Size recovery (mmg_remesh_size_recovery_ratio) measures against the kept size, and "
          "material entering through a restored side wall starts unrefined. yes: the target follows "
          "the current plastic strain. The record is checkpointed: with no, a restart that lowers "
          "mmg_metric_refine_coeff (even to 0) keeps the sizes recorded before it, and a restart that "
@@ -826,6 +826,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Positive values count fluid removed.\n")
         ("control.fluid_mass_option", opt::value<int>(&p.control.fluid_mass_option)->default_value(0),
          "Fluid content: 0 linear Biot or fixed-porosity Richards, 1 finite-density water mass with evolving Biot porosity. "
+         "On a moving mesh, model 1 supports surface diffusion (surface_process_option=1). "
+         "Eroded material leaves with its water and heat. Sediment arrives at local pressure and temperature "
+         "with its initial porosity. Multiple materials then require conservative material remapping. "
          "With retention, model 1 evolves the water-filled pore fraction and requires isothermal flow.")
 
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
@@ -2639,7 +2642,7 @@ static void read_strength_coupling(const opt::Registry &vm, Param &p, const char
     resolve_dilation_limits(p);
 }
 
-static void check_hydraulic_coupling(const Param &p)
+static void check_hydraulic_coupling(const Param &p, bool remap_deposition)
 {
     for (int m = 0; m < p.mat.nmat; ++m)
         if (p.control.has_thermal_pressurization &&
@@ -2679,10 +2682,14 @@ static void check_hydraulic_coupling(const Param &p)
         if (has_temperature_transport(p) &&
             !(p.control.has_thermal_pressurization && p.control.has_darcy_heat_advection))
             die(EXIT_CONFIG_VALUE,"Finite-density heat transport requires thermal pressurization and fluid thermal advection.");
-        if (p.control.surface_process_option != 0 ||
+        if (p.control.surface_process_option == 1 && !p.control.has_moving_mesh)
+            die(EXIT_CONFIG_VALUE,"Finite-density surface diffusion requires a moving mesh.");
+        if (remap_deposition && !p.mesh.conservative_material_remap)
+            die(EXIT_CONFIG_VALUE,"Finite-density deposition across materials requires conservative material fractions.");
+        if (p.control.surface_process_option > 1 ||
             (p.mat.nmat > 1 && p.mat.phase_change_option != 0) ||
             std::any_of(p.mat.dual_porosity_exchange.begin(),p.mat.dual_porosity_exchange.end(),[](double h) { return h > 0; }))
-            die(EXIT_CONFIG_VALUE,"Finite-density content does not yet support surface processes, phase conversion or matrix exchange.");
+            die(EXIT_CONFIG_VALUE,"Finite-density content supports surface options 0 and 1 without phase conversion or matrix exchange.");
         for (int m = 0; m < p.mat.nmat; ++m) {
             if (!(p.mat.rho0[m] > 0 && std::isfinite(p.mat.rho0[m]) &&
                   p.mat.alpha[m] >= 0 && std::isfinite(p.mat.alpha[m]) &&
@@ -2882,7 +2889,11 @@ static void resolve_hydraulic_materials(const opt::Registry &vm, Param &p, const
         }
     }
 
-    check_hydraulic_coupling(p);
+    const bool remap_deposition = p.control.fluid_mass_option == 1 &&
+                                  p.control.surface_process_option == 1 && p.mat.nmat > 1;
+    if (remap_deposition && vm.defaulted("mesh.conservative_material_remap"))
+        p.mesh.conservative_material_remap = true;
+    check_hydraulic_coupling(p, remap_deposition);
     if (p.control.has_hydraulic_diffusion)
         resolve_biot_storage(vm, p, grain_bulk, has_grain_bulk, has_biot);
     const bool has_retention = read_saturation_laws(vm, p, nmat_key);
