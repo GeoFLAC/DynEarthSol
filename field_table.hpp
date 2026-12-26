@@ -288,7 +288,7 @@ constexpr int slow_updates_interval = 10;
  F(dt,                          state(NEW_DT, "main", CHKPT, REBUILT).holds(LAG),                          ALWAYS,                                "dt") \
  F(motion_dt,                   state(STEP, "main", CHKPT, KEPT),                                          ALWAYS,                                "motion dt, motion dt version") \
  F(max_vbc_val,                 derived("init_var", INIT, KEPT).saved_in(CHKPT),                           ALWAYS,                                "max_vbc_val") \
- F(max_global_vel_mag,          state(NEW_DT, "compute_dt", CHKPT, REBUILT).holds(GAP),                    ALWAYS,                                "max_global_vel_mag") \
+ F(max_global_vel_mag,          state(NEW_DT, "compute_dt", CHKPT, REBUILT).holds(LAG),                    ALWAYS,                                "max_global_vel_mag") \
  F(global_dt_min,               output(NEW_DT, "compute_dt", NONE, REBUILT),                               ALWAYS,                                "") \
  F(last_remesh_time,            state(REMESH, CHKPT, KEPT),                                                ALWAYS,                                "last_remesh_time") \
  F(nremesh,                     output(REMESH, NONE, KEPT),                                                ALWAYS,                                "") \

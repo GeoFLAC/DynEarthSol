@@ -1784,7 +1784,6 @@ double compute_dt(const Param& param, Variables& var)
 {
     MARK_CALL(var);
     const bool fixed_step = param.control.fixed_dt != 0;
-    if (fixed_step && !param.control.use_global_velocity_scaling) return param.control.fixed_dt;
 
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::TimeStep, var, 0.0)) {
@@ -1882,7 +1881,7 @@ double compute_dt(const Param& param, Variables& var)
         // limits -- count NaN here so a blow-up fails fast instead of spewing frames.
         nan_elem_count += (max_vem != max_vem);
 
-        // Fixed-time GVS still builds its mass from the accepted velocity scale.
+        // A fixed step needs only the velocity scale: for the output, and the mass of GVS.
         if (fixed_step) continue;
 
         ConstArrayAccessor a = (*var.coord)[n0];
