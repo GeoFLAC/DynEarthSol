@@ -135,8 +135,7 @@ namespace {
 
     #pragma acc routine seq
     template<class Weight>
-    double arithmetic_mean(const double_vec &s, const std::vector<Weight> &n,
-                           const double_vec *porosity = nullptr)
+    double arithmetic_mean(const double_vec &s, const std::vector<Weight> &n)
     {
         if (s.size() == 1) return s[0];
 
@@ -145,11 +144,11 @@ namespace {
         #pragma acc loop seq
         for (std::size_t i=0; i<s.size(); i++) {
             // Absent materials add 0*s[i] == 0 and 0 to m, so skipping is exact.
-            if (n[i] == 0 || (porosity && (*porosity)[i] == 0)) continue;
+            if (n[i] == 0) continue;
             result += n[i] * s[i];
             m += n[i];
         }
-        return porosity && m == 0 ? s[0] : result / m;
+        return result / m;
     }
 
 
@@ -222,7 +221,7 @@ double ref_pressure(const Param& param, double z)
         // Modified density considering porosity for hydraulic diffusion
             const int ref = param.mat.mattype_ref;
             const double phi = param.ic.porosity[ref];
-            p = (param.mat.rho0[ref]*(1 - phi) + param.mat.fluid_rho0[ref]*phi)
+            p = (param.mat.rho0[ref]*(1 - phi) + param.mat.fluid_rho0*phi)
                 * param.control.gravity * depth;
         } else {
             // Standard reference pressure without hydraulic diffusion
@@ -656,17 +655,10 @@ void MatProps::refresh_anisotropy(int nelem)
 
 void MatProps::prepare_fluid_storage(const Param &p)
 {
-    // Finite-density transport requires one common fluid. Keep uniform
-    // coefficients scalar across interfaces as well as in pure elements.
-    if (finite_density && nmat > 1) {
-        for (auto *v : {&fluid_rho0, &fluid_alpha, &fluid_visc, &fluid_heat_capacity,
-                        &fluid_bulk_modulus, &grain_compressibility}) {
-            if (v->size() > 1 && std::all_of(v->begin()+1,v->end(),[v](double x){return x==v->front();}))
-                v->resize(1);
-        }
-    }
-    fluid_bulk_varies_by_material = std::adjacent_find(fluid_bulk_modulus.begin(), fluid_bulk_modulus.end(),
-                                                      std::not_equal_to<double>()) != fluid_bulk_modulus.end();
+    if (finite_density && grain_compressibility.size() > 1 &&
+        std::all_of(grain_compressibility.begin()+1, grain_compressibility.end(),
+                    [this](double x) { return x == grain_compressibility.front(); }))
+        grain_compressibility.resize(1);
     // An empty list (a Param not built by the input reader) means saturated.
     for (int m = 0; m < nmat; ++m)
         saturation_laws.push_back(p.mat.pore_saturation_option.empty()
@@ -776,7 +768,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     pore_recovery_energy = p.mat.pore_recovery_energy;
     fluid_rho0 = p.mat.fluid_rho0;
     fluid_alpha = p.mat.fluid_alpha;
-    fluid_bulk_modulus = p.mat.fluid_bulk_modulus;
+    fluid_compressibility = 1.0/p.mat.fluid_bulk_modulus;
     fluid_visc = p.mat.fluid_visc;
     biot_coeff = p.mat.biot_coeff;
     failure_pressure_coefficients = p.mat.failure_pressure_coeff;
@@ -872,13 +864,12 @@ int MatProps::single_value(const double_vec &values, int e, const double_vec *po
     return m >= 0 && porosity && (*porosity)[m] == 0 ? 0 : m;
 }
 
-double MatProps::arithmetic_property(const double_vec &values, int e,
-                                     const double_vec *porosity) const
+double MatProps::arithmetic_property(const double_vec &values, int e) const
 {
-    const int m = single_value(values,e,porosity);
+    const int m = single_value(values,e,nullptr);
     if (m >= 0) return values[m];
-    return material_fractions ? arithmetic_mean(values, (*material_fractions)[e], porosity)
-                              : arithmetic_mean(values, elemmarkers[e], porosity);
+    return material_fractions ? arithmetic_mean(values, (*material_fractions)[e])
+                              : arithmetic_mean(values, elemmarkers[e]);
 }
 
 double MatProps::harmonic_property(const double_vec &values, int e,
@@ -991,24 +982,6 @@ bool MatProps::update_material_weights(int e, const double_vec2D *fractions)
     return true;
 }
 
-// Use the same initial pore shares for compressibility and fluid storage.
-double MatProps::reference_fluid_compressibility(int e) const
-{
-    double beta = fluid_bulk_modulus.empty() ? 0. : 1.0/fluid_bulk_modulus[0];
-    if (fluid_bulk_varies_by_material) {
-        double pore = 0, liquid = 0;
-        for (int m=0; m<nmat; ++m) {
-            const double w = material_weight(e,m);
-            if (!w) continue;
-            const double phi = param_at(porosity0,m);
-            pore += w*phi;
-            liquid += w*phi/fluid_bulk_modulus[m];
-        }
-        if (pore > 0) beta = liquid/pore;
-    }
-    return beta;
-}
-
 bool MatProps::calibrate_mixed_frame(int e, double opening_biot_slope)
 {
     const auto c = cache_props[e];
@@ -1113,7 +1086,6 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
         c[MPC_FAILURE_PRESSURE] = arithmetic_property(failure_pressure_coefficients,e);
         c[MPC_CP] = mixed_specific_heat(e,273.);
         c[MPC_THERMAL_CONDUCTIVITY] = arithmetic_property(therm_cond,e);
-        c[MPC_BETA_FLUID] = reference_fluid_compressibility(e);
     }
     if (invalid & stiffness_failed)
         die(EXIT_CONFIG_VALUE,"No converged isotropic self-consistent reference stiffness.");
@@ -1142,11 +1114,11 @@ MatProps::~MatProps()
 {
     #pragma acc exit data delete(rho0,alpha,bulk_modulus,shear_modulus,visc_exponent)
     #pragma acc exit data delete(visc_coefficient,visc_activation_energy,visc_activation_volume)
-    #pragma acc exit data delete(heat_capacity,fluid_heat_capacity,therm_cond,pls0,pls1,cohesion0)
+    #pragma acc exit data delete(heat_capacity,therm_cond,pls0,pls1,cohesion0)
     #pragma acc exit data delete(friction_angle0,friction_angle1,dilation_angle0,dilation_angle1)
 
     // Deleting hydraulic properties
-    #pragma acc exit data delete(porosity0,hydraulic_perm,fluid_rho0,fluid_alpha,fluid_bulk_modulus,fluid_visc,biot_coeff,grain_compressibility,failure_pressure_coefficients)
+    #pragma acc exit data delete(porosity0,hydraulic_perm,biot_coeff,grain_compressibility,failure_pressure_coefficients)
     #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,critical_state_porosity)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
@@ -2480,39 +2452,13 @@ double MatProps::alpha_solid(int e) const
     return arithmetic_property(alpha, e);
 }
 
-double MatProps::alpha_fluid(int e) const
-{
-    return arithmetic_property(fluid_alpha, e);
-}
-
-double MatProps::rho_fluid_reference(int e) const
-{
-    return arithmetic_property(fluid_rho0, e, has_nonporous_material ? &porosity0 : nullptr);
-}
-
-double MatProps::rho_fluid_reference(const double_vec &density, const int_vec &marker_counts,
-                                    const double_vec *porosity)
-{
-    return arithmetic_mean(density, marker_counts, porosity);
-}
-
-double MatProps::cp_fluid(int e) const
-{
-    return arithmetic_property(fluid_heat_capacity, e);
-}
-
 double MatProps::vol_heat_capacity(int e) const
 {
     const double solid = rho(e) * cp(e);
     if (!use_saturated_heat_capacity) return solid;
     const double pore = phi(e);
     if (pore == 0) return solid;
-    return (1-pore)*solid + pore*rho_fluid_reference(e)*cp_fluid(e);
-}
-
-double MatProps::mu_fluid(int e) const
-{
-    return arithmetic_property(fluid_visc, e, has_nonporous_material ? &porosity0 : nullptr);
+    return (1-pore)*solid + pore*rho_fluid_reference()*cp_fluid();
 }
 
 double MatProps::alpha_biot(int e) const

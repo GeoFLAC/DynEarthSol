@@ -72,9 +72,9 @@ def config(h, steps, ndims=2):
     cfg['ic']['porosity_by_mattype'] = f"[{m['porosity']!r}]"
     cfg['mat'].update(rho0=f"[{m['rho_solid']!r}]", heat_capacity=f"[{m['cp_solid']!r}]",
                       therm_cond=f"[{m['conductivity']!r}]", alpha='[0]',
-                      fluid_rho0=f"[{m['rho_fluid']!r}]", fluid_heat_capacity=f"[{m['cp_fluid']!r}]", fluid_alpha='[0]',
-                      hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=f"[{m['viscosity']!r}]",
-                      fluid_bulk_modulus=f"[{m['fluid_bulk']!r}]", bulk_modulus=f"[{m['bulk']!r}]",
+                      fluid_rho0=repr(m['rho_fluid']), fluid_heat_capacity=repr(m['cp_fluid']), fluid_alpha='0',
+                      hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=repr(m['viscosity']),
+                      fluid_bulk_modulus=repr(m['fluid_bulk']), bulk_modulus=f"[{m['bulk']!r}]",
                       shear_modulus=f"[{m['shear']!r}]", biot_coeff='[1]', pore_saturation_option='[0]')
     return cfg
 

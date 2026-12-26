@@ -103,8 +103,7 @@ def main():
     cases = [('biot_coeff', 0.2),
              ('biot_coeff', 1.1), ('failure_pressure_coeff', -0.1),
              ('bulk_modulus', 0), ('shear_modulus', -1),
-             ('fluid_bulk_modulus', 0),
-             ('fluid_visc', 0), ('fluid_rho0', -1), ('hydraulic_perm', -1)]
+             ('hydraulic_perm', -1)]
     base = ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg'
     with tempfile.TemporaryDirectory(prefix='des-hydraulic-input-') as tmp:
         for hydraulic in ('true', 'false'):
@@ -119,6 +118,14 @@ def main():
             cfg['mat'][key] = f'[{value}]'
             expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10,
                         message='Invalid hydraulic properties for material 0')
+        bad_scalars = dict(fluid_rho0='-1', fluid_alpha='nan', fluid_bulk_modulus='0',
+                           fluid_visc='0', fluid_heat_capacity='0')
+        lists = ('[1]', '[1,1]', '[1,2]')
+        for key, invalid in bad_scalars.items():
+            cfg = read_config(base)
+            for value in (*lists, invalid):
+                cfg['mat'][key] = value
+                expect_exit(exe, tmp, 'invalid-fluid', cfg, 11, timeout=10, message=key)
         for ks in (0, 9e6):
             cfg = read_config(base)
             cfg['mat']['bulk_modulus_s'] = f'[{ks}]'
@@ -204,7 +211,9 @@ def main():
         cfg['sim'].update(has_derived_fields='yes', derived_fields='[darcy-flux]')
         expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10,
                     message='sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true.')
-        print(f'PASS: {len(cases) + len(extra) + len(invalid_keys) + 9} invalid hydraulic inputs rejected before initialization')
+        fluid_cases = len(bad_scalars)*(len(lists)+1)
+        count = len(cases) + len(extra) + len(invalid_keys) + 9 + fluid_cases
+        print(f'PASS: {count} invalid hydraulic inputs rejected before initialization')
         check_biot_inputs(exe, Path(tmp), base)
         check_saturation_inputs(exe, Path(tmp), base)
 

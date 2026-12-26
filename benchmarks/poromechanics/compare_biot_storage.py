@@ -9,6 +9,7 @@ import argparse
 import json
 import math
 from pathlib import Path
+import subprocess
 
 import consolidation as pf
 
@@ -27,6 +28,13 @@ def run(output, binaries, biot, timeout, fixed_dt):
             case = base / f'terzaghi-{dim}d'
             case.mkdir()
             cfg = pf.make_config(dim)
+            exe = bindir / f'dynearthsol{dim}d'
+            # Older executables advertise a singleton list as the fluid default.
+            help_text = subprocess.check_output([exe, '--help'], stderr=subprocess.STDOUT, text=True)
+            if any('--mat.fluid_rho0 ' in line and '(=[' in line for line in help_text.splitlines()):
+                for key in pf.FLUID_KEYS:
+                    if key in cfg['mat']:
+                        cfg['mat'][key] = f"[{cfg['mat'][key]}]"
             bulk = json.loads(cfg['mat']['bulk_modulus'])[0]
             cfg['mat']['biot_coeff'] = f'[{biot}]'
             if biot < 1:
@@ -36,7 +44,6 @@ def run(output, binaries, biot, timeout, fixed_dt):
             if fixed_dt is not None:
                 cfg['control']['fixed_dt'] = f'{fixed_dt:.17g}'
             write_config(case / 'input.cfg', cfg)
-            exe = bindir / f'dynearthsol{dim}d'
             provenance[label][str(dim)] = dict(executable=str(exe), executable_sha256=digest(exe),
                                                input_sha256=digest(case / 'input.cfg'))
             # Persist before execution so later plotting never attributes an old

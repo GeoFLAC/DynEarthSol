@@ -10,7 +10,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT), str(ROOT/'tests/functional/hydromechanics')]
 from Dynearthsol import Dynearthsol, scan_frames
-from des_case import digest, read_config, run_des, write_json
+from des_case import digest, material_one_fraction, read_config, run_des, write_json
 from des_test_utils import simplex_volumes
 
 
@@ -32,23 +32,22 @@ def run(exe, case, cfg):
     model = Dynearthsol(str(case/'core'))
     first, last = scan_frames(model.modelname)
     assert model.ndims == 2 and first['steps'] == 0 and last['steps'] == int(cfg['sim']['max_steps'])
+    assert last['time'] == last['steps'] * float(cfg['control']['fixed_dt'])
     return model, last['walltime']-first['walltime']
 
 
 def compare(parent, candidate):
     frame = candidate.frames[-1]
-    assert scan_frames(parent.modelname)[-1]['time'] == scan_frames(candidate.modelname)[-1]['time']
     cells = parent.read_field(frame, 'connectivity')
     np.testing.assert_array_equal(candidate.read_field(frame, 'connectivity'), cells)
+    np.testing.assert_array_equal(parent.read_field(0, 'connectivity'), cells)
     x = parent.read_field(0, 'coordinate')
     np.testing.assert_array_equal(candidate.read_field(0, 'coordinate'), x)
     volume = simplex_volumes(x, cells)
-    elem = candidate.read_field(frame, 'markerset.elem').astype(int)
-    mat = candidate.read_field(frame, 'markerset.mattype')
-    count = np.bincount(elem, minlength=len(cells))
-    second = np.bincount(elem, weights=mat, minlength=len(cells))
-    mixed = (second > 0) & (second < count)
-    assert mixed.any() and np.all(count > 0)
+    fraction = material_one_fraction(candidate, frame, len(cells))
+    np.testing.assert_array_equal(material_one_fraction(parent, frame, len(cells)), fraction)
+    mixed = (fraction > 0) & (fraction < 1)
+    assert mixed.any()
     old, new = (model.read_field(frame, 'stress') for model in (parent, candidate))
     assert np.isfinite(old).all() and np.isfinite(new).all()
 

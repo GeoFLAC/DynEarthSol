@@ -121,7 +121,7 @@ def pulse_study(executable, output, ndims):
     cfg = hot.config(1, 4, ndims)
     cfg['mesh'].update(xlength='1', ylength='1', zlength='1', resolution='1')
     cfg['control']['has_thermal_diffusion'] = 'false'
-    cfg['mat'].update(hydraulic_perm='[0]', fluid_bulk_modulus='[1e3]')
+    cfg['mat'].update(hydraulic_perm='[0]', fluid_bulk_modulus='1e3')
     reset_boundaries(cfg['bc'], vbc='3', hbc='0')
     if ndims == 3:
         cfg['fluid_source']['point_y'] = '[0]'

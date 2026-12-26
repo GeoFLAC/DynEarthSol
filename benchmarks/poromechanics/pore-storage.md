@@ -101,12 +101,15 @@ minerals by a single equivalent grain compressibility $\beta=(1-\alpha_*)/K_*$.
 For $\Phi_0=\sum_i w_i\phi_{i0}$, the reference saturated storage is
 
 $$
-M_*^{-1}=\sum_i w_i\phi_{i0}/K_{f,i}+(\alpha_*-\Phi_0)\beta.
+M_*^{-1}=\Phi_0/K_f+(\alpha_*-\Phi_0)\beta.
 $$
 
 This is a reduced storage model. It does not resolve separate grain
 pressures or the full set of poroelastic localization coefficients.
-A finite-density calculation requires a common liquid.
+All rocks share one liquid. Its bulk modulus $K_f$, reference density,
+expansivity, specific heat and viscosity are scalars. At a given pressure
+and temperature the density is the same on either side of an interface.
+Porosity, permeability and the retention curve still belong to the rock.
 
 The mechanical model requires a load-bearing frame. The pressure solve
 can evaluate the zero-stiffness endpoint as a trial state. At the end of

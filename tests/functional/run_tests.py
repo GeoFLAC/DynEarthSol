@@ -55,6 +55,9 @@ TESTS = [
     ('2', 'coupled RSF shear heat and pore pressure',
      'python3 hydromechanics/check_heat_restart.py {exe} {out} --study --coupled'),
     ('2', 'hydraulic input', 'python3 hydromechanics/check_hydraulic_input.py {exe}'),
+    ('23', 'mixed rock stiffness and flow',
+     'python3 hydromechanics/check_mixed_hydraulics.py {exe} {out} --ndims {nd}'),
+    ('23', 'reference fluid density', 'python3 hydromechanics/check_reference_density.py {exe} {out}'),
 
     # Duvaut-Lions leaves the stress above the yield limits for a time tau, and shear heating counts
     # that overstress work. A restart from every frame, frame 0 and the frames around each remesh

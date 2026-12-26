@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
 
 from check_fluid_remap import continuation
-from des_case import expect_exit, read_config, reset_boundaries, run_des, write_json
+from des_case import expect_exit, material_one_fraction, read_config, reset_boundaries, run_des, write_json
 from des_test_utils import simplex_volumes
 from mass_reference import spherical_mixture
 
@@ -39,16 +39,8 @@ def configuration(remesh, dim):
     cfg['mat'].update(num_materials='2', mattype_ref='0',
                       biot_coeff=f'[1,{ALPHA}]', bulk_modulus=f'[{BULK}]',
                       shear_modulus=f'[{SHEAR}]', is_plane_strain=str(dim == 2).lower(),
-                      hydraulic_perm='[1e-9]', fluid_bulk_modulus=f'[7e8,{WET_FLUID_BULK}]')
+                      hydraulic_perm='[1e-9]', fluid_bulk_modulus=repr(WET_FLUID_BULK))
     return cfg
-
-
-def material_one_fraction(model, frame, nelem):
-    e = model.read_field(frame, 'markerset.elem').astype(int)
-    material = model.read_field(frame, 'markerset.mattype').astype(int)
-    counts = np.bincount(e, minlength=nelem)
-    assert np.all(counts > 0)
-    return np.bincount(e, weights=material, minlength=nelem)/counts
 
 
 def check_case(exe, folder, dim, remesh):
@@ -149,7 +141,7 @@ def check_porous_boundary(exe, folder):
 def check_dry_mixture(exe, folder, dim):
     """Recover the dry elastic stress from the marker fractions and measured strain."""
     cfg = configuration(False, dim)
-    cfg['control'].update(has_hydraulic_diffusion='false', is_quasi_static='false', fixed_dt='1e-4')
+    cfg['control'].update(has_hydraulic_diffusion='false', is_quasi_static='false', fixed_dt='1e-6')
     cfg['ic'].update(porosity_by_mattype='[0,0]', mattype_layer_depths='[.21]')
     # Different Poisson ratios distinguish the coupled solution from geometric means at 50:50.
     k, g = [32e9, 40e9], [24e9, 8e9]
@@ -225,7 +217,7 @@ def check_saturation_phase_change(exe, folder):
     # saturated law at the same pressure; at positive pressure both hold phi.
     cfg = phase_transition_configuration()
     cfg['control']['has_poroelastic_pressure_feedback'] = 'false'
-    cfg['mat'].update(hydraulic_perm='[0]', fluid_bulk_modulus='[7e8,7e8]',
+    cfg['mat'].update(hydraulic_perm='[0]', fluid_bulk_modulus='7e8',
                       pore_saturation_option='[3,0]', pore_saturation_alpha='[2e-4,2e-4]')
     cfg['ic']['pore_pressure_value'] = '-5000'
     expect_exit(exe, folder/'suction', 'phase', cfg, 11, message='different saturation')

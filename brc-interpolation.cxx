@@ -515,10 +515,8 @@ void barycentric_node_interpolation(const Param &param, Variables &var,
             if (donor != Donor::none) rs.inlet_pressure[i] = (*var.ppressure)[donor_node];
             if (donor == Donor::unsaturated) return;
         }
-        // Extend constant Darcy potential with the donor element's fluid weight.
-        const double density = MatProps::rho_fluid_reference(param.mat.fluid_rho0, markers,
-                                                            &param.ic.porosity);
-        (*new_ppressure)[i] = (density * gravity) * dz;
+        // Extend constant Darcy potential from the donor.
+        (*new_ppressure)[i] = (param.mat.fluid_rho0 * gravity) * dz;
     });
 
     double_vec *new_temperature = new double_vec(n);

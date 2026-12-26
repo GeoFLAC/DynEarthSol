@@ -423,6 +423,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** All materials share one pore fluid. Enter `mat.fluid_rho0`,
+  `mat.fluid_alpha`, `mat.fluid_bulk_modulus`, `mat.fluid_visc` and
+  `mat.fluid_heat_capacity` as numbers, for example `fluid_rho0 = 1000`.
+  Lists, including `[1000]`, are rejected. If the old values differed by
+  material, choose the properties of the transported fluid.
 - Restart and remeshing allocate fewer marker lists. Restart reports an
   invalid element or material index before using it to index the mesh.
 - **Breaking.** A surface process of your own

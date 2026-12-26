@@ -77,7 +77,7 @@ def configuration(dim, method, dt, steps, elastic=False):
     cfg['mat'].update(rheology_type='elastic' if elastic else 'elasto-plastic',
                       is_plane_strain=str(dim == 2).lower(), rho0='[2700]', heat_capacity='[1000]',
                       bulk_modulus=repr([BULK]), shear_modulus=repr([SHEAR]),
-                      alpha='[0]', fluid_alpha='[0]', therm_cond='[0]',
+                      alpha='[0]', fluid_alpha='0', therm_cond='[0]',
                       cohesion0=repr([YIELD]), cohesion1=repr([YIELD]),
                       friction_angle0='[0]', friction_angle1='[0]',
                       dilation_angle0='[0]', dilation_angle1='[0]', max_tension='1e12')

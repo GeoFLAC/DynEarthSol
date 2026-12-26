@@ -228,7 +228,7 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
     double q[NDIMS];
     hydraulic_element_flux(param, var, e, q, g);
     const double kv = param.control.has_thermal_diffusion ? var.mat->k(e)*(*var.volume)[e] : 0;
-    const double cv = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+    const double cv = var.mat->rho_fluid_reference()*var.mat->cp_fluid()*
         (*var.volume)[e]/NODES_PER_ELEM;
     const auto* shape = kv != 0 && var.mat->has_conductivity_shape
         ? &var.mat->conductivity_shape_at(e) : nullptr;
@@ -368,11 +368,10 @@ static void check_point_source_nodes(const Param &param, const Variables &var,
     }
 }
 
-// Volumetric heat capacity of the injected fluid, from the reference material.
+// Volumetric heat capacity of the injected fluid.
 static double inflow_capacity(const Param &param)
 {
-    const int m = hydraulic_reference_material(param);
-    return param.mat.fluid_rho0[m] * param.mat.fluid_heat_capacity[m];
+    return param.mat.fluid_rho0 * param.mat.fluid_heat_capacity;
 }
 
 // Fluid injected at a prescribed temperature over [start, stop]: the nodal
