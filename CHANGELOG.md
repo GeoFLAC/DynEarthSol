@@ -876,6 +876,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   sensible heat during remeshing ([#207]).
 - Material remapping folds fractions at or below `1e-9` of the solid volume
   into the dominant material to preserve total solid volume ([#188]).
+- The time per step in a restart counts only steps taken in that run.
 - Restarting a checkpoint that stores material volume fractions warns when
   conservative material remapping is disabled and properties use marker
   weights ([#188]).
