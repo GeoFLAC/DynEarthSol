@@ -768,8 +768,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   `control.use_global_velocity_scaling`, instead of material 0. Dynamic runs
   take shorter steps (27 % in `test-tiny` run dynamically); quasi-static runs
   and `control.fixed_dt` do not change. A dynamic run restarted from a
-  checkpoint written before this, or with other material moduli or densities,
-  recomputes its first step instead of reusing the saved one ([#239]).
+  checkpoint written before this, or with another `mat.mattype_ref` or other
+  material moduli, densities or thermal expansion, recomputes its first step
+  instead of reusing the saved one ([#239]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only

@@ -9,10 +9,11 @@ run checks that every step stays at or below that time for the elements that
 hold only the stiff material, and that the velocity does not grow.
 
 Restarts without global velocity scaling keep the saved step unless its controls
-changed. Three restart cases check that the cap still holds: a run resumed with
-stiffer materials, a checkpoint written before the cap (version 2 of the saved
-controls, with an uncapped step), and an unchanged continuation on a moving mesh,
-which must stay bit for bit.
+or its dynamic-step inputs changed. The restart cases: stiffer materials, a
+checkpoint written before the cap (no saved inputs, an uncapped step), an unused
+material added, a changed alpha and a changed mat.mattype_ref, which must take the
+step of a fresh run with the new inputs, and an unchanged continuation on a moving
+mesh, which must stay bit for bit.
 """
 
 import argparse
@@ -151,25 +152,66 @@ def check_restarts(exe, dim, out):
     ok &= report(f'{dim}D restart with stiffer materials', first_step(folder, 'resumed'),
                  stiff_bound(model, 1, dim, stiff_id))
 
-    # 2. A checkpoint from before the cap: version 2 of the controls, and an uncapped step.
+    # 2. A checkpoint from before the cap: no saved dynamic-step inputs, and an uncapped step.
     folder = out/f'{dim}d-restart-old'
     resume(exe, folder, cfg, 'fresh', 2)
     with h5py.File(folder/'fresh.save.000001.vtkhdf', 'r+') as f:
-        # Each checkpoint value is also a virtual dataset at the root; rewrite both copies.
-        old = dict(version=np.array([2], dtype=f['Checkpoint/dt controls version'].dtype),
-                   controls=np.asarray(f['Checkpoint/dt controls'][()]).ravel()[:13],
-                   dt=np.asarray(f['Checkpoint/dt'][()])*4.6)
-        for name, value in (('dt controls version', old['version']), ('dt controls', old['controls']),
-                            ('dt', old['dt'])):
-            for path in (f'Checkpoint/{name}', name):
-                if path in f:
-                    del f[path]
-                    f[path] = value
-    model = resume(exe, folder, cfg, 'resumed', 4, folder/'fresh')
-    ok &= report(f'{dim}D restart from a pre-cap checkpoint', first_step(folder, 'resumed'),
-                 stiff_bound(model, 1, dim, stiff_id))
+        saved = 'Checkpoint/dynamic step inputs' in f
+        # Each checkpoint value is also a virtual dataset at the root; change both copies.
+        for path in ('Checkpoint/dynamic step inputs', 'dynamic step inputs'):
+            if path in f:
+                del f[path]
+        dt = np.asarray(f['Checkpoint/dt'][()])*4.6
+        for path in ('Checkpoint/dt', 'dt'):
+            if path in f:
+                del f[path]
+                f[path] = dt
+    if not saved:
+        print(f'FAIL {dim}D restart from a pre-cap checkpoint: the checkpoint lacks the dynamic step inputs')
+        ok = False
+    else:
+        model = resume(exe, folder, cfg, 'resumed', 4, folder/'fresh')
+        ok &= report(f'{dim}D restart from a pre-cap checkpoint', first_step(folder, 'resumed'),
+                     stiff_bound(model, 1, dim, stiff_id))
 
-    # 3. An unchanged continuation on a moving mesh stays bit for bit.
+    # 3. An unused material added on restart: the restart must work and keep the cap.
+    folder = out/f'{dim}d-restart-extra-material'
+    resume(exe, folder, cfg, 'fresh', 2)
+    extra = copy.deepcopy(cfg)
+    extra['mat'].update(num_materials='3', rho0=extra['mat']['rho0'][:-1] + f",{SOFT['rho']}]",
+                        bulk_modulus=extra['mat']['bulk_modulus'][:-1] + f",{SOFT['bulk']}]",
+                        shear_modulus=extra['mat']['shear_modulus'][:-1] + f",{SOFT['shear']}]")
+    try:
+        model = resume(exe, folder, extra, 'resumed', 4, folder/'fresh')
+        ok &= report(f'{dim}D restart with an unused material added', first_step(folder, 'resumed'),
+                     stiff_bound(model, 1, dim, stiff_id))
+    except Exception as e:
+        print(f'FAIL {dim}D restart with an unused material added: {str(e)[:200]}')
+        ok = False
+
+    # 4. Changed alpha (hot rock is lighter) and changed mat.mattype_ref: the first resumed
+    # step equals the step of a fresh run with the new inputs. The mesh is fixed.
+    hot = copy.deepcopy(cfg)
+    hot['bc'].update(surface_temperature='1273', mantle_temperature='1273')
+    hot_alpha = copy.deepcopy(hot)
+    hot_alpha['mat']['alpha'] = '[3e-5,0]'
+    soft_layers = copy.deepcopy(cfg)
+    soft_layers['ic']['layer_mattypes'] = '[1,1]'
+    soft_ref0 = copy.deepcopy(soft_layers)
+    soft_ref0['mat']['mattype_ref'] = '0'
+    for label, before, after in (('alpha', hot, hot_alpha), ('mat.mattype_ref', soft_layers, soft_ref0)):
+        folder = out/f'{dim}d-restart-{label.replace(".", "-")}'
+        resume(exe, folder, before, 'fresh', 2)
+        resume(exe, folder, after, 'resumed', 4, folder/'fresh')
+        resume(exe, folder, after, 'reference', 2)
+        step, fresh = first_step(folder, 'resumed'), first_step(folder, 'reference')
+        if abs(step - fresh) > 1e-9*fresh:
+            print(f'FAIL {dim}D restart with changed {label}: first step {step:.6e} s, fresh {fresh:.6e} s')
+            ok = False
+        else:
+            print(f'PASS {dim}D restart with changed {label}: first step {step:.6e} s = fresh {fresh:.6e} s')
+
+    # 5. An unchanged continuation on a moving mesh stays bit for bit.
     folder = out/f'{dim}d-restart-continue'
     moving = copy.deepcopy(cfg)
     moving['control']['has_moving_mesh'] = 'true'

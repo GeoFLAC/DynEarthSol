@@ -857,9 +857,13 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         if (param_.bc.vbc_z1 == 8)
             bin.write_scalar(1, "rigid top platen");
     }
-    const double_vec controls = dt_controls_with_materials(param_);
+    const double_vec controls = dt_controls(param_);
     bin.write_scalar(dt_controls_version, "dt controls version");
     bin.write_aux_array(controls, "dt controls");
+    // An automatic dynamic step is capped by the stiffest element's P-wave; a restart with other
+    // inputs, or from a checkpoint without them, recomputes it instead of reusing the saved one.
+    if (!param_.control.is_quasi_static && param_.control.fixed_dt == 0)
+        bin.write_aux_array(dynamic_step_inputs(param_), "dynamic step inputs");
     const MonitorCheckpoint monitor = monitor_checkpoint(param_, var);
     write_material_points(bin, "monitor", monitor.elements, monitor.weights, &monitor.positions);
     // Sources fixed in the material: where a restart continues them.
