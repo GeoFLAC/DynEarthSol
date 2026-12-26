@@ -2670,8 +2670,11 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
     if (deposit_markers)
         markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                          edvacc, elemmarkers, markers_in_elem);
-    if (param.bc.has_winkler_bottom_restore)
+    if (param.bc.has_winkler_bottom_restore) {
         markersets[0]->add_inflow_markers(var, volume, dhacc, elemmarkers, markers_in_elem);
+        // Not before: the rock that entered takes the marker density of its element.
+        markersets[0]->replenish_boundary_markers(param, var, elems, var.ntop_elems, var.nboundary_elems);
+    }
     if (move_markers) {
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, dhacc) if(var.nnode >= min_threaded_loop)

@@ -41,6 +41,10 @@ public:
     // thickness is -DHACC at the bottom nodes. Goes after correct_boundary_marker().
     void add_inflow_markers(const Variables& var, const double_vec& volume, const double_vec& dhacc,
                             int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    // Refills those of the elements FIRST to LAST-1 of ELEMS that hold fewer than
+    // markers.min_num_markers_in_element. EMI: the deleted sediment markers of each top element.
+    void replenish_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
+                                    int first, int last, const EMI_vec& emi = EMI_vec());
     void remap_marker(const Variables &var, const double *m_coord, const int e, int &new_elem, double *new_eta, int &inc);
     void append_random_marker_in_elem( int el, int mt, int genesis, int seed);
     template <typename T>

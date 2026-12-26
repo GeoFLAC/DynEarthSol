@@ -99,6 +99,18 @@ def check_flow(exe, out, dim, name, speed):
           f'(exact {sum(z > -DEPTH for z in start.values())} + {expected:.0f}), moved by up to {moved:.0f} m')
 
 
+def inflow_markers(a, b, dim):
+    """The new markers of frame B, and how many the rock that entered since A has at the density of its elements."""
+    x, conn = a['coordinate'].reshape(-1, dim), a['connectivity'].reshape(-1, dim+1)
+    bottom = b['coordinate'].reshape(-1, dim)[:, -1] == -DEPTH
+    rise = DEPTH+x[:, -1]
+    facet = [(e, row[bottom[row]]) for e, row in enumerate(conn) if bottom[row].sum() == dim]
+    area = facet_areas(x[[nodes for _, nodes in facet]])
+    density = np.bincount(a['markerset.elem'], minlength=len(conn))/simplex_volumes(x, conn)
+    expected = sum(density[e]*A*max(rise[nodes].mean(), 0) for (e, nodes), A in zip(facet, area))
+    return (b['markerset.genesis'] == 1).sum(), expected
+
+
 def check_one_move(exe, out, dim, name, speed):
     """The restore starts from a bottom that is off its plane: one step, a mesh check, makes the whole move.
 
@@ -162,15 +174,41 @@ def check_one_move(exe, out, dim, name, speed):
         rock = at_plane(a['temperature'])
         assert np.all(before-rock > 10) and np.allclose(after, rock, rtol=0, atol=1), (before, after, rock)
 
-    # The new rock has the marker density of the elements that it enters.
-    added = (b['markerset.genesis'] == 1).sum()
-    facet = [(e, row[bottom[row]]) for e, row in enumerate(conn) if bottom[row].sum() == dim]
-    area = facet_areas(x0[[nodes for _, nodes in facet]])
-    density = np.bincount(a['markerset.elem'], minlength=len(conn))/volume
-    expected = sum(density[e]*A*max(-move[nodes].mean(), 0) for (e, nodes), A in zip(facet, area))
+    added, expected = inflow_markers(a, b, dim)
     print(f'{dim}D {name}: a move of {move[bottom].mean():.0f} m, pressure by up to {abs(lift).max()/1e6:.2f} MPa, '
           f'growth {growth.min():.3f} to {growth.max():.3f}, {added} new markers (exact {expected:.0f})')
     assert abs(added-expected) <= .03*expected
+
+
+def check_few_markers(exe, out, dim):
+    """The markers that refill an element do not add to the rock that enters.
+
+    One step moves the bottom by about 2 km, and leaves some elements with few markers. The rock that enters
+    gets the same markers whatever the minimum of an element is.
+    """
+    steps = 7000
+    cfg = config('few', dim, sim__is_outputting_averaged_fields='no', sim__max_steps=steps, sim__output_step_interval=steps,
+                 bc__has_winkler_bottom_restore='no', bc__vbc_val_x0=-4*SPEED, bc__vbc_val_x1=4*SPEED,
+                 mesh__quality_check_step_interval=steps+1, mesh__min_quality='.2', mesh__max_boundary_distortion='1.5',
+                 markers__markers_per_element='4')
+    run_des(exe, out, 'few', cfg)
+    cfg['bc']['has_winkler_bottom_restore'] = 'yes'
+    names = ('coordinate', 'connectivity', 'markerset.elem', 'markerset.genesis')
+    before = checkpoint_arrays(out/'few.save.000001', names)
+    entered = {}
+    for minimum in (1, 4):
+        name = f'few-{minimum}'
+        cfg['sim'].update(modelname=name, is_restarting='yes', restarting_from_modelname='few',
+                          restarting_from_frame='1', max_steps=str(steps+1), output_step_interval='1')
+        cfg['markers']['min_num_markers_in_element'] = str(minimum)
+        run_des(exe, out, name, cfg)
+        after = checkpoint_arrays(out/f'{name}.save.000002', names)
+        entered[minimum], expected = inflow_markers(before, after, dim)
+        fewest = np.bincount(after['markerset.elem'], minlength=len(after['connectivity'])//(dim+1)).min()
+        refilled = (after['markerset.genesis'] == 3).sum()
+        print(f'{dim}D at least {minimum} markers: {entered[minimum]} new markers (about {expected:.0f}), {refilled} to refill')
+        assert fewest >= minimum, fewest
+    assert refilled > 0 and entered[1] == entered[4], entered
 
 
 def check_turn(exe, out):
@@ -283,6 +321,7 @@ if __name__ == '__main__':
     check_one_move(exe, out, args.ndims, 'move-down', -SPEED)
     check_flow(exe, out, args.ndims, 'apart', SPEED)
     check_flow(exe, out, args.ndims, 'together', -SPEED)
+    check_few_markers(exe, out, args.ndims)
     check_inverted(exe, out, args.ndims)
     if args.ndims == 2:
         check_turn(exe, out)

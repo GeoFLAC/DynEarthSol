@@ -1585,6 +1585,38 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 }
 
 
+void MarkerSet::replenish_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
+                                           int first, int last, const EMI_vec& emi)
+{
+    int_pair_vec unplenished_elems;
+    for (int i=first; i<last; i++) {
+        int e = elems[i];
+        int  nmarkers = (*var.markers_in_elem)[e].size();
+
+        if (nmarkers < param.markers.min_num_markers_in_element)
+            unplenished_elems.emplace_back(e, nmarkers);
+    }
+
+    switch (param.markers.replenishment_option) {
+    case 0:
+        replenish_markers_with_mattype_0(param, var, unplenished_elems, 3);
+        break;
+    case 1:
+        replenish_markers_with_mattype_from_cpdf(param, var, unplenished_elems, 3);
+        break;
+    case 2:
+        replenish_markers_with_mattype_from_nn(param, var, unplenished_elems, 3, true, emi);
+        break;
+    case 12:
+        replenish_markers_homogeneous_or_nn(param, var, unplenished_elems, 3, true, emi);
+        break;
+    default:
+        die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
+                  param.markers.replenishment_option);
+    }
+}
+
+
 void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var, const int_vec& elems,
                                         const double_vec& volume, const double_vec& dhacc,
                                         int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
@@ -1743,41 +1775,8 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
         // delete recorded marker
         remove_markers(param, var, delete_marker, markers_in_elem);
 
-        int_pair_vec unplenished_elems;
-        for (int i=0; i<n; i++) {
-            int e = elems[i];
-            int  nmarkers = markers_in_elem[e].size();
-
-            if (nmarkers < param.markers.min_num_markers_in_element)
-                unplenished_elems.emplace_back(e, nmarkers);
-        }
-
-        // if (unplenished_elems.size() > 0) {
-        //     printf("replenish markers in %d elements.\n", (int)unplenished_elems.size());
-        //     for (int i=0; i<(int)unplenished_elems.size(); i++) {
-        //         int e = unplenished_elems[i].first;
-        //         int nmarkers = unplenished_elems[i].second;
-        //         printf("  Element %d has %d markers.\n", e, nmarkers);
-        //     }
-        // }
-
-        switch (param.markers.replenishment_option) {
-        case 0:
-            replenish_markers_with_mattype_0(param, var, unplenished_elems, 3);
-            break;
-        case 1:
-            replenish_markers_with_mattype_from_cpdf(param, var, unplenished_elems, 3);
-            break;
-        case 2:
-            replenish_markers_with_mattype_from_nn(param, var, unplenished_elems, 3, true, markers_in_elem_info);
-            break;
-        case 12:
-            replenish_markers_homogeneous_or_nn(param, var, unplenished_elems, 3, true, markers_in_elem_info);
-            break;
-        default:
-            die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
-                      param.markers.replenishment_option);
-        }
+        // The elements at a restored bottom come later (correct_boundary_markers).
+        replenish_boundary_markers(param, var, elems, 0, var.ntop_elems, markers_in_elem_info);
 
         // for (int i=0; i<var.ntop_elems; i++) {
         //     int e = (*var.top_elems)[i];
