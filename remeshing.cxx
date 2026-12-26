@@ -7821,8 +7821,14 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
             return porosity;
         };
     }
+    // Temperature and centered stress already copy a matching donor.
+    // Other inventories need every intersection, including thin slivers.
+    const bool allow_match = !remap_material && !rs.old_plstrain && donor.radiogenic_power.empty() &&
+                             target.mass.empty() && transfer_cells;
     fluid_remap.transfer(param, var, old.coord, old.connectivity,
-                         param.mesh.conservative_temperature_remap, transfer_cells);
+                         param.mesh.conservative_temperature_remap, transfer_cells,
+                         allow_match ? &rs.nearest_old_cell : nullptr);
+    int_vec().swap(rs.nearest_old_cell);
     // Overlap callbacks can run concurrently. Keep a deterministic cell order.
     for (size_t e = 0; e < target.heat.size(); ++e)
         if (target.heat[e].changed) target.changed_thermal_cells.push_back(e);
