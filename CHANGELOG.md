@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- MMG can refine by temperature difference and bulk density contrast, alone
+  or together with plastic strain. Size recovery allows coarsening after a
+  front passes. Plastic strain remains the default.
 - An optional agent skill, `skills/des-guided-setup`, for students and new
   users: the user builds a case in stages and predicts what each cfg value
   does, and the agent questions and checks the predictions against the run.

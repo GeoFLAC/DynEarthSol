@@ -527,6 +527,15 @@ allows redistribution away from side walls and includes top elements in size rec
 It does not change the prescribed velocities. Under option 13, material entering through a
 side wall gets the structure recorded at that wall.
 
+At a remesh, `mesh.mmg_refinement_criteria` selects the smallest requested edge length
+at each node. The default uses plastic strain. For `temperature-difference` the target
+is $\Delta T_{\max}/|\nabla T|$ where the gradient is nonzero, with $\Delta T_{\max}$ set
+by `mesh.mmg_max_temperature_difference`. For `density-contrast`,
+two cells sharing a face request `mesh.mmg_density_target_size` when their bulk densities
+differ by at least `mesh.mmg_min_density_contrast` times their mean. These targets are
+recomputed from the current fields. Size recovery checks the projected contrast before
+coarsening. The criteria do not trigger a remesh.
+
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of

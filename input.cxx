@@ -518,8 +518,8 @@ static void declare_parameters(opt::Registry &cfg,
          "through a restored inflow wall and advected inland) is freed to coarsen when it is finer "
          "by more than this factor than the gradation envelope, the smallest size MMG's gradation "
          "(hgrad) allows there given every intentionally fine size target; an element at least 2x "
-         "its own plastic-strain size target is freed to split. Neither frees an element refined for "
-         "plastic-strain growth (mmg_remesh_active_plstrain), one on the top surface, one at a "
+         "its own size target is freed to split. Neither frees an element marked for refinement "
+         "by plastic-strain growth or a field criterion, one on the top surface, one at a "
          "material interface (by its own and its neighbours' markers) or one within 4 rings of a "
          "restored wall that receives no material, and neither unpins a restored-wall or bottom "
          "node; the remesh log's '[unfreeze] size recovery' line counts the top-surface, interface "
@@ -571,6 +571,20 @@ static void declare_parameters(opt::Registry &cfg,
          "mattype_option 0, which reads the regional attributes as mattypes, a boundary between "
          "them stays on the .poly line in 2D and can move by up to about half a coarse element in "
          "3D (see mmg_init_coarsening_factor).")
+        ("mesh.mmg_refinement_criteria", opt::list()->default_value("[plastic-strain]"),
+         "Size criteria at MMG remeshing: plastic-strain, temperature-difference, density-contrast. "
+         "The smallest requested edge length wins. Only plastic strain keeps a refinement history. "
+         "At each remesh, field targets are recomputed before size recovery "
+         "(mmg_remesh_size_recovery_ratio). These criteria do not trigger remeshing on their own.")
+        ("mesh.mmg_max_temperature_difference", opt::value<double>(&p.mesh.mmg_max_temperature_difference)->default_value(0),
+         "Positive temperature difference (K) across an edge for temperature-difference. "
+         "The target edge length is this difference divided by the local temperature gradient magnitude.")
+        ("mesh.mmg_min_density_contrast", opt::value<double>(&p.mesh.mmg_min_density_contrast)->default_value(0),
+         "Threshold for density-contrast, between 0 and 2 (exclusive). The contrast across an internal "
+         "face is the absolute difference in bulk densities divided by their arithmetic mean. "
+         "Recovery also checks the contrast projected to the proposed coarser spacing.")
+        ("mesh.mmg_density_target_size", opt::value<double>(&p.mesh.mmg_density_target_size)->default_value(0),
+         "Positive target edge length (m) on both sides of a face meeting mmg_min_density_contrast.")
         ("mesh.mmg_metric_refine_coeff", opt::value<double>(&p.mesh.mmg_metric_refine_coeff)->default_value(5.0),
          "Plastic-strain sensitivity of the MMG remeshing metric: the target element volume is "
          "scaled by 1/(1 + coeff*plastic_strain), so the target edge length by that ratio^(1/NDIMS) "
@@ -2907,6 +2921,43 @@ static void resolve_hydraulic_materials(const opt::Registry &vm, Param &p, const
     check_heat_capacity(p, has_retention);
 }
 
+static void read_refinement_criteria(const opt::Registry &vm, Mesh &mesh)
+{
+    const std::pair<const char*, MmgRefinement> criteria[] = {
+        {"plastic-strain", refine_plastic_strain},
+        {"temperature-difference", refine_temperature_difference},
+        {"density-contrast", refine_density_contrast}
+    };
+    unsigned selected = 0;
+    for (const auto &name : vm.tokens("mesh.mmg_refinement_criteria")) {
+        const auto it = std::find_if(std::begin(criteria), std::end(criteria),
+                                     [&](const auto &c) { return name == c.first; });
+        if (it == std::end(criteria))
+            die_error(EXIT_CONFIG_VALUE, "mesh.mmg_refinement_criteria: unknown criterion '", name, "'.");
+        if (selected & it->second)
+            die_error(EXIT_CONFIG_VALUE, "mesh.mmg_refinement_criteria: duplicate criterion '", name, "'.");
+        selected |= it->second;
+    }
+    if (!selected)
+        die(EXIT_CONFIG_VALUE, "mesh.mmg_refinement_criteria requires at least one criterion.");
+    if (selected != refine_plastic_strain && mesh.meshing_elem_shape != 0)
+        die(EXIT_CONFIG_VALUE, "Field refinement requires mesh.meshing_elem_shape = 0 (MMG).");
+    if (selected & refine_temperature_difference) {
+        const double difference = mesh.mmg_max_temperature_difference;
+        if (!(difference > 0 && std::isfinite(difference)))
+            die(EXIT_CONFIG_VALUE, "temperature-difference requires a finite positive mesh.mmg_max_temperature_difference (K).");
+    }
+    if (selected & refine_density_contrast) {
+        const double contrast = mesh.mmg_min_density_contrast;
+        if (!(contrast > 0 && contrast < 2))
+            die(EXIT_CONFIG_VALUE, "density-contrast requires 0 < mesh.mmg_min_density_contrast < 2.");
+        const double h = mesh.mmg_density_target_size;
+        if (!(h > 0 && std::isfinite(h)))
+            die(EXIT_CONFIG_VALUE, "density-contrast requires a finite positive mesh.mmg_density_target_size (m).");
+    }
+    mesh.mmg_refinement_criteria = selected;
+}
+
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
@@ -3140,6 +3191,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
     if (!(p.mesh.mmg_init_coarsening_factor >= 1 && std::isfinite(p.mesh.mmg_init_coarsening_factor)))
         die(EXIT_CONFIG_VALUE, "mesh.mmg_init_coarsening_factor must be finite and >= 1.");
 
+    read_refinement_criteria(vm, p.mesh);
     if (!(p.mesh.mmg_metric_refine_coeff >= 0 && std::isfinite(p.mesh.mmg_metric_refine_coeff))) {
         // 1 + coeff*plstrain divides the target volume: it must stay positive.
         die_error(EXIT_CONFIG_VALUE,

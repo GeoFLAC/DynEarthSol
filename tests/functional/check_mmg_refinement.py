@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Exercise MMG refinement and recovery at thermal and material fronts."""
+import argparse
+from pathlib import Path
+import shutil
+
+import h5py
+import numpy as np
+
+from check_remesh_restart import configuration
+from des_test_utils import edit_checkpoint, fields, physical_differences, run_des
+from Dynearthsol import Dynearthsol, scan_frames
+
+
+def anomaly(ndims):
+    cfg = configuration()
+    # A small prescribed bottom displacement triggers a remesh each step.
+    # Keep the interior well above the quality threshold so recovery is observable.
+    h = .07 if ndims == 2 else .18
+    cfg['mesh'].update(resolution=str(h), min_quality='.1', remeshing_option='1',
+                       max_boundary_distortion='1e-7', mmg_verbose='-1',
+                       mmg_max_temperature_difference=str(800*h),
+                       mmg_min_density_contrast=str(.1*h), mmg_density_target_size=str(.45*h))
+    cfg['sim'].update(output_step_interval='10')
+    cfg['bc'].update(vbc_val_x0='0', vbc_val_x1='0', vbc_val_z0='-1e-4', vbc_val_z1='0')
+    cfg['ic'].update(temperature_option='4', temperature_background='300',
+                     temperature_anomaly_amplitude='500', temperature_anomaly_xcenter='.5',
+                     temperature_anomaly_zcenter='-.5', temperature_anomaly_ycenter='.5',
+                     temperature_anomaly_xwidth='.21', temperature_anomaly_ywidth='.21',
+                     temperature_anomaly_zwidth='.21')
+    cfg['mat']['alpha'] = '[2e-4]'
+    return cfg
+
+
+def run(exe, folder, cfg, ndims):
+    log = run_des(exe, folder, 'input', cfg).stdout
+    model = Dynearthsol(str(folder/cfg['sim']['modelname']))
+    assert model.ndims == ndims
+    # The last frame of each step is the post-remesh state.
+    frames = {row['steps']: row for row in scan_frames(model.modelname)}
+    assert log.count('Remeshing starts') == len(frames)-1 > 0
+    rows = list(frames.values())
+    last = Path(f"{model.modelname}.save.{rows[-1]['frame']:06d}")
+    return last, rows
+
+
+def check_recovery(exe, out, ndims, criteria, baseline):
+    cfg = anomaly(ndims)
+    cfg['mesh']['mmg_refinement_criteria'] = f'[{criteria}]'
+    cfg['sim']['max_steps'] = '4'
+    last, rows = run(exe, out/'active', cfg, ndims)
+    counts = [row['nelem'] for row in rows[1:]]
+    assert min(counts) > baseline, (baseline, counts)
+    # Allow initial adaptation and MMG scatter, but catch alternating
+    # refinement and collapse of the same band on successive remeshes.
+    assert max(counts[1:]) < 1.25 * min(counts[1:]), counts
+    with h5py.File(str(last)+'.vtkhdf', 'r') as checkpoint:
+        np.testing.assert_array_equal(checkpoint['refined_elem_size_n'][:], checkpoint['init_elem_size_n'][:])
+
+    # Remove the front without changing the mesh, criteria, or plastic history.
+    seed = out/last.name
+    shutil.copyfile(str(last)+'.vtkhdf', str(seed)+'.vtkhdf')
+    edit_checkpoint(seed, replace={'temperature': 300.})
+    cfg['sim'].update(modelname='uniform', is_restarting='true', max_steps='5',
+                      restarting_from_modelname=str(out/'reset'),
+                      restarting_from_frame=str(rows[-1]['frame']))
+    _, recovered = run(exe, out/'recover', cfg, ndims)
+    cfg['mesh']['mmg_remesh_size_recovery_ratio'] = '0'
+    _, held = run(exe, out/'hold', cfg, ndims)
+    coarse, fine = recovered[-1]['nelem'], held[-1]['nelem']
+    assert coarse < min(min(counts), fine), (counts, coarse, fine)
+    print(criteria, baseline, counts, 'uniform with/without recovery', coarse, fine)
+
+
+def check_density_front(exe, out, ndims):
+    # Hold temperature constant. In the wet cases the grain densities
+    # are equal, so only pore space or water content can mark the front.
+    for state in ('dry', 'saturated', 'partial'):
+        cfg = anomaly(ndims)
+        cfg['ic'].update(temperature_option='0', mattype_option='1', num_mattype_layers='2',
+                         layer_mattypes='[0,1]', mattype_layer_depths='[0.5]')
+        cfg['bc']['vbc_val_z0'] = '0'
+        cfg['mesh'].update(min_quality='.99', remeshing_option='0', conservative_material_remap='true',
+                           mmg_refinement_criteria='[density-contrast]')
+        cfg['mat'].update(num_materials='2', rho0='[2650,3150]', alpha='[0]')
+        if state != 'dry':
+            cfg['control'].update(has_hydraulic_diffusion='true', has_poroelastic_pressure_feedback='false')
+            cfg['mat'].update(rho0='[2650]', hydraulic_perm='[0]')
+            cfg['ic'].update(porosity_by_mattype='[.1,.4]', pore_pressure_option='2', pore_pressure_value='40000')
+        if state == 'partial':
+            cfg['ic'].update(porosity_by_mattype='[.35]', pore_pressure_value='-50000')
+            cfg['mat'].update(pore_saturation_option='[1]', pore_saturation_alpha='[1e-6,2e-4]')
+
+        counts = []
+        for threshold in ('.5', '.015'):
+            cfg['mesh']['mmg_min_density_contrast'] = threshold
+            _, rows = run(exe, out/state/f'contrast-{threshold}', cfg, ndims)
+            counts.append(rows[-1]['nelem'])
+        assert counts[0] < counts[1], (state, counts)
+        print(state, 'density front', counts)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('exe', type=Path)
+    parser.add_argument('output', type=Path)
+    parser.add_argument('--ndims', type=int, choices=(2, 3), required=True)
+    args = parser.parse_args()
+    out, ndims = args.output.resolve(), args.ndims
+    out.mkdir(parents=True, exist_ok=False)
+
+    def first_remesh(name, criteria=None):
+        cfg = anomaly(ndims)
+        if criteria:
+            cfg['mesh']['mmg_refinement_criteria'] = f'[{criteria}]'
+        return run(args.exe, out/name, cfg, ndims)
+
+    default, rows = first_remesh('default')
+    plastic, _ = first_remesh('plastic', 'plastic-strain')
+    assert not physical_differences(fields(default), fields(plastic))
+    for criterion in ('temperature-difference', 'density-contrast'):
+        check_recovery(args.exe, out/criterion, ndims, criterion, rows[-1]['nelem'])
+
+    check_density_front(args.exe, out/'fronts', ndims)
+    combined, _ = first_remesh('combined', 'plastic-strain, temperature-difference, density-contrast')
+    reversed_order, _ = first_remesh('reverse', 'density-contrast, temperature-difference, plastic-strain')
+    assert not physical_differences(fields(combined), fields(reversed_order))
+
+
+if __name__ == '__main__':
+    main()

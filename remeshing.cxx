@@ -962,12 +962,143 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
 #endif
 }
 
+// Absolute lengths on the old mesh, recomputed at each remesh. Neither
+// transient field limits nor the coarsening guard enter the plastic history.
+struct FieldSizeLimits {
+    double_vec target;
+    double_vec density_recovery_limit;
+};
+
+void limit_nodal_target_size(ConstConnAccessor conn, double target, double_vec &size)
+{
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        size[conn[i]] = std::min(size[conn[i]], target);
+}
+
+void limit_size_by_temperature_gradient(const Variables &var, double max_difference, double_vec &size)
+{
+    const auto &temperature = *var.temperature;
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        double gradient[NDIMS][NODES_PER_ELEM];
+        get_shape_gradients(var, e, gradient);
+        double norm2 = 0;
+        for (int d = 0; d < NDIMS; ++d) {
+            double derivative = 0;
+            for (int i = 1; i < NODES_PER_ELEM; ++i)
+                derivative += gradient[d][i] * (temperature[conn[i]] - temperature[conn[0]]);
+            norm2 += derivative * derivative;
+        }
+        if (!std::isfinite(norm2))
+            die(EXIT_RUNTIME_NAN, "MMG refinement requires finite temperature gradients.");
+        if (norm2 > 0)
+            limit_nodal_target_size(conn, max_difference / std::sqrt(norm2), size);
+    }
+}
+
+// Find the node across a facet, rejecting cells touching only a vertex or edge.
+int opposite_node(ConstConnAccessor conn, int facet, ConstConnAccessor other)
+{
+    int opposite = -1;
+    for (int j = 0; j < NODES_PER_ELEM; ++j) {
+        int i = 0;
+        while (i < NODES_PER_FACET && other[j] != conn[NODE_OF_FACET[facet][i]]) ++i;
+        if (i < NODES_PER_FACET) continue;
+        if (opposite >= 0) return -1;
+        opposite = other[j];
+    }
+    return opposite;
+}
+
+// Each facet belongs to at most two cells. The ascending support rows let
+// the lower-numbered cell visit the pair once without an adjacency table.
+int higher_index_facet_neighbor(const Variables &var, int e, int facet, int &opposite)
+{
+    ConstConnAccessor conn = (*var.connectivity)[e];
+    // Every neighbor shares all facet nodes. Search the shortest row.
+    int n = conn[NODE_OF_FACET[facet][0]];
+    for (int j = 1; j < NODES_PER_FACET; ++j) {
+        const int candidate = conn[NODE_OF_FACET[facet][j]];
+        if (var.support.size(candidate) < var.support.size(n)) n = candidate;
+    }
+    const int *patch = var.support.patch(n);
+    for (int i = var.support.size(n) - 1; i >= 0 && patch[i] > e; --i) {
+        opposite = opposite_node(conn, facet, (*var.connectivity)[patch[i]]);
+        if (opposite >= 0) return patch[i];
+    }
+    return -1;
+}
+
+void limit_size_by_density_contrast(const Param &param, const Variables &var, FieldSizeLimits &size)
+{
+    // The MMG mesh is on the host. Evaluate each cell once, even if all
+    // its faces meet the threshold. No face search is needed at uniform density.
+    const bool partial = param.control.has_hydraulic_diffusion && var.mat->has_partial_saturation && !var.fixed_stress_buffer;
+    double_vec density(var.nelem);
+    double lowest = std::numeric_limits<double>::infinity(), highest = 0;
+    #pragma omp parallel for default(none) shared(param,var,density) firstprivate(partial) \
+        reduction(min:lowest) reduction(max:highest)
+    for (int e = 0; e < var.nelem; ++e) {
+        const double rho = element_bulk_density(param, var, e, partial);
+        density[e] = rho;
+        lowest = std::min(lowest, rho > 0 && std::isfinite(rho) ? rho : 0.);
+        highest = std::max(highest, rho);
+    }
+    if (lowest == 0)
+        die(EXIT_RUNTIME_NAN, "MMG refinement requires finite positive bulk densities.");
+    if (lowest == highest) return;
+    const double target = param.mesh.mmg_density_target_size;
+    if (param.mesh.mmg_remesh_size_recovery_ratio > 0)
+        size.density_recovery_limit.assign(var.nnode, std::numeric_limits<double>::infinity());
+    const array_t &coord = *var.coord;
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        for (int f = 0; f < FACETS_PER_ELEM; ++f) {
+            int across;
+            const int other = higher_index_facet_neighbor(var, e, f, across);
+            if (other < 0 || density[e] == density[other]) continue;
+            ConstConnAccessor neighbor = (*var.connectivity)[other];
+            const double mean = 0.5 * density[e] + 0.5 * density[other];
+            const double threshold = param.mesh.mmg_min_density_contrast * mean;
+            const double jump = std::abs(density[e] - density[other]);
+            if (jump >= threshold) {
+                limit_nodal_target_size(conn, target, size.target);
+                limit_nodal_target_size(neighbor, target, size.target);
+            } else if (!size.density_recovery_limit.empty()) {
+                // The centroid separation is the opposite-node distance
+                // divided by NODES_PER_ELEM. With recovered edges of length
+                // h it can reach 2h/NODES_PER_ELEM. Project the measured
+                // slope to that separation before permitting coarsening.
+                const double distance = std::sqrt(dist2(coord[conn[f]], coord[across]));
+                const double allowed = 0.5 * distance * (threshold / jump);
+                limit_nodal_target_size(conn, allowed, size.density_recovery_limit);
+                limit_nodal_target_size(neighbor, allowed, size.density_recovery_limit);
+            }
+        }
+    }
+}
+
+FieldSizeLimits compute_field_size_limits(const Param &param, const Variables &var)
+{
+    const Mesh &mesh = param.mesh;
+    if (mesh.mmg_refinement_criteria == refine_plastic_strain) return {};
+    FieldSizeLimits size;
+    size.target.assign(var.nnode, std::numeric_limits<double>::infinity());
+    if (mesh.mmg_refinement_criteria & refine_temperature_difference)
+        limit_size_by_temperature_gradient(var, mesh.mmg_max_temperature_difference, size.target);
+    if (mesh.mmg_refinement_criteria & refine_density_contrast)
+        limit_size_by_density_contrast(param, var, size);
+    const double metric_floor = mmg_metric_floor(mesh);
+    for (double &h : size.target) h = std::max(h, metric_floor);
+    return size;
+}
+
 void compute_metric_field(const Param &param, const Variables &var, double_vec &metric, double_vec &etmp,
-                          double_vec &refined_size,
+                          double_vec &refined_size, const FieldSizeLimits &field_size,
                           const array_t &old_coord, const conn_t &old_connectivity)
 {
-    /* Desired element size (nodal metric = edge length) for MMG remeshing, from
-     * plastic_size_target. Its base, init_elem_size_n, is fixed at t = 0, so sizes are MAINTAINED
+    /* Desired element size (nodal metric = edge length) for MMG remeshing.
+     * Its base, init_elem_size_n, is fixed at t = 0, so sizes are MAINTAINED
      * away from any trigger. Do not re-anchor the base to the CURRENT size (at coeff = 0 the band
      * stays coarse, at coeff > 0 the element count ratchets), and do not scale the edge by the
      * volume ratio itself (~NDIMS times too aggressive).
@@ -976,7 +1107,8 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
      */
     // Not const-qualified on purpose: a const scalar is predetermined-shared in OpenMP and
     // may not appear in a shared() clause on some toolchains -- a plain local sidesteps that.
-    double coeff = param.mesh.mmg_metric_refine_coeff;
+    bool plastic = param.mesh.mmg_refinement_criteria & refine_plastic_strain;
+    double coeff = plastic ? param.mesh.mmg_metric_refine_coeff : 0.0;
 
     // Do not inflate interior targets by exp(-div u * tau): no measurable effect (the top elements
     // keep it, below).
@@ -1070,7 +1202,7 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
     bool keep = !param.mesh.mmg_metric_refine_recover;   // not const: see coeff
     int n_kept = 0;
     double min_ratio = 1.0;   // smallest refined_size/t, for the log
-    #pragma omp parallel for default(none) shared(var, metric, etmp, refined_size, coeff, keep) \
+    #pragma omp parallel for default(none) shared(var, metric, etmp, refined_size, coeff, keep, plastic) \
         reduction(+:n_kept) reduction(min:min_ratio)
     for (int n = 0; n < var.nnode; n++) {
         double vol_ratio = 0.0;
@@ -1084,6 +1216,7 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 #else
         metric[n] = (*var.init_elem_size_n)[n] * std::sqrt(vol_ratio);
 #endif
+        if (!plastic) continue;
         const double t = plastic_size_target(var, coeff, n);   // metric[n] without the inflation
         if (!keep || t <= refined_size[n]) { refined_size[n] = t; continue; }
         const double r = refined_size[n] / t;   // < 1; the inflation factor stays on top
@@ -1099,9 +1232,11 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
     // reaches the tiny-element trigger, and every remesh re-fires.
     {
         double metric_floor = mmg_metric_floor(param.mesh);
-        #pragma omp parallel for default(none) shared(var, metric, metric_floor)
-        for (int n = 0; n < var.nnode; n++)
+        #pragma omp parallel for default(none) shared(var, metric, metric_floor, field_size)
+        for (int n = 0; n < var.nnode; n++) {
+            if (!field_size.target.empty()) metric[n] = std::min(metric[n], field_size.target[n]);
             metric[n] = std::max(metric[n], metric_floor);
+        }
     }
 
     // RESTORED side walls (remeshing_option 13): clamp the metric at every restored wall node to
@@ -1204,16 +1339,33 @@ int free_wall_band(int nnode, int nelem, const conn_t &conn, int nrings,
     return n_freed;
 }
 
+// Release every simplex incident on an edge that needs splitting. A single
+// required neighbour would otherwise prevent MMG from inserting a node.
+bool needs_field_split(const array_t &coord, ConstConnAccessor conn, const double_vec &size)
+{
+    for (int i = 1; i < NODES_PER_ELEM; ++i) {
+        const int a = conn[i];
+        if (!std::isfinite(size[a])) continue;
+        for (int j = 0; j < i; ++j) {
+            const int b = conn[j];
+            const double target = std::max(size[a], size[b]);
+            if (dist2(coord[a], coord[b]) > target * target) return true;
+        }
+    }
+    return false;
+}
+
 // R1 REPAIR + R2 REFINE (one pass):
 //   REPAIR: quality < min_quality * mmg_remesh_defensive_quality_ratio, or volume below MMG's
 //           floor -> FREE. The tiny term frees every node (bad_mesh_quality's return 3 is a hard
 //           failure); the quality term keeps a node pinned where disjoint material bodies meet,
 //           since moving it drags the boundary.
-//   REFINE: plstrain - plstrain_remesh > mmg_remesh_active_plstrain -> SPLIT.
+//   REFINE: active plastic strain or an edge above its field target -> SPLIT.
 void rule_repair_and_refine(const Param &param, const Variables &var,
                             const array_t &coord, const conn_t &connectivity,
-                            int nelem, FreezeMask &m)
+                            int nelem, const FieldSizeLimits &field_size, FreezeMask &m)
 {
+    const bool plastic = param.mesh.mmg_refinement_criteria & refine_plastic_strain;
     const double q_thr = param.mesh.min_quality * param.mesh.mmg_remesh_defensive_quality_ratio;
     // Use MMG's volume floor to avoid freeing nodes pinned by the refinement rule.
     const double repair_vol = refine_floors(param.mesh).smallest_vol
@@ -1238,7 +1390,9 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
 #endif
         const bool low_q = q < q_thr;
         const bool tiny  = (*var.volume)[e] < repair_vol;
-        const bool refine = ((*var.plstrain)[e] - (*var.plstrain_remesh)[e]) > pls_thr;
+        const bool refine = (plastic && (*var.plstrain)[e] - (*var.plstrain_remesh)[e] > pls_thr)
+                         || (!field_size.target.empty() &&
+                             needs_field_split(coord, connectivity[e], field_size.target));
         // Distortion can require node motion. SPLIT alone can leave those nodes
         // pinned and push the repair to the quality gate's wider unfreeze.
         m.elem_grade[e] = (low_q || tiny) ? ELEM_FREE
@@ -1523,7 +1677,7 @@ namespace {
 // once quiet, the fine area could only grow (with mmg_metric_refine_recover = no the refinement is
 // kept on purpose, so only what is finer than the kept size is freed).
 //   1. t(n): plastic_size_targets (init_elem_size_n reduced by the plastic strain), times
-//      compute_metric_field's kept factor, floored, clamped to resolution on a restored wall;
+//      compute_metric_field's kept factor, with the field targets, floor and restored-wall clamp;
 //   2. achievable(n) = min over nodes s of t(s) * hgrad^rings(n,s): the gradation envelope;
 //   3. FOSSIL-FINE: esize * ratio < achievable at all its nodes -> FREE to coarsen;
 //   4. OVERSIZED: esize >= 2 x the largest t of its nodes (r5_oversized) -> FREE to split, since
@@ -1535,7 +1689,7 @@ namespace {
 void rule_size_recovery(const Param &param, const Variables &var,
                         const conn_t &connectivity,
                         int nnode, int nelem, uint clamp_side_bits,
-                        uint fixed_side_bits, FreezeMask &m)
+                        uint fixed_side_bits, const FieldSizeLimits &field_size, FreezeMask &m)
 {
     const double ratio = param.mesh.mmg_remesh_size_recovery_ratio;
     if (ratio <= 0.0) return;                                    // disabled
@@ -1552,14 +1706,15 @@ void rule_size_recovery(const Param &param, const Variables &var,
     }
 
     const double hgrad = 1.3;   // MMG's default gradation; mmg_adapt does not override it
-    const double coeff = param.mesh.mmg_metric_refine_coeff;
+    const bool plastic = param.mesh.mmg_refinement_criteria & refine_plastic_strain;
+    const double coeff = plastic ? param.mesh.mmg_metric_refine_coeff : 0.0;
     const double metric_floor = mmg_metric_floor(param.mesh);
 
     // (1) per-node fine target
     std::vector<double> achievable, esize;
     plastic_size_targets(coeff, connectivity, *var.volume, *var.plstrain, *var.init_elem_size_n,
                          nnode, nelem, esize, achievable);
-    const bool keep = !param.mesh.mmg_metric_refine_recover;
+    const bool keep = plastic && !param.mesh.mmg_metric_refine_recover;
     for (int n = 0; n < nnode; ++n) {
         if (keep) {   // the kept factor compute_metric_field applied to this node's metric
             const double t = plastic_size_target(var, coeff, n);
@@ -1568,12 +1723,21 @@ void rule_size_recovery(const Param &param, const Variables &var,
         }
         if ((*var.bcflag)[n] & clamp_side_bits)
             achievable[n] = std::min(achievable[n], param.mesh.resolution);  // wall clamp
+        if (!field_size.target.empty()) achievable[n] = std::min(achievable[n], field_size.target[n]);
         achievable[n] = std::max(achievable[n], metric_floor);
     }
 
     // Targets before the gradation sweep: OVERSIZED compares an element with its own target, not
     // with an envelope a fine neighbour graded down.
     std::vector<double> target_raw = achievable;
+    // MMG will aim for the full target. If that would recreate a density
+    // jump, protect this band from coarsening without requesting a split.
+    if (!field_size.density_recovery_limit.empty()) {
+        const double target = std::max(param.mesh.mmg_density_target_size, metric_floor);
+        for (int n = 0; n < nnode; ++n)
+            if (achievable[n] >= field_size.density_recovery_limit[n])
+                achievable[n] = std::min(achievable[n], target);
+    }
 
     // (2) gradation envelope: fixpoint of achievable(n) <= min(elem neighbours) * hgrad.
     //     Sweeps needed = mesh diameter in rings; 512 is a heuristic cap on that diameter.
@@ -1667,14 +1831,14 @@ void rule_size_recovery(const Param &param, const Variables &var,
 // R1-R5 on the OLD mesh; mark_quiet_required adds R6/R7 and derives MMG's required arrays.
 FreezeMask compute_active_mask(const Param &param, const Variables &var,
                                const array_t &coord, const conn_t &connectivity,
-                               int nnode, int nelem)
+                               int nnode, int nelem, const FieldSizeLimits &field_size)
 {
     FreezeMask m;
     m.node_movable.assign(nnode, 0);
     m.node_rule.assign(nnode, 0);
     m.elem_grade.assign(nelem, ELEM_FROZEN);
 
-    rule_repair_and_refine(param, var, coord, connectivity, nelem, m);   // R1 + R2
+    rule_repair_and_refine(param, var, coord, connectivity, nelem, field_size, m);   // R1 + R2
 
     // per-rule element attribution: count each rule's newly freed elements as it runs
     auto count_grade = [&m, nelem](char g) {
@@ -1747,7 +1911,7 @@ FreezeMask compute_active_mask(const Param &param, const Variables &var,
     }
 
     rule_size_recovery(param, var, connectivity, nnode, nelem, clamp_side_bits,
-                       fixed_side_bits, m);  // R5
+                       fixed_side_bits, field_size, m);  // R5
     m.counts.n_r5_free = count_grade(ELEM_FREE) - m.counts.n_r1_free - m.counts.n_r4_free;
 
     // movable-node attribution for the [freeze] summary
@@ -1873,7 +2037,7 @@ static void report_freeze_summary(const char *path, const FreezeCounts &c,
     }
     if (n_split)
         std::cout << "      [freeze]   split: " << n_split
-                  << " R2 plastic-strain growth (refined in place, nodes pinned).\n";
+                  << " R2 refinement (nodes pinned).\n";
     const int n_movable = mnode - n_req_node;
     if (n_movable) {
         std::cout << "      [freeze]   nodes: " << n_movable << "/" << mnode << " movable --";
@@ -1903,7 +2067,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
                          const array_t &old_coord, const conn_t &old_connectivity,
                          int mnode, int melem,
                          const int *mconn,   // mnode/melem mesh, 0-based row-major (conn_t is SoA)
-                         const std::vector<char> &flatten_broken,
+                         const FieldSizeLimits &field_size, const std::vector<char> &flatten_broken,
                          const CollapseRemap *remap,
                          std::vector<char> &required_node, std::vector<char> &required_elem,
                          std::vector<char> &split_node)
@@ -1913,7 +2077,7 @@ void mark_quiet_required(const Param &param, const Variables &var,
 
     // (1) R1-R5 on the OLD mesh (var's fields match old ids exactly).
     FreezeMask m = compute_active_mask(param, var, old_coord, old_connectivity,
-                                       old_nnode, old_nelem);
+                                       old_nnode, old_nelem, field_size);
 
     int n_req_node = 0, n_req_elem = 0;
     if (!remap) {
@@ -2967,7 +3131,7 @@ void prepare_adapt_boundary(const Param &param, const uint_vec &old_bcflag, doub
 void optimize_mesh(const Param &param, Variables &var, int bad_quality,
               const array_t &original_coord, const conn_t &original_connectivity,
               const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
+              std::vector<char> &affected_old_node, const FieldSizeLimits &field_size)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
@@ -3010,7 +3174,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
     // Compute the nodal metric (target element size) on the current mesh.
     compute_metric_field(param, var, *var.ntmp, *var.etmp, *var.refined_elem_size_n,
-                         original_coord, original_connectivity);
+                         field_size, original_coord, original_connectivity);
 
     // By default MMG adapts the current mesh in place.
     int   mnode = old_nnode, melem = old_nelem, mseg = old_nseg;
@@ -3055,7 +3219,7 @@ void optimize_mesh(const Param &param, Variables &var, int bad_quality,
     std::vector<char> req_node, req_elem, split_node;
     CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
     mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
-                        flatten_broken, collapse_needed ? &remap : nullptr,
+                        field_size, flatten_broken, collapse_needed ? &remap : nullptr,
                         req_node, req_elem, split_node);
     const char *rn = req_node.data();
     const char *re = req_elem.data();
@@ -3158,7 +3322,7 @@ int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, 
 void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
               const array_t &original_coord, const conn_t &original_connectivity,
               const segment_t &original_segment, const segflag_t &original_segflag,
-              std::vector<char> &affected_old_node)
+              std::vector<char> &affected_old_node, const FieldSizeLimits &field_size)
 {
     const RefineFloors floors = refine_floors(param.mesh);
     const double min_dist = floors.min_dist;
@@ -3222,7 +3386,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     // --- Prepare the mesh + metric handed to MMG ---------------------------------
     // Compute the nodal metric (target element size) on the current mesh.
     compute_metric_field(param, var, *var.ntmp, *var.etmp, *var.refined_elem_size_n,
-                         original_coord, original_connectivity);
+                         field_size, original_coord, original_connectivity);
 
     // By default MMG adapts the current mesh in place.
     int   mnode = old_nnode, melem = old_nelem, mseg = old_nseg;
@@ -3311,7 +3475,7 @@ void optimize_mesh_2d(const Param &param, Variables &var, int bad_quality,
     std::vector<char> req_node, req_elem, split_node;
     CollapseRemap remap = { &c_new_to_old_node, &c_new_to_old_elem, &points_to_delete };
     mark_quiet_required(param, var, original_coord, original_connectivity, mnode, melem, mconn1,
-                        flatten_broken, collapse_needed ? &remap : nullptr,
+                        field_size, flatten_broken, collapse_needed ? &remap : nullptr,
                         req_node, req_elem, split_node);
     const char *rn = req_node.data();
     const char *re = req_elem.data();
@@ -6965,7 +7129,8 @@ void prepare_inlets(const Param &param, Variables &var, const OldMesh &old, cons
     }
 }
 
-void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const OldMesh &old, int bad_quality)
+void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const OldMesh &old,
+                    int bad_quality, const FieldSizeLimits &field_size)
 {
     const int old_nnode = old.coord.size();
     const int old_nelem = old.connectivity.size();
@@ -6978,7 +7143,7 @@ void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const
     if (param.mesh.meshing_elem_shape == 0) {
         remesh_engine = "MMG";
         optimize_mesh(param, var, bad_quality, old.coord, old.connectivity,
-                old.segment, old.segflag, rs.affected_old_node);
+                old.segment, old.segflag, rs.affected_old_node, field_size);
     } else if (param.mesh.meshing_elem_shape == 1) {
         remesh_engine = "uniform regular";
         new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -6991,7 +7156,7 @@ void adapt_geometry(const Param &param, Variables &var, RemeshScratch &rs, const
     if (param.mesh.meshing_elem_shape == 0) {
         remesh_engine = "MMG";
         optimize_mesh_2d(param, var, bad_quality, old.coord, old.connectivity,
-            old.segment, old.segflag, rs.affected_old_node);
+            old.segment, old.segflag, rs.affected_old_node, field_size);
     } else if (param.mesh.meshing_elem_shape == 1) {
         remesh_engine = "uniform regular";
         new_uniformed_regular_mesh(param, var, old.coord, old.connectivity,
@@ -7227,13 +7392,14 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
     // Finish device reads before moving the fields referenced by MatProps.
     #pragma acc wait
     capture_donor_fields(param, var, rs, donor);
+    const FieldSizeLimits field_size = compute_field_size_limits(param, var);
     // MatProps refers to the old fields. Do not read it until
     // reallocate_variables() rebuilds it on the new mesh.
     delete var.mat;
     var.mat = nullptr;
     OldMesh old(var);
     prepare_inlets(param, var, old, side_inflow, donor, target);
-    adapt_geometry(param, var, rs, old, bad_quality);
+    adapt_geometry(param, var, rs, old, bad_quality, field_size);
     rebuild_mesh_topology(param, var, rs, side_inflow);
     interpolate_mesh_fields(param, var, rs, old, donor.surface_area);
     transfer_markers_and_inflow(param, var, rs, old, side_inflow);

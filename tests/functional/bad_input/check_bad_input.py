@@ -256,6 +256,11 @@ def mesh_options(**values):
 
 # (mesh option, values it must refuse, part of the message); a NaN must fail every range test
 BAD_MESH_VALUES = [
+    ("mmg_refinement_criteria", ["[]"], "requires at least one criterion"),
+    ("mmg_refinement_criteria", ["[unknown]"], "unknown criterion"),
+    ("mmg_refinement_criteria", ["[plastic-strain, plastic-strain]"], "duplicate criterion"),
+    ("mmg_refinement_criteria", ["[temperature-difference]"], "finite positive mesh.mmg_max_temperature_difference"),
+    ("mmg_refinement_criteria", ["[density-contrast]"], "0 < mesh.mmg_min_density_contrast < 2"),
     ("smallest_size", ["-0.01", "nan", "inf"], "mesh.smallest_size must be finite and nonnegative"),
     ("largest_size", ["0", "nan", "inf"], "mesh.largest_size must be finite and positive"),
     ("min_quality", ["-0.1", "1.5", "nan"], "mesh.min_quality must be between 0 and 1"),
@@ -275,6 +280,9 @@ BAD_MESH_VALUES = [
 ]
 REJECTED += [(f"mesh.{key} = {v}", mesh_options(**{key: v}), EXIT_CONFIG_VALUE, text)
              for key, values, text in BAD_MESH_VALUES for v in values]
+REJECTED.append(("density contrast without a length",
+                 mesh_options(mmg_refinement_criteria="[density-contrast]", mmg_min_density_contrast=".05"),
+                 EXIT_CONFIG_VALUE, "finite positive mesh.mmg_density_target_size"))
 REJECTED.append(("mesh.smallest_size = 0 on a moving unstructured 2D mesh",
                  lambda text: mesh_options(smallest_size="0")(
                      replace("has_moving_mesh = no", "has_moving_mesh = yes")(text)),

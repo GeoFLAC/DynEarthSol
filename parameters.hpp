@@ -178,6 +178,12 @@ struct Sim {
     std::string restarting_from_modelname;
 };
 
+enum MmgRefinement {
+    refine_plastic_strain = 1,
+    refine_temperature_difference = 2,
+    refine_density_contrast = 4
+};
+
 struct Mesh {
     int meshing_option;
     int meshing_elem_shape;
@@ -225,6 +231,10 @@ struct Mesh {
     int mmg_verbose;
     double mmg_hausd_factor;
     double mmg_init_coarsening_factor;
+    unsigned mmg_refinement_criteria = refine_plastic_strain;
+    double mmg_max_temperature_difference;
+    double mmg_min_density_contrast;
+    double mmg_density_target_size;
     double mmg_metric_refine_coeff;
     bool mmg_metric_refine_recover;
     bool use_mmg_init;
