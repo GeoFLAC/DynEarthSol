@@ -127,8 +127,9 @@ $$
 $$
 
 with $h_{\min}$ the smallest element height. The terms are the scaled elastic wave (in
-dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat.mattype_ref`;
-with transversely isotropic elasticity, also the
+dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat.mattype_ref`,
+capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
+stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
 time, thermal diffusion, the hydraulic diffusion and wave limits (the diffusion limit times
 `control.hydraulic_dt_multiplier` when the pressure is subcycled), the change of the
