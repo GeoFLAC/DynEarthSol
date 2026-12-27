@@ -668,23 +668,37 @@ def main():
                 del cfg["fluid_source"]["point_y"]
                 del cfg["fluid_source"]["well_y"]
         if name=="pt-hydraulic":
-            # The physical-step solver must converge, including its
-            # initial equilibrium, so the case starts from the
-            # hydrostatic-equilibrium cfg.
+            # The loaded fixed-mesh PT start exercises total strain in the
+            # finite-density solid inventory on partition nodes.
             cfg = read_config(ROOT / "tests/functional/pt_hydrostatic_equilibrium.cfg",
                               inline_comment_prefixes=("#", ";"))
             cfg["sim"].update(modelname="result", max_steps="8", max_time_in_yr="1e20",
                               output_step_interval="2", output_time_interval_in_yr="1e20")
+            cfg["mesh"].update(resolution="0.2", smallest_size="0.2", largest_size="0.2")
+            cfg["control"].update(fluid_mass_option="1", porosity_evolution_option="1",
+                                  has_poroelastic_pressure_feedback="yes",
+                                  has_thermal_diffusion="no", has_darcy_heat_advection="no",
+                                  has_thermal_pressurization="no")
+            cfg["mat"].update(biot_coeff="[0.98]", fluid_bulk_modulus="2.17e9",
+                              hydraulic_perm="[1e-20]")
+            cfg["bc"]["stress_val_z1"] = "-20000"
+            cfg["ic"].update(porosity_by_mattype="[0.3]", weakzone_option="0")
         label=f"optional-{name}-{ndims}d"
         reference,_=run(label+"-parent",cfg,executables["serial" if ndims==2 else "serial3d"])
-        current,timing=run(label+"-mpi2",cfg,executables["mpi" if ndims==2 else "mpi3d"],2)
         if name=="material-fractions":
             log=(reference/"run.log").read_text()
             if "Remeshing finished" not in log:
                 raise RuntimeError(f"{label}: no remesh created the fractions")
-        exact=all([compare(reference,current,frame,env) for frame in range(1,5)])
-        results["checks"].append(dict(case=label,ranks=2,bit_exact=exact,timing=timing))
-        print(f"{label}: {'bit-exact' if exact else 'within rounding of the node sums'}",flush=True)
+        ranks_to_check = (2, 3, 4) if name == "pt-hydraulic" else (2,)
+        for ranks in ranks_to_check:
+            current,timing=run(f"{label}-mpi{ranks}",cfg,
+                               executables["mpi" if ndims==2 else "mpi3d"],ranks)
+            if name=="pt-hydraulic":
+                compare_physical_hdf5(reference,current,0)
+            exact=all([compare(reference,current,frame,env) for frame in range(1,5)])
+            results["checks"].append(dict(case=label,ranks=ranks,bit_exact=exact,timing=timing))
+            print(f"{label}: ranks={ranks}: "
+                  f"{'bit-exact' if exact else 'within rounding of the node sums'}",flush=True)
 
     # Use the same cells as the water-budget tests. Exercise both histories,
     # including newly wetted corners carried through a change of partition.
