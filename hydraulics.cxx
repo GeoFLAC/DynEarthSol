@@ -1933,8 +1933,14 @@ double restore_host_porosity(const Variables &var, int e, double phi)
 void initialize_fluid_content(const Param &param, Variables &var)
 {
     if (!var.fixed_stress_buffer) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::FluidContent, var)) return;
+#endif
     #pragma acc wait
-    for (int n = 0; n < var.nnode; ++n) {
+    const int owned = mpi_node_end(var);
+    std::fill(var.fixed_stress_buffer->begin(), var.fixed_stress_buffer->end(), 0.);
+    std::fill(var.pending_temperature->begin(), var.pending_temperature->end(), 0.);
+    for (int n = 0; n < owned; ++n) {
         double mass = 0, capacity = 0;
         const int *patch = var.support.patch(n);
         for (int k = 0; k < var.support.size(n); ++k) {
@@ -1952,9 +1958,11 @@ void initialize_fluid_content(const Param &param, Variables &var)
         }
         (*var.solid_mass)[n] = mass;
         (*var.solid_capacity)[n] = capacity;
-        (*var.fixed_stress_buffer)[n] = 0;
-        (*var.pending_temperature)[n] = 0;
     }
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel())
+        var.mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1}});
+#endif
 }
 
 double_vec hydraulic_reference(const Param &param)
@@ -2749,7 +2757,7 @@ void HydraulicStep::initialize_subcycling(const Param &param, const Variables &v
     // Both endpoints share one slow transfer until synchronization
     // (Hundsdorfer et al., 2015). Timed sources and heat
     // require their own quadrature.
-    run.multirate = !run.thermal && !run.has_source;
+    run.multirate = param.control.local_time_stepping && !run.thermal && !run.has_source;
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
         run.has_flux |= param.bc.hbc_type[side] == hbc_outward_flux;
         if (param.bc.hbc_period_time[side].size() > 1) run.multirate = false;
@@ -3145,7 +3153,7 @@ struct HydraulicStep::HydraulicNodeLimits {
     PressureFaces faces;
     double fluid_specific_heat, well_peak, startup_limit, elapsed, span, remaining_spans;
     bool thermal, wells, points, host_pores, stabilized, short_start;
-    bool classify, internal_flow_only, adapt, check_equilibrium, exponential;
+    bool classify, internal_flow_only, adapt, check_equilibrium, exponential, local_steps;
 
     struct Row { double rate, outgoing, bound, drift, exponential_drift, source, energy_rate, heat_row; };
     Row sum_flux_rates(const HydraulicStep *step, const Variables &var, int n,
@@ -3252,15 +3260,17 @@ inline void HydraulicStep::HydraulicNodeLimits::accumulate(
     // no depletion time until the mass inverse accepts water.
     // A prescribed pressure is not an unknown in the diffusion
     // operator. Its inventory and heat still constrain transport.
+    // Without local time stepping its row still bounds the common step.
     const bool free = pressure_boundary(n,var,faces,porous_tags) < 0;
-    double bound = free && row > 0 && slope+lag > 0 ?
+    double bound = (free || !local_steps) && row > 0 && slope+lag > 0 ?
         .5*(slope+lag)/row : std::numeric_limits<double>::max();
     const bool vented = var.mat->has_opening_material && source == 0 &&
         (*var.water_saturation_in_new_pores)[n] < 1 && (*var.ppressure)[n] == 0 && free;
     // At vent pressure an isolated or draining opening changes fill,
     // not pressure. Keep its local clock and donor limit. Any incoming
     // flux restores the saturated bound before advancing the front.
-    const bool inactive = internal_flow_only && vented && rate == -outgoing &&
+    // Without local time stepping every row bounds the common step.
+    const bool inactive = local_steps && internal_flow_only && vented && rate == -outgoing &&
                           draining_only(step,var,n,outgoing);
     // RKL2 keeps the full drift limit. The exponential estimate
     // applies only when the selected pressure rows absorb diffusion.
@@ -3381,6 +3391,7 @@ HydraulicStep::HydraulicNodeLimits HydraulicStep::prepare_node_limits(
     limits.well_peak = run.wells ? period_peak(param.bc.well_period_time,param.bc.well_period_ratio,
                                               var.time,run.elapsed-interval,0) : 0;
     limits.internal_flow_only = !run.has_flux && !run.has_source && !run.thermal;
+    limits.local_steps = param.control.local_time_stepping;
 
     limits.elapsed = run.elapsed;
     limits.span = run.span;
@@ -6522,7 +6533,8 @@ void HydraulicStep::surface_exchange(const Param &param, Variables &var)
         double sums[] = {water,heat};
         mpi->sum(sums,2);
         water = sums[0]; heat = sums[1];
-        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1}});
+        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1},
+                                        {var.volume_n->data(),1}});
     }
 #endif
     // Include sediment exchange in both the storage change and net boundary input.
@@ -6718,6 +6730,7 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var)
                 volume += (*var.volume)[patch[i]];
             (*var.volume_n)[n] = volume;
         }
+        mpi_sync(var, *var.volume_n, MpiEntity::Node);
     }
     const int owned_elements = mpi_element_end(var);
     if (!param.control.has_PT) var.dt = interval;
