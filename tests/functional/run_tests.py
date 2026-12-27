@@ -90,7 +90,8 @@ TESTS = [
         --set ic.porosity_option=1 --set 'ic.porosity_by_mattype=[0.03]' --set ic.porosity_blob_amplitude=0.06
         --set ic.pore_pressure_option=3 --set mat.permeability_evolution_option=3
         --set 'mat.permeability_reference_porosity=[0.05]' --set 'mat.percolation_threshold=[0.02]'
-        --set mesh.min_quality=0.99''' + extra)
+        --set mesh.min_quality=0.99 --set bc.hbc_z1=2 --set bc.hbc_z0=3 --set bc.hbc_val_z0=-1e-12
+        --set control.hydraulic_dt_multiplier=100''' + extra)
       for nd, cfg, extra in (
           ('2', '2d-ep-irregular.cfg', ''' --set sim.max_steps=20000 --set sim.output_step_interval=5000
               --set mesh.quality_check_step_interval=10000'''),
@@ -128,6 +129,8 @@ TESTS = [
 
     ('23', 'start, permeability and remesh of compaction flow',
      'python3 check_compaction_flow.py {exe} {out} --ndims {nd}'),
+    ('23', 'flow and liquid balance of compaction flow',
+     'python3 check_compaction_transport.py {exe} {out} --ndims {nd}'),
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
     ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
