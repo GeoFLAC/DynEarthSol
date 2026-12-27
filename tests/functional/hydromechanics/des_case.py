@@ -21,6 +21,17 @@ read_config = _read_config
 MATERIAL_KEYS = dict(bulk='bulk_modulus', shear='shear_modulus', biot='biot_coeff',
                      fluid_bulk='fluid_bulk_modulus', grain_bulk='bulk_modulus_s',
                      permeability='hydraulic_perm', viscosity='fluid_visc')
+FLUID_KEYS = ('fluid_bulk', 'viscosity')
+
+
+def material_one_fraction(model, frame, nelem):
+    """Fraction of markers of type 1 in each element of a two-rock mesh."""
+    e = model.read_field(frame, 'markerset.elem').astype(int)
+    material = model.read_field(frame, 'markerset.mattype').astype(int)
+    assert np.all((material == 0) | (material == 1))
+    counts = np.bincount(e, minlength=nelem)
+    assert np.all(counts > 0)
+    return np.bincount(e, weights=material, minlength=nelem)/counts
 
 
 def file_hashes(paths, root=None):
@@ -70,8 +81,10 @@ def refinement_failures(report):
 
 def set_material_options(cfg, props, **mat_options):
     """Set one material's properties and reference porosity in their input sections."""
-    cfg['mat'].update({MATERIAL_KEYS[name]: f'[{value!r}]' for name, value in props.items()
-                       if name in MATERIAL_KEYS}, **mat_options)
+    for name, value in props.items():
+        if name in MATERIAL_KEYS:
+            cfg['mat'][MATERIAL_KEYS[name]] = repr(value) if name in FLUID_KEYS else f'[{value!r}]'
+    cfg['mat'].update(mat_options)
     if 'porosity' in props:
         cfg['ic']['porosity_by_mattype'] = f"[{props['porosity']!r}]"
 
@@ -105,7 +118,8 @@ def biot_materials(cfg):
 def material_properties(cfg):
     """The first material's poroelastic properties from the input."""
     mat = cfg['mat']
-    values = {name: float(json.loads(mat[key])[0]) for name, key in MATERIAL_KEYS.items()
+    values = {name: float(mat[key]) if name in FLUID_KEYS else float(json.loads(mat[key])[0])
+              for name, key in MATERIAL_KEYS.items()
               if name not in ('biot', 'grain_bulk')}
     values['porosity'] = float(initial_porosity(cfg)[0])
     biot, beta_s = biot_materials(cfg)

@@ -2,6 +2,7 @@
 #define DYNEARTHSOL3D_PARAMETERS_HPP
 
 #include <array>
+#include <cstdint>
 #include <cstdlib>
 #include <map>
 #include <limits>
@@ -690,11 +691,12 @@ struct Mat {
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
     double_vec dual_porosity_storage, dual_porosity_exchange; // immobile reservoir capacity (1/Pa), exchange (1/Pa/s)
-    double_vec fluid_rho0;  // pore fluid density
-    double_vec fluid_heat_capacity;
-    double_vec fluid_alpha; // pore fluid thermal expansivity
-    double_vec fluid_bulk_modulus;  // pore fluid bulk modulus
-    double_vec fluid_visc;  // pore fluid dynamic viscosity
+    // One pore fluid across all solid materials.
+    double fluid_rho0 = 1000;
+    double fluid_heat_capacity = 4180;
+    double fluid_alpha = 2.07e-4;
+    double fluid_bulk_modulus = 2.17e9;
+    double fluid_visc = 1.002e-3;
     double_vec biot_coeff;  // Biot-Willis coefficient
     double_vec failure_pressure_coeff = {1.0};
     // Inverse solid grain bulk modulus, in 1/Pa: one per material with hydraulic
@@ -1137,6 +1139,11 @@ struct Variables {
     int info_display_next_step;
     Time func_time;
     Output *output = nullptr;
+    // Of field_table.hpp, only in a build with fieldcheck=1:
+    int_vec *stale_fields = nullptr;   // one mark per member and row of UPDATE_CALLS
+    struct FieldWatch *field_watch = nullptr;
+    // The checksum of each input when a derived field was computed from it, by row of INPUTS.
+    std::vector<std::uint64_t> *input_sums = nullptr;
 
     int nnode;
     int nelem;

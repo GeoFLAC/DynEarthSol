@@ -23,8 +23,9 @@ on:
       - '.gitmodules'
       - '.github/workflows/docker.yml'
       - '.github/workflows/scripts/docker-cache-prune.sh'
-      # read by the tests below, as is examples/defaults.cfg: not listed, because
-      # each new parameter edits it; the weekly run tests it
+      # read by the tests below, as are examples/defaults.cfg and field_table.hpp:
+      # not listed, because each new parameter or field edits them; the weekly run
+      # tests them
       - 'gospl_driver/**'
       - 'tests/functional/check_gospl.py'
       - '!**.md'
@@ -173,6 +174,19 @@ jobs:
           ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
           python ../tests/functional/check_gospl.py ../dynearthsol-gospl check-gospl \
+            || { tail -40 check-gospl/gospl.log; exit 1; }
+        '
+
+    # The coupling under the checks of field_table.hpp. The image has none, so the
+    # container builds DES again.
+    - name: test GoSPL with the field checks
+      if: env.GOSPL == '1'
+      run: |
+        docker run --rm --network none -e CXX_ARG=${{ startsWith(matrix.image, 'clang') && 'CXX=clang++' || '' }} des-test bash -lc '
+          set -e
+          make -j$(nproc) ndims=3 usegospl=1 fieldcheck=1 $CXX_ARG \
+            CONDA_ENV_PATH=$HOME/miniforge3/envs/gospl PYTHON_VERSION=3.11
+          python tests/functional/check_gospl.py ./dynearthsol-gospl check-gospl \
             || { tail -40 check-gospl/gospl.log; exit 1; }
         '
 

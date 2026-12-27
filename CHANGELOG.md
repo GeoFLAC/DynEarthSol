@@ -442,6 +442,15 @@ For a release, the full auto-generated list of merged pull requests is in its
   temperature per node, a file has no nodes or elements, a node number is out
   of range, a node is in no element or an element has no area or volume, and
   with exit 20 when a file does not open ([#167]).
+- `--list-fields` prints every field with the steps in which it can change, the
+  calls that change it, which file saves it and how a restart gets it back, and
+  the functions that a run must call.
+  `doc/field-table.md` says how to add a field ([#242]).
+- `make fieldcheck=1`, off by default and on in CI, stops a run with exit code 60
+  if a frame, a restart or a remesh loses a field, a call is missing or out of
+  order, a field changes in another step or call than those of its row, or a
+  derived field is out of date. Every build warns if a restart meets a known gap
+  ([#242]).
 
 ### Changed
 
@@ -452,6 +461,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   coupling vanish, the wave limit approaches the dry value. Coupled runs
   can take larger steps and remesh at different times. Prescribed timesteps
   are unchanged.
+- **Breaking.** All materials share one pore fluid. Enter `mat.fluid_rho0`,
+  `mat.fluid_alpha`, `mat.fluid_bulk_modulus`, `mat.fluid_visc` and
+  `mat.fluid_heat_capacity` as numbers, for example `fluid_rho0 = 1000`.
+  Lists, including `[1000]`, are rejected. If the old values differed by
+  material, choose the properties of the transported fluid.
 - Restart and remeshing allocate fewer marker lists. Restart reports an
   invalid element or material index before using it to index the mesh.
 - **Breaking.** A surface process of your own
@@ -796,7 +810,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Restarts from older mixed-material checkpoints now recover pressure
   or filling fraction from the water mass saved at each node. This lets
   compatible runs continue when the mixture law changes. Invalid or
-  physically inconsistent water masses still stop the restart.
+  physically inconsistent water masses still stop the restart. New
+  checkpoints use restart revision 5.3. DES still reads 5.2 directly.
 - Solid heat capacity in a mixed cell now sums the mass times the
   specific heat of each constituent, including thermal expansion.
 - On GPU, remeshing a moving bottom boundary could intermittently stop
@@ -809,6 +824,17 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A restart with another `mesh.quality_check_step_interval` keeps the markers
   in the rock. Before, a remesh at the restarted step could leave them off by
   the surface change since the last mesh check ([#241]).
+- The automatic time step of a dynamic run (`control.is_quasi_static = no`) is
+  capped at half the P-wave crossing time of the stiffest element. The step
+  came from the bulk sound speed of one reference material, so with a soft
+  `mat.mattype_ref` a stiffer layer could go unstable and the run still ended
+  with exit 0. The bulk sound speed is also that of `mat.mattype_ref` now with
+  `control.use_global_velocity_scaling`, instead of material 0. Dynamic runs
+  take shorter steps (27 % in `test-tiny` run dynamically); quasi-static runs
+  and `control.fixed_dt` do not change. A dynamic run restarted from a
+  checkpoint written before this, or with another `mat.mattype_ref` or other
+  material moduli, densities or thermal expansion, recomputes its first step
+  instead of reusing the saved one ([#239]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only
@@ -1560,4 +1586,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
+[#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
+[#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242

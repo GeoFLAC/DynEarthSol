@@ -98,7 +98,7 @@ def config(h, steps):
               hbc_period_x1_time_in_yr=f'[0, {RAMP/YEAR2SEC!r}]', hbc_period_x1_ratio='[0, 1]')
     cfg['ic'].update(pore_pressure_option='0', has_body_force_adjustment='false', weakzone_option='0')
     set_material_options(cfg, MAT, rheology_type='elastic',
-                      is_plane_strain='true', alpha='[0]', fluid_alpha='[0]')
+                      is_plane_strain='true', alpha='[0]', fluid_alpha='0')
     return cfg
 
 

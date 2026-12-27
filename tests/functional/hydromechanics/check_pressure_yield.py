@@ -66,9 +66,9 @@ def config(ndims, h, steps, mode='pt', scaling=1e5, pt_option=None):
     cfg['ic']['porosity_by_mattype'] = f"[{m['porosity']!r}]"
     cfg['mat'].update(rheology_type='elasto-plastic', rho0=f"[{m['rho_solid']!r}]", bulk_modulus=f"[{m['bulk']!r}]",
                       shear_modulus=f"[{m['shear']!r}]", biot_coeff=f"[{m['biot']!r}]",
-                      fluid_bulk_modulus=f"[{m['fluid_bulk']!r}]",
-                      hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=f"[{m['viscosity']!r}]",
-                      fluid_rho0=f"[{m['rho_fluid']!r}]", fluid_alpha='[0]', pore_saturation_option='[0]',
+                      fluid_bulk_modulus=repr(m['fluid_bulk']),
+                      hydraulic_perm=f"[{m['permeability']!r}]", fluid_visc=repr(m['viscosity']),
+                      fluid_rho0=repr(m['rho_fluid']), fluid_alpha='0', pore_saturation_option='[0]',
                       cohesion0=f"[{m['cohesion']!r}]", cohesion1=f"[{m['cohesion']!r}]",
                       friction_angle0=f"[{m['friction']!r}]", friction_angle1=f"[{m['friction']!r}]",
                       dilation_angle0='[0]', dilation_angle1='[0]', max_tension='1e9')
