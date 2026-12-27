@@ -104,7 +104,8 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
     cfg['sim']['max_steps'] = '3'
     cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
     cfg['control'].update(is_quasi_static='false', fixed_dt='0', dt_fraction='.5',
-                          has_poroelastic_pressure_feedback=str(feedback).lower())
+                          has_poroelastic_pressure_feedback=str(feedback).lower(),
+                          local_time_stepping='true')
     speed, rho_s, rho_f = .01, 2650., 1000.
     cfg['bc'].update(vbc_z1='3', vbc_val_z1=repr(-speed))
     cfg['mat'].update(rheology_type=rheology, bulk_modulus='[1e7]', shear_modulus='[6e6]', alpha='[0]',
@@ -124,7 +125,12 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
     rho = (1-phi)*rho_s + phi*rho_f
     inverse_biot = phi/mat['fluid_bulk'] + (alpha-phi)/mat['grain_bulk']
     feedback_bulk = alpha**2/inverse_biot if feedback or rheology == 'viscous' else 0.
-    stiffness = 4*mat['bulk'] + .25*(dim+1)**2*feedback_bulk
+    # The dynamic CFL branch uses the drained P-wave modulus K + 4G/3.
+    # The pressure term follows from the lumped P1 trace bound; the old
+    # reference omitted the shear contribution and therefore underpredicted
+    # the accepted step whenever G was nonzero.
+    wave_modulus = mat['bulk'] + 4*mat['shear']/3
+    stiffness = 4*wave_modulus + .25*(dim+1)**2*feedback_bulk
     expected = .5*h*math.sqrt(rho/stiffness)
     if permeability:
         storage = inverse_biot
@@ -136,8 +142,15 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
 
     before, after = rows[0]['frame'], rows[1]['frame']
     dt = rows[1]['time']-rows[0]['time']
-    saved = checkpoint_arrays(folder/f'{name}.save.{after:06d}', ['dt'])['dt'][0]
-    np.testing.assert_allclose([dt, saved], expected, rtol=2e-13, atol=0, err_msg='Hydraulic wave timestep')
+    checkpoint = folder/f'{name}.save.{after:06d}'
+    saved = checkpoint_arrays(checkpoint, ['dt'])['dt'][0]
+    np.testing.assert_allclose(saved, expected, rtol=2e-13, atol=0,
+                               err_msg='Hydraulic fine wave timestep')
+    # LTS stores the fine mechanics interval as `dt`; output time can span
+    # one or two such intervals when the wave schedule is active.
+    assert saved*(1-2e-13) <= dt <= saved*2*(1+2e-13), (
+        f'LTS outer interval {dt:.17g} s exceeds its one-to-two fine-step range '
+        f'({saved:.17g} s)')
     strain = model.read_field(after, 'strain') - model.read_field(before, 'strain')
     np.testing.assert_allclose(strain[:, :dim].sum(axis=1), -speed*dt, rtol=2e-13, atol=0)
     p = model.read_field(before, 'pore pressure')
@@ -155,7 +168,8 @@ def dry_wave_limit(exe, folder, dim):
         cfg['control'].update(fixed_dt='0', dt_fraction='1', damping_option='0',
                               is_quasi_static=str(mode != 'physical').lower(),
                               use_global_velocity_scaling=str(mode.startswith('gvs')).lower(),
-                              characteristic_speed='1e-5', inertial_scaling='1e5')
+                              characteristic_speed='1e-5', inertial_scaling='1e5',
+                              local_time_stepping='true')
         # Cross the shear-speed ceiling, where the mass and dry step
         # use the same speed but the dry Courant factor becomes 1/5.
         if mode == 'gvs-floor':
@@ -167,7 +181,7 @@ def dry_wave_limit(exe, folder, dim):
         cfg['ic']['porosity_by_mattype'] = '[0]'
         cfg['control']['has_hydraulic_diffusion'] = 'false'
         dry = run_model(exe, folder/mode, cfg, 'dry')
-        reference = dry.time[1]
+        reference_dt = checkpoint_arrays(folder/mode/'dry.save.000001', ['dt'])['dt'][0]
         cfg['control']['has_hydraulic_diffusion'] = 'true'
         if mode != 'physical':
             cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2')
@@ -177,12 +191,20 @@ def dry_wave_limit(exe, folder, dim):
             cfg['ic']['porosity_by_mattype'] = f'[{phi}]'
             cfg['mat']['biot_coeff'] = f'[{alpha}]'
             wet = run_model(exe, folder/mode, cfg, f'phi-{phi:g}')
-            ratio = wet.time[1]/reference
+            # LTS may extend the saved outer interval after adding pressure
+            # stiffness. Compare the same fine mechanics interval on both runs.
+            wet_dt = checkpoint_arrays(
+                folder/mode/f'phi-{phi:g}.save.000001', ['dt'])['dt'][0]
+            ratio = wet_dt/reference_dt
             if phi:
                 mat = material_properties(cfg)
                 storage = phi/mat['fluid_bulk'] + (alpha-phi)/mat['grain_bulk']
                 mass = 1-phi*(1-rho_f/rho_s) if mode == 'physical' else 1.
-                increment = (.5*(dim+1)*courant*alpha)**2/(mat['bulk']*storage)
+                # Dynamic inertia uses the drained P-wave modulus; scaled
+                # quasistatic inertia uses the bulk modulus in its pressure
+                # wave bound.
+                pressure_modulus = mat['bulk'] + (4*mat['shear']/3 if mode == 'physical' else 0.)
+                increment = (.5*(dim+1)*courant*alpha)**2/(pressure_modulus*storage)
                 expected = math.sqrt(mass/(1+increment))
                 np.testing.assert_allclose(ratio, expected, rtol=1.e-11)
             else:
@@ -275,6 +297,7 @@ def main():
                                   has_thermal_diffusion='false', gravity='0',
                                   has_moving_mesh='false', fixed_dt='0', dt_fraction='.5',
                                   inertial_scaling='1e5', characteristic_speed='1e-5',
+                                  local_time_stepping='false',
                                   use_global_velocity_scaling=str(method != 'explicit').lower(),
                                   mass_scaling_reference_speed=method.split('-')[-1]
                                       if method != 'explicit' else 'shear')
@@ -296,10 +319,22 @@ def main():
             p0 = model.read_field(0, 'pore pressure')
             np.testing.assert_array_equal(p0, initial)
             eps0 = model.read_field(0, 'strain')[:, :dim].sum(axis=1)
-            storage = .3/2.17e9
-            stiffness = 4*2e7 + .25*(dim+1)**2/storage
-            expected_dt = .5*height*math.sqrt(2e7/stiffness)
+            material = material_properties(cfg)
+            inverse_biot = (material['porosity']/material['fluid_bulk'] +
+                            (material['biot']-material['porosity'])/material['grain_bulk'])
+            feedback = material['biot']**2/inverse_biot
+            wave_modulus = material['bulk'] + 4*material['shear']/3 + feedback
+            speed = checkpoint_arrays(folder/'fresh.save.000000', ['max_vbc_val'])['max_vbc_val'][0]
+            if method != 'explicit':
+                # GVS uses the larger of its saved boundary speed and the initial
+                # element-mean speed when converting the pressure length to time.
+                velocity = model.read_field(0, 'velocity')
+                element_velocity = velocity[conn].mean(axis=1)
+                speed = max(speed, float(np.linalg.norm(element_velocity, axis=1).max()))
+            pressure_wave_dt = height*math.sqrt(material['bulk']/wave_modulus)/(5*speed*1e5)
+            expected_dt = .5*pressure_wave_dt
             np.testing.assert_allclose(rows[1]['time'], expected_dt, atol=0, rtol=2e-14)
+            storage = inverse_biot
             previous_p, previous_eps = p0, np.zeros(len(conn))
             mechanical_content = np.zeros(len(x))
             max_content_error = 0.
