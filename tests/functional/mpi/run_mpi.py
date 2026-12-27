@@ -23,7 +23,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tests/functional"))
-from des_test_utils import read_config
+from des_test_utils import read_config, reset_boundaries
 # Output fields the current executables write that a reference from an earlier commit may lack.
 ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel", "side wall support reference"}
 # Sums over the nodes of a frame, which MPI adds in another order. Each order of n
@@ -33,7 +33,7 @@ ADDED_FIELDS = {"dv surface acc facets", "max_vbc_val", "max_surf_vel", "side wa
 # the larger of the reference's largest entry and the absolute exchange over
 # a step (source_rate times dt) stands in for it. Opposing flows can cancel
 # in every entry. Every other dataset, the fields included, must still match exactly.
-NODE_SUMS = {"fluid balance", "fluid mass balance"}
+NODE_SUMS = {"fluid balance", "fluid mass balance", "sensible energy balance"}
 SLIP_CASES = {
     "step": (40, 10),
     "ramp": (40, 10),
@@ -637,6 +637,52 @@ def main():
     # Use the same cells as the water-budget tests. Exercise both histories,
     # including newly wetted corners carried through a change of partition.
     check_pore_histories(args, executables, work, env, results, run)
+
+    # Surface diffusion of a slope with finite-density water, gravity and two rocks of different
+    # density and heat capacity. The isostasy adjustment mixes sediment into the material
+    # fractions before the ranks receive the fields, and the ranks rebuild the solid inventory
+    # from them. Each surface exchange sends the new nodal volumes to the ghost nodes. The side
+    # where sediment settles pushes, so the growing top elements carry plastic pore content,
+    # which root dilutes and sends back to the ranks.
+    poly = work / "surface-water.poly"
+    poly.write_text("4 2 0 0\n0 0 -1\n1 1 -1\n2 1 .15\n3 0 0\n4 1\n0 0 1 16\n1 1 2 2\n2 2 3 32\n3 3 0 1\n"
+                    "0\n1\n0 .5 -.5 0 -1\n")
+    cfg = check_plastic_content.moving_surface_configuration("explicit", 1)
+    cfg["sim"].update(modelname="result", max_steps="4", output_step_interval="1")
+    cfg["mesh"].update(meshing_option="90", meshing_elem_shape="0", poly_filename=str(poly),
+                       xlength="1", zlength="1", resolution=".1", smallest_size=".01", largest_size="1",
+                       quality_check_step_interval="1000")
+    dt = .001
+    cfg["control"].update(fluid_mass_option="1", porosity_evolution_option="2", surface_diffusivity="8",
+                          gravity="10", fixed_dt=repr(dt), has_thermal_diffusion="true",
+                          has_darcy_heat_advection="true", has_thermal_pressurization="true")
+    reset_boundaries(cfg["bc"], tbc="0", hbc="0")
+    cfg["bc"].update(vbc_val_x0=".1", vbc_val_z1="0", surface_temperature="273",
+                     mantle_temperature="273", hbc_z1="2", hbc_val_z1="0")
+    cfg["ic"].update(pore_pressure_option="2", pore_pressure_value="0", temperature_option="4",
+                     temperature_background="273", temperature_anomaly_amplitude="0",
+                     isostasy_adjustment_time_in_yr=repr(20.5*dt/(365.2422*86400)), mattype_option="1",
+                     layer_mattypes="[0,1]", mattype_layer_depths="[.5]", num_mattype_layers="2",
+                     porosity_by_mattype="[.25,.25]")
+    cfg["mat"].update(num_materials="2", mattype_sediment="1", rheology_type="elasto-plastic",
+                      rho0="[2600,3200]", heat_capacity="[800,1600]", alpha="[3e-5,3e-5]",
+                      therm_cond="[2,2]", hydraulic_perm="[1e-10,1e-10]", biot_coeff="[.8,.8]",
+                      cohesion0="[.1,.1]", cohesion1="[.1,.1]", dilation_angle0="[5,5]",
+                      dilation_angle1="[5,5]", fluid_rho0="1000", fluid_alpha=".0002",
+                      fluid_heat_capacity="4180", fluid_visc=".001")
+    label = "surface-water"
+    reference, _ = run(label + "-parent", cfg, executables["serial"])
+    with h5py.File(reference / "result.save.000004.vtkhdf") as checkpoint:
+        if not (checkpoint["plastic pore content"][:] != 0).any():
+            raise RuntimeError(f"{label}: no plastic pore content")
+    for ranks in (3, 4):
+        current, timing = run(f"{label}-mpi{ranks}", cfg, executables["mpi"], ranks)
+        if not {"FluidContent", "SurfaceExchange", "FluidStep"}.issubset(timing["kernels"]):
+            raise RuntimeError(f"{label}: missing distributed surface exchange")
+        exact = all([compare(reference, current, frame, env) for frame in range(5)])
+        results["checks"].append(dict(case=label, ranks=ranks, bit_exact=exact, timing=timing))
+        print(f"{label}: ranks={ranks}: {'bit-exact' if exact else 'within rounding of the node sums'}",
+              flush=True)
 
     # A well on a mesh pushed from one side, which moves some ranks' nodes and not others:
     # the screen moves with the material on every rank as in serial.

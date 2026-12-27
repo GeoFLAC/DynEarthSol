@@ -1933,8 +1933,14 @@ double restore_host_porosity(const Variables &var, int e, double phi)
 void initialize_fluid_content(const Param &param, Variables &var)
 {
     if (!var.fixed_stress_buffer) return;
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::FluidContent, var)) return;
+#endif
     #pragma acc wait
-    for (int n = 0; n < var.nnode; ++n) {
+    const int owned = mpi_node_end(var);
+    std::fill(var.fixed_stress_buffer->begin(), var.fixed_stress_buffer->end(), 0.);
+    std::fill(var.pending_temperature->begin(), var.pending_temperature->end(), 0.);
+    for (int n = 0; n < owned; ++n) {
         double mass = 0, capacity = 0;
         const int *patch = var.support.patch(n);
         for (int k = 0; k < var.support.size(n); ++k) {
@@ -1952,9 +1958,11 @@ void initialize_fluid_content(const Param &param, Variables &var)
         }
         (*var.solid_mass)[n] = mass;
         (*var.solid_capacity)[n] = capacity;
-        (*var.fixed_stress_buffer)[n] = 0;
-        (*var.pending_temperature)[n] = 0;
     }
+#ifdef USEMPI
+    if (var.mpi && var.mpi->in_kernel())
+        var.mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1}});
+#endif
 }
 
 double_vec hydraulic_reference(const Param &param)
@@ -6525,7 +6533,8 @@ void HydraulicStep::surface_exchange(const Param &param, Variables &var)
         double sums[] = {water,heat};
         mpi->sum(sums,2);
         water = sums[0]; heat = sums[1];
-        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1}});
+        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1},
+                                        {var.volume_n->data(),1}});
     }
 #endif
     // Include sediment exchange in both the storage change and net boundary input.
@@ -6721,6 +6730,7 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var)
                 volume += (*var.volume)[patch[i]];
             (*var.volume_n)[n] = volume;
         }
+        mpi_sync(var, *var.volume_n, MpiEntity::Node);
     }
     const int owned_elements = mpi_element_end(var);
     if (!param.control.has_PT) var.dt = interval;

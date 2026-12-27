@@ -770,6 +770,8 @@ void update_porosity(const Param &param, const Variables &var);
 double restore_host_porosity(const Variables &var, int e, double phi);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
 void restore_checkpoint_water_mass(const Param &param, Variables &var, const double_vec &saved);
+// Lump the solid mass and heat capacity of the present mesh and materials onto the nodes.
+// Under MPI each rank lumps them for its own nodes from the fields it holds.
 void initialize_fluid_content(const Param &param, Variables &var);
 double_vec hydraulic_reference(const Param &param);
 
