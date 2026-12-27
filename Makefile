@@ -25,6 +25,7 @@
 ##       Requires METIS 5, which partitions the mesh (METIS_INCLUDE_DIR, METIS_LIB_DIR).
 ##  - useexo = 1 : enable ExodusII import support (3D only; requires seacas/exodus libs).
 ##  - snapshot_diff = 1 : embed uncommitted code changes in the executable.
+##  - fieldcheck = 1 : stop a run that does not match field_table.hpp, as CI does.
 ## MMG (the mmg submodule) is always built, which needs cmake. HDF5 is required.
 ## HDF5 and, on macOS, the OpenMP runtime are found automatically -- see
 ## the "Optional paths" block below for the HDF5 and NVHPC overrides; every
@@ -41,10 +42,11 @@ useexo = 0
 usegospl = 0
 usegwb = 0
 snapshot_diff = 0
+fieldcheck = 0
 nofma = 0   # disable FMA instructions when using nvc++, may help if using mixed precision
 ## Every knob above but ndims and opt; the build.snapshot records those not at 0, in this
 ## order. The check below accepts only listed knobs, so a new one cannot be missed here.
-KNOB_VARS = openmp openacc usempi useexo usegospl usegwb nprof gprof nofma snapshot_diff
+KNOB_VARS = openmp openacc usempi useexo usegospl usegwb nprof gprof nofma snapshot_diff fieldcheck
 
 ifeq ($(ndims), 2)
 	useexo = 0    # for now, can import only 3d exo mesh
@@ -596,6 +598,10 @@ else
 ## check-deps rejects an unsupported compiler when CXX_SUPPORTED is unset.
 endif
 
+ifeq ($(fieldcheck), 1)
+	CXXFLAGS += -DFIELD_CHECK
+endif
+
 ## The library file the link takes: the shared library when the directory has one,
 ## else the static libhdf5.a. Linked by its path, not -L/-l: on macOS -L on a conda env
 ## would also answer the implicit -lc++.
@@ -682,11 +688,11 @@ INCS =	\
 	mmg_utils.hpp \
 	mpi_simulation.hpp \
 	mpi_partition.hpp \
-	mpi_local_fields.hpp \
 	mpi_transport.hpp \
 	mpi_halo_kernels.hpp \
 	mpi_acc.hpp \
 	exit_codes.hpp \
+	field_table.hpp \
 	monitor.hpp \
 	nn-interpolation.hpp \
 	output.hpp \
@@ -923,7 +929,7 @@ $(FEATURE_DEPS): $(SRCS) $(INCS) utils/gen_feature_deps.py
 
 ## Build goals only: under `make clean` this would generate the map just to
 ## delete it, and warn about a missing python3 during a clean.
-ifeq (,$(filter clean cleanall deepclean config check-deps show-exe,$(MAKECMDGOALS)))
+ifeq (,$(filter clean cleanall deepclean config openmp-dirs check-deps show-exe,$(MAKECMDGOALS)))
 -include $(FEATURE_DEPS)
 endif
 
@@ -1028,6 +1034,11 @@ ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 endif
 endif
 endif
+
+## The directories of omp.h and libomp, for tests/build_flags.mk; one that lacks its file is left out.
+.PHONY: openmp-dirs
+openmp-dirs:
+	@echo $(abspath $(dir $(wildcard $(OPENMP_INCLUDE_DIR)/omp.h $(OPENMP_LIB_DIR)/libomp.dylib)))
 
 ## Print what the build resolved to -- the first thing to ask for when a build
 ## misbehaves elsewhere. Each library's architecture is shown because a path

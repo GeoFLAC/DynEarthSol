@@ -7,8 +7,10 @@ ROOT := ../..
 TARGET := unsaturated-$(backend)
 CPPFLAGS += -I$(ROOT)
 CXXFLAGS += -std=c++17 -O2 -Wall -Wextra -Wno-unknown-pragmas -Werror
+include ../build_flags.mk
 ifeq ($(backend),omp)
-CXXFLAGS += -fopenmp
+CXXFLAGS += $(OMP_CXXFLAGS)
+LDFLAGS += $(OMP_LDFLAGS)
 endif
 ifeq ($(backend),asan)
 CXXFLAGS += -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -35,8 +37,8 @@ endif
 .PHONY: check clean
 .DEFAULT_GOAL := check
 $(TARGET): main.cxx $(ROOT)/unsaturated.hpp
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) main.cxx -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) main.cxx $(LDFLAGS) -o $@
 check: $(TARGET)
 	./$(TARGET)
 clean:
-	rm -f unsaturated-serial unsaturated-omp unsaturated-asan unsaturated-acc
+	rm -rf unsaturated-serial unsaturated-omp unsaturated-asan unsaturated-acc *.dSYM

@@ -12,7 +12,7 @@
 # usemmg=1, so that des-binary output and output without MMG stay covered.
 #
 # make: writes only the commits that OUT lacks and deletes those that LIST lacks, so OUT can come
-# from a cache. It needs GNU sed. An old commit's output changes only with compat-2d.cfg, this script and the
+# from a cache. An old commit's output changes only with compat-2d.cfg, this script and the
 # compilers: a cache key needs those three.
 set -euo pipefail
 
@@ -60,7 +60,8 @@ make_one() {
     # default, so it gets 1; a later build checkpoints every frame and rejects the key.
     cp "$here/compat-2d.cfg" "$old/compat-old.cfg"
     if grep -q '"sim.checkpoint_frame_interval"' "$old/input.cxx"; then
-        sed -i 's/^\[sim\]$/[sim]\ncheckpoint_frame_interval = 1/' "$old/compat-old.cfg"
+        sed 's/^\[sim\]$/[sim]\ncheckpoint_frame_interval = 1/' \
+            "$here/compat-2d.cfg" > "$old/compat-old.cfg"
         grep -q '^checkpoint_frame_interval = 1$' "$old/compat-old.cfg"
     fi
     # Without averaged output, to step 15, before the first quality check: elements of the weak
@@ -88,7 +89,7 @@ make_one() {
         echo "== $name: build $b ${flags:+($flags)}"
         # No make clean between the builds: the Makefile's flag stamps recompile only what a
         # changed hdf5 or usemmg reaches.
-        make -C "$old" -j"$(nproc)" ndims=2 opt=2 openmp=1 $flags > "$old/build.log" 2>&1 \
+        make -C "$old" -j"$(getconf _NPROCESSORS_ONLN)" ndims=2 opt=2 openmp=1 $flags > "$old/build.log" 2>&1 \
             || { tail -40 "$old/build.log"; exit 1; }
         run "$old/dynearthsol2d" "$old/compat-old.cfg" "$dir/$name-$b"
         run "$old/dynearthsol2d" "$old/compat-instant.cfg" "$dir/$name-$b-instant"

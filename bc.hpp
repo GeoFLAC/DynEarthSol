@@ -9,7 +9,8 @@ void create_boundary_normals(const Param &param, const Variables &var, array_t &
 void create_boundary_edges(const Param &param, const Variables &var, double_vec& edge_vec,
                            int* edge_slot);
 // The layout of the vbc_controls() record. A checkpoint without it, or with another layout,
-// restarts by applying the conditions at every node.
+// restarts by applying the conditions at every node. A new layout needs new dataset names:
+// in a build with fieldcheck=1, check_restart() stops on a listed name that the restart did not read.
 constexpr int vbc_controls_version = 1;
 double_vec vbc_controls(const Param &param, const Variables &var);
 double_vec legacy_vbc_controls(const Param &param, const Variables &var);
