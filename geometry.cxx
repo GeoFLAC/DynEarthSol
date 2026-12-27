@@ -2067,7 +2067,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double dt_maxwell = std::numeric_limits<double>::max();
     double dt_rsf = std::numeric_limits<double>::max();
     double dt_diffusion = std::numeric_limits<double>::max();
-    const bool subcycled = param.control.hydraulic_dt_multiplier != 1;
+    // Local time stepping pairs D with each altitude and bounds the coupled
+    // wave on the lumped mass. Otherwise the single-rate estimates apply.
+    const bool local_steps = param.control.local_time_stepping;
+    const bool subcycled = local_steps && param.control.hydraulic_dt_multiplier != 1;
     const bool adaptive = hydraulic_adaptive_step(param,var);
     double opening_rate = var.opening_rate, relative_mass_rate = var.max_relative_water_mass_rate;
     const bool estimate = coupled != nullptr;
@@ -2081,6 +2084,9 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double pressure_wave_length_squared = std::numeric_limits<double>::max();
     double pressure_wave_time_squared = std::numeric_limits<double>::max();
     double min_bulk_to_dry_density_ratio = 1;
+    double hydro_wave_dt = std::numeric_limits<double>::max();
+    double hydro_wave_length = std::numeric_limits<double>::max();
+    double hydro_wave_floor = std::numeric_limits<double>::max();
     const bool drained_wave_limit = hydraulic_uses_drained_wave_limit(param);
     double dt_thermal_advection = std::numeric_limits<double>::max();
     double minl = std::numeric_limits<double>::max();
@@ -2109,13 +2115,15 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
     #pragma omp parallel for reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min, dt_pwave) \
         reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
+        reduction(min:hydro_wave_dt, hydro_wave_length, hydro_wave_floor) \
         reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) \
-        default(none) shared(param, var, start) firstprivate(height,estimate,rsf_step_fraction,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
+        default(none) shared(param, var, start) firstprivate(height,estimate,rsf_step_fraction,drained_wave_limit,subcycled,local_steps,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min, dt_pwave) \
         reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
-        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) deviceptr(height) firstprivate(estimate,drained_wave_limit,subcycled,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+        reduction(min:hydro_wave_dt, hydro_wave_length, hydro_wave_floor) \
+        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) deviceptr(height) firstprivate(estimate,drained_wave_limit,subcycled,local_steps,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -2242,9 +2250,28 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             modulus += feedback;
             if (estimate)
                 update_coupling_rate_maxima(var, e, start, v, feedback, modulus, rate_change, rate_scale);
+            if (!local_steps) {
+                // Use the same CFL safety factor (1/5) as global_dt_min below.
+                if (!param.control.is_quasi_static) {
+                    // Pores at residual saturation give the lowest density, and the
+                    // saturated undrained modulus bounds a partly saturated one, so
+                    // this speed bounds that of every saturation.
+                    const double sat = var.mat->has_partial_saturation
+                        ? element_residual_saturation(*var.mat, e) : 1;
+                    const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e, sat));
+                    hydro_wave_dt = std::min(hydro_wave_dt, minh / (5*speed));
+                } else {
+                    // rho_fict = K/(S*v)^2. Divide this length by S*v after
+                    // reducing the global velocity, using the same GVS mass floor.
+                    hydro_wave_length = std::min(hydro_wave_length, minh*std::sqrt(bulk/modulus)/5);
+                    if (param.control.use_global_velocity_scaling) {
+                        const double density_floor = dry_density*bulk / inertial_modulus;
+                        hydro_wave_floor = std::min(hydro_wave_floor, minh*std::sqrt(density_floor/modulus)/5);
+                    }
+                }
             // Bound the pressure stiffness on the same lumped mass
             // as momentum. For GVS the mass is the larger of two floors.
-            if (param.control.is_quasi_static) {
+            } else if (param.control.is_quasi_static) {
                 if (feedback > 0) {
                     const double length_squared = minh*minh*(bulk/feedback);
                     pressure_wave_length_squared = std::min(pressure_wave_length_squared, length_squared);
@@ -2319,13 +2346,15 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         if (!fixed_step) {
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
                                pressure_wave_length_squared, pressure_wave_time_squared,
-                               min_bulk_to_dry_density_ratio, dt_thermal_advection, dt_pwave, surface_h2};
+                               min_bulk_to_dry_density_ratio, dt_thermal_advection, dt_pwave,
+                               hydro_wave_dt, hydro_wave_length, hydro_wave_floor, surface_h2};
             var.mpi->minimum(limits, std::size(limits) - (surface_diffusivity == 0));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; pressure_wave_length_squared=limits[5];
             pressure_wave_time_squared=limits[6]; min_bulk_to_dry_density_ratio=limits[7]; dt_thermal_advection=limits[8];
+            hydro_wave_dt=limits[10]; hydro_wave_length=limits[11]; hydro_wave_floor=limits[12];
             dt_pwave=limits[9];
-            surface_h2 = limits[10];
+            surface_h2 = limits[13];
         }
         double maxima[] = {global_max_vem, hydro_bound, opening_rate, relative_mass_rate,
                            correction, normal, rate_change, rate_scale};
@@ -2394,11 +2423,20 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     if (uses_ti)
         dt_elastic = std::min(dt_elastic, global_dt_min);
 #endif
-    double dt_hydro_wave = std::numeric_limits<double>::max();
+    double dt_hydro_wave = hydro_wave_dt;
+    if (!local_steps && hydraulic_explicit_coupling(param) && param.control.is_quasi_static) {
+        const double scale = param.control.inertial_scaling *
+            (param.control.use_global_velocity_scaling ? global_max_vem : max_vbc_val);
+        dt_hydro_wave = hydro_wave_length/scale;
+        // max(min(a),min(b)) <= min(max(a,b)): conservative also for mixed
+        // materials whose velocity ceiling is reached in different elements.
+        if (param.control.use_global_velocity_scaling)
+            dt_hydro_wave = std::max(dt_hydro_wave, hydro_wave_floor);
+    }
     const bool has_pressure_stiffness = param.control.is_quasi_static ?
         pressure_wave_length_squared < std::numeric_limits<double>::max() :
         pressure_wave_time_squared < std::numeric_limits<double>::max();
-    if (has_pressure_stiffness || min_bulk_to_dry_density_ratio < 1) {
+    if (local_steps && (has_pressure_stiffness || min_bulk_to_dry_density_ratio < 1)) {
         if (param.control.is_quasi_static) {
             // Scaled mass is K/v^2. GVS also supplies a lower bound on mass.
             // The larger global minimum bounds the minimum of the local maxima from below.
@@ -2421,7 +2459,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     // Keep the elementwise bound for the coupling predictor below.
     if (hydro_bound > 0 && param.control.hydraulic_dt_multiplier != 0)
         dt_hydro_global = subcycled ? 0.5 * param.control.hydraulic_dt_multiplier / hydro_bound
-                                    : 0.5 * minl * minl / hydro_bound;
+                                    : 0.5 * minl * minl / hydro_bound * param.control.hydraulic_dt_multiplier;
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
                           dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_surface}) *
                 param.control.dt_fraction;
