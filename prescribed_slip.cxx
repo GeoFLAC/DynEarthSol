@@ -11,6 +11,7 @@
 #include "parameters.hpp"
 #include "binaryio.hpp"
 #include "matprops.hpp"
+#include "field_table.hpp"
 #include "prescribed_slip.hpp"
 #include "utils.hpp"
 #ifdef USEMPI
@@ -550,6 +551,7 @@ void read_prescribed_slip_checkpoint(const Param& param, Variables& var, HDF5Inp
 
 void prepare_prescribed_slip(const Param& param, Variables& var, double step_start_time)
 {
+    MARK_CALL(var);
     const double before = slip_ramp_fraction(param, step_start_time);
     var.slip_step_increment = slip_ramp_fraction(param, var.time) - before;
     const bool applies = var.slip_step_increment > 0;
