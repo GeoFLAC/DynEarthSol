@@ -1,10 +1,10 @@
-"""Exact solutions of compaction flow: the compaction length, and the solitary wave of porosity at any porosity.
+"""Exact solutions of compaction flow: the compaction length, and solitary waves of porosity.
 
-A creeping rock without elasticity and a fluid in its pores, both incompressible, in a column that moves up and down
-only. z points up, phi is the porosity and zeta the compaction viscosity.
+A creeping rock without elasticity and a fluid in its pores, both incompressible. z points up, phi is the porosity and
+zeta the compaction viscosity. The planar wave (Wave) holds at any porosity, the round one (RoundWave) at small ones.
 """
 import numpy as np
-from scipy.integrate import cumulative_trapezoid
+from scipy.integrate import cumulative_trapezoid, solve_bvp
 
 
 class Rock:
@@ -36,7 +36,7 @@ class Rock:
 
 
 class Wave(Rock):
-    """The solitary wave of incompressible solid and fluid, both of them moving, with peak AMPLITUDE*BACKGROUND.
+    """The planar solitary wave of incompressible solid and fluid, both of them moving, with peak AMPLITUDE*BACKGROUND.
     At small porosities and a constant zeta its speed is 2*AMPLITUDE + 1 times that of the fluid in the background
     (Barcilon and Richter, 1986, doi:10.1017/S0022112086002628). The form at any porosity is derived here.
 
@@ -46,9 +46,9 @@ class Wave(Rock):
     where it is 0 again, gives c; integrated to any porosity, the slope there.
     """
 
-    def __init__(self, ndims, background=0.03, amplitude=3., length=100.):
+    def __init__(self, ndims, background=0.03, amplitude=3., length=100., ratio=0.1, exponent=1.):
         """length: the compaction length of the background."""
-        super().__init__(ndims, background, length)
+        super().__init__(ndims, background, length, ratio, exponent)
         self.background, self.amplitude, self.length = background, amplitude, length
         self.flux = self.free_flux(background)
         s = np.linspace(0, 1, 20001)
@@ -69,3 +69,53 @@ class Wave(Rock):
 
     def porosity(self, distance):
         return np.interp(np.abs(distance), self.distance, self.phi, right=self.background)
+
+
+class RoundWave(Rock):
+    """The solitary wave that is a circle in 2D and a sphere in 3D, with peak AMPLITUDE*BACKGROUND, for small porosities
+    and a constant zeta (Simpson and Spiegelman, 2011, doi:10.1007/s10915-011-9461-y).
+
+    Take lengths in compaction lengths, the speed c over that of the fluid in the background and f = phi/BACKGROUND.
+    Then -c df/dz + d(f^n)/dz + c div(f^n grad df/dz) = 0. If f depends on the distance r only, df/dz = z*h with
+    h = f'/r, and each term is z times a function of r:
+        (c - n f^(n-1))*h = c*((f^n h)'/r + (f^n h')' + NDIMS*f^n h'/r).
+    solve() integrates f, h and f^n h' from the center to the background. c makes the peak fit.
+    """
+    def __init__(self, ndims, background, amplitude, length=100., ratio=2.):
+        super().__init__(ndims, background, length, ratio, exponent=0.)
+        self.background, self.amplitude, self.length = background, amplitude, length
+        self.flux = self.free_flux(background)
+        self.solution = self.solve()
+        self.speed = self.solution.p[0] * self.flux / background
+
+    def solve(self):
+        n, far = self.permeability_exponent, 30.
+
+        def slopes(r, y, c, dimensions):
+            f, h, q = y
+            regular = (1 - n * f**(n - 1) / c) * h - n * f**(n - 1) * h**2
+            away = r > 0
+            dq = np.where(away, regular - (dimensions + 1) * q / np.where(away, r, 1), regular / (dimensions + 2))
+            return np.array([r * h, q / f**n, dq])
+
+        def ends(center, edge, c):
+            return np.array([center[0] - self.amplitude, center[2], edge[0] - 1, edge[1]])
+
+        # From the planar wave to the round one in small steps of the dimension.
+        r = np.linspace(0, far, 400)
+        bell = (self.amplitude - 1) * np.exp(-(r / 4)**2 / 2)
+        guess = r, np.array([1 + bell, -bell / 16, (1 + bell)**n * r / 256 * bell]), [2 * self.amplitude + 1.]
+        for dimensions in np.linspace(1, self.ndims, 4 * self.ndims - 3):
+            solution = solve_bvp(lambda r, y, c: slopes(r, y, c[0], dimensions), ends, *guess, tol=1e-6)
+            assert solution.success, solution.message
+            guess = solution.x, solution.y, solution.p
+        return solution
+
+    def porosity(self, distance):
+        return self.background * np.interp(distance / self.length, self.solution.x, self.solution.y[0])
+
+    def overpressure(self, distance, height):
+        """Of the fluid over fluid and rock together. height: above the center. Ahead of the wave it opens the pores."""
+        rate = -self.speed * self.background * height / self.length**2 * np.interp(
+            distance / self.length, self.solution.x, self.solution.y[1])                    # of the porosity
+        return self.ratio * self.viscosity * rate

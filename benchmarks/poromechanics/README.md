@@ -7,6 +7,8 @@ benchmark comparisons, application figures and figure scripts live in the
 The [poromechanics theory](https://geoflac.github.io/DynEarthSol/docs/theory/poromechanics)
 describes the formulation and diagnostic fields.
 Generated study results are ignored by Git. Run and check them on a compute host.
+A fluid in rock that creeps, compaction flow, has its own rules and is in
+[`benchmarks/compaction_flow`](../compaction_flow/README.md).
 
 For saturated poromechanics, enter the drained frame bulk modulus `K_d` in
 `mat.bulk_modulus`. Biot coupling gives the undrained bulk modulus
