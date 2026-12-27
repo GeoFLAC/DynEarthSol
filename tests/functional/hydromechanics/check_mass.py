@@ -2488,8 +2488,9 @@ def large_remap_check(exe, out, timeout=600):
 def corner_configuration():
     cfg = cell_tests.moving_surface_configuration('explicit', 0)
     cfg['sim'].update(max_steps='1', output_step_interval='1')
+    # The opening corners exercise the local pressure clocks and stages.
     cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2', gravity='0',
-                          has_thermal_diffusion='false', fixed_dt='.001')
+                          has_thermal_diffusion='false', fixed_dt='.001', local_time_stepping='true')
     reset_boundaries(cfg['bc'], tbc='0', hbc='0')
     cfg['bc'].update(vbc_val_z1='0', surface_temperature='273', mantle_temperature='273')
     cfg['ic'].update(porosity_by_mattype='[0]', pore_pressure_option='2', pore_pressure_value='0',
@@ -2638,8 +2639,6 @@ def check_relaxed_corner(exe, folder, timeout):
     folder.mkdir()
     cfg = corner_configuration()
     cfg['debug'] = {'dt': 'true'}
-    # Local time stepping relaxes the vanishing storage rows to quasi-steady pressure.
-    cfg['control']['local_time_stepping'] = 'true'
     cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='.001')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
@@ -2722,7 +2721,6 @@ def check_connected_corners(exe, folder, timeout):
     cfg = corner_configuration()
     cfg['mesh']['resolution'] = '.4'
     cfg['debug'] = {'dt': 'true'}
-    cfg['control']['local_time_stepping'] = 'true'
     cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='.001')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
