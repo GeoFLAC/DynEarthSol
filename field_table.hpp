@@ -177,8 +177,8 @@ constexpr int slow_updates_interval = 10;
  /* field                          kind                                                    held when                              datasets */ \
  F(volume_n,                       derived("compute_mass", STEP, "HydraulicStep::advance, HydraulicStep::surface_exchange, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
- F(mass,                           derived("compute_mass", STEP, REBUILT).holds(GAP),      ALWAYS,                                "") \
- F(tmass,                          derived("compute_mass", STEP, REBUILT).holds(GAP),      ALWAYS,                                "") \
+ F(mass,                           derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
+ F(tmass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
  F(nodal_pressure_storage,         derived("compute_mass", STEP, "HydraulicStep::begin, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
  F(ymass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
@@ -230,11 +230,10 @@ constexpr int slow_updates_interval = 10;
  F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
- F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT).holds(GAP), ALWAYS,                                     "viscosity") \
+ F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT),            ALWAYS,                                     "viscosity") \
  F(old_mean_stress,                  scratch(STEP, RESET),                                                           param.control.has_hydraulic_diffusion,      "") \
  F(radiogenic_source,                state(INIT|REMESH, FRAME, NEAREST),                                             ALWAYS,                                     "radiogenic source") \
- F(dyn_fric_coeff,                   derived("refresh_rsf_friction", STEP, "run_physical_step_pt, update_stress", NEAREST).saved_in(FRAME).holds(GAP), \
-                                                                                                                     param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
+ F(dyn_fric_coeff,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
  F(state_variable,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "friction state variable") \
  F(porosity,                         state(SURFACE, "surface_processes", FRAME, INTEGRAL),                           var.porosity && !var.pore_strain,           "porosity") \
  F(pending_shear_heat,               state(STEP, "update_temperature, accumulate_shear_heat, HydraulicStep::advance", FRAME|CHKPT, INTEGRAL), \
@@ -293,7 +292,7 @@ constexpr int slow_updates_interval = 10;
  F(thermal_step_limit,          derived("compute_mass", STEP, "update_temperature, compute_mass", RESET),  has_temperature_transport(param),       "") \
  F(motion_dt,                   state(STEP, "main", CHKPT, KEPT),                                          ALWAYS,                                "motion dt, motion dt version") \
  F(max_vbc_val,                 derived("init_var", INIT, KEPT).saved_in(CHKPT),                           ALWAYS,                                "max_vbc_val") \
- F(max_global_vel_mag,          state(NEW_DT, "compute_dt", CHKPT, REBUILT).holds(GAP),                    ALWAYS,                                "max_global_vel_mag") \
+ F(max_global_vel_mag,          state(NEW_DT, "compute_dt", CHKPT, REBUILT).holds(LAG),                    ALWAYS,                                "max_global_vel_mag") \
  F(global_dt_min,               output(NEW_DT, "compute_dt", NONE, REBUILT),                               ALWAYS,                                "") \
  F(last_remesh_time,            state(REMESH, CHKPT, KEPT),                                                ALWAYS,                                "last_remesh_time") \
  F(nremesh,                     output(REMESH, NONE, KEPT),                                                ALWAYS,                                "") \
@@ -402,13 +401,17 @@ constexpr int slow_updates_interval = 10;
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
  F(checkpoint_stage,             state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "checkpoint stage") \
- F(nremesh_prior,                output(INIT, CHKPT, KEPT),                                           ALWAYS,                           "nremesh") \
+ F(nremesh_prior,                state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "nremesh") \
  F(reference_frame_time,         state(WRITE, "main", CHKPT, KEPT),                                   ALWAYS,                           "reference_frame_time") \
  F(output_start_time,            state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "output start time") \
  F(output_start_step,            state(INIT, CHKPT, KEPT),                                            ALWAYS,                           "output start step") \
  F(output_next_regular_frame,    state(WRITE, "main", CHKPT, KEPT),                                   ALWAYS,                           "next regular frame") \
  F(output_schedule_restored,     scratch(INIT, KEPT),                                                 ALWAYS,                           "") \
  F(output,                       derived("main", INIT, KEPT),                                         ALWAYS,                           "") \
+ F(earthquake,                   state(STEP, "update_earthquake_tracking, main", CHKPT, KEPT),        var.earthquake,                   "earthquake in progress, earthquake last output step, " \
+                                                                                                                                        "earthquake moment") \
+ F(gospl_coupling,               state(SURFACE, "surface_processes", CHKPT, KEPT),                    var.gospl_coupling,               "gospl coupling steps, gospl coupling years, " \
+                                                                                                                                        "gospl coupling remeshes, gospl coupling surface") \
  F(noutput,                      output(WRITE, "main", NONE, KEPT),                                   ALWAYS,                           "") \
  F(nphasechange,                 output(SLOW, "phase_changes", NONE, KEPT),                           ALWAYS,                           "") \
  F(nsurface,                     output(STEP, "main", NONE, KEPT),                                    ALWAYS,                           "") \
@@ -450,11 +453,9 @@ constexpr int slow_updates_interval = 10;
  /* field                                             kind                                       held when                                      datasets */ \
  /* state outside Variables */ \
  F("mpi",                                             derived("main", INIT, KEPT),               ALWAYS,                                        "") \
- F("gospl_driver",                                    lost(STEP),                                param.control.surface_process_option == 11,    "") \
- F("statics of use_gospl()",                          lost(STEP),                                param.control.surface_process_option == 11,    "") \
- F("EarthquakeState",                                 lost(STEP),                                param.mat.rheol_type & MatProps::rh_rsf,       "") \
- F("rand() of the C library",                         lost(REMESH|CHECK),                        param.markers.replenishment_option == 1 && param.mat.nmat > 1, \
-                                                                                                                                                "") \
+ F("gospl_driver",                                    derived("main", INIT, KEPT),               param.control.surface_process_option == 11,    "") \
+ F("gospl_mesh.npz",                                  lost(INIT),                                param.control.surface_process_option == 11,    "") \
+ F("GoSPL's own surface",                             lost(STEP),                                var.gospl_coupling && !var.gospl_coupling->surface.empty(), "") \
  F("Output, the open averaging window",               state(STEP, NONE, RESET).holds(WINDOW),    param.sim.is_outputting_averaged_fields,       "") \
  F("Output, the last averaged velocity",              output(CHECK, FRAME, LINEAR),              param.sim.is_outputting_averaged_fields && param.mesh.quality_check_step_interval > 1, \
                                                                                                                                                 "velocity averaged") \
@@ -626,73 +627,76 @@ constexpr bool names_members(const FieldList& list)
 // comes too late. A frame, and the end of init(), of a step, of an isostasy step or of the remesh, stop the
 // run if a call is still due. A row with EVENT has no fixed place: surface_processes() makes
 // restore_surface_porosity() due, and MPI ranks call it earlier. A force-balanced stress remap calls
-// update_force() many times, so the one for the frame after the remesh is not checked there.
+// update_force() many times, so the one for the output after the remesh is not checked there.
 
 #define UPDATE_CALLS(F) \
-/* function                  cadence         when */ \
- F(create_boundary_normals,   INIT,           true) \
- F(apply_vbcs,                INIT,           true) \
- F(initial_temperature,       INIT,           true) \
- F(initial_stress_state,      INIT,           true) \
- F(initial_hydrostatic_state, INIT,           param.control.has_hydraulic_diffusion) \
- F(initial_weak_zone,         INIT,           true) \
- F(initial_friction_coeff,    INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
- F(initial_state_variable,    INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
- F(compute_dt,                INIT,           true) \
- F(update_temperature,        STEP,           has_temperature_transport(param) && param.control.fluid_mass_option == 0) \
- F(HydraulicStep::begin,      STEP,           var.fixed_stress_buffer || var.recoverable_dilation) \
- F(update_old_mean_stress,    STEP,           param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0 && \
-                                              hydraulic_mean_stress_source(param)) \
- F(prepare_prescribed_slip,   STEP,           param.source.slip_option != 0) \
- F(run_physical_step_pt,      STEP,           param.control.has_PT) \
- F(update_strain_rate,        STEP|ISOSTASY,  !param.control.has_PT) \
- F(compute_dvoldt,            STEP|ISOSTASY,  !param.control.has_PT) \
- F(compute_edvoldt,           STEP|ISOSTASY,  !param.control.has_PT) \
- F(update_pore_pressure,      STEP,           hydraulic_strain_form(param)) \
- F(update_stress,             STEP|ISOSTASY,  !param.control.has_PT) \
- F(NMD_stress,                ISOSTASY,       !param.control.has_PT && param.control.is_using_mixed_stress) \
- F(NMD_stress,                STEP,           !param.control.has_PT && param.control.is_using_mixed_stress && \
-                                              param.control.fluid_mass_option == 0) \
- F(update_force,              STEP|ISOSTASY,  !param.control.has_PT && \
-                                              (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
- F(update_velocity,           STEP|ISOSTASY,  !param.control.has_PT && \
-                                              (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
- F(apply_platen_velocity,     STEP|ISOSTASY,  !param.control.has_PT && \
-                                              (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh) && param.bc.vbc_z1 == 8) \
- F(accumulate_shear_heat,     STEP,           var.pending_shear_heat) \
- F(update_pore_pressure,      STEP,           param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0 && \
-                                              !hydraulic_strain_form(param)) \
- F(update_porosity,           STEP,           var.pore_strain && param.control.fluid_mass_option == 0) \
- F(phase_changes,             SLOW,           param.mat.nmat > 1 && param.mat.phase_change_option != 0) \
- F(apply_vbcs,                STEP,           !param.control.has_PT) \
- F(update_highpass_mean,      STEP,           var.vel_highpass_mean) \
- F(update_coordinate,         STEP|ISOSTASY,  param.control.has_moving_mesh) \
- F(update_element_volumes,    STEP,           has_surface_exchange(param)) \
- F(HydraulicStep::advance,    STEP,           has_surface_exchange(param)) \
- F(surface_processes,         STEP|ISOSTASY,  param.control.has_moving_mesh) \
- F(update_element_volumes,    STEP,           param.control.has_moving_mesh && !has_surface_exchange(param)) \
- F(update_element_volumes,    ISOSTASY,       param.control.has_moving_mesh) \
- F(restore_surface_porosity,  EVENT,          false) \
- F(compute_dt,                STEP,           chooses_dt_every_step(param) && param.control.fluid_mass_option == 0) \
- F(HydraulicStep::surface_exchange, STEP,     has_surface_exchange(param)) \
- F(HydraulicStep::advance,    STEP,           var.fixed_stress_buffer && !has_surface_exchange(param)) \
- F(NMD_stress,                STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && \
-                                              param.control.is_using_mixed_stress) \
- F(update_force,              STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
- F(update_velocity,           STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
- F(apply_platen_velocity,     STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && param.bc.vbc_z1 == 8) \
- F(apply_vbcs,                STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
- F(compute_dt,                STEP,           param.control.fluid_mass_option == 1) \
- F(rotate_stress,             STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
- F(compute_dt,                SLOW,           !chooses_dt_every_step(param)) \
- F(compute_dt,                EVENT,          sediment_limits_dt(param)) \
- F(Output::average_fields,    STEP,           param.sim.is_outputting_averaged_fields) \
- F(center_stress_to_ref,      REMESH,         true) \
- F(spr_elem_to_node,          REMESH,         (param.mat.rheol_type & MatProps::rh_viscous) && !param.mesh.force_balanced_stress_remap) \
- F(restore_side_fields,       REMESH,         param.mesh.remeshing_option == 13) \
- F(compute_dt,                REMESH,         true) \
- F(update_strain_rate,        REMESH,         param.sim.has_output_during_remeshing) \
- F(update_force,              REMESH,         param.sim.has_output_during_remeshing && !param.mesh.force_balanced_stress_remap)
+/* function                   cadence         when */ \
+ F(create_boundary_normals,    INIT,           true) \
+ F(apply_vbcs,                 INIT,           true) \
+ F(initial_temperature,        INIT,           true) \
+ F(initial_stress_state,       INIT,           true) \
+ F(initial_hydrostatic_state,  INIT,           param.control.has_hydraulic_diffusion) \
+ F(initial_weak_zone,          INIT,           true) \
+ F(initial_friction_coeff,     INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
+ F(initial_state_variable,     INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
+ F(update_viscosity,           INIT,           true) \
+ F(compute_dt,                 INIT,           true) \
+ F(update_temperature,         STEP,           has_temperature_transport(param) && param.control.fluid_mass_option == 0) \
+ F(HydraulicStep::begin,       STEP,           var.fixed_stress_buffer || var.recoverable_dilation) \
+ F(update_old_mean_stress,     STEP,           param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0 && \
+                                               hydraulic_mean_stress_source(param)) \
+ F(prepare_prescribed_slip,    STEP,           param.source.slip_option != 0) \
+ F(run_physical_step_pt,       STEP,           param.control.has_PT) \
+ F(update_strain_rate,         STEP|ISOSTASY,  !param.control.has_PT) \
+ F(compute_dvoldt,             STEP|ISOSTASY,  !param.control.has_PT) \
+ F(compute_edvoldt,            STEP|ISOSTASY,  !param.control.has_PT) \
+ F(update_pore_pressure,       STEP,           hydraulic_strain_form(param)) \
+ F(update_stress,              STEP|ISOSTASY,  !param.control.has_PT) \
+ F(NMD_stress,                 ISOSTASY,       !param.control.has_PT && param.control.is_using_mixed_stress) \
+ F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.is_using_mixed_stress && \
+                                               param.control.fluid_mass_option == 0) \
+ F(update_force,               STEP|ISOSTASY,  !param.control.has_PT && \
+                                               (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
+ F(update_velocity,            STEP|ISOSTASY,  !param.control.has_PT && \
+                                               (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
+ F(apply_platen_velocity,      STEP|ISOSTASY,  !param.control.has_PT && \
+                                               (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh) && param.bc.vbc_z1 == 8) \
+ F(accumulate_shear_heat,      STEP,           var.pending_shear_heat) \
+ F(update_pore_pressure,       STEP,           param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0 && \
+                                               !hydraulic_strain_form(param)) \
+ F(update_porosity,            STEP,           var.pore_strain && param.control.fluid_mass_option == 0) \
+ F(phase_changes,              SLOW,           param.mat.nmat > 1 && param.mat.phase_change_option != 0) \
+ F(apply_vbcs,                 STEP,           !param.control.has_PT) \
+ F(update_highpass_mean,       STEP,           var.vel_highpass_mean) \
+ F(update_coordinate,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
+ F(update_element_volumes,     STEP,           has_surface_exchange(param)) \
+ F(HydraulicStep::advance,     STEP,           has_surface_exchange(param)) \
+ F(surface_processes,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
+ F(update_element_volumes,     STEP,           param.control.has_moving_mesh && !has_surface_exchange(param)) \
+ F(update_element_volumes,     ISOSTASY,       param.control.has_moving_mesh) \
+ F(restore_surface_porosity,   EVENT,          false) \
+ F(compute_dt,                 STEP,           chooses_dt_every_step(param) && param.control.fluid_mass_option == 0) \
+ F(HydraulicStep::surface_exchange, STEP,      has_surface_exchange(param)) \
+ F(HydraulicStep::advance,     STEP,           var.fixed_stress_buffer && !has_surface_exchange(param)) \
+ F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && \
+                                               param.control.is_using_mixed_stress) \
+ F(update_force,               STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
+ F(update_velocity,            STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
+ F(apply_platen_velocity,      STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && param.bc.vbc_z1 == 8) \
+ F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
+ F(compute_dt,                 STEP,           param.control.fluid_mass_option == 1) \
+ F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
+ F(compute_dt,                 SLOW,           !chooses_dt_every_step(param)) \
+ F(compute_dt,                 EVENT,          sediment_limits_dt(param)) \
+ F(Output::average_fields,     STEP,           param.sim.is_outputting_averaged_fields) \
+ F(update_earthquake_tracking, STEP,           var.earthquake) \
+ F(center_stress_to_ref,       REMESH,         true) \
+ F(spr_elem_to_node,           REMESH,         (param.mat.rheol_type & MatProps::rh_viscous) && !param.mesh.force_balanced_stress_remap) \
+ F(restore_side_fields,        REMESH,         param.mesh.remeshing_option == 13) \
+ F(compute_dt,                 REMESH,         true) \
+ F(update_strain_rate,         REMESH,         writes_after_remesh(param)) \
+ F(update_viscosity,           REMESH,         writes_after_remesh(param) && (param.mat.rheol_type & MatProps::rh_viscous)) \
+ F(update_force,               REMESH,         writes_after_remesh(param) && !param.mesh.force_balanced_stress_remap)
 
 // The fields that compute_mass() computes.
 #define MASS_FIELDS "volume_n, mass, tmass, nodal_pressure_storage, ymass"
@@ -1056,14 +1060,11 @@ void create_marks(Variables& var);
 // steps or left a derived field out of date. An isostasy step looks for skipped calls itself.
 void mark_due(field_table::Cadence cadence, const Param& param, const Variables& var);
 
-// Whether a stale field is the known gap of its row, which only warns, and not a missing update.
+// Whether a stale field is the known gap of its row, which only warns, and not a missing update. Give a
+// gap that only some options have its condition here: if (field == FIELD(x)) return <those options>;
 inline bool is_known_gap(const Param& param, int field)
 {
-    if (field_table::member_kinds[field].at_frame != field_table::GAP) return false;
-    // On a fixed mesh the masses can keep the density of an earlier temperature or saturation.
-    if (field == FIELD(mass) || field == FIELD(tmass))
-        return !param.control.has_moving_mesh && !param.control.use_global_velocity_scaling;
-    return true;
+    return field_table::member_kinds[field].at_frame == field_table::GAP;
 }
 
 #endif

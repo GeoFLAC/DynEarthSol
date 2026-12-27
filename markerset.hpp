@@ -39,7 +39,6 @@ public:
                             int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void remap_marker(const Variables &var, const double *m_coord, const int e, int &new_elem, double *new_eta, int &inc);
     void append_random_marker_in_elem( int el, int mt, int genesis, int seed);
-    void append_random_marker_in_elem( int el, int mt, double time, int genesis);
     template <typename T>
     void append_marker(T eta, int el, int mt, double time, double depth, double distance, double slope, int genesis);
     void append_marker_at_i(AppendMarkerData &md, int idx, int last_id);
