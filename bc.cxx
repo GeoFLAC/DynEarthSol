@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <type_traits>
 #include <unordered_map>
 #include <iomanip>
@@ -1695,23 +1696,24 @@ namespace {
         // Accumulate time and steps since last coupling
         const double SEC_PER_YR = 3.1536e7;
         double dt_years = var.dt / SEC_PER_YR;
-        var.gospl_driver->accumulated_dt += dt_years;
-        var.gospl_driver->step_counter++;
+        GoSPLCoupling& coupling = *var.gospl_coupling;
+        coupling.years += dt_years;
+        coupling.steps++;
 
         // Check whether it's time to couple
         bool do_couple;
         if (var.gospl_driver->coupling_by_time)
-            do_couple = (var.gospl_driver->accumulated_dt >= var.gospl_driver->coupling_interval_in_yr);
+            do_couple = (coupling.years >= var.gospl_driver->coupling_interval_in_yr);
         else
-            do_couple = (var.gospl_driver->step_counter >= var.gospl_driver->coupling_frequency);
+            do_couple = (coupling.steps >= var.gospl_driver->coupling_frequency);
 
         if (!do_couple)
             return 0;  // GoSPL idle this step
 
         // ===== COUPLING STEP =====
-        double total_dt = var.gospl_driver->accumulated_dt;
-        var.gospl_driver->accumulated_dt = 0.0;
-        var.gospl_driver->step_counter   = 0;
+        double total_dt = coupling.years;
+        coupling.years = 0.0;
+        coupling.steps = 0;
 
         #pragma acc wait   // the host reads coord and writes dh below
         const int_vec& top_nodes = *var.surfinfo.top_nodes;
@@ -1735,18 +1737,13 @@ namespace {
                 coords[i * 3 + d] = (*var.coord)[n][d];
         }
 
-        // Static storage for time-averaged velocity reference.
-        // Stored as static (not in GoSPLDriver) to avoid any allocation in
-        // GoSPLDriver's memory space, which is adjacent to PETSc-managed memory
-        // that can interfere with the C++ heap.
-        static std::vector<double> surface_coords_start;
-        static bool has_surface_start = false;
-        // var.nremesh when surface_coords_start was recorded. A remesh renumbers the nodes
-        // (renumbering_mesh), so top_nodes[i] may name a different node afterwards even
-        // when the surface node count is unchanged.
-        static int nremesh_at_start = -1;
+        // The top nodes in the order of their numbers. top_nodes is in the order of x at the start
+        // of the run or at the last remesh, which a restart changes.
+        int_vec by_number(ntop);
+        std::iota(by_number.begin(), by_number.end(), 0);
+        std::sort(by_number.begin(), by_number.end(), [&](int a, int b) { return top_nodes[a] < top_nodes[b]; });
 
-        // Re-initialize GoSPL topography on the first coupling event only.
+        // Re-initialize GoSPL topography on the first coupling event of a run or a restart only.
         // After that, GoSPL owns its topography (ASPECT-FastScape scheme).
         if (var.gospl_driver->needs_elevation_reset) {
             std::vector<double> des_elev(ntop);
@@ -1757,7 +1754,6 @@ namespace {
             if (r != 0)
                 std::cerr << "Warning: Failed to reset GoSPL elevation" << std::endl;
             var.gospl_driver->needs_elevation_reset = false;
-            has_surface_start = false;  // force instantaneous vel this event
         }
 
         // Pass all three DES surface velocity components to GoSPL.
@@ -1767,7 +1763,13 @@ namespace {
         // coupling event or after remeshing.
         if (var.gospl_driver->velocity_coupling) {
             std::vector<double> vx_yr(ntop), vy_yr(ntop), vz_yr(ntop);
-            bool use_time_avg = has_surface_start && nremesh_at_start == var.nremesh;
+            // A remesh renumbers the nodes (renumbering_mesh), so top_nodes[i] may name a different
+            // node afterwards even when the surface node count is unchanged.
+            bool use_time_avg = !coupling.surface.empty() &&
+                                coupling.remeshes == var.nremesh_prior + var.nremesh;
+            std::vector<double> surface_coords_start(use_time_avg ? coords.size() : 0);
+            for (std::size_t i = 0; i < surface_coords_start.size(); ++i)
+                surface_coords_start[by_number[i/3]*3 + i%3] = coupling.surface[i];
             for (std::size_t i = 0; i < ntop; ++i) {
                 int n = top_nodes[i];
                 if (use_time_avg) {
@@ -1812,7 +1814,7 @@ namespace {
             else if (!use_time_avg) {
                 // The fallback after the first event means a remesh. "same count" marks
                 // the case a node-count check cannot see.
-                const std::size_t nstart = surface_coords_start.size() / 3;
+                const std::size_t nstart = coupling.surface.size() / 3;
                 std::cout << "GoSPL: instantaneous velocity at t=" << var.time / YEAR2SEC
                           << " yr: remeshed since the last coupling (surface nodes "
                           << nstart << " -> " << ntop
@@ -1847,11 +1849,10 @@ namespace {
         }
 
         // Record end-of-coupling surface coords for next interval's time-averaged velocity.
-        // Done after GoSPL returns; surface_coords_start is a static vector allocated in
-        // DES's own memory space (not adjacent to PETSc memory), so assignment is safe.
-        surface_coords_start = coords;
-        nremesh_at_start = var.nremesh;
-        has_surface_start = true;
+        coupling.surface.resize(coords.size());
+        for (std::size_t i = 0; i < coords.size(); ++i)
+            coupling.surface[i] = coords[by_number[i/3]*3 + i%3];
+        coupling.remeshes = var.nremesh_prior + var.nremesh;
 
         var.gospl_driver->record_coupling(total_dt, min_dh, max_dh, sum_dh / ntop);
         if (log_event)
