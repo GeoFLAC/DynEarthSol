@@ -13,6 +13,7 @@
 #include "hydraulics.hpp"
 #include "matprops.hpp"
 #include "profile_range.hpp"
+#include "rheology.hpp"
 #include "utils.hpp"
 
 namespace {
@@ -317,11 +318,11 @@ void update_flow(const Variables &var)
     if (close_surface_nodes(var)) update_loss(var);
 }
 
-// storage*dp/dt = -div q - coupling*e, with e the strain rate of compute_edvoldt(). An element answers for the loss
-// of its corners by its weight in their potential. What an open surface node gains leaves through the surface. The
-// strain at that node still changes the pressure of its elements, as their pressure loads the solid there too: with
-// only one of the two the surface does work on the solid, and with a small mass its velocity runs wild.
-void update_fluid_pressure(const Variables &var, double dt)
+// storage*dp/dt = -div q - coupling*e, with e = SHARE times the strain rate of compute_edvoldt(). An element answers
+// for the loss of its corners by its weight in their potential. What an open surface node gains leaves through the
+// surface. The strain at that node still changes the pressure of its elements, as their pressure loads the solid there
+// too: with only one of the two the surface does work on the solid, and with a small mass its velocity runs wild.
+void update_fluid_pressure(const Variables &var, double dt, double share)
 {
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var) firstprivate(dt)
@@ -334,13 +335,13 @@ void update_fluid_pressure(const Variables &var, double dt)
     }
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(dt)
+    #pragma omp parallel for default(none) shared(var) firstprivate(dt, share)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(dt)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(dt, share)
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         ConstElemCacheAccessor tr = (*var.tmp_result)[e];
-        double rate = tr[slot_relief] / (*var.volume)[e] + tr[slot_coupling] * (*var.edvoldt)[e];
+        double rate = tr[slot_relief] / (*var.volume)[e] + tr[slot_coupling] * share * (*var.edvoldt)[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             flow_cache::ConstAccessor node = (*var.flow_nodes)[conn[i]];
             if (node[node_held] == 0) rate += (*var.flow_weights)[e][i] * node[node_loss] / (*var.volume)[e];
@@ -401,11 +402,13 @@ void advance_compaction_flow(const Param &param, const Variables &var)
 
     const int nsub = explicit_substeps(var.dt, compaction_flow_step_limit(param, var),
                                        "Compaction flow needs too many substeps: reduce control.fixed_dt.");
+    // The fluid flows for the step to come, and the pores take the strain that update_stress() gives the solid.
+    const double strain_dt = strain_interval(param, var);
     double outflow[nbdrytypes_hydro];
     start_flow(param, var, var.dt, outflow);
     for (int i = 0; i < nsub; ++i) {
         update_flow(var);
-        update_fluid_pressure(var, var.dt / nsub);
+        update_fluid_pressure(var, var.dt / nsub, strain_dt / var.dt);
     }
     #pragma acc wait
 
@@ -422,7 +425,7 @@ void advance_compaction_flow(const Param &param, const Variables &var)
         tr[slot_solid] = solid_pressure(param, var, e);
         tr[slot_mixture] = (1 - phi) * tr[slot_solid] + phi * start;
         tr[slot_effective] = tr[slot_mixture] - coupling * start;
-        phi += coupling * (*var.edvoldt)[e] * var.dt;
+        phi += coupling * (*var.edvoldt)[e] * strain_dt;
         if (!(phi >= 0))
             die_error(EXIT_RUNTIME_NAN, "The porosity of an element is ", phi, " at step ", var.steps,
                       ": the solid closes more pores in a step than there are.");
@@ -434,10 +437,11 @@ void compact_solid(const Param &param, const Variables &var)
     MARK_CALL(var);
     PROFILE_RANGE(__FUNCTION__);
     const bool creeps = param.mat.rheol_type & MatProps::rh_viscous;
+    const double dt = strain_interval(param, var);
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var) firstprivate(creeps)
+    #pragma omp parallel for default(none) shared(param, var) firstprivate(creeps, dt)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(creeps)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(creeps, dt)
     for (int e = 0; e < var.nelem; ++e) {
         ConstElemCacheAccessor tr = (*var.tmp_result)[e];
         const double phi = (*var.porosity)[e], coupling = fluid_coupling(phi), fluid = (*var.fluid_pressure)[e];
@@ -446,7 +450,7 @@ void compact_solid(const Param &param, const Variables &var)
         // Creep, driven by the pressure of the mixture over that of the fluid (Räss et al. 2019, Eq. 6). Implicit, so
         // that a small compaction viscosity needs no small step.
         if (creeps) {
-            const double rate = coupling * var.mat->bulkm(e) * var.dt /
+            const double rate = coupling * var.mat->bulkm(e) * dt /
                                 ((1 - phi) * var.mat->compaction_viscosity(e, (*var.viscosity)[e]));
             effective = (effective + rate * (1 - coupling) * fluid) / (1 + rate);
         }

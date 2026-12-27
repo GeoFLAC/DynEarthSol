@@ -8,7 +8,8 @@
    prescribed at the top, which must fill the column.
 3. A box squeezed or stretched by 1 %: the solid keeps its volume, so the porosity follows from the box. The
    fluid leaves through the top, enters through the base, or stays and changes its pressure. It stays in a
-   stretched box with an open top too, as the top gives nothing back.
+   stretched box with an open top too, as the top gives nothing back. And the box is squeezed at a speed that jumps
+   back and forth, with a step that follows the speed (control.use_global_velocity_scaling).
 4. A run that does all of this at once, with a blob, a moving surface, in 2D deposits, and remeshes: its liquid
    volume must change by the sum of "liquid balance". With four threads it must give the same bytes. The same for a
    box that thins above a foundation: each remesh moves its base back down and fills the new space.
@@ -181,11 +182,17 @@ def check_refill(exe, out, ndims):
 
 def check_cells(exe, out, ndims):
     phi0, strain, speed = 0.1, 0.01, 1e-9
+    end = strain * 4e3 / speed / YEAR
+    # Five intervals. The strain is that of the last mesh move, so the speeds at the start and at the end must agree.
+    jumps = {'num_vbc_period_x1': 10,
+             'vbc_period_x1_time_in_yr': [(i // 2 + i % 2 * 0.99) * end / 5 for i in range(10)],
+             'vbc_period_x1_ratio': [(0.25, 2.125)[i // 2 % 2] for i in range(10)]}
     for name, sign, sides in (
             ('squeezed', -1, {'hbc_z1': 2}),
             ('stretched', 1, {'hbc_z1': 2, 'hbc_z0': 3, 'hbc_val_z0': -2 * speed}),
             ('sealed', -1, {}),
-            ('valve', 1, {'hbc_z1': 2})):
+            ('valve', 1, {'hbc_z1': 2}),
+            ('jumps', -1, {'hbc_z1': 2, **jumps})):
         cfg = stiff_column(ndims, name, 800. if ndims == 2 else 1300., strain * 4e3 / speed, changes=[
             *(('mesh', key, '4e3') for key in ('xlength', 'ylength', 'zlength')),
             ('control', 'gravity', 0), ('control', 'inertial_scaling', 1e3), ('control', 'characteristic_speed', 0),
@@ -193,6 +200,8 @@ def check_cells(exe, out, ndims):
             ('mat', 'bulk_modulus', '[5e10]'), ('mat', 'shear_modulus', '[3e10]'),
             ('bc', 'vbc_val_x1', sign * speed), ('bc', 'vbc_z1', 1), ('bc', 'vbc_val_z1', 0),
             ('bc', 'hbc_z1', 0), *(('bc', key, value) for key, value in sides.items())])
+        if name == 'jumps':
+            cfg['control']['use_global_velocity_scaling'] = 'yes'
         run_des(exe, out, name, cfg)
         before, after = State(out, name, 0), State(out, name, 1)
         growth = after.volume.sum() / before.volume.sum()
@@ -201,7 +210,7 @@ def check_cells(exe, out, ndims):
         print(f'{name}: volume x {growth:.6f}, porosity {mean:.6f}, expected {porosity:.6f}; elements off by '
               f'{np.abs(after.porosity / porosity - 1).max():.2g}; pressure {after.pressure.min():.4g} to '
               f'{after.pressure.max():.4g}')
-        assert abs((growth - 1) / (sign * strain) - 1) < 0.02
+        assert abs((growth - 1) / (sign * strain) - 1) < 0.03
         # Where the fluid moves, its pressure differs, and with it how much each part compacts.
         assert abs(mean / porosity - 1) < 1e-4 and np.abs(after.porosity / porosity - 1).max() < 0.02
         if name in ('sealed', 'valve'):

@@ -2863,6 +2863,11 @@ static void report_rejected_returns(const Variables& var, int count,
             "Please report this stress state.");
 }
 
+double strain_interval(const Param& param, const Variables& var)
+{
+    return param.control.use_global_velocity_scaling && var.motion_dt > 0 ? var.motion_dt : var.dt;
+}
+
 void update_stress(const Param& param, Variables& var, tensor_t& stress,
                    double_vec& stressyy, double_vec& dpressure, double_vec& viscosity,
                    tensor_t& strain, double_vec& plstrain,
@@ -2896,12 +2901,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         param.control.rsf_slip_rate_projection_option ==
             rsf_slip_rate_projection_maximum_shear;
     const bool start_angles = param.control.iterative_return_mapping_option == 0;
-    // An explicit GVS increment uses the interval that moved the mesh with the
-    // current velocity. A PT trial uses the interval of the step it solves.
+    // A PT trial uses the interval of the step it solves.
     // Isostasy advances explicitly even when the subsequent steps use PT.
-    const double strain_dt = (param.control.use_global_velocity_scaling &&
-                              !trial_reference_geometry && var.motion_dt > 0.0)
-        ? var.motion_dt : var.dt;
+    const double strain_dt = trial_reference_geometry ? var.dt : strain_interval(param, var);
     // The *-duvautlions rheologies: the plastic return relaxes over mat.duvaut_lions_time,
     // w = dt/(tau+dt) (plastic_candidate()). The initial equilibrium solve keeps the
     // rate-independent return.

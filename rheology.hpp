@@ -3,6 +3,9 @@
 
 #include "matprops.hpp"
 
+// The interval over which the current velocity strains the rock in an explicit step. With a step that follows the
+// velocity (control.use_global_velocity_scaling) it is that of the mesh move with this velocity, not the next step.
+double strain_interval(const Param& param, const Variables& var);
 void update_stress(const Param& param , Variables& var, tensor_t& stress, double_vec& stressyy,
                    double_vec& dpressure, double_vec& viscosity, tensor_t& strain, double_vec& plstrain,
                    double_vec& delta_plstrain, tensor_t& strain_rate,
