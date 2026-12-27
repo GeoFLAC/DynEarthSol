@@ -131,6 +131,8 @@ TESTS = [
      'python3 check_compaction_flow.py {exe} {out} --ndims {nd}'),
     ('23', 'flow and liquid balance of compaction flow',
      'python3 check_compaction_transport.py {exe} {out} --ndims {nd}'),
+    ('23', 'compaction and its exact solutions',
+     'python3 check_compaction_mechanics.py {exe} {out} --ndims {nd}'),
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
     ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
