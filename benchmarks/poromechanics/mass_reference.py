@@ -31,6 +31,23 @@ def spherical_factors(k, g):
     return 1+.75*r, 5*(3*r+4)/(9*r+8)
 
 
+def spherical_mixture(fractions, bulk, shear, biot):
+    """Independent two-variable fixed point for the 3D spherical SC equations."""
+    w = np.atleast_2d(np.asarray(fractions, dtype=float))
+    k, g, a = (np.broadcast_to(v, (w.shape[1],)) for v in (bulk, shear, biot))
+    bulk, shear = w@k, w@g
+    for _ in range(256):
+        z = shear*(9*bulk+8*shear)/(6*(bulk+2*shear))
+        l = 4*shear/3
+        kn = 1/np.sum(w/(k+l[:, None]), axis=1)-l
+        gn = 1/np.sum(w/(g+z[:, None]), axis=1)-z
+        if np.allclose(kn,bulk,rtol=5e-15,atol=0) and np.allclose(gn,shear,rtol=5e-15,atol=0):
+            vol = w/(k+l[:, None])
+            return kn, gn, (vol@a)/vol.sum(axis=1)
+        bulk, shear = kn, gn
+    raise ArithmeticError('Spherical mixture reference did not converge')
+
+
 class Transport:
     """Independent semidiscrete saturated transport on an accepted strain path.
 

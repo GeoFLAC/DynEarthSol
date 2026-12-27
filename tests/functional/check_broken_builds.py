@@ -43,7 +43,7 @@ VELOCITY = '''    update_velocity(var, *var.vel);
 SLOW_DT = '''        if ((slow_step || new_ti_limit) && !dt_chosen)
             var.dt = compute_dt(param, var);'''
 
-ROTATE_STRESS = '''        if (var.mat->rheol_type & MatProps::rh_elastic)
+ROTATE_STRESS = '''        if (param.mat.rheol_type & MatProps::rh_elastic)
             rotate_stress('''
 
 UPDATE_VELOCITY = '''void update_velocity(const Variables& var, array_t& vel)

@@ -394,6 +394,7 @@ struct AcceptedRevision {
 };
 static const AcceptedRevision accepted_revisions[] = {
     {1, no_free_normal_side_wall},
+    {2, [](const Param&) -> const char * { return nullptr; }},
 };
 
 // Dies unless a restart of this run reads the file path, of restart revision rev.
@@ -494,14 +495,18 @@ static void read_pore_strain(HDF5Input &bin, Variables &var)
     int version = 0;
     if (bin.has_array("pore closure version")) {
         bin.read_scalar(version,"pore closure version");
-        if (version != 1) die(EXIT_IO_RESTART,"Unsupported pore closure version.");
+        if (version != 1 && version != 2)
+            die(EXIT_IO_RESTART,"Unsupported pore closure version.");
     }
     read_required(bin, *var.pore_strain, "pore strain",
                   "Evolving porosity requires pore strain in the checkpoint.",
                   "Invalid porosity checkpoint state.", [&var,version](double strain, int e) {
                       // Preserve the actual pore volume of a checkpoint
                       // written with the unbounded Biot strain coordinate.
-                      if (version == 0 && strain < 0) {
+                      if (version < 2 && var.mat->mixed_isotropic(e)) {
+                          strain = var.mat->legacy_pore_coordinate(e, strain, version == 1);
+                          (*var.pore_strain)[e] = strain;
+                      } else if (version == 0 && strain < 0) {
                           const double ref = var.mat->phi0(e), a = var.mat->existing_biot(e);
                           if (ref > 0 && a > ref) {
                               const double old = biot_porosity(ref,a,strain);
@@ -553,19 +558,6 @@ static void read_pore_history(const Param &param, HDF5Input &bin, Variables &var
                       [](double value, int) { return value >= 0 && std::isfinite(value); });
         read_required(bin, *var.plastic_volume_strain_increment, "plastic volume increment", missing,
                       "Invalid plastic pore volume checkpoint.", finite_pore_value);
-    }
-}
-
-static void check_saved_water_mass(HDF5Input &bin, const Param &param, const Variables &var)
-{
-    // A legacy nodal pressure or temperature gradient may sample both
-    // sides of the transition even if the mean pore volume is unchanged.
-    double_vec saved(var.nnode);
-    bin.read_array(saved,"fluid mass");
-    for (int n = 0; n < var.nnode; ++n) {
-        const double mass = nodal_fluid_mass(param,var,n);
-        if (!(std::fabs(saved[n]-mass) <= 1e-10*std::max(saved[n],mass)))
-            die(EXIT_IO_RESTART,"Legacy pore closure would change the saved nodal water mass.");
     }
 }
 
@@ -712,6 +704,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),
                          [](double phi) { return phi >= 0 && phi <= 1; }))
             die(EXIT_IO_RESTART, "Invalid porosity in the restart frame.");
+    }
+    const bool old_mixture = param.mat.nmat > 1 && !bin.has_array("mixture version");
+    if (bin.has_array("mixture version")) {
+        int version = 0;
+        bin.read_scalar(version,"mixture version");
+        if (version != 1) die(EXIT_IO_RESTART,"Unsupported material mixture version.");
     }
     // Preserve the pore structure even through a stage with zero dilation angles.
     const bool saved_structure = param.control.porosity_evolution_option == 1 &&
@@ -885,7 +883,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         // earlier revision without the record (accepted_revisions), to the same bits.
         if (param.control.gravity != 0) {
             const bool direct = !bin.has_array("side wall support reference");
-            if (direct && bin.restart_revision() == RESTART_REVISION)
+            if (direct && bin.restart_revision() >= 2)
                 die_error(EXIT_IO_RESTART, filename_save, " holds no \"side wall support reference\", "
                           "as its run had no gravity. utils/convert_checkpoint.py adds an empty one: the "
                           "support is then built below this frame's surface.");
@@ -1089,16 +1087,21 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     update_volume(var);
-    // Source placement and the legacy inventory check read volumes on the host.
-    const bool check_inventory = var.fixed_stress_buffer && !bin.has_array("pore closure version") &&
-                                 bin.has_array("fluid mass");
+    // Source placement and checkpoint recovery read volumes on the host.
+    const bool check_inventory = var.fixed_stress_buffer &&
+        (old_mixture || !bin.has_array("pore closure version")) &&
+        bin.has_array("fluid mass");
 #ifdef ACC
     if (check_inventory || param.fluid_point_sources.enabled || param.heat_point_sources.enabled ||
         param.bc.num_wells > 0) {
         #pragma acc wait
     }
 #endif
-    if (check_inventory) check_saved_water_mass(bin, param, var);
+    if (check_inventory) {
+        double_vec saved(var.nnode);
+        bin.read_array(saved,"fluid mass");
+        restore_checkpoint_water_mass(param, var, saved);
+    }
     const bool hydraulic_order_changed = check_hydraulic_order(param, bin, var);
     validate_hydraulic_boundaries(param, var);
     validate_temperature_bcs(param, var);
@@ -1252,8 +1255,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         (param.control.use_global_velocity_scaling && !param.control.has_PT)) {
         var.dt = compute_dt(param, var);
     }
-    else if (!has_saved_speed && param.control.fixed_dt == 0) {
-        // The saved interval may have been selected with a different velocity scale.
+    else if ((!has_saved_speed || old_mixture) && param.control.fixed_dt == 0) {
+        // The velocity scale or the mixed stiffness may have changed.
         var.dt = std::min(var.dt, compute_dt(param, var));
     }
     clear_inactive_pressure_nodes(var);
@@ -1894,7 +1897,7 @@ int main(int argc, const char* argv[])
         }
 
         // elastic stress/strain are objective (frame-indifferent)
-        if (var.mat->rheol_type & MatProps::rh_elastic)
+        if (param.mat.rheol_type & MatProps::rh_elastic)
             rotate_stress(var, *var.stress, *var.strain, rotation_dt);
 
         // Drain the async rotate_stress: the monitor and the slow-step updates below read

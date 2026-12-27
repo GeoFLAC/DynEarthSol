@@ -286,6 +286,8 @@ constexpr int slow_updates_interval = 10;
  F(steps,                       state(STEP, "main", FRAME, KEPT),                                          ALWAYS,                                "steps") \
  F(time,                        state(STEP, "main", FRAME, KEPT),                                          ALWAYS,                                "time_sec") \
  F(dt,                          state(NEW_DT, "main", CHKPT, REBUILT).holds(LAG),                          ALWAYS,                                "dt") \
+ F(hydro_step_limit,            derived("compute_mass", STEP, "update_pore_pressure, compute_mass", RESET), param.control.has_hydraulic_diffusion, "") \
+ F(thermal_step_limit,          derived("compute_mass", STEP, "update_temperature, compute_mass", RESET),  has_temperature_transport(param),       "") \
  F(motion_dt,                   state(STEP, "main", CHKPT, KEPT),                                          ALWAYS,                                "motion dt, motion dt version") \
  F(max_vbc_val,                 derived("init_var", INIT, KEPT).saved_in(CHKPT),                           ALWAYS,                                "max_vbc_val") \
  F(max_global_vel_mag,          state(NEW_DT, "compute_dt", CHKPT, REBUILT).holds(GAP),                    ALWAYS,                                "max_global_vel_mag") \
@@ -473,6 +475,7 @@ constexpr int slow_updates_interval = 10;
  F("rigid top platen",                                state(INIT, CHKPT, KEPT),                  !param.control.has_PT && param.bc.vbc_z1 == 8, \
                                                                                                                                                 "rigid top platen") \
  F("dt options",                                      state(INIT, CHKPT, KEPT),                  ALWAYS,                                        "dt controls, dt controls version") \
+ F("material mixture",                                state(INIT, CHKPT, KEPT),                  param.mat.nmat > 1,                            "mixture version") \
  F("dynamic step inputs",                             state(INIT, CHKPT, KEPT),                  !param.control.is_quasi_static && param.control.fixed_dt == 0, "dynamic step inputs") \
  F("hydraulic dt multiplier",                         state(INIT, CHKPT, KEPT),                  param.control.hydraulic_dt_multiplier > 1,     "hydraulic timestep ratio") \
  F("drained wave limit",                              state(INIT, CHKPT, KEPT),                  hydraulic_uses_drained_wave_limit(param),      "drained hydraulic timestep") \

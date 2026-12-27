@@ -3690,9 +3690,13 @@ void create_elemmarkers(const Param& param, Variables& var)
 {
     MARK_CALL(var);   // it allocates them; MarkerSet counts the markers
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    var.elemmarkers = new int_vec2D( var.nelem, int_vec(param.mat.nmat, 0) );
-    var.markers_in_elem = new int_vec2D(var.nelem, int_vec(0));
-
+    // Reuse the row capacity on remesh, but clear all counts and indices.
+    if (!var.elemmarkers) var.elemmarkers = new int_vec2D;
+    if (!var.markers_in_elem) var.markers_in_elem = new int_vec2D;
+    var.elemmarkers->resize(var.nelem);
+    for (auto &row : *var.elemmarkers) row.assign(param.mat.nmat, 0);
+    var.markers_in_elem->resize(var.nelem);
+    for (auto &row : *var.markers_in_elem) row.clear();
 }
 
 

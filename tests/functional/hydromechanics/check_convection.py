@@ -54,8 +54,8 @@ def config(h, ratio, seed, steps, dt, outputs):
                      stress_bc_z1='0', stress_val_z1='0')
     cfg['ic']['porosity_by_mattype'] = '[0.5]'
     cfg['mat'].update(rho0=f'[{RHO_S}]', alpha='[0]', heat_capacity=f'[{CS}]', therm_cond=f'[{LAMBDA}]',
-        fluid_rho0=f'[{RHO}]', fluid_heat_capacity=f'[{CF}]', fluid_alpha=f'[{ALPHA}]', fluid_visc=f'[{MU}]',
-        hydraulic_perm=f'[{k!r}]', biot_coeff='[1]', fluid_bulk_modulus='[1e3]',
+        fluid_rho0=repr(RHO), fluid_heat_capacity=repr(CF), fluid_alpha=repr(ALPHA), fluid_visc=repr(MU),
+        hydraulic_perm=f'[{k!r}]', biot_coeff='[1]', fluid_bulk_modulus='1e3',
         bulk_modulus='[1e9]', shear_modulus='[1e9]', pore_saturation_option='[0]')
     return cfg
 

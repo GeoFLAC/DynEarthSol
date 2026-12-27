@@ -512,7 +512,7 @@ def main():
                 cfg["control"].update(has_thermal_diffusion="true", has_shear_heating="true",
                                       has_darcy_heat_advection="true", has_thermal_pressurization="true")
                 cfg["bc"].update(surface_temperature="293", mantle_temperature="293", vbc_val_z1="-.01")
-                cfg["mat"]["fluid_alpha"] = "[0.0002]"
+                cfg["mat"]["fluid_alpha"] = "0.0002"
                 required = {"PoreStart", "Porosity", "ShearHeat", "Temperature"}
             elif case == "pt-frame":
                 # A three-way partition of this unit cell can leave the
@@ -536,8 +536,8 @@ def main():
                     cfg["ic"].update(temperature_option="4", temperature_background="273",
                                      temperature_anomaly_amplitude="0")
                     cfg["bc"].update(surface_temperature="273", mantle_temperature="273")
-                    cfg["mat"].update(alpha="[3e-5]", fluid_alpha="[.0002]", heat_capacity="[1000]",
-                                      fluid_heat_capacity="[4180]")
+                    cfg["mat"].update(alpha="[3e-5]", fluid_alpha=".0002", heat_capacity="[1000]",
+                                      fluid_heat_capacity="4180")
                     required.add("PhysicalPT")
             cfg["sim"].update(modelname="result", max_steps="40", output_step_interval="10")
             label = f"pore-{case}-{ndims}d"

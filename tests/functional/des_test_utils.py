@@ -158,6 +158,30 @@ def simplex_gradients(x, conn):
     return np.linalg.inv(vertices)[:, 1:, :].swapaxes(1, 2)
 
 
+def probe_interpolation(coord, conn, probes):
+    """Locate each probe in the source simplex mesh and return its P1 weights."""
+    import numpy as np
+    cells = coord[conn]
+    lower, upper = cells.min(axis=1), cells.max(axis=1)
+    nodes, weights = [], []
+    for point in probes:
+        # Allow roundoff at shared faces.
+        candidates = np.flatnonzero(np.all((lower - 1e-12 <= point) & (point <= upper + 1e-12), axis=1))
+        if not candidates.size:
+            raise ValueError(f'No simplex bounds include probe {point}')
+        corners = cells[candidates]
+        edges = (corners[:, 1:] - corners[:, :1]).transpose(0, 2, 1)
+        bary = np.linalg.solve(edges, (point - corners[:, 0])[..., None])[..., 0]
+        bary = np.column_stack((1 - bary.sum(axis=1), bary))
+        inside = np.flatnonzero(np.min(bary, axis=1) >= -1e-11)
+        if not inside.size:
+            raise ValueError(f'No simplex contains probe {point}')
+        j = inside[0]
+        nodes.append(conn[candidates[j]])
+        weights.append(bary[j])
+    return np.asarray(nodes), np.asarray(weights)
+
+
 def facet_areas(points):
     """Length (2D) or area (3D) of facets given by their vertices, points shaped (..., dimension, dimension)."""
     import numpy as np
