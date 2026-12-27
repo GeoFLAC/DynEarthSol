@@ -666,7 +666,8 @@ static void declare_parameters(opt::Registry &cfg,
          "remeshing_option 13 an element at a receiving wall gets the wall's recorded layering (see "
          "remeshing_option).")
         ("markers.random_seed", opt::value<uint>(&p.markers.random_seed)->default_value(1),
-         "Random seed of marker position. If 0, the current time is used as the seed.")
+         "Random seed of the initial marker positions (0: the current time), of the mattype that "
+         "replenishment_option 1 draws, and of a Geodynamic World Builder world.")
         ;
 
     cfg.add_options()
@@ -803,6 +804,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Fraction of grid spacing to randomly perturb node positions (0-1). 0 = regular grid, 0.3 = moderate perturbation to avoid grid artifacts.")
         ("control.gospl_mesh_padding", opt::value<double>(&p.control.gospl_mesh_padding)->default_value(0.1),
          "Fractional extension of the GoSPL mesh beyond the DES domain on each side (default: 0.1 = 10%). Keeps DES nodes in the interior of GoSPL's mesh, away from boundary artifacts.")
+        ("control.gospl_allow_inexact_restart", opt::value<bool>(&p.control.gospl_allow_inexact_restart)->default_value(false),
+         "Restart although GoSPL has coupled, or although the frame does not say whether it has. GoSPL then starts "
+         "again: its sediment is lost, its time is time.start, and its surface is that of DES. Off: such a restart stops.")
         ("control.terrig_sediment_diffusivity",opt::value<double>(&p.control.terrig_sediment_diffusivity)->default_value(3.17e-6),
          "Submarine diffusion coefficient (=100 m^2/yr, Kaufman et al., 1991) (in m^2/s).")
         ("control.terrig_depth_coefficient",opt::value<double>(&p.control.terrig_depth_coefficient)->default_value(5e-4),
