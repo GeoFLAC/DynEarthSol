@@ -386,6 +386,7 @@ REJECTED += [
         ("control.fluid_mass_option = 1", section_lines("control", "fluid_mass_option = 1")),
         ("control.has_highpass_damping",
          section_lines("control", "has_highpass_damping = yes", "highpass_averaging_time = 1e9")),
+        ("control.has_shear_heating", section_lines("control", "has_shear_heating = yes")),
         ("mesh.force_balanced_stress_remap", section_lines("mesh", "force_balanced_stress_remap = yes")),
         ("control.is_using_mixed_stress = no",
          replace("is_using_mixed_stress = yes", "is_using_mixed_stress = no")),

@@ -890,7 +890,7 @@ static void declare_parameters(opt::Registry &cfg,
          "rheology. It does not support MPI, "
          "control.has_PT, control.has_hydraulic_diffusion, control.fluid_mass_option = 1, "
          "control.is_quasi_static = no, control.is_using_mixed_stress = no, control.has_highpass_damping, "
-         "ic.isostasy_adjustment_time_in_yr or mesh.force_balanced_stress_remap. "
+         "control.has_shear_heating, ic.isostasy_adjustment_time_in_yr or mesh.force_balanced_stress_remap. "
          "Models 1 and 2 retain elastic water storage, and with them initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
@@ -3102,6 +3102,8 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
         {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr", "its steps do not move the fluid"},
         {p.control.has_highpass_damping, "control.has_highpass_damping",
          "it would damp the velocity of the mixture, not of the solid"},
+        {p.control.has_shear_heating, "control.has_shear_heating",
+         "the heat from the compaction of the rock would be missing"},
         {p.mesh.force_balanced_stress_remap, "mesh.force_balanced_stress_remap",
          "its force balance has no fluid pressure"},
         {(p.mat.rheol_type & MatProps::rh_plastic) != 0, "a plastic mat.rheology_type",

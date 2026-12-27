@@ -121,7 +121,7 @@ With `control.use_global_velocity_scaling` or without gravity it does not check.
 
 ## What it does not do
 
-- No plasticity, no melting, and no heat carried by the fluid. Melt does not weaken the rock.
+- No plasticity, no melting, no heat carried by the fluid, and no shear heating. Melt does not weaken the rock.
 - No MPI, no pseudo-transient mechanics (`control.has_PT`), no permeability that depends on the direction, and
   no compressible grains. A build with `openacc=1` runs it on one GPU.
 - No bottom that goes back to its plane in every step (`mesh.is_restoring_bottom_every_step`): the pores and the
