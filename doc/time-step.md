@@ -49,11 +49,11 @@ check (surface marker correction, remeshing and the end of an averaging window).
 use local clocks or substeps inside a synchronized outer interval; unsupported
 sources and boundary conditions keep their existing path. This switch does not
 replace the solver used by every process. `control.fixed_dt` prescribes the outer
-interval. For explicit finite-density flow, omitting
+interval. For explicit finite-density hydraulic coupling, omitting
 `control.hydraulic_dt_multiplier` selects automatic hydraulic timing only when
-local stepping is enabled, coupling is explicit, and `control.fixed_dt = 0`;
-otherwise omission retains the global hydraulic diffusion limit. The following
-sections give the process-specific limits and integration methods.
+local stepping is enabled and `control.fixed_dt = 0`; otherwise omission
+retains the global hydraulic diffusion limit. An entered value of 0 is invalid.
+The following sections give the process-specific limits and integration methods.
 
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
 fields that each one changes, and for each field the steps in which it can change. A build with
