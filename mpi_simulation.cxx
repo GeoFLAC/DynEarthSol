@@ -1094,6 +1094,8 @@ struct MpiSimulation::Impl {
         Fields fields;
         fields.add(var.volume);
         fields.add(var.plstrain);
+        fields.add(var.plastic_pore_content);
+        fields.add(var.pending_plastic_pore_content);
         fields.add(var.stress);
         fields.add(var.strain);
         fields.add(var.strain_rate);
@@ -1129,7 +1131,10 @@ struct MpiSimulation::Impl {
             {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0},
             {var.pore_strain ? var.pore_strain->data() : nullptr, var.pore_strain ? 1 : 0},
             {var.structural_porosity ? var.structural_porosity->data() : nullptr, var.structural_porosity ? 1 : 0},
-            {var.recoverable_dilation ? var.recoverable_dilation->data() : nullptr, var.recoverable_dilation ? 1 : 0}});
+            {var.recoverable_dilation ? var.recoverable_dilation->data() : nullptr, var.recoverable_dilation ? 1 : 0},
+            {var.plastic_pore_content ? var.plastic_pore_content->data() : nullptr, var.plastic_pore_content ? 1 : 0},
+            {var.pending_plastic_pore_content ? var.pending_plastic_pore_content->data() : nullptr,
+             var.pending_plastic_pore_content ? 1 : 0}});
     }
 
     void boundary() {
