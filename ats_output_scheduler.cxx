@@ -5,6 +5,7 @@
 #include "ats_output_scheduler.hpp"
 
 #include "constants.hpp"
+#include "earthquake_state.hpp"
 #include "output.hpp"
 
 bool output_allowed(const Param& param, const Variables& var)
@@ -35,7 +36,6 @@ bool regular_output_is_due(const Param& param, const Variables& var, int next_re
 void handle_ats_output(const Param& param,
                        Variables& var,
                        Output& output,
-                       EarthquakeState& state,
                        int& next_regular_frame)
 {
     const bool regular_output_due = regular_output_is_due(param, var, next_regular_frame, true);
@@ -66,24 +66,16 @@ void handle_ats_output(const Param& param,
     bool wrote_earthquake_output = false;
 
     // (1) Earthquake-triggered output first.
-    if (state.in_earthquake_mode &&
-        state.allow_earthquake_output &&
-        output_allowed(param, var)) {
-
+    EarthquakeState *state = var.earthquake;
+    if (state && state->in_earthquake_mode && state->allow_earthquake_output && output_allowed(param, var)) {
+        state->last_output_step = var.steps;    // first: the frame saves it for a restart
         output.write(var);
-
-        state.last_output_step = var.steps;
         wrote_earthquake_output = true;
     }
 
     // (2) Regular (interseismic) output.
     if (regular_output_due) {
-        const bool regular_frame_satisfied_by_earthquake_output =
-            wrote_earthquake_output && state.last_output_step == var.steps;
-
-        if (!regular_frame_satisfied_by_earthquake_output) {
-            output.write(var);
-        }
+        if (!wrote_earthquake_output) output.write(var);
 
         next_regular_frame = following_regular_frame;
     }
