@@ -927,7 +927,7 @@ $(FEATURE_DEPS): $(SRCS) $(INCS) utils/gen_feature_deps.py
 
 ## Build goals only: under `make clean` this would generate the map just to
 ## delete it, and warn about a missing python3 during a clean.
-ifeq (,$(filter clean cleanall deepclean config check-deps show-exe,$(MAKECMDGOALS)))
+ifeq (,$(filter clean cleanall deepclean config openmp-dirs check-deps show-exe,$(MAKECMDGOALS)))
 -include $(FEATURE_DEPS)
 endif
 
@@ -1032,6 +1032,11 @@ ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 endif
 endif
 endif
+
+## The directories of omp.h and libomp, for tests/build_flags.mk; one that lacks its file is left out.
+.PHONY: openmp-dirs
+openmp-dirs:
+	@echo $(abspath $(dir $(wildcard $(OPENMP_INCLUDE_DIR)/omp.h $(OPENMP_LIB_DIR)/libomp.dylib)))
 
 ## Print what the build resolved to -- the first thing to ask for when a build
 ## misbehaves elsewhere. Each library's architecture is shown because a path
