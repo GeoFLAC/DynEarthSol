@@ -741,10 +741,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Maximum local wave steps per interval when local_time_stepping is enabled (2 to 4; default 2).")
         ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
          "Enable optional local explicit stepping where supported (off by default); otherwise use the existing "
-         "global-step path. Without hydraulic diffusion, eligible mechanics can use local wave steps where the "
-         "wave limit varies across the mesh. Isothermal Darcy flow can use local clocks, stabilized stages and "
-         "exponential pressure updates when cheaper. With local stepping enabled, explicit finite-density flow "
-         "and fixed_dt=0 are not capped by global hydraulic diffusion.")
+         "global-step path. Eligible mechanics can use local wave steps where the wave limit varies across the "
+         "mesh; on a fixed mesh, rate-and-state friction can follow those local steps. Isothermal Darcy flow can "
+         "use local clocks, stabilized stages and exponential pressure updates when cheaper. With local stepping "
+         "enabled, explicit finite-density flow and fixed_dt=0 are not capped by global hydraulic diffusion.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
