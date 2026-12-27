@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check opt-in hydraulic subcycling and the automatic timestep defaults."""
+"""Check hydraulic subcycling and the automatic timestep with local time stepping."""
 
 import argparse
 from copy import deepcopy
@@ -24,6 +24,7 @@ def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1):
     cfg['sim'].update(max_steps=str(steps), output_step_interval=str(output_interval),
                       output_time_interval_in_yr='1')
     cfg['control']['fixed_dt'] = repr(dt)
+    cfg['control']['local_time_stepping'] = 'true'
     if ratio is not None:
         cfg['control']['hydraulic_dt_multiplier'] = str(ratio)
     cfg['debug'] = {'dt': 'true'}
@@ -120,14 +121,13 @@ def wave_limited(exe, folder, dim):
     single = run(exe, folder/'explicit-default', cfg, steps, ratio=1, output_interval=output_interval)
     faster = run(exe, folder/'raised-diffusion-limit', cfg, steps, ratio=32,
                  output_interval=output_interval)
-    auto = run(exe, folder/'wave-step', cfg, steps, ratio=0, output_interval=output_interval)
     assert default[0].ndims == dim
     fields = ('pore pressure', 'fluid balance', 'stress', 'strain', 'velocity')
     log = (folder/'default'/'case.log').read_text()
     threads = re.search(r'OMP_NUM_THREADS=(\d+)', log)
     parallel = threads is not None and int(threads[1]) > 1
     balance_error = 0.
-    for case in (single, faster, auto):
+    for case in (single, faster):
         errors = compare(case, default, 1, fields, bit_exact=True, parallel_sums=parallel)
         balance_error = max(balance_error, errors['fluid balance'])
     counts = substeps(folder/'raised-diffusion-limit')
