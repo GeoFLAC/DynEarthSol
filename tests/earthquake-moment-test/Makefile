@@ -3,8 +3,9 @@ ndims ?= 2
 ROOT := ../..
 TARGET := moment-$(ndims)d
 CPPFLAGS += -I$(ROOT) -I$(ROOT)/nanoflann/include -DGPP1X -DSOA
-CXXFLAGS += -std=c++17 -O0 -g -fopenmp -ffunction-sections -fdata-sections -Wno-unknown-pragmas
-LDFLAGS += -fopenmp -Wl,--gc-sections
+include ../build_flags.mk
+CXXFLAGS += -std=c++17 -O0 -g $(OMP_CXXFLAGS) -ffunction-sections -fdata-sections -Wno-unknown-pragmas
+LDFLAGS += $(OMP_LDFLAGS) $(GC_LDFLAGS)
 ifeq ($(ndims),3)
 CPPFLAGS += -DTHREED
 endif
@@ -16,4 +17,4 @@ check: $(TARGET)
 	trap 'rm -rf "$$task_dir"' EXIT; \
 	cd "$$task_dir" && OMP_NUM_THREADS=1 $(CURDIR)/$(TARGET)
 clean:
-	rm -f moment-2d moment-3d
+	rm -rf moment-2d moment-3d *.dSYM

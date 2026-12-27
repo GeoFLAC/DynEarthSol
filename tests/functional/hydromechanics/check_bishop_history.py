@@ -67,7 +67,7 @@ def study(executable, output, ndims):
         cfg['bc'].update(vbc_val_z1='0', vbc_val_x1=str(RATE))
         cfg['ic'].update(pore_pressure_value='1', porosity_by_mattype=f'[{PHI}]')
         cfg['mat'].update(bulk_modulus='[1e4]', shear_modulus='[1e4]',
-                          fluid_bulk_modulus='[2.2e9]', alpha='[0]', pore_saturation_alpha=f'[{ALPHA}]',
+                          fluid_bulk_modulus='2.2e9', alpha='[0]', pore_saturation_alpha=f'[{ALPHA}]',
                           pore_saturation_residual=f'[{RESIDUAL}]', hydraulic_perm=f'[{permeability}]',
                           is_plane_strain=str(ndims == 2).lower())
         run_des(executable, folder, 'input', cfg)

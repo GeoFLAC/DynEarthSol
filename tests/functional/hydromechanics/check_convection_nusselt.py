@@ -37,7 +37,7 @@ from des_test_utils import simplex_gradients, simplex_volumes
 def config(h, ra, dt):
     steps = int(round(DURATION/dt))
     cfg = cc.config(h, ra/critical_rayleigh(1, 1), 0.5, steps, dt, OUTPUTS)
-    cfg['mat']['fluid_bulk_modulus'] = f'[{FLUID_BULK!r}]'
+    cfg['mat']['fluid_bulk_modulus'] = repr(FLUID_BULK)
     return cfg
 
 

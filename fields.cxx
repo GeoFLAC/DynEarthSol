@@ -7,6 +7,7 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "matprops.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "mpi_simulation.hpp"
@@ -141,6 +142,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
     if (var.recoverable_dilation || var.structural_porosity || var.new_porosity_at_vertex)
         var.plastic_volume_strain_increment = new double_vec(e,0);
     var.mat = new MatProps(param, var);
+    MARK_CALL(var);
     allocate_plastic_content(param, var);
 
     var.tmp_result = new elem_cache(e);
@@ -208,6 +210,7 @@ void reallocate_variables(const Param& param, Variables& var)
 
     // The property cache needs the new marker counts and the new strain-rate array.
     renew(var.mat, param, var);
+    MARK_CALL(var);
 
 }
 
@@ -228,7 +231,7 @@ void thermal_transport_operator(const Param &param, const Variables &var, int e,
     double q[NDIMS];
     hydraulic_element_flux(param, var, e, q, g);
     const double kv = param.control.has_thermal_diffusion ? var.mat->k(e)*(*var.volume)[e] : 0;
-    const double cv = var.mat->rho_fluid_reference(e)*var.mat->cp_fluid(e)*
+    const double cv = var.mat->rho_fluid_reference()*var.mat->cp_fluid()*
         (*var.volume)[e]/NODES_PER_ELEM;
     const auto* shape = kv != 0 && var.mat->has_conductivity_shape
         ? &var.mat->conductivity_shape_at(e) : nullptr;
@@ -368,11 +371,10 @@ static void check_point_source_nodes(const Param &param, const Variables &var,
     }
 }
 
-// Volumetric heat capacity of the injected fluid, from the reference material.
+// Volumetric heat capacity of the injected fluid.
 static double inflow_capacity(const Param &param)
 {
-    const int m = hydraulic_reference_material(param);
-    return param.mat.fluid_rho0[m] * param.mat.fluid_heat_capacity[m];
+    return param.mat.fluid_rho0 * param.mat.fluid_heat_capacity;
 }
 
 // Fluid injected at a prescribed temperature over [start, stop]: the nodal
@@ -625,6 +627,7 @@ int explicit_substeps(double dt, double limit, const char *message)
 void update_temperature(const Param &param, const Variables &var,
                         double_vec &temperature, elem_cache &work)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Temperature, var, 0.0)) return;
 #endif
@@ -682,6 +685,7 @@ void ShearHeatReport::warn(int step)
 
 void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
 {
+    MARK_CALL(var);
     if (!var.pending_shear_heat) return;
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::ShearHeat, var)) {
@@ -731,6 +735,7 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
 
 void update_strain_rate(const Variables& var, tensor_t& strain_rate)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::StrainRate, var, 0.0)) return;
 #endif
@@ -930,6 +935,7 @@ static void apply_highpass_damping(const Variables& var, array_t& force)
 // after update_velocity.
 void update_highpass_mean(Variables& var)
 {
+    MARK_CALL(var);
     if (!var.vel_highpass_mean) return;
     const double w = -std::expm1(-var.dt / var.highpass_averaging_time);
     array_t& vm = *var.vel_highpass_mean;
@@ -1009,6 +1015,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                   elem_cache& tmp_result, array_t* force_undamped, double displacement_dt, bool damp_force,
                   array_t* node_force_magnitude)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Force, var, 0.0)) return;
 #endif
@@ -1019,7 +1026,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     PROFILE_RANGE(__FUNCTION__);
 
 #ifndef ACC
-    #pragma omp parallel default(none) shared(var,param,force,force_residual,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
+    #pragma omp parallel default(none) shared(var,param,force,tmp_result,node_force_magnitude) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,partial)
 #endif
     {
 #ifndef ACC
@@ -1087,8 +1094,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 double magnitude[NDIMS] = {};
                 ArrayAccessor f = force[n];
                 f = 0;
-                ArrayAccessor f_residual = force_residual[n];
-                f_residual = 0;
                 const int npatch = var.support.size(n);
                 const int* patch = var.support.patch(n);
                 const int* lpatch = var.support.local(n);
@@ -1099,7 +1104,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                     {
                         if (node_force_magnitude) magnitude[j] += std::abs(tr[i+NODES_PER_ELEM*j]);
                         f[j] -= tr[i+NODES_PER_ELEM*j];
-                        f_residual[j] = tr[i+NODES_PER_ELEM*j];
                     }
                 }
                 if (node_force_magnitude)
@@ -1112,7 +1116,14 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 
     if (!param.ic.has_body_force_adjustment) apply_stress_bcs_neumann(param, var, force);
     apply_platen_force(param, var, force);
-    apply_platen_force(param, var, force_residual);
+    // The residual is the undamped force, as the PT solver also reports it.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(force, force_residual) firstprivate(mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ne)
+    for (int n=0; n<mpi_ne; ++n)
+        for (int d=0; d<NDIMS; ++d)
+            force_residual[n][d] = force[n][d];
     if (force_undamped) {
         // Same accelerator queue as assembly and damping; the wait below makes
         // both outputs visible to the caller. Constraint projection is separate.
@@ -1169,6 +1180,7 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 
 void update_velocity(const Param& param, const Variables& var, array_t& vel)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Velocity, var, 0.0)) return;
 #endif
@@ -1190,6 +1202,7 @@ void update_velocity(const Param& param, const Variables& var, array_t& vel)
 
 void update_coordinate(const Variables& var, array_t& coord)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Coordinate, var, 0.0)) return;
 #endif
@@ -1258,6 +1271,7 @@ namespace {
 void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
                    double dt)
 {
+    MARK_CALL(var);
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Rotation, var, dt)) return;
 #endif

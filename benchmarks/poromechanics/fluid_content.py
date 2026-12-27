@@ -98,7 +98,7 @@ def configuration(h, dt, duration, method, scaling, inflow):
     cfg['bc'].update(vbc_z1='0', hbc_z1='2', hbc_z0='3', hbc_val_z0=repr(-inflow), stress_val_z1='0')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false',
                      pore_pressure_option='2', pore_pressure_value='0')
-    set_material_options(cfg, PROPS, rho0='[2650]', fluid_rho0='[1000]', fluid_alpha='[0]', alpha='[0]')
+    set_material_options(cfg, PROPS, rho0='[2650]', fluid_rho0='1000', fluid_alpha='0', alpha='[0]')
     return cfg
 
 

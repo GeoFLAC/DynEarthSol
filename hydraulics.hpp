@@ -20,9 +20,9 @@ inline double fluid_density(double rho0, double beta, double alpha, double p, do
 }
 
 #pragma acc routine seq
-inline double fluid_density(const MatProps &mat, int e, double p, double t, double t0)
+inline double fluid_density(const MatProps &mat, double p, double t, double t0)
 {
-    return fluid_density(mat.rho_fluid_reference(e),mat.beta_fluid(e),mat.alpha_fluid(e),p,t,t0);
+    return fluid_density(mat.rho_fluid_reference(),mat.beta_fluid(),mat.alpha_fluid(),p,t,t0);
 }
 
 // phi*fluid + (alpha - phi)*solid: a fluid and a grain property weighted by
@@ -121,14 +121,14 @@ inline bool biot_porosity_valid(const MatProps &mat, int e, double phi)
 // The saved porosity is anchored at the mean equivalent pressure. The
 // nodal mass uses the liquid pressure for density and saturation.
 #pragma acc routine seq
-inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, double t0,
+inline FluidState fluid_state_at_density(const MatProps &mat, int e, double p, double t, double density,
                               double phi, double reference_p, double reference_t,
                               double volume_strain, double recovery, double reference_strain,
                               const RetentionPoint *shared = nullptr)
 {
     const double alpha = mat.existing_biot(e);
-    const double beta_s = mat.beta_mineral(e), beta_f = mat.beta_fluid(e);
-    const double alpha_s = mat.alpha_solid(e), alpha_f = mat.alpha_fluid(e);
+    const double beta_s = mat.beta_mineral(e), beta_f = mat.beta_fluid();
+    const double alpha_s = mat.alpha_solid(e), alpha_f = mat.alpha_fluid();
     // A pure cell needs one retention evaluation for both the load
     // derivative and the water content, even inside a mass inverse.
     double load_p = p, dload = 1, sat = 1, derivative = 0, effective = 1;
@@ -148,7 +148,6 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
     }
     const double increment = -volume_strain-beta_s*(load_p-reference_p)+
                              alpha_s*(t-reference_t)+recovery;
-    const double density = fluid_density(mat,e,p,t,t0);
     double next = 0, coupling = 0;
     if (alpha != 0) {
         if (mat.evolving_frame()) {
@@ -178,7 +177,8 @@ inline FluidState fluid_state(const MatProps &mat, int e, double p, double t, do
                               double phi, double reference_p, double reference_t,
                               double volume_strain = 0, double recovery = 0)
 {
-    return fluid_state(mat,e,p,t,t0,phi,reference_p,reference_t,volume_strain,recovery,mat.strain_at(e));
+    const double density = fluid_density(mat,p,t,t0);
+    return fluid_state_at_density(mat,e,p,t,density,phi,reference_p,reference_t,volume_strain,recovery,mat.strain_at(e));
 }
 
 // Compliance for the recorded mean total stress: in-plane mean in 2D,
@@ -216,11 +216,11 @@ inline int hydraulic_reference_material(const Param &param)
 inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e, double phi)
 {
     if (mat.evolving_frame()) phi = mat.existing_porosity(e);
-    const double base = pore_weighted(phi,mat.host_coupling(e),mat.beta_fluid(e),mat.beta_mineral(e));
+    const double base = pore_weighted(phi,mat.host_coupling(e),mat.beta_fluid(),mat.beta_mineral(e));
     const double open = mat.created_porosity(e);
     if (!open) return base;
     const auto frame = mat.pore_frame(e);
-    return base+pore_weighted(open,mat.opened_biot(e,open),mat.beta_fluid(e),frame.beta);
+    return base+pore_weighted(open,mat.opened_biot(e,open),mat.beta_fluid(),frame.beta);
 }
 
 // Fluid part phi/K_f of the inverse Biot modulus. With
@@ -229,7 +229,7 @@ inline double hydraulic_inverse_biot_modulus(const MatProps &mat, int e, double 
 #pragma acc routine seq
 inline double hydraulic_fluid_storage(const MatProps &mat, int e, double phi)
 {
-    return phi * mat.beta_fluid(e);
+    return phi * mat.beta_fluid();
 }
 
 // Temperature baseline belongs to the physical step, not to constitutive trials.
@@ -264,9 +264,9 @@ struct HydraulicHead {
 inline HydraulicHead hydraulic_head(const Param &param, const Variables &var, int e)
 {
     HydraulicHead head{};
-    head.weight = var.mat->rho_fluid_reference(e) * param.control.gravity;
+    head.weight = var.mat->rho_fluid_reference() * param.control.gravity;
     if (!hydraulic_buoyancy(param) || head.weight == 0) return head;
-    const double alpha = var.mat->alpha_fluid(e);
+    const double alpha = var.mat->alpha_fluid();
     if (alpha == 0) return head;
     head.buoyant = true;
     head.buoy = alpha * head.weight;
@@ -365,6 +365,12 @@ inline bool hydraulic_strain_form(const Param &param)
     return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
 }
 
+// This step exchanges sediment with the water inventory after Darcy flow.
+inline bool has_surface_exchange(const Param &param)
+{
+    return param.control.fluid_mass_option == 1 && param.control.surface_process_option == 1;
+}
+
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)
 {
     // Pure viscosity also has an explicit momentum diffusion limit.
@@ -399,7 +405,7 @@ inline double hydraulic_storage(const Param &param, const MatProps &mat, int e)
 #pragma acc routine seq
 inline double hydraulic_mobility(const MatProps &mat, int e)
 {
-    return mat.perm(e) / mat.mu_fluid(e);
+    return mat.perm(e) / mat.mu_fluid();
 }
 
 // Apply retention at the corners before averaging the skeleton load.
@@ -431,9 +437,9 @@ inline FluidState nodal_fluid_state(const Variables &var, int e, int n, double p
             state.opened_water = pore*(*var.water_saturation_in_new_pores)[n];
             state.water_fraction += state.opened_water;
             const double coupling = var.mat->opened_biot(e,pore);
-            state.pressure_slope += state.density*pore_weighted(pore,coupling,var.mat->beta_fluid(e),frame.beta);
+            state.pressure_slope += state.density*pore_weighted(pore,coupling,var.mat->beta_fluid(),frame.beta);
             state.temperature_slope -= state.density*(*var.water_saturation_in_new_pores)[n]*
-                pore_weighted(pore,coupling,var.mat->alpha_fluid(e),var.mat->alpha_solid(e));
+                pore_weighted(pore,coupling,var.mat->alpha_fluid(),var.mat->alpha_solid(e));
         }
     }
     return state;
@@ -482,7 +488,7 @@ inline double hydraulic_diffusivity(const Param &param, const MatProps &mat, int
 inline double hydraulic_bulk_density(const MatProps &mat, int e, double sat = 1)
 {
     const double phi = mat.phi(e);
-    return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference(e) * (phi * sat);
+    return mat.rho(e) * (1 - phi) + mat.rho_fluid_reference() * (phi * sat);
 }
 
 // Owned nodal solid mass and actual fluid content determine physical weight.
@@ -1054,7 +1060,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
 // the same pressure. Before stores the material weights by element.
 void check_saturation_phase_change(const Variables &var, const double_vec &before);
 void update_old_mean_stress(const Param &param, const Variables &var,
-                           tensor_t &stress, double_vec &old_mean_stress);
+                           const tensor_t& stress, double_vec &old_mean_stress);
 
 // pending_pressure_drop is the negative pressure change across one physical interval.
 // hydraulic_strain_form selects the pressure order. tdot and tmp_result
@@ -1062,6 +1068,6 @@ void update_old_mean_stress(const Param &param, const Variables &var,
 void update_pore_pressure(const Param &param, const Variables &var,
                          double_vec &ppressure, double_vec &pending_pressure_drop,
                          double_vec &tdot, elem_cache &tmp_result,
-                         tensor_t &stress, double_vec &old_mean_stress);
+                         const tensor_t &stress, const double_vec &old_mean_stress);
 
 #endif
