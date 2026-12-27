@@ -711,9 +711,9 @@ static void declare_parameters(opt::Registry &cfg,
          "without damping.\n")
 
         ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
-         "Let each region of the mesh take its own explicit steps. Isothermal Darcy flow then uses local clocks, "
-         "stabilized stages and an exponential pressure update where they cost less, and explicit finite-density "
-         "flow with fixed_dt=0 no longer caps the mechanics step by hydraulic diffusion.")
+         "Enable optional local explicit stepping where supported (off by default). Isothermal Darcy flow can use "
+         "local clocks, stabilized stages and exponential pressure updates when cheaper. With local stepping "
+         "enabled, explicit finite-density flow and fixed_dt=0 are not capped by the global hydraulic diffusion limit.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -855,11 +855,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Remeshing transfers pore volume by overlap. Linear storage conserves fluid content "
          "on each connected remeshing patch.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier),
-         "Hydraulic diffusion limit on the mechanics step, at least 1: 1 (default) uses the global estimate, "
-         "larger integers multiply it, or the elementwise estimate with control.local_time_stepping. "
-         "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
-         "With control.local_time_stepping, explicit finite-density flow and fixed_dt=0, "
-         "omitting it lets explicit mechanics choose the interval without a diffusion cap. "
+         "1 (default) applies the global hydraulic diffusion limit. Values above 1 multiply it, or the "
+         "elementwise limit with control.local_time_stepping; they require hydraulic diffusion and fixed_dt=0. "
+         "Omit this key for automatic hydraulic timing only with local_time_stepping, explicit finite-density "
+         "coupling and fixed_dt=0; otherwise omission keeps the global limit. Entered values must be at least 1. "
          "The pressure solver uses its assembled diffusion limit to choose its substep count. "
          "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
          "Check coupling accuracy during rapid transients by reducing the multiplier or timestep.")
@@ -3371,7 +3370,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             p.control.hydraulic_dt_multiplier = automatic ? 0 : 1;
         } else if (p.control.hydraulic_dt_multiplier < 1) {
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier must be at least 1. "
-                "Omit it with control.local_time_stepping for the automatic interval.");
+                "Omit it for automatic timing with local stepping, explicit finite-density coupling and fixed_dt=0.");
         }
         if (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion)
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires hydraulic diffusion.");
