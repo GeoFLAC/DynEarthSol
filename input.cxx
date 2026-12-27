@@ -873,6 +873,8 @@ static void declare_parameters(opt::Registry &cfg,
          "from the start that ic.porosity_option and ic.pore_pressure_option set. The fluid flows by Darcy's law "
          "with the permeability of model 3 (mat.permeability_evolution_option) through the sides that bc.hbc_* open, "
          "in substeps (control.hydraulic_dt_multiplier). The volume strain of the solid opens and closes the pores. "
+         "The dataset 'liquid balance' holds what the liquid volume has gained since the start: through each side (x0, "
+         "x1, y0, y1, z0, z1), by expansion, with the pores of deposits, and from porosities below zero, set to zero. "
          "Known limits: the fluid does not load the solid. Below a porosity of 0.001 an element stores fluid as at "
          "0.001, so the strain of rock almost without pores gives it a pressure without a physical meaning, which the "
          "elements around it feel. It requires mat.biot_coeff = 1 "

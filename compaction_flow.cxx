@@ -22,6 +22,7 @@ enum ElementSlot {
     slot_conductance = NODES_PER_ELEM,  // volume * permeability / fluid viscosity
     slot_storage,                       // porosity * fluid compressibility
     slot_reference,                     // reference pressure at the centroid
+    slot_start,                         // fluid pressure at the start of the step
     slot_relief,                        // outflow of the element by its own excess, in m^3/s
     element_slots
 };
@@ -38,6 +39,7 @@ enum NodeSlot {
     node_surface,       // the potential that the open surface holds; elsewhere the largest double
     node_side_loss,     // through the sides of prescribed flux, in m^3/s
     node_held,          // 1 if the surface takes what the part of the node gives, else 0
+    node_drained,       // through the open surface during the step, in m^3
     node_slots
 };
 static_assert(std::is_same_v<flow_cache, Array2D<double,node_slots>>, "flow_nodes has another number of slots");
@@ -159,8 +161,9 @@ void set_flow_weights(const Variables &var)
 
 // What stays the same during the substeps: the mesh, the reference pressure on it, the material, the strain rate
 // and what passes the sides of prescribed flux. The reference leaves the relief of the surface out, as only its
-// gradient matters. duration: of the step, which ends at the time of the run.
-void start_flow(const Param &param, const Variables &var, double duration)
+// gradient matters. duration: of the step, which ends at the time of the run. outflow: of each such side, in
+// m^3/s.
+void start_flow(const Param &param, const Variables &var, double duration, double *outflow)
 {
     const double viscosity = param.mat.fluid_visc;
     const double fluid_weight = param.mat.fluid_rho0 * param.control.gravity;
@@ -179,6 +182,7 @@ void start_flow(const Param &param, const Variables &var, double duration)
         node[node_surface] = open_top && ((*var.bcflag)[n] & BOUNDZ1) ?
             top_pressure + loading_water_pressure(param, z) + fluid_weight * z : std::numeric_limits<double>::max();
         node[node_side_loss] = 0;
+        node[node_drained] = 0;
     }
 
 #ifndef ACC
@@ -192,12 +196,14 @@ void start_flow(const Param &param, const Variables &var, double duration)
         tr[slot_conductance] = (*var.volume)[e] * var.mat->perm(e) / viscosity;
         tr[slot_storage] = fluid_storage(var, e);
         tr[slot_reference] = ref_pressure(param, center[NDIMS-1]);
+        tr[slot_start] = (*var.fluid_pressure)[e];
         (*var.etmp)[e] = tr[slot_conductance] * steepest_square(var, e);
     }
     set_flow_weights(var);
     #pragma acc wait
 
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
+        outflow[side] = 0;
         if (param.bc.hbc_type[side] != hbc_outward_flux) continue;
         for (const auto &face : *var.bfacets[side]) {
             int nodes[NODES_PER_FACET];
@@ -205,6 +211,7 @@ void start_flow(const Param &param, const Variables &var, double duration)
                 nodes[j] = (*var.connectivity)[face.first][NODE_OF_FACET[face.second][j]];
             const double passes = boundary.value[side] * compute_facet_measure(var.coord->view_const(nodes));
             for (int n : nodes) (*var.flow_nodes)[n][node_side_loss] += passes / NODES_PER_FACET;
+            outflow[side] += passes;
         }
     }
 }
@@ -321,6 +328,7 @@ void update_fluid_pressure(const Variables &var, double dt)
     for (int n = 0; n < var.nnode; ++n) {
         flow_cache::Accessor node = (*var.flow_nodes)[n];
         node[node_held] = node[node_potential] == node[node_surface] && node[node_loss] < 0;
+        if (node[node_held] != 0) node[node_drained] -= node[node_loss] * dt;
     }
 
 #ifndef ACC
@@ -391,26 +399,45 @@ void advance_compaction_flow(const Param &param, const Variables &var)
 
     const int nsub = explicit_substeps(var.dt, compaction_flow_step_limit(param, var),
                                        "Compaction flow needs too many substeps: reduce control.fixed_dt.");
-    start_flow(param, var, var.dt);
+    double outflow[nbdrytypes_hydro];
+    start_flow(param, var, var.dt, outflow);
     for (int i = 0; i < nsub; ++i) {
         update_flow(var);
         update_fluid_pressure(var, var.dt / nsub);
     }
     #pragma acc wait
 
-    // The solid takes up no fluid, so its volume strain is the change of the pores.
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int e = 0; e < var.nelem; ++e)
-        (*var.porosity)[e] = std::max((*var.porosity)[e] + (*var.edvoldt)[e] * var.dt, 0.);
+    // The solid takes up no fluid, so its volume strain is the change of the pores. The sums are serial, so
+    // that they do not depend on the number of threads.
+    double_vec &balance = *var.liquid_balance;
+    for (int side = 0; side < nbdrytypes_hydro; ++side) balance[liquid_inflow + side] -= outflow[side] * var.dt;
+    for (int n = 0; n < var.nnode; ++n) balance[liquid_inflow + iboundz1] -= (*var.flow_nodes)[n][node_drained];
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstElemCacheAccessor tr = (*var.tmp_result)[e];
+        const double volume = (*var.volume)[e];
+        balance[liquid_expansion] -= tr[slot_storage] * ((*var.fluid_pressure)[e] - tr[slot_start]) * volume;
+        double &porosity = (*var.porosity)[e];
+        porosity += (*var.edvoldt)[e] * var.dt;
+        if (porosity < 0) {
+            balance[liquid_floor] -= porosity * volume;
+            porosity = 0;
+        }
+    }
 }
 
-void keep_liquid_volume(const Variables &var)
+double top_liquid_volume(const Variables &var, const double_vec &volume)
+{
+    #pragma acc wait
+    double sum = 0;
+    for (int e : *var.top_elems) sum += (*var.porosity)[e] * volume[e];
+    return sum;
+}
+
+void keep_liquid_volume(const Variables &var, double before)
 {
     MARK_CALL(var);
     // volume_old: what each element had before the move, scaled by its growth in the surface processes.
+    (*var.liquid_balance)[liquid_deposition] += top_liquid_volume(var, *var.volume_old) - before;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var)
 #endif
@@ -421,7 +448,8 @@ void keep_liquid_volume(const Variables &var)
 
 void compaction_darcy_flux(const Param &param, const Variables &var, array_t &flux)
 {
-    start_flow(param, var, 0);
+    double outflow[nbdrytypes_hydro];
+    start_flow(param, var, 0, outflow);
     update_flow(var);
     #pragma acc wait
     for (int e = 0; e < var.nelem; ++e) {

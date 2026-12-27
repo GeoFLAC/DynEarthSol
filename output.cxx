@@ -1003,6 +1003,7 @@ static void write_pore_fields(HDF5Output &bin, const Param &param, const Variabl
         bin.write_cell_array(*var.porosity, "porosity");
     if (var.fluid_pressure) {
         bin.write_cell_array(*var.fluid_pressure, "fluid pressure");
+        bin.write_aux_array(*var.liquid_balance, "liquid balance");
         double_vec perm(var.nelem);
         for (int e = 0; e < var.nelem; ++e) perm[e] = var.mat->perm(e);
         bin.write_cell_array(perm, "permeability");

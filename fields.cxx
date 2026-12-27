@@ -63,6 +63,7 @@ static void allocate_pore_fields(const Param &param, Variables &var, bool saved_
     }
     if (param.control.is_compaction_flow()) {
         var.fluid_pressure = new double_vec(e, 0);
+        var.liquid_balance = new double_vec(nliquid_balance, 0);
         var.flow_nodes = new flow_cache(n);
         var.flow_weights = new flow_weight_cache(e);
     }

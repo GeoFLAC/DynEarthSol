@@ -1017,10 +1017,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.radiogenic_source, "radiogenic source");
         read_pending_shear_heat(bin, var);
         bin.read_array(*var.ppressure, "pore pressure");
-        if (var.fluid_pressure)
+        if (var.fluid_pressure) {
             read_required(bin, *var.fluid_pressure, "fluid pressure",
                           "The frame holds no fluid pressure, as its run had no compaction flow.",
                           "Invalid fluid pressure in the restart frame.", finite_pore_value);
+            bin.read_array(*var.liquid_balance, "liquid balance");
+        }
         if (!var.matrix_pressure && bin.has_array("matrix pressure"))
             die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
         if (param.control.has_hydraulic_diffusion) {
@@ -1430,6 +1432,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
 #endif
     if (var.pore_strain && param.control.surface_process_option != 0)
         surface_pores.resize(2 * var.ntop_elems);
+    const double top_liquid = var.fluid_pressure ? top_liquid_volume(var, *var.volume) : 0;
     {
         // Surface processes are timed whole: under MPI, with the boundary gather below
         // and the op's own gather to rank zero and redistribution.
@@ -1457,7 +1460,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
     }
 
     if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);
-    if (var.fluid_pressure) keep_liquid_volume(var);
+    if (var.fluid_pressure) keep_liquid_volume(var, top_liquid);
 
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
     if (deposits_fractions || (var.steps != 0 && can_deposit(param, var, var.steps))) {

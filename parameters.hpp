@@ -46,7 +46,7 @@ using tensor_t = Array2D<double,NSTR>;
 using shapefn = Array2D<double,NODES_PER_ELEM>;
 using regattr_t = Array2D<double,1>;
 using elem_cache = Array2D<double,NODES_PER_ELEM*3>;
-using flow_cache = Array2D<double,6>;
+using flow_cache = Array2D<double,7>;
 using flow_weight_cache = Array2D<double,NODES_PER_ELEM+1>;
 
 using conn_t = Array2D<int,NODES_PER_ELEM>;
@@ -1281,6 +1281,7 @@ struct Variables {
     // Element fluid pressure of compaction flow [Pa], positive in compression. Null otherwise: the
     // nodal ppressure belongs to the Biot model, which compaction flow excludes.
     double_vec *fluid_pressure = nullptr;
+    double_vec *liquid_balance = nullptr;       // its gains by cause since the start, enum LiquidBalance
     flow_cache *flow_nodes = nullptr;           // scratch of its step at the nodes
     flow_weight_cache *flow_weights = nullptr;  // and in the elements
     double_vec *pending_pressure_drop = nullptr; // previous minus current pore pressure

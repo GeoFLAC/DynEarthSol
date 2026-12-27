@@ -49,7 +49,7 @@ COMPACTION_FLOW = {
                 percolation_threshold=f'[{THRESHOLD}]'),
 }
 ELEMENT_FIELDS = ('porosity', 'fluid pressure', 'permeability')
-OWN_FIELDS = ELEMENT_FIELDS
+OWN_FIELDS = ELEMENT_FIELDS + ('liquid balance',)
 
 
 def solid(ndims, name):
