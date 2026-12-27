@@ -829,6 +829,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   when the plane-strain field exists.
 - Depositing initially intact sediment on a porous surface now keeps
   hydraulic communication consistent across MPI partitions.
+- Fixed-mesh finite-density MPI starts now use the current total-strain halo
+  when computing the initial solid inventory after PT equilibration.
 - Nearly closed, liquid-filled pores retain small plastic dilation increments
   that can control the pressure response during undrained shear.
 - In a mixture of saturated rock and vented openings, plastic heating uses
