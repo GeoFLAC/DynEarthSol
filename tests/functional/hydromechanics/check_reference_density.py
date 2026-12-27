@@ -31,7 +31,7 @@ def initial_loading(exe, output, gravity):
     del cfg['mat']['biot_coeff']
     cfg['mat'].update(num_materials='2', mattype_ref='1', bulk_modulus='[1e7, 2e9]',
                       shear_modulus='[1e7, 1.5e9]',
-                      fluid_rho0='[1000, 1200]', fluid_bulk_modulus='[2.17e9, 2e9]',
+                      fluid_rho0='1200', fluid_bulk_modulus='2e9',
                       bulk_modulus_s='[37e9, 5e9]')
     output.mkdir()
     model = run_model(exe, output, cfg, 'loading')
@@ -65,7 +65,7 @@ def viscous_equilibrium(exe, output, dim, gravity):
     else:
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='12000')
     cfg['mat'].update(rheology_type='viscous', is_plane_strain=str(dim == 2).lower(),
-                      biot_coeff='[0.6]', fluid_rho0='[1200]', hydraulic_perm='[1e-14]',
+                      biot_coeff='[0.6]', fluid_rho0='1200', hydraulic_perm='[1e-14]',
                       alpha='[0]', min_viscosity='1e6', max_viscosity='1e6')
     model = run_model(exe, output, cfg, 'fresh')
     assert model.ndims == dim and model.frames == [0, 1, 2, 3]
@@ -101,7 +101,7 @@ def main():
     summary = dict(executable=str(exe), executable_sha256=digest(exe), cases={})
     for density, head in ((800, 0), (1200, 0), (1200, .5)):
         cfg = read_config(ROOT / 'tests/functional/pt_hydrostatic_equilibrium.cfg')
-        cfg['mat']['fluid_rho0'] = f'[{density}]'
+        cfg['mat']['fluid_rho0'] = repr(density)
         cfg['control']['gravity'] = '10'
         name = f'rho-{density}'
         if head:
