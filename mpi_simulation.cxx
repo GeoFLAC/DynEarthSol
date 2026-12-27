@@ -1111,9 +1111,10 @@ struct MpiSimulation::Impl {
         return fields;
     }
 
-    // Correct each rank's surface elements for their growth by the surface move, restore their
-    // volumes and share the corrected element fields: the ghost rows get the restored volume
-    // of their owners. The caller saves the top volumes before the move.
+    // Correct each rank's surface elements for their growth by the surface move and share the
+    // corrected element fields with the ghost rows. Without finite-density water, the volumes
+    // go back to those the caller saved before the move. Finite-density water keeps the moved
+    // volumes, which the surface exchange reads.
     void correct_surface() {
         Variables& var = local;
         if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);

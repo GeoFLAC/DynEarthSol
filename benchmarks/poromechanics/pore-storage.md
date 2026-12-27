@@ -705,8 +705,11 @@ the step first deforms the skeleton and advances Darcy flow. Surface
 diffusion then removes or adds material at the local pressure and temperature.
 Only deformation enters the Biot volume increment. Erosion exports the
 local mixture. Incoming sediment has its initial porosity and no history of
-plastic opening. In a growing element, multiply the previous opening fraction
-by $V_{\rm before}/V_{\rm after}$ to preserve the volume of existing openings.
+plastic opening. Surface diffusion conserves bulk volume, not solid mass.
+Where the sediment porosity differs from that of the eroded mixture, the
+domain exchanges solid for water. In a growing element, multiply the
+previous opening fraction by $V_{\rm before}/V_{\rm after}$ to preserve the
+volume of existing openings.
 
 Weight erosion by the material in each shrinking element. Let $w_e$ be
 its pre-transport solid mass and $f_e=\max(0,1-V_{after}/V_{before})$

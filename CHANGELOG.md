@@ -45,8 +45,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   with every RSF rheology ([#137]).
 - Finite-density flow now supports surface diffusion on moving meshes.
   Erosion exports the local water and heat. Deposited sediment enters
-  at local pressure and temperature with its initial porosity. Erosion
-  checks the local solid mass before dividing up the stored inventory.
+  at local pressure and temperature with its initial porosity. With several
+  materials, DES turns on `mesh.conservative_material_remap` and refuses an
+  explicit `false`.
 - Increasing `control.hydraulic_dt_multiplier` above its default of 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
