@@ -89,8 +89,10 @@ $$
 With two constituents, this gives the
 [linear relation between effective coupling and drained modulus](https://sepwww.stanford.edu/data/media/public/docs/sep120/jim2/paper_html/node6.html).
 A common grain modulus gives $\alpha_*=1-K_*/K_s$.
-Equal volumes of rocks with $(K_i,G_i)=(32,24),(16,12)$ GPa give
-$K_*=22.6274$ GPa and $G_*=16.9706$ GPa. Pure materials keep their
+For equal volumes of two rocks with different Poisson ratios,
+$(K_i,G_i)=(32,24),(40,8)$ GPa, the coupled solution gives
+$(K_*,G_*)=(35.7073,13.9915)$ GPa. The two geometric means give
+$(35.7771,13.8564)$ GPa. Pure materials keep their
 input values. Layering or a prescribed transverse isotropy calls for
 a different geometry. The TI stiffness law is unchanged.
 
@@ -99,12 +101,21 @@ minerals by a single equivalent grain compressibility $\beta=(1-\alpha_*)/K_*$.
 For $\Phi_0=\sum_i w_i\phi_{i0}$, the reference saturated storage is
 
 $$
-M_*^{-1}=\sum_i w_i\phi_{i0}/K_{f,i}+(\alpha_*-\Phi_0)\beta.
+M_*^{-1}=\Phi_0/K_f+(\alpha_*-\Phi_0)\beta.
 $$
 
 This is a reduced storage model. It does not resolve separate grain
 pressures or the full set of poroelastic localization coefficients.
-A finite-density calculation requires a common liquid.
+All rocks share one liquid. Its bulk modulus $K_f$, reference density,
+expansivity, specific heat and viscosity are scalars. At a given pressure
+and temperature the density is the same on either side of an interface.
+Porosity, permeability and the retention curve still belong to the rock.
+
+The mechanical model requires a load-bearing frame. The pressure solve
+can evaluate the zero-stiffness endpoint as a trial state. At the end of
+finite-density transport, `frame_valid()` rejects a state at or beyond
+the rigidity limit before the next mechanical time step and mass scaling.
+The model does not continue as a suspension.
 
 For an evolving frame, let $u_i$ denote each material's existing pore
 fraction along its own strain path. Use the same reduced strain $y$

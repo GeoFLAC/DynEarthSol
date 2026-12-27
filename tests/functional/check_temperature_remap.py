@@ -247,7 +247,7 @@ def temperature_configuration(dim, case, expanding, saturated, adiabatic):
         cfg['control']['has_hydraulic_diffusion'] = 'true'
         cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2', pore_pressure_value='0')
         cfg['bc'].update(tbc_z0='1', tbc_val_z0='273')
-        cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='[1000]', fluid_heat_capacity='[4180]')
+        cfg['mat'].update(hydraulic_perm='[0]', fluid_rho0='1000', fluid_heat_capacity='4180')
     return cfg
 
 

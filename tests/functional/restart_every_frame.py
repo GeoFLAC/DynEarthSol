@@ -394,7 +394,7 @@ def check_direct_revision(executable, cfg, output, timeout, later):
                restarting_from_modelname=str(output / 'direct-converted' / 'direct'), **restart) == 0
     for name in ('direct1', 'direct2'):   # direct and converted: both say where the support comes from
         assert "takes the support below this frame's surface" in (output / (name + '.log')).read_text(), name
-    assert "takes the support below" not in (output / 'tosplit.log').read_text()   # a 5.2 frame with its record
+    assert "takes the support below" not in (output / 'tosplit.log').read_text()   # a frame with its record
     # A frame with a marker file of restart revision 0, which no build after it restarts directly.
     shutil.copyfile(output / 'split.save.000001.vtkhdf', output / 'oldmarker.save.000001.vtkhdf')
     shutil.copyfile(output / 'split.marker.000001.vtkhdf', output / 'oldmarker.marker.000001.vtkhdf')
