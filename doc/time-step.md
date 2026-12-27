@@ -49,6 +49,28 @@ Three cadences therefore exist: every step, every 10 steps (the "slow" updates: 
 changes and, when no other branch has chosen it, the next time step), and every quality
 check (surface marker correction, remeshing and the end of an averaging window).
 
+### Time-step controls
+
+The global-step path remains the default. `control.local_time_stepping` defaults to
+`false`; enabling it adds local clocks or substeps only to eligible stages. Local
+updates synchronize at the outer interval, and unsupported source or boundary paths
+keep their existing integration. This option does not select a different solver for
+every process.
+
+| Layer | Input | Role |
+|---|---|---|
+| Mechanical solve | `control.has_PT` | Selects pseudo-transient or physical explicit mechanics. |
+| Outer interval | `control.fixed_dt`, `control.dt_fraction` | A positive `fixed_dt` prescribes the interval. Otherwise DES applies the active limits and `dt_fraction`. |
+| Local integration | `control.local_time_stepping` (default `false`) | Enables local explicit updates where supported. |
+| Wave work limit | `control.local_wave_max_substeps` (default 2) | Sets the local wave-step ceiling from 2 to 4. |
+| Hydraulic timing | `control.hydraulic_dt_multiplier` (default 1) | 1 keeps the global diffusion limit; values above 1 scale the global or elementwise limit. |
+| RSF accuracy | `control.rsf_dtheta_max` (default 0) | Optionally limits aging-law state change per outer interval; it does not enable local stepping. |
+
+Omitting `hydraulic_dt_multiplier` selects automatic coupling only when local
+stepping is enabled, finite-density flow is explicit and `fixed_dt = 0`. An
+entered value of 0 is invalid. The pressure solver still applies its assembled
+stability limit. Detailed formulas and eligibility conditions are given below.
+
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
 fields that each one changes, and for each field the steps in which it can change. A build with
 `fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
