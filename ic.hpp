@@ -15,7 +15,7 @@ void initial_weak_zone(const Param &param, const Variables &var,
                        double_vec &plstrain);
 void initial_temperature(const Param &param, const Variables &var,
                          double_vec &temperature, double_vec &radiogenic_source,
-                         double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, int_vec2D& markers_in_elem);
+                         double &bottom_temperature, MarkerSet &ms, int_vec2D &elemmarkers, const int_vec2D& markers_in_elem);
 
 void initial_friction_coeff(const Param &param, const Variables &var,
                             double_vec &friction_coeff);

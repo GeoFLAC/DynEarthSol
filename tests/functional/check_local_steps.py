@@ -147,7 +147,9 @@ def wave_polynomial(exe, out):
         np.add.at(force, cells, -np.einsum('eij,ekj,e->eki',stress,grad,volume))
         return force/(rho*weights[:,None])
 
-    wave_limit = .5*heights.min()/np.sqrt(bulk/rho)
+    # In this uniform dynamic model the P wave sets the shorter crossing time.
+    p_wave_speed = np.sqrt((bulk + 4*mu/3)/rho)
+    wave_limit = .5*heights.min()/p_wave_speed
     for p in (2,3,4):
         name = f'wave{p}'
         cfg['control'].update(local_time_stepping='true', local_wave_max_substeps=str(p))
