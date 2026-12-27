@@ -539,6 +539,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Porosity);
         OP_NAME(FluidStep);
         OP_NAME(SurfaceExchange);
+        OP_NAME(FluidContent);
         OP_NAME(ShearHeat);
         OP_NAME(StrainRate);
         OP_NAME(Stress);
@@ -1338,6 +1339,9 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::SurfaceExchange:
             hydraulic_step.surface_exchange(param,var);
+            break;
+        case MpiOp::FluidContent:
+            initialize_fluid_content(param,var);
             break;
         case MpiOp::FluidStep:
             hydraulic_step.advance(param, var);
