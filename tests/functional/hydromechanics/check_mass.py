@@ -3508,18 +3508,18 @@ def surface_opening_check(exe, folder, timeout):
     expected_pores[growth] *= (volume_before[growth]/volume_after[growth])[:, None]
     np.testing.assert_allclose(pore_after, expected_pores, rtol=3e-12, atol=3e-14)
 
-    # Surface mixing weights the old material by host solid volume. Created
-    # pores are tracked separately and do not redefine the host pore fraction.
+    # Material fractions describe the solid, so retained rock excludes both
+    # host pores and created pores before incoming sediment is mixed in.
     fraction_name = 'material volume fractions'
     fraction_after = checkpoint_arrays(folder/'surface.save.000001', (fraction_name,))[fraction_name]
     fraction_before = np.zeros((len(conn), 2))
     fraction_before[:, 0] = 1.
     fraction_after = fraction_after.reshape(len(conn), 2)
-    host_porosity = reference.read_field(1, 'porosity')-pore_before.mean(axis=1)
+    porosity = reference.read_field(1, 'porosity')
     expected_fractions = fraction_before.copy()
     added = np.maximum(change, 0.)/volume_after
     for e in np.flatnonzero(growth):
-        kept = fraction_before[e]*(1-host_porosity[e])*(1-added[e])
+        kept = fraction_before[e]*(1-porosity[e])*(1-added[e])
         deposited = (1-.35)*added[e]
         kept[1] += deposited
         expected_fractions[e] = kept/kept.sum()
