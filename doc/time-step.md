@@ -44,6 +44,17 @@ Three cadences therefore exist: every step, every 10 steps (the "slow" updates: 
 changes and, when no other branch has chosen it, the next time step), and every quality
 check (surface marker correction, remeshing and the end of an averaging window).
 
+**Time-step hierarchy.** The existing global-step path is the default:
+`control.local_time_stepping` defaults to `false`. When enabled, eligible stages
+use local clocks or substeps inside a synchronized outer interval; unsupported
+sources and boundary conditions keep their existing path. This switch does not
+replace the solver used by every process. `control.fixed_dt` prescribes the outer
+interval. For explicit finite-density flow, omitting
+`control.hydraulic_dt_multiplier` selects automatic hydraulic timing only when
+local stepping is enabled, coupling is explicit, and `control.fixed_dt = 0`;
+otherwise omission retains the global hydraulic diffusion limit. The following
+sections give the process-specific limits and integration methods.
+
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
 fields that each one changes, and for each field the steps in which it can change. A build with
 `fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
