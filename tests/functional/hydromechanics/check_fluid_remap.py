@@ -71,7 +71,7 @@ def configuration(case, saturation_law=None):
         reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0')
         cfg['mat'].update(biot_coeff='[0.125, 0.375]', bulk_modulus='[7e9, 5e9]',
                           shear_modulus='[3e9, 2e9]', bulk_modulus_s='[8e9]',
-                          fluid_bulk_modulus='[1e12]', hydraulic_perm='[1e-22]')
+                          fluid_bulk_modulus='1e12', hydraulic_perm='[1e-22]')
     if case == 'evolving':
         cfg['control']['porosity_evolution_option'] = '1'
     if case in ('explicit', 'gvs', 'evolving'):
@@ -95,7 +95,7 @@ def configuration(case, saturation_law=None):
         cfg['bc']['stress_val_z1'] = '-5e5'
     if case in ('thermal', 'uncoupled-thermal'):
         cfg['control']['has_thermal_pressurization'] = 'true'
-        cfg['mat'].update(alpha='[3e-5]', fluid_alpha='[2e-4]')
+        cfg['mat'].update(alpha='[3e-5]', fluid_alpha='2e-4')
         cfg['ic'].update(temperature_option='4', temperature_background='273',
                          temperature_anomaly_amplitude='10', temperature_anomaly_xcenter='.5',
                          temperature_anomaly_ycenter='.5', temperature_anomaly_zcenter='-5',
@@ -154,7 +154,7 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, fr
     bulk, shear, alpha = spherical_mixture(fractions if nmat > 1 else [[1.]],
         json.loads(cfg['mat']['bulk_modulus']), json.loads(cfg['mat']['shear_modulus']), alpha_m)
     grain_storage = (alpha-average(phi0_m))*(1-alpha)/bulk
-    fluid_storage = average(phi0_m/json.loads(cfg['mat']['fluid_bulk_modulus']))
+    fluid_storage = average(phi0_m)/float(cfg['mat']['fluid_bulk_modulus'])
     storage = fluid_storage+grain_storage
     feedback = cfg.getboolean('control', 'has_poroelastic_pressure_feedback', fallback=True)
     if not feedback:
@@ -178,7 +178,7 @@ def inventories(model, frame, cfg, *, cell_volumes=None, saturation_law=None, fr
     mobile = float(volume@content) + (frozen_dilatation if frozen_dilatation is not None else 0.)
     if cfg.getboolean('control', 'has_thermal_pressurization', fallback=False):
         expansion = average(json.loads(cfg['mat']['alpha']))
-        fluid_expansion = average(json.loads(cfg['mat']['fluid_alpha']))
+        fluid_expansion = float(cfg['mat']['fluid_alpha'])
         beta = phi*fluid_expansion+(alpha-phi)*expansion
         if not feedback:
             beta -= alpha*bulk*expansion/mean_stress_modulus(dim, bulk, shear)
@@ -477,7 +477,7 @@ def hydrostatic_remap(exe, folder, dim):
     gravity, head, fluid_density = 10., .5, 1200.
     cfg['control']['gravity'] = repr(gravity)
     cfg['ic'].update(pore_pressure_option='0', hydrostatic_head=repr(head))
-    cfg['mat']['fluid_rho0'] = f'[{fluid_density}]'
+    cfg['mat']['fluid_rho0'] = repr(fluid_density)
     model = run_model(exe, folder, cfg, 'flow')
     assert model.ndims == dim
     _, before, after = [r for r in scan_frames(model.modelname) if r['steps'] == 1]
@@ -588,7 +588,7 @@ def hydrostatic_bottom_remap(exe, folder, dim, regular):
     advance, gravity, head, density = .125, 10., .5, 1200.
     cfg['control'].update(gravity=repr(gravity), fixed_dt='1e-6')
     cfg['ic'].update(pore_pressure_option='0', hydrostatic_head=repr(head))
-    cfg['mat'].update(fluid_rho0=f'[{density}]', hydraulic_perm='[1e-12]')
+    cfg['mat'].update(fluid_rho0=repr(density), hydraulic_perm='[1e-12]')
     weight = density * gravity
 
     def pressure_at_z(z):
@@ -619,7 +619,7 @@ def unsaturated_bottom_remap(exe, folder, dim, storage_option=0, *, finite_densi
     cfg['control'].update(gravity=repr(gravity), fixed_dt='1e-6')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(pressure))
     cfg['mat'].update(pore_saturation_options(law))
-    cfg['mat'].update(fluid_rho0=f'[{density}]', pore_saturation_storage_option=str(storage_option))
+    cfg['mat'].update(fluid_rho0=repr(density), pore_saturation_storage_option=str(storage_option))
     cfg['bc'].update(hbc_z0=str(hbc), hbc_val_z0='0')
     if finite_density:
         cfg['control']['fluid_mass_option'] = '1'
@@ -967,7 +967,7 @@ def local_repair_configuration(dim, law, storage_option, thermal, finite_density
     cfg['control'].update(has_moving_mesh=str(finite_density).lower(), has_PT='true')
     if thermal:
         cfg['control'].update(has_thermal_diffusion='true', has_thermal_pressurization='true')
-        cfg['mat'].update(alpha='[0]', fluid_alpha='[2e-4]')
+        cfg['mat'].update(alpha='[0]', fluid_alpha='2e-4')
     if law is not None:
         cfg['mat'].update(pore_saturation_options(law))
         cfg['mat']['pore_saturation_storage_option'] = str(storage_option)
@@ -976,7 +976,7 @@ def local_repair_configuration(dim, law, storage_option, thermal, finite_density
         cfg['control'].update(fluid_mass_option='1', has_darcy_heat_advection='true',
                               has_poroelastic_pressure_feedback='true', is_quasi_static='true')
         cfg['control']['porosity_evolution_option'] = '1'
-        cfg['mat'].update(fluid_heat_capacity='[4180]', therm_cond='[0]')
+        cfg['mat'].update(fluid_heat_capacity='4180', therm_cond='[0]')
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='30000', temperature_option='4',
                          temperature_background='273', temperature_anomaly_amplitude='0')
         reset_boundaries(cfg['bc'], tbc='0')

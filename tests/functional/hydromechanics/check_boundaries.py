@@ -142,7 +142,7 @@ def pressure_datum(exe, output, dim):
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false', pore_pressure_option='2')
     reset_boundaries(cfg['bc'], vbc='3', vbc_val='0', stress_bc='0', hbc='0')
     cfg['bc']['hbc_z0'] = '2'
-    cfg['mat'].update(biot_coeff='[0.6]', fluid_rho0=f'[{density}]', hydraulic_perm='[1e-11]')
+    cfg['mat'].update(biot_coeff='[0.6]', fluid_rho0=repr(density), hydraulic_perm='[1e-11]')
     mat = material_properties(cfg)
     mobility = mat['permeability']/mat['viscosity']
     area = cfg.getfloat('mesh', 'xlength')

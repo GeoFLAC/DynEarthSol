@@ -60,7 +60,7 @@ def config(ndims, pressure, active=True):
             if len(values) == 1: cfg['mat'][key] = json.dumps(values*3)
     cfg['ic']['porosity_by_mattype'] = json.dumps(PHI.tolist())
     cfg['mat'].update(num_materials='3', rho0='[2650,2650,2650]',
-                      fluid_rho0='[1000,1000,1000]', hydraulic_perm=json.dumps(PERM.tolist()), alpha='[0,0,0]',
+                      fluid_rho0='1000', hydraulic_perm=json.dumps(PERM.tolist()), alpha='[0,0,0]',
                       is_plane_strain=str(ndims == 2).lower(), **pore_saturation_options(*LAWS))
     if not active:
         cfg['mat']['pore_saturation_option'] = '[0,0,0]'
