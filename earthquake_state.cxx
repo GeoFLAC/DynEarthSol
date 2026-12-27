@@ -4,6 +4,7 @@
 #include <iostream>
 
 #include "earthquake_state.hpp"
+#include "field_table.hpp"
 #include "mpi_simulation.hpp"
 
 #include "constants.hpp"
@@ -108,17 +109,10 @@ void init_earthquake_state(const Param& param, EarthquakeState& state)
     state.cumulative_moment_by_mat.assign(param.mat.nmat, 0.0);
 }
 
-void update_earthquake_tracking(const Param& param,
-                                const Variables& var,
-                                EarthquakeState& state)
+void update_earthquake_tracking(const Param& param, const Variables& var)
 {
-    const bool has_rsf = (param.mat.rheol_type & MatProps::rh_rsf) != 0;
-    if (!has_rsf) {
-        state.in_earthquake_mode = false;
-        state.allow_earthquake_output = false;
-        return;
-    }
-
+    MARK_CALL(var);
+    EarthquakeState& state = *var.earthquake;
     double max_global_vel_mag, max_plastic_strain_rate;
 #ifdef USEMPI
     if (!var.mpi || !var.mpi->metrics(var, max_global_vel_mag, max_plastic_strain_rate))

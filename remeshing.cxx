@@ -14,6 +14,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "field_table.hpp"
+#include "monitor.hpp"
 #include "mpi_simulation.hpp"
 
 #include "barycentric-fn.hpp"
@@ -7369,13 +7370,21 @@ void restore_fluid_and_inertia(const Param &param, Variables &var, RemeshScratch
     var.dt = compute_dt(param, var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
 
-    if (!var.fixed_stress_buffer) fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
+    if (!var.fixed_stress_buffer) {
+        // After compute_mass(), whose pressure storage it reads.
+        fluid_remap.restore(param, var, *var.ntmp, rs.inlet_pressure);
+        // With inertia, the mass of partly saturated pores follows the restored pressure.
+        if (!param.control.is_quasi_static && any_partial_saturation(param))
+            compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass, *var.nodal_pressure_storage,
+                         *var.ymass, *var.tmp_result, /*rebuild_hydraulics=*/false);
+    }
 }
 
 void restore_remesh_output(const Param &param, Variables &var)
 {
-    if (param.sim.has_output_during_remeshing) {
+    if (writes_after_remesh(param)) {
         update_strain_rate(var, *var.strain_rate);
+        if (param.mat.rheol_type & MatProps::rh_viscous) update_viscosity(var, *var.viscosity);
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
     }
 
