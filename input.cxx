@@ -734,6 +734,10 @@ static void declare_parameters(opt::Registry &cfg,
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
 
+        ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
+         "Let each region of the mesh take its own explicit steps. Isothermal Darcy flow then uses local clocks, "
+         "stabilized stages and an exponential pressure update where they cost less, and explicit finite-density "
+         "flow with fixed_dt=0 no longer caps the mechanics step by hydraulic diffusion.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -875,11 +879,11 @@ static void declare_parameters(opt::Registry &cfg,
          "Remeshing transfers pore volume by overlap. Linear storage conserves fluid content "
          "on each connected remeshing patch.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier),
-         "Defaults to 0 for explicit finite-density flow with fixed_dt=0, otherwise 1. "
-         "Hydraulic diffusion limit on the mechanics step: 1 uses the global estimate, "
-         "larger integers multiply the elementwise estimate, 0 lets explicit mechanics "
-         "choose the interval without a diffusion cap. "
-         "Values other than 1 require control.fixed_dt=0 and hydraulic diffusion. "
+         "Hydraulic diffusion limit on the mechanics step, at least 1: 1 (default) uses the global estimate, "
+         "larger integers multiply it, or the elementwise estimate with control.local_time_stepping. "
+         "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
+         "With control.local_time_stepping, explicit finite-density flow and fixed_dt=0, "
+         "omitting it lets explicit mechanics choose the interval without a diffusion cap. "
          "The pressure solver uses its assembled diffusion limit to choose its substep count. "
          "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
          "Check coupling accuracy during rapid transients by reducing the multiplier or timestep.")
@@ -3422,16 +3426,15 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.dt_fraction < 0 || p.control.dt_fraction > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.dt_fraction must be between 0 and 1.");
         }
+        // Zero is internal: the automatic interval of local time stepping.
         if (!vm.count("control.hydraulic_dt_multiplier")) {
-            const bool adaptive = p.control.fluid_mass_option == 1 &&
-                                  hydraulic_explicit_coupling(p) && p.control.fixed_dt == 0;
-            p.control.hydraulic_dt_multiplier = adaptive ? 0 : 1;
+            const bool automatic = p.control.local_time_stepping && p.control.fluid_mass_option == 1 &&
+                                   hydraulic_explicit_coupling(p) && p.control.fixed_dt == 0;
+            p.control.hydraulic_dt_multiplier = automatic ? 0 : 1;
+        } else if (p.control.hydraulic_dt_multiplier < 1) {
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier must be at least 1. "
+                "Omit it with control.local_time_stepping for the automatic interval.");
         }
-        if (p.control.hydraulic_dt_multiplier < 0)
-            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier must be nonnegative.");
-        if (p.control.hydraulic_dt_multiplier == 0 &&
-            (!hydraulic_explicit_coupling(p) || p.control.fixed_dt != 0.0))
-            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier=0 requires explicit hydraulic coupling and control.fixed_dt=0.");
         if (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion)
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires hydraulic diffusion.");
         if (p.control.hydraulic_dt_multiplier > 1 && p.control.fixed_dt != 0.0)
