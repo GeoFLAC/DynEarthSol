@@ -444,7 +444,8 @@ step of section 2.1.2 follow the slip, so one run covers interseismic loading an
 Prescribed fault slip (`slip_source.slip_option`) adds an eigenstrain to a band of elements.
 Only the remainder of the strain increment loads the stress.
 
-On fixed meshes local steps can also resolve the aging law. Compare
+With `control.local_time_stepping` enabled on a fixed mesh, the same local wave
+partition can resolve the aging law. Compare
 $H$ with each element's state limit. In fast elements only, take two
 half increments of state and stress at the same slip rate. Apply the
 Duvaut–Lions weight with the duration of each return. Sum the two
