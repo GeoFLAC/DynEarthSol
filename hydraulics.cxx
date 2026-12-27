@@ -3001,7 +3001,8 @@ void HydraulicStep::surface_exchange(const Param &param, Variables &var)
         double sums[] = {water,heat};
         mpi->sum(sums,2);
         water = sums[0]; heat = sums[1];
-        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1}});
+        mpi->exchange(MpiEntity::Node, {{var.solid_mass->data(),1},{var.solid_capacity->data(),1},
+                                        {var.volume_n->data(),1}});
     }
 #endif
     // Include sediment exchange in both the storage change and net boundary input.
@@ -3196,6 +3197,7 @@ void HydraulicStep::correct_mechanics(const Param &param, Variables &var)
                 volume += (*var.volume)[patch[i]];
             (*var.volume_n)[n] = volume;
         }
+        mpi_sync(var, *var.volume_n, MpiEntity::Node);
     }
     const int owned_elements = mpi_element_end(var);
     if (!param.control.has_PT) var.dt = interval;
