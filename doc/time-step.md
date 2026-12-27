@@ -476,9 +476,10 @@ mechanics uses the last two methods. A failed stage can trigger a shorter hydrau
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.
 
-**Compaction flow.** Option 3 of `control.porosity_evolution_option` (`compaction_flow.cxx`) moves a fluid through a
-solid that compacts (McKenzie, 1984). It holds a fluid pressure $p_f$ and a porosity $\phi$ per element in place of
-the nodal pressure. The grains are incompressible, so with the fluid compressibility $\beta_f$
+**Compaction flow.** Option 3 of `control.porosity_evolution_option` (`compaction_flow.cxx`;
+[how to use it](compaction-flow.md)) moves a fluid through a solid that compacts (McKenzie, 1984). It holds a fluid
+pressure $p_f$ and a porosity $\phi$ per element in place of the nodal pressure. The grains are incompressible, so
+with the fluid compressibility $\beta_f$
 
 $$
 \phi\beta_f \dot p_f = -\nabla\cdot\mathbf q - c \dot\epsilon_v ,\qquad

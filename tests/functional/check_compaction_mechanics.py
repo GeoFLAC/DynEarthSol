@@ -16,6 +16,7 @@ All cases but one have an exact solution. The solid grains are incompressible.
 7. A solitary wave of porosity in a viscous column, with a compaction viscosity that falls with the porosity. It must
    keep its shape and speed, in 2D on refined meshes, and through remeshes. With too large a scaled mass the run must
    warn.
+8. examples/compaction-flow-2d.cfg, for a sixth of its time: the blob must rise. 2D only.
 
 The papers: 2. Skempton (1954), doi:10.1680/geot.1954.4.4.143. 3. Terzaghi (1943), doi:10.1002/9780470172766, with the
 storage of Biot (1941), doi:10.1063/1.1712886. 4. Cheng and Detournay (1988), doi:10.1002/nag.1610120508, in
@@ -30,7 +31,7 @@ from scipy.optimize import minimize_scalar
 
 from check_compaction_flow import GRAVITY, RHO_FLUID, RHO_MIXTURE, RHO_SOLID, ROOT, SIZE, with_fluid
 from check_compaction_transport import DARCY_FLUX, YEAR, State, layers, liquid_error
-from des_test_utils import edit_checkpoint, run_des
+from des_test_utils import edit_checkpoint, read_config, run_des
 sys.path[:0] = [str(ROOT), str(ROOT / 'benchmarks' / 'poromechanics'), str(ROOT / 'benchmarks' / 'compaction_flow')]
 from compaction_reference import Rock, Wave
 from Dynearthsol import Dynearthsol
@@ -335,12 +336,23 @@ def check_contact(exe, out, ndims):
         assert after.porosity.min() >= 0.5 * porosity, 'The fluid in few pores did not hold them open'
 
 
+def check_example(exe, out):
+    cfg = read_config(ROOT / 'examples' / 'compaction-flow-2d.cfg', inline_comment_prefixes='#')
+    cfg['sim'].update(modelname='example', max_time_in_yr='50e3', **{key: value for _, key, value in DARCY_FLUX})
+    run_des(exe, out, 'example', cfg)
+    before, after = State(out, 'example', 0), State(out, 'example', 1)
+    rise = before.depth[before.porosity.argmax()] - after.depth[after.porosity.argmax()]
+    print(f'example: {len(after.volume)} elements, the blob rises by {rise:.0f} m')
+    assert 200 < rise < 400 and abs(liquid_error(before, after)) < 1e-9
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('executable', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--ndims', type=int, choices=(2, 3), default=2)
-    parser.add_argument('--only', choices=('rest', 'box', 'consolidation', 'mandel', 'contact', 'open_top', 'wave'))
+    parser.add_argument('--only', choices=('rest', 'box', 'consolidation', 'mandel', 'contact', 'open_top', 'wave',
+                                           'example'))
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     exe, out, nd = args.executable.resolve(), args.output.resolve(), args.ndims
@@ -348,7 +360,7 @@ def main():
               'consolidation': lambda: check_consolidation(exe, out, nd),
               'mandel': lambda: nd == 2 and check_mandel(exe, out),
               'contact': lambda: check_contact(exe, out, nd), 'open_top': lambda: check_open_top(exe, out, nd),
-              'wave': lambda: check_wave(exe, out, nd)}
+              'wave': lambda: check_wave(exe, out, nd), 'example': lambda: nd == 2 and check_example(exe, out)}
     for name, check in checks.items():
         if args.only in (None, name):
             check()

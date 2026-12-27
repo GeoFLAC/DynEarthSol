@@ -1,7 +1,8 @@
 # Compaction flow: compaction length and solitary waves
 
-Three exact solutions of compaction flow (`control.porosity_evolution_option = 3`,
-[doc/time-step.md](../../doc/time-step.md), section 2.6): a fluid rises through the pores of a creeping rock.
+Three exact solutions of compaction flow (`control.porosity_evolution_option = 3`): a fluid rises through the
+pores of a creeping rock. How to use the model is in the [guide](../../doc/compaction-flow.md), its equations are
+in [doc/time-step.md](../../doc/time-step.md#26-pore-fluid), section 2.6.
 `compaction_reference.py` holds the solutions, `compaction_flow.py` the runs and the figures.
 
 **Compaction length** ([McKenzie, 1984](https://doi.org/10.1093/petrology/25.3.713)). On a closed base the
