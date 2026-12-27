@@ -57,8 +57,8 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
 void corner_overlaps(ConstArrayIndirectAccessor old_coordinate, ConstArrayIndirectAccessor new_coordinate,
                      double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM]);
 
-// Visit each target cell with its intersections and their total volume.
-// The intersection list is reused between calls.
+// Visit each target cell with its intersections and their total volume, one by one in the order of
+// the cells. The intersection list is reused between calls. The visitor must not change a mesh.
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
                          const array_t &new_coordinate, const conn_t &new_connectivity,
                          bool integrate_shape_products, bool integrate_first_moments,
