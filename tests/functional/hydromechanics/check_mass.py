@@ -44,7 +44,7 @@ def configuration():
     cfg = cell_tests.configuration('pt',0,elastic=True)
     cfg['sim'].update(max_time_in_yr='1e9',has_marker_output='false')
     cfg['mesh'].update(xlength='1',ylength='1',zlength='1',resolution='1',smallest_size='1',largest_size='1')
-    cfg['control'].update(fluid_mass_option='1',has_thermal_diffusion='false',
+    cfg['control'].update(fluid_mass_option='1',has_thermal_diffusion='false',local_time_stepping='true',
                           has_darcy_heat_advection='false',is_using_mixed_stress='false',inertial_scaling='1e5')
     cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
     reset_boundaries(cfg['bc'], tbc='0')
@@ -227,7 +227,8 @@ def layered_timestep(exe, out, timeout):
     speed = 1.e-6
     wave = h.min()*math.sqrt(2e7/stiffness)/(1e5*speed)
     assert wave > expected
-    cfg['control'].update(characteristic_speed=repr(speed), hydraulic_dt_multiplier='0')
+    cfg['control']['characteristic_speed'] = repr(speed)
+    del cfg['control']['hydraulic_dt_multiplier']
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
     free = run_model(exe, out, cfg, 'wave', timeout=timeout)
     np.testing.assert_allclose(free.time[1], wave, rtol=1.e-11, atol=0)
@@ -266,9 +267,8 @@ def coupled_timestep(exe, out, timeout):
     np.testing.assert_allclose(selected, ceiling*np.clip(factor, .25, 1.), rtol=1.e-12)
     assert selected[0] < ceiling[0] and np.any(selected[1:] == ceiling[1:])
 
-    # An explicit zero must preserve the default controller's saved cutback.
+    # A restart must preserve the controller's saved cutback.
     restart = copy.deepcopy(cfg)
-    restart['control']['hydraulic_dt_multiplier'] = '0'
     restart['sim'].update(is_restarting='true', restarting_from_modelname=model.modelname,
                           restarting_from_frame='2', max_steps='4')
     resumed = run_model(exe, out, restart, 'resumed', timeout=timeout)
@@ -301,7 +301,7 @@ def layered_transport(exe, out, name, dt, timeout, jump=30000, gravity=0.):
     cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
     cfg['control'].update(fixed_dt=dt, has_PT='false')
     if dt == '0':
-        cfg['control'].update(hydraulic_dt_multiplier='0', dt_fraction='.6')
+        cfg['control']['dt_fraction'] = '.6'
     cfg['debug'] = {'dt':'true'}
     cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.25]',
                      num_mattype_layers='2', porosity_by_mattype='[.25]', pore_pressure_value='50000')
@@ -2638,6 +2638,8 @@ def check_relaxed_corner(exe, folder, timeout):
     folder.mkdir()
     cfg = corner_configuration()
     cfg['debug'] = {'dt': 'true'}
+    # Local time stepping relaxes the vanishing storage rows to quasi-steady pressure.
+    cfg['control']['local_time_stepping'] = 'true'
     cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='.001')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
@@ -2720,6 +2722,7 @@ def check_connected_corners(exe, folder, timeout):
     cfg = corner_configuration()
     cfg['mesh']['resolution'] = '.4'
     cfg['debug'] = {'dt': 'true'}
+    cfg['control']['local_time_stepping'] = 'true'
     cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='.001')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
@@ -3191,7 +3194,7 @@ def check_opening_clock(exe, folder, cfg, c, tip, contact, timeout):
         assert abs(auto.read_field(wet, 'fluid mass balance')[-1]) < 1.e-10
     # Automatic coupling approaches first yield before resolving the
     # filling transient. The same wave limit applies until the forecast.
-    cfg['control']['hydraulic_dt_multiplier'] = '0'
+    del cfg['control']['hydraulic_dt_multiplier']
     cfg['sim']['max_steps'] = '12'
     uncapped = run_model(exe, folder, cfg, 'uncapped', timeout=timeout)
     np.testing.assert_array_equal(uncapped.time[:2], auto.time[:2])

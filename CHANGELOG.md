@@ -19,7 +19,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 - Allow local rate-and-state updates on a fixed mesh with explicit local stepping.
 
-- `control.local_time_stepping` lets eligible elastic and Maxwell cells use smaller explicit wave steps. The default is off.
+- Without hydraulic diffusion, `control.local_time_stepping` lets eligible elastic and Maxwell cells use smaller explicit wave steps.
 
 - `control.hydrostatic_density` balances a reference density column in the stress, body force and boundary loads.
 
@@ -65,16 +65,17 @@ For a release, the full auto-generated list of merged pull requests is in its
   with every RSF rheology ([#137]).
 - Finite-density flow now supports surface diffusion on moving meshes.
   Erosion exports the local water and heat. Deposited sediment enters
-  at local pressure and temperature with its initial porosity. Erosion
-  checks the local solid mass before dividing up the stored inventory.
-- **Breaking default change.** Explicit finite-density flow with
-  `control.fixed_dt = 0` now defaults to
-  `control.hydraulic_dt_multiplier = 0`. Mechanics chooses the step and
-  the pressure solver enforces diffusion stability internally. Set the
-  multiplier to 1 to keep the global diffusion limit, including on restart.
-  Linear storage, prescribed steps and PT keep their default of 1. The
-  finite-density solver can use stabilized RKL2 stages and local time
-  steps. Local clocks can synchronize early when a pore first fills.
+  at local pressure and temperature with its initial porosity. With several
+  materials, DES turns on `mesh.conservative_material_remap` and refuses an
+  explicit `false`.
+- `control.local_time_stepping = yes` lets each region take its own
+  explicit steps. Explicit finite-density flow with `control.fixed_dt = 0`
+  then leaves diffusion stability to the pressure solver, and mechanics
+  chooses the step from the coupled wave limit and the other limits. The
+  default `no` keeps the previous step limits and the explicit Euler
+  pressure update. With local time stepping the finite-density solver can
+  use stabilized RKL2 stages and local clocks. Local clocks can
+  synchronize early when a pore first fills.
   Disconnected saturated regions can use separate exponential responses
   within the same mechanical step. Large connected regions can use
   Chebyshev sweeps over neighboring nodes to avoid storing a dense
