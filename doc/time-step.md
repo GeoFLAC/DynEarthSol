@@ -63,13 +63,15 @@ every process.
 | Outer interval | `control.fixed_dt`, `control.dt_fraction` | A positive `fixed_dt` prescribes the interval. Otherwise DES applies the active limits and `dt_fraction`. |
 | Local integration | `control.local_time_stepping` (default `false`) | Enables local explicit updates where supported. |
 | Wave work limit | `control.local_wave_max_substeps` (default 2) | Sets the local wave-step ceiling from 2 to 4. |
-| Hydraulic timing | `control.hydraulic_dt_multiplier` | 1 keeps the global diffusion limit; values above 1 scale it. Omission selects automatic coupling only under the conditions below. |
+| Hydraulic timing | `control.hydraulic_dt_multiplier` | 1 keeps the global limit; values above 1 scale it. Omission can select automatic timing (below). |
 | RSF accuracy | `control.rsf_dtheta_max` (default 0) | Optionally limits aging-law state change per outer interval; it does not enable local stepping. |
 
 Omitting `hydraulic_dt_multiplier` selects automatic coupling only when local
-stepping is enabled, finite-density flow is explicit and `fixed_dt = 0`. An
-entered value of 0 is invalid. The pressure solver still applies its assembled
-stability limit. Detailed formulas and eligibility conditions are given below.
+stepping is enabled, finite-density hydraulic coupling is explicit and
+`fixed_dt = 0`; otherwise omission retains the global hydraulic diffusion
+limit. An entered value of 0 is invalid. The pressure solver still applies its
+assembled stability limit. Detailed formulas and eligibility conditions are
+given below.
 
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
 fields that each one changes, and for each field the steps in which it can change. A build with
