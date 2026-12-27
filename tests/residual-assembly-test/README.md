@@ -27,8 +27,9 @@ Supplying it must preserve both existing outputs bit for bit. The PT damping
 bypass must return the raw force; damping it once must recover the legacy result. Analytic assertions
 use `abs(x-y) <= 1e-9 + 1e-14*abs(x) + 1e-14*abs(y)` in the fixture's force units.
 
-`mode=BASE` calls the old five-argument API and measures the legacy residual
-overwrite defect. The default `mode=B0` exercises the optional undamped output.
+`mode=BASE` calls the old five-argument API. In both modes the residual is the
+assembled force before damping; `B0` also checks it bit for bit against the
+undamped output. The default `mode=B0` exercises the optional undamped output.
 Both modes now require the current source tree for the added PT tests. The fixture
 also checks affine constraint fixed points, projector symmetry/idempotence/rank,
 oblique horizontal normals and imposed edge motion; pressure-only responses for

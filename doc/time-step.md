@@ -21,7 +21,7 @@ performs, in this order:
    2.8), and the next time step where it is chosen every step (section 2.1.3);
 6. the objective rotation of stress and strain, for rheologies with an elastic part
    (section 2.3.6);
-7. monitor and frame output;
+7. monitor output, any remaining time step selection, then frame output;
 8. at each quality check, every `mesh.quality_check_step_interval` steps (default 100),
    the mesh-quality test and, if needed, remeshing (section 2.9).
 
@@ -29,6 +29,11 @@ With pore fluid the place of the pressure update depends on the coupling mode
 (`update_pore_pressure()` and `HydraulicStep::advance()`, sections 2.5–2.7). Without
 finite-density water, `update_porosity()` follows the mechanics in every mode.
 
+When finite-density flow uses local waves, `update_velocity()` carries out two
+half steps. The first sets the velocity for strain and mesh motion. The second
+uses the corrected force after flow. Both impose velocity constraints before
+exchanging boundary values. The other explicit paths use the full velocity
+update described in section 2.4.
 
 | mode | pore pressure | heat |
 |---|---|---|
@@ -41,6 +46,11 @@ finite-density water, `update_porosity()` follows the mechanics in every mode.
 Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
 changes and, when no other branch has chosen it, the next time step), and every quality
 check (surface marker correction, remeshing and the end of an averaging window).
+
+`dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
+fields that each one changes, and for each field the steps in which it can change. A build with
+`fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
+step or a call that the field's row does not name; see [field-table.md](field-table.md).
 
 ## 2.1 Equation of motion
 
@@ -59,7 +69,7 @@ as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $
 today. With pore fluid, the body force of an element uses the bulk density of its solid and
 water, and only the saturated share of the water weight in partly saturated pores. An elastic
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
-their boundary forces.
+their boundary forces. The force before damping is kept as the residual force.
 
 A rigid top platen (`bc.vbc_z1 = 8`) shares a vertical acceleration
 $\sum_i F_{iz}/\sum_i m_i$ and a velocity $\sum_i m_i v_{iz}/\sum_i m_i$.
@@ -136,7 +146,8 @@ $$
 
 with $h_{\min}$ the smallest element height. The terms are the scaled elastic wave (in
 dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat.mattype_ref`,
-or of material 0 under global velocity scaling; with transversely isotropic elasticity, also the
+capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
+stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
 time, thermal diffusion, the hydraulic limits below, the change of the
 rate-and-state state variable per step when `control.rsf_dtheta_max` is set, Darcy heat
@@ -178,9 +189,12 @@ if a 2D segment has zero projected width or a 3D facet has nonpositive
 oriented projected area.
 The net height change drives the solid, water and heat exchange once per interval.
 
-The step is recomputed every step with global velocity scaling, evolving porosity or
-finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwise every 10
-steps, at the slow updates of section 2.0.
+DES chooses the next interval every step with global velocity scaling, evolving
+porosity, finite-density water or a fixed mesh with a rate-and-state limit.
+With local stepping enabled, mesh motion, hydraulic diffusion or local friction
+steps also require a fresh schedule each step. Otherwise DES uses the slow
+updates of section 2.0. A remesh or a change in sediment that introduces a
+faster anisotropic Maxwell mode can trigger an earlier update.
 
 **Pressure feedback and the wave limit.** In explicit coupling, pressure can stiffen
 the rock. DES adds the undrained stiffness increment $B_e$ to the wave estimate
@@ -220,6 +234,9 @@ hydraulic diffusion and `control.fixed_dt = 0`.
 nodal masses. With explicit coupling, positive diffusivity and $m=0$ or $m>1$, DES can
 shorten $H$ when it predicts first yield at a wet edge or sees rapid changes in water
 mass at nodes where pressure changed. The mass excludes the splitting buffer.
+The stress and flow updates supply the opening and relative water mass rates for
+this estimate. `compute_dt()` uses the largest rates across MPI ranks and clears
+them after reading them. A restart uses the saved step size.
 
 At $m=0$, DES also checks how much the pressure correction changed the stress and
 how much the volumetric loading of the water changed during the completed step $h$.
@@ -234,6 +251,41 @@ For $R=0$, $H_c=H$. DES takes the smaller of $H_c$ and the wetting estimate.
 This predicts the next interval without repeating the completed step. Check accuracy
 by refining the step. Remeshing can shorten the interval further. An automatic
 finite-density restart keeps the saved next interval when the controls are unchanged.
+The checkpoint records `hydraulic timestep ratio` for both $m=0$ and $m>1$.
+If the entry is absent, the saved calculation used $m=1$.
+
+**Local wave steps.** `control.local_time_stepping` allows a common interval for eligible explicit
+waves. The default is off. After `update_force()` and before
+`update_velocity()`, `integrate_local_waves()` corrects the force on a graded
+mesh. Each rank builds its own work arrays. With local stepping on, mesh motion
+or active flow can change the fine region at every step. Refresh the schedule
+with the next time step, even between slow updates. At two substeps the correction to force $F$ is
+$-H^2 K P M^{-1}F/16$, using the tangent stiffness, the free fine-node
+projector and the diagonal mass. The mesh and tangent are frozen for this
+correction. For a mode confined to the fine region with squared frequency
+$\lambda$, write $z=H^2\lambda$. The two-step polynomial $z(1-z/16)$
+reaches 4 at $z=8$. The leapfrog amplification factors then coincide
+at $-1$, so perturbations can grow even without exponential instability.
+Reduce the interval when testing sensitivity near this resonance.
+Three and four substeps use the [stabilized Chebyshev recurrence](https://arxiv.org/abs/2005.13350)
+with shift $1+0.01/p^2$ for $p$ substeps. This modal argument assumes
+a frozen, linear system with no damping.
+Other stability limits still apply. Rebuild the selection after remeshing
+or restart. Step counters advance once per common interval.
+
+For coupled waves, double only the dry travel time in the CFL estimate.
+Keep the pressure stiffness and all other limits. Automatic coupling
+starts with an ordinary interval and tests extensions with the existing
+error controller. A rejected extension uses the ordinary ceiling for
+the cutback. A prescribed `fixed_dt` is never extended. It uses two wave
+steps only if it exceeds the ordinary interval and fits the coupled
+two-step ceiling. A larger prescribed interval retains the user's fixed
+step and has no added stability guarantee. Pseudo-transient equilibrium
+has no physical wave interval.
+
+Reuse the fine-node selection on a fixed mesh with unchanged material
+support and wave speeds. Rebuild it after mesh motion, a change of phase,
+remeshing or restart. Evolving openings use current corner weights.
 
 ## 2.2 Nodal mixed discretization
 
@@ -366,6 +418,12 @@ step of section 2.1.2 follow the slip, so one run covers interseismic loading an
 Prescribed fault slip (`slip_source.slip_option`) adds an eigenstrain to a band of elements.
 Only the remainder of the strain increment loads the stress.
 
+On fixed meshes local steps can also resolve the aging law. Compare
+$H$ with each element's state limit. In fast elements only, take two
+half increments of state and stress at the same slip rate. Apply the
+Duvaut–Lions weight with the duration of each return. Sum the two
+dissipated energies before dividing by the outer interval.
+
 ### 2.3.6 Objective rotation
 
 For rheologies with an elastic part, the Jaumann rotation (C13-33)–(C13-35) is applied after
@@ -380,8 +438,9 @@ $$
 \mathbf u_a^{t+\Delta t} = \mathbf u_a^t + \Delta t\,\frac{\mathbf f_a}{m_a} , \tag{11}
 $$
 
-then the platen and velocity boundary conditions are imposed (`apply_platen_velocity()`,
-`apply_vbcs()`). Boundaries can be slant (a frame turned to each facet's normal), and each side
+and `update_velocity()` applies the platen constraint before it returns.
+`apply_vbcs()` then imposes the velocity boundary conditions. Boundaries can be
+slant (a frame turned to each facet's normal), and each side
 can prescribe its components independently. On a moving mesh (`control.has_moving_mesh`) the
 node positions follow (C13-37), $\mathbf x_a^{t+\Delta t} = \mathbf x_a^t + \Delta t\,
 \mathbf u_a^{t+\Delta t}$ (`update_coordinate()`). The shape-function derivatives are
@@ -391,6 +450,21 @@ With explicit finite-density flow, a predicted velocity moves the mesh.
 After flow and any surface exchange (sections 2.6 and 2.8), DES applies mixed stress
 if enabled and evaluates (11) from the original velocity with the corrected force.
 The coordinates advance only once. The next step uses the updated masses.
+
+**Local wave forces.** The wave correction acts on recoverable deformation. Use the current
+elastic stiffness for a plastic frame, the Maxwell increment at fixed old
+stress for a relaxing frame and the bulk response for a viscous frame.
+The directional CPU path uses the same Kelvin stiffness as the stress
+update. Return mapping, phase changes, prescribed slip and frictional
+work keep their own update times. They are never applied again to a
+trial displacement. A rigid platen has one normal degree of freedom.
+
+With finite-density flow and local waves, first advance velocity by half of the old
+impulse. Use that midpoint velocity for strain and mesh motion. Recover
+pressure, apply the stress correction and assemble the new force. Apply
+the local wave correction to that force, then complete the second half
+impulse. The checkpoint carries the accepted force. Linear Biot flow
+keeps the ordinary full velocity update.
 
 ## 2.5 Thermal evolution
 
@@ -404,7 +478,22 @@ work of the previous step, `control.has_shear_heating`, or of the current one wi
 water), Darcy heat advection by the pore fluid
 (`control.has_darcy_heat_advection`), and point heat sources.
 
+**Local heat transport.** For local conduction, reuse each slow element's complete flux on the
+second half step. If the assembled row bound is stricter, recompute all
+fluxes at the required substeps. Finite-density transport uses its own
+hydraulic partition within the mechanical interval. The smaller of the
+mass and heat limits sets each node's clock. Each Darcy pair transports
+the donor's enthalpy over the same interval as its mass. Timed sources
+and newly opening pores keep the fine thermal update. The pressure-only
+midpoint predictor and stabilized cycles stay off during heat transport.
+
 ## 2.6 Pore fluid
+
+All rocks share one fluid. Its reference density, thermal expansivity,
+bulk modulus, viscosity and specific heat each take one value. At a given
+nodal pressure and temperature, the mass solve uses the same density in
+all incident elements. Their storage and saturation depend on the solid
+and the local pore geometry.
 
 With `control.has_hydraulic_diffusion`, the pore pressure $p$ on the nodes obeys Biot's
 poroelasticity,
@@ -467,6 +556,37 @@ or point sources. Thermal transport can share these intervals when
 require isothermal flow and explicit mechanics. A failed stage can trigger a shorter hydraulic
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.
+
+**Pressure response during a local wave step.** For a trial volumetric strain $\delta\epsilon_e$ after the nodal dilation
+projection, let $V_e$ be the current volume, $N$ the number of corners and
+$C_i$ the derivative of stored mass or volume with respect to pressure.
+At a free node the pressure drop and the extra tensile stress are
+
+$$
+\delta p_i^{\rm drop} =
+\frac{\sum_{e\ni i} V_e a_{ei} \delta\epsilon_e}{N C_i},
+\qquad
+\delta\sigma_e^{\rm fluid} =
+\frac{I}{N}\sum_{i\in e} b_{ei}\delta p_i^{\rm drop}.
+$$
+
+- For water mass, $C_i=\partial_p m_i$, $a_{ei}=\rho_i b_{ei}$ and
+  the host contribution to $b_{ei}$ is $\alpha_e S_{ei}$. An opening
+  contributes its current Biot coefficient once it is full. Until then
+  it fills at vent pressure.
+- For linear storage, $C_i$ includes the retention slope. Use the same
+  element source $a_{ei}=\alpha_e\overline{S_e}$ as the pressure step,
+  where the bar averages effective saturation over the corners. The load
+  derivative is $b_{ei}=\alpha_e(S_e+p_i\partial_p S_e)$ at the node.
+  In saturation both coefficients reduce to $\alpha_e$.
+
+A prescribed pressure or a node with no storage gives zero drop. Smooth
+the total mean stress after adding the pressure load when mixed stress
+is enabled. These trial quantities only change the force. The transport
+step alone advances the water and heat inventories. With finite density,
+`HydraulicStep::advance()` stores the pressure derivative in
+`nodal_pressure_storage`. A surface exchange updates it at changed nodes.
+After the wave correction, `compute_mass()` restores the ordinary storage.
 
 ## 2.7 The pseudo-transient alternative
 
@@ -565,93 +685,6 @@ traction plus $p_r n$ with outward normal $n$. Pressure is positive in
 compression. The ordinary transfer of stress relative to the reference
 column restores it on the new mesh. Fluid pressure remains independent.
 
-`control.local_time_stepping` allows a common interval for eligible explicit
-waves. The default is off. At two substeps the correction to force $F$ is
-$-H^2 K P M^{-1}F/16$, using the tangent stiffness, the free fine-node
-projector and the diagonal mass. The mesh and tangent are frozen for this
-correction. For a mode confined to the fine region with squared frequency
-$\lambda$, write $z=H^2\lambda$. The two-step polynomial $z(1-z/16)$
-reaches 4 at $z=8$. The leapfrog amplification factors then coincide
-at $-1$, so perturbations can grow even without exponential instability.
-Reduce the interval when testing sensitivity near this resonance.
-Three and four substeps use the [stabilized Chebyshev recurrence](https://arxiv.org/abs/2005.13350)
-with shift $1+0.01/p^2$ for $p$ substeps. This modal argument assumes
-a frozen, linear system with no damping.
-Other stability limits still apply. Rebuild the selection after remeshing
-or restart. Step counters advance once per common interval.
-
-On fixed meshes the same partition can resolve the aging law. Compare
-$H$ with each element's state limit. In fast elements only, take two
-half increments of state and stress at the same slip rate. Apply the
-Duvaut–Lions weight with the duration of each return. Sum the two
-dissipated energies before dividing by the outer interval.
-
-For local conduction, reuse each slow element's complete flux on the
-second half step. If the assembled row bound is stricter, recompute all
-fluxes at the required substeps. Finite-density transport uses its own
-hydraulic partition within the mechanical interval. The smaller of the
-mass and heat limits sets each node's clock. Each Darcy pair transports
-the donor's enthalpy over the same interval as its mass. Timed sources
-and newly opening pores keep the fine thermal update. The pressure-only
-midpoint predictor and stabilized cycles stay off during heat transport.
-
-The wave correction acts on recoverable deformation. Use the current
-elastic stiffness for a plastic frame, the Maxwell increment at fixed old
-stress for a relaxing frame and the bulk response for a viscous frame.
-The directional CPU path uses the same Kelvin stiffness as the stress
-update. Return mapping, phase changes, prescribed slip and frictional
-work keep their own update times. They are never applied again to a
-trial displacement. A rigid platen has one normal degree of freedom.
-
-With finite-density flow, first advance velocity by half of the old
-impulse. Use that midpoint velocity for strain and mesh motion. Recover
-pressure, apply the stress correction and assemble the new force. Apply
-the local wave correction to that force, then complete the second half
-impulse. The checkpoint carries the accepted force. Linear Biot flow
-keeps the ordinary full velocity update.
-
-For a trial volumetric strain $\delta\epsilon_e$ after the nodal dilation
-projection, let $V_e$ be the current volume, $N$ the number of corners and
-$C_i$ the derivative of stored mass or volume with respect to pressure.
-At a free node the pressure drop and the extra tensile stress are
-
-$$
-\delta p_i^{\rm drop} =
-\frac{\sum_{e\ni i} V_e a_{ei} \delta\epsilon_e}{N C_i},
-\qquad
-\delta\sigma_e^{\rm fluid} =
-\frac{I}{N}\sum_{i\in e} b_{ei}\delta p_i^{\rm drop}.
-$$
-
-- For water mass, $C_i=\partial_p m_i$, $a_{ei}=\rho_{ei} b_{ei}$ and
-  the host contribution to $b_{ei}$ is $\alpha_e S_{ei}$. An opening
-  contributes its current Biot coefficient once it is full. Until then
-  it fills at vent pressure.
-- For linear storage, $C_i$ includes the retention slope. Use the same
-  element source $a_{ei}=\alpha_e\overline{S_e}$ as the pressure step,
-  where the bar averages effective saturation over the corners. The load
-  derivative is $b_{ei}=\alpha_e(S_e+p_i\partial_p S_e)$ at the node.
-  In saturation both coefficients reduce to $\alpha_e$.
-
-A prescribed pressure or a node with no storage gives zero drop. Smooth
-the total mean stress after adding the pressure load when mixed stress
-is enabled. These trial quantities only change the force. The transport
-step alone advances the water and heat inventories.
-
-For coupled waves, double only the dry travel time in the CFL estimate.
-Keep the pressure stiffness and all other limits. Automatic coupling
-starts with an ordinary interval and tests extensions with the existing
-error controller. A rejected extension uses the ordinary ceiling for
-the cutback. A prescribed `fixed_dt` is never extended. It uses two wave
-steps only if it exceeds the ordinary interval and fits the coupled
-two-step ceiling. A larger prescribed interval retains the user's fixed
-step and has no added stability guarantee. Pseudo-transient equilibrium
-has no physical wave interval.
-
-Reuse the fine-node selection on a fixed mesh with unchanged material
-support and wave speeds. Rebuild it after mesh motion, a change of phase,
-remeshing or restart. Evolving openings use current corner weights.
-
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of
@@ -695,6 +728,12 @@ space, removes rigid modes and checks the remaining force against the
 relative tolerance and the roundoff scale of the applied loads.
 
 ## 2.10 Output
+
+When a local schedule is active, the checkpoint stores the base interval
+in `dt` so a restart can use ordinary stepping. With hydraulic flow it also
+writes `local wave interval`. Its presence tells the controller to reconstruct
+the extended interval from the restored state. The fine partition and the
+temporary pressure and heat arrays are rebuilt on each rank.
 
 Frames are written on a time or step schedule, or, with global velocity scaling, more often
 during an earthquake (`sim.earthquake_output_step_interval`). Each frame is a VTKHDF file that

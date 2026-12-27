@@ -18,6 +18,7 @@
 #   DEBUG   1 = run under valgrind/CUDA memcheck            (default: 0)
 #   NSYS    1 = profile with nsys                           (default: 0)
 #   VTK     1 = also convert output to VTK after run        (default: 0)
+#   PYTHON  Python with numpy and h5py  (default: python, or python3 where there is no python)
 #   INDIR   1 = run in a subdirectory (model-<CASE>-<MODELNAME>) to avoid overwriting output from other runs (default: 0)
 #
 # Targets
@@ -52,6 +53,8 @@ NSYS := 0
 VTK := 0
 NDIMS := 3
 INDIR := 0
+# python first: in a conda environment it is the one that has h5py.
+PYTHON := $(if $(shell command -v python 2>/dev/null),python,python3)
 EXE := ../dynearthsol$(NDIMS)d
 NUM := 0
 DATE := $(shell date +%Y-%m-%d)
@@ -65,7 +68,7 @@ endif
 # Reject a knob this Makefile does not know: a misspelled CASES= would otherwise
 # benchmark the default case and report a plausible-looking time.
 KNOWN_VARS = CASE FRAME OMP NDIMS ACC DEBUG NSYS VTK INDIR EXE NUM TFLAG \
-             ORIG CURR KERNEL
+             ORIG CURR KERNEL PYTHON
 CMDLINE_VARS = $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v))),$(v)))
 UNKNOWN_VARS = $(filter-out $(KNOWN_VARS),$(CMDLINE_VARS))
 ifneq ($(UNKNOWN_VARS),)
@@ -157,7 +160,7 @@ cmp: detect-orig
 	${RUN_TEST}
 	${NSYSSUM} > /dev/null
 	${VTKFLAG}
-	python ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
+	$(PYTHON) ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
 	cp ${MODELNAME}.info ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.info
 	-cp ${MODELNAME}.manifest ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.manifest
 
@@ -165,7 +168,7 @@ restart: detect-orig
 	${RESTART_TEST}
 	${NSYSSUM} > /dev/null
 	${VTKFLAG}
-	python ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
+	$(PYTHON) ./compare.py ${ORIG}/${MODELNAME} ${MODELNAME} ${FRAME}
 	cp ${MODELNAME}.info ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.info
 	-cp ${MODELNAME}.manifest ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.manifest
 
@@ -198,9 +201,9 @@ setjob:
 	ln -s ~/data/jobs/${CASE} orig-job
 
 cmpjob:
-	python ./compare.py orig-job/${MODELNAME} ${CURR}/${MODELNAME} ${FRAME}
+	$(PYTHON) ./compare.py orig-job/${MODELNAME} ${CURR}/${MODELNAME} ${FRAME}
 
 vtk:
-	python ../2vtk.py -m  ${MODELNAME}
+	$(PYTHON) ../2vtk.py -m  ${MODELNAME}
 
 .PHONY: all set cmp store test job fresh-restart-cmp

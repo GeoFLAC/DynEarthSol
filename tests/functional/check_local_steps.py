@@ -148,7 +148,9 @@ def wave_polynomial(exe, out):
         np.add.at(force, cells, -np.einsum('eij,ekj,e->eki',stress,grad,volume))
         return force/(rho*weights[:,None])
 
-    wave_limit = .5*heights.min()/np.sqrt(bulk/rho)
+    # In this uniform dynamic model the P wave sets the shorter crossing time.
+    p_wave_speed = np.sqrt((bulk + 4*mu/3)/rho)
+    wave_limit = .5*heights.min()/p_wave_speed
     for p in (2,3,4):
         name = f'wave{p}'
         cfg['control'].update(local_time_stepping='true', local_wave_max_substeps=str(p))
@@ -302,7 +304,7 @@ def coupled(exe, out):
                      num_mattype_layers='2', pore_pressure_value='50000',
                      temperature_anomaly_amplitude='12', temperature_anomaly_xwidth='.4',
                      temperature_anomaly_zwidth='.3')
-    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='[.001]', therm_cond='[4]')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='.001', therm_cond='[4]')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='20000', hbc_x1='2', hbc_val_x1='80000')
     ref = run_model(exe, out, cfg, 'reference')
     cfg['control']['local_time_stepping'] = 'true'
@@ -328,7 +330,7 @@ def wet_wave_config(dim):
     for face in ('x0', 'x1', 'y0', 'y1', 'z0', 'z1'):
         cfg['bc']['vbc_'+face] = '0'
     cfg['mat'].pop('bulk_modulus_s')
-    cfg['mat'].update(biot_coeff='[1]', fluid_bulk_modulus='[1.e7]')
+    cfg['mat'].update(biot_coeff='[1]', fluid_bulk_modulus='1.e7')
     cfg['ic'].update(pore_pressure_value='0')
     return cfg
 
@@ -454,7 +456,7 @@ def layered_aquifers(dim):
                      temperature_anomaly_xwidth='.4', temperature_anomaly_zwidth='.3')
     cfg['mat'].pop('bulk_modulus_s')
     cfg['mat'].update(num_materials='3', hydraulic_perm='[1e-9, 1e-13, 0]', biot_coeff='[.98, .98, 0]',
-                      fluid_visc='[.001]', therm_cond='[4]')
+                      fluid_visc='.001', therm_cond='[4]')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='49000', hbc_x1='2', hbc_val_x1='51000')
     return cfg
 

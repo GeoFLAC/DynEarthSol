@@ -62,7 +62,7 @@ def main():
                                   fluid_mass_option='1')
             cfg['control']['porosity_evolution_option'] = '1'
             cfg['mat'].update(hydraulic_perm='[0]',pore_saturation_option='[0]',
-                              fluid_bulk_modulus='[1e6]')
+                              fluid_bulk_modulus='1e6')
             cfg['bc'].update(hbc_x1='0',stress_val_z1='-10000')
         timeout = 900 if args.content_model else 60
         run_des(executable, folder, 'input', cfg, timeout)
