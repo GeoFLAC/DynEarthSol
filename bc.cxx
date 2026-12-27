@@ -2216,7 +2216,7 @@ static inline bool uses_updated_surface_volume(const Param& param, const Variabl
 #pragma acc routine seq
 static inline void mix_surface_sediment(const Variables& var, int i, int e, double rdv,
                                  double *pore_volume_fractions, bool mix_porosity, double sediment_phi,
-                                 bool mix_fractions, int sediment, int nmat, bool hydraulic)
+                                 bool mix_fractions, int sediment, int nmat, bool porous)
 {
     // Only volume added by the surface process contributes new pores and sediment.
     const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
@@ -2245,8 +2245,8 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
             // Material fractions count solid only. Exclude both host and created
             // pores from the retained solid when a hydraulic pore inventory exists.
             const double porosity = pore_volume_fractions ? var.mat->phi(e) : host_porosity;
-            const double kept = (hydraulic ? 1 - porosity : 1.) * (1 - added);
-            const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
+            const double kept = (porous ? 1 - porosity : 1.) * (1 - added);
+            const double deposited = (porous ? 1 - sediment_phi : 1.) * added;
             if (kept + deposited > 0) {
                 double* f = (*var.material_fractions)[e].data();
                 double total = deposited;
@@ -2312,7 +2312,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     // The pore index, the sediment mixing and the water load below hold for the top elements only.
     if (&elems != var.top_elems)
         die(EXIT_INTERNAL_ASSERT, "correct_boundary_elements() has no rule for elements other than top_elems.");
-    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    const bool hydraulic = param.control.has_hydraulic_diffusion, has_pores = param.control.has_pore_fluid();
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
     const bool lagged = !hydraulic_strain_form(param);
@@ -2329,13 +2329,13 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 #ifndef ACC
     #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
         shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
-        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, has_pores, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         deviceptr(pore_volume_fractions) \
-        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, has_pores, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<n; i++) {
@@ -2343,7 +2343,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 
         const double rdv = boundary_growth(var, e, volume, use_updated_surface_volume);
         mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
-                             mix_fractions, sediment, nmat, hydraulic);
+                             mix_fractions, sediment, nmat, has_pores);
         if (rdv <= 1.0) continue;
 
         // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
