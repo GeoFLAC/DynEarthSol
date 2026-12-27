@@ -373,7 +373,8 @@ REJECTED.append(("mesh.is_restoring_bottom_every_step with one layer of elements
 
 # Compaction flow: what it cannot run with, and what its fluid, its permeability law and its start need.
 COMPACTION_FLOW = chain(section_lines("control", "porosity_evolution_option = 3"),
-                        replace("has_moving_mesh = no", "has_moving_mesh = yes"))
+                        replace("has_moving_mesh = no", "has_moving_mesh = yes"),
+                        replace("is_using_mixed_stress = no", "is_using_mixed_stress = yes"))
 THRESHOLD_LAW = mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]")
 TWO_MATERIALS = replace("num_materials = 1", "num_materials = 2")
 REJECTED += [
@@ -386,12 +387,17 @@ REJECTED += [
         ("control.has_highpass_damping",
          section_lines("control", "has_highpass_damping = yes", "highpass_averaging_time = 1e9")),
         ("mesh.force_balanced_stress_remap", section_lines("mesh", "force_balanced_stress_remap = yes")),
+        ("control.is_using_mixed_stress = no",
+         replace("is_using_mixed_stress = yes", "is_using_mixed_stress = no")),
+        ("control.is_quasi_static = no", section_lines("control", "is_quasi_static = no")),
+        ("ic.isostasy_adjustment_time_in_yr", section_lines("ic", "isostasy_adjustment_time_in_yr = 1")),
         ("control.has_moving_mesh = no", replace("has_moving_mesh = yes", "has_moving_mesh = no")),
         ("mat.ti_permeability_ratios", mat_lines("ti_permeability_ratios = [2, 1]")),
         ("bc.hbc_reference_depth_*", section_lines("bc", "hbc_z1 = 2", "hbc_reference_depth_z1 = 0")),
         *(("a plastic mat.rheology_type", replace("rheology_type = elastic", f"rheology_type = {law}"))
           for law in ("elasto-plastic", "elasto-visco-plastic", "elasto-plastic-rate-state-friction",
                       "elasto-duvautlions")),
+        ("mat.rheology_type = viscous", replace("rheology_type = elastic", "rheology_type = viscous")),
         ("mat.biot_coeff other than 1", mat_lines("biot_coeff = [0.8]")),
         ("mat.biot_coeff other than 1 or mat.bulk_modulus_s", mat_lines("bulk_modulus_s = [4e10]")),
     ]
@@ -449,6 +455,12 @@ REJECTED += [
     ("a negative permeability under compaction flow",
      chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("hydraulic_perm = [-1e-14]")),
      EXIT_CONFIG_VALUE, "nonnegative finite mat.hydraulic_perm"),
+    ("a solid without resistance to compaction",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("compaction_viscosity_ratio = [0]")),
+     EXIT_CONFIG_VALUE, "positive finite mat.compaction_viscosity_ratio"),
+    ("a compaction viscosity that rises with the porosity",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("compaction_viscosity_exponent = [-1]")),
+     EXIT_CONFIG_VALUE, "nonnegative finite mat.compaction_viscosity_exponent"),
 ]
 
 # (name, edit, check on the files the run leaves in its directory)

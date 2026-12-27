@@ -8,15 +8,14 @@
    prescribed at the top, which must fill the column.
 3. A box squeezed or stretched by 1 %: the solid keeps its volume, so the porosity follows from the box. The
    fluid leaves through the top, enters through the base, or stays and changes its pressure. It stays in a
-   stretched box with an open top too, as the top gives nothing back. In rock without pores the squeeze
-   ends at a porosity of zero, and the balance must hold what that adds.
+   stretched box with an open top too, as the top gives nothing back.
 4. A run that does all of this at once, with a blob, a moving surface, in 2D deposits, and remeshes: its liquid
-   volume must change by the sum of "liquid balance". With four threads it must give the same bytes, and without
-   the fluid the same bytes in every other field: the fluid does not load the solid.
+   volume must change by the sum of "liquid balance". With four threads it must give the same bytes.
 5. Two rocks of other stiffness and permeability, through remeshes: an element with both conducts as the harmonic
-   mean of their laws, the balance must hold, and a restart must give the same bytes.
-6. A layer with pores above or below one without: where the permeability jumps, the pressure must not
-   run away from the range that it starts with.
+   mean of their laws, the balance and the solid volume of each rock must hold, and a restart must give the same bytes.
+6. Rock without pores below rock with them, squeezed: only its own bulk modulus resists, and it gets no pores.
+7. A layer with pores above or below one without: where the permeability jumps, the pressure in the pores must stay
+   in the range that it starts with. The other layer does not feel its own, which may leave it.
 """
 import argparse
 from pathlib import Path
@@ -24,15 +23,15 @@ import sys
 
 import numpy as np
 
-from check_compaction_flow import (GRAVITY, OWN_FIELDS, RHO_FLUID, RHO_SOLID, RHO_WATER, ROOT, SEA_LEVEL, SIZE,
-                                   simplex_volumes, solid, with_fluid)
+from check_compaction_flow import (GRAVITY, RHO_FLUID, RHO_SOLID, RHO_WATER, ROOT, SEA_LEVEL, SIZE,
+                                   simplex_volumes, with_fluid)
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol
-from des_test_utils import fields, physical_differences, record_name, run_des
+from des_test_utils import fields, physical_differences, run_des
 
 YEAR = 365.2422 * 86400
 POROSITY, PERMEABILITY, VISCOSITY, FLUID_BULK = 0.05, 1.25e-13, 10., 2e10
-EXCESS = (RHO_SOLID - RHO_FLUID) * GRAVITY      # gradient of the lithostat above the hydrostat, Pa/m
+EXCESS = (1 - POROSITY) * (RHO_SOLID - RHO_FLUID) * GRAVITY     # of the lithostat above the hydrostat, Pa/m
 DIFFUSIVITY = PERMEABILITY / VISCOSITY * FLUID_BULK / POROSITY
 STEADY_FLUX = PERMEABILITY / VISCOSITY * EXCESS
 
@@ -137,6 +136,11 @@ def liquid_error(before, after):
     return (end - start - after.balance.sum() + before.balance.sum()) / start
 
 
+def surface_rounding(states):
+    """By how much the remeshes changed the volume of the box, as they round its surface off."""
+    return sum(abs(b.volume.sum() / a.volume.sum() - 1) for a, b in zip(states, states[1:]) if a.time == b.time)
+
+
 def check_budget(exe, out, ndims):
     surface = [('control', 'surface_diffusivity', 1e-6),
                ('control', 'surface_process_option', 102 if ndims == 2 else 1),
@@ -146,28 +150,21 @@ def check_budget(exe, out, ndims):
                ('control', 'hydraulic_dt_multiplier', 1000)]
     for name, threads in (('all', 1), ('all4', 4)):
         run_des(exe, out, name, with_fluid(ndims, name, changes), threads=threads)
-    twin = solid(ndims, 'twin')
-    for section, key, value in surface:
-        twin[section][key] = str(value)
-    run_des(exe, out, 'twin', twin)
     frames = sorted(int(path.name.split('.')[2]) for path in out.glob('all.save.*.vtkhdf'))
     states = [State(out, 'all', frame) for frame in frames]
     elements = {len(state.volume) for state in states}
     assert len(elements) > 1, 'The run did not remesh'
     errors = [liquid_error(states[0], state) for state in states[1:]]
     gains = states[-1].balance / (states[0].porosity * states[0].volume).sum()
+    rounding = surface_rounding(states)
     print(f'budget: {len(states)} frames, elements {min(elements)} to {max(elements)}, gains of the liquid: base '
           f'{gains[4]:.2g}, top {gains[5]:.2g}, expansion {gains[6]:.2g}, surface {gains[7]:.2g}; open '
-          f'{np.abs(errors).max():.2g}')
-    # A remesh rounds the surface off, which changes the volume of the box by about as much.
-    assert np.all(gains[4:8] != 0) and np.abs(errors).max() < 2e-6
+          f'{np.abs(errors).max():.2g}, volume of the box {rounding:.2g}')
+    assert np.all(gains[4:8] != 0) and np.abs(errors).max() < 3 * rounding + 1e-12
     assert abs(errors[0]) < 1e-12, 'The first step frame comes before the first remesh'
     for frame in frames:
-        a, b, c = (fields(out / f'{name}.save.{frame:06d}') for name in ('all', 'all4', 'twin'))
+        a, b = (fields(out / f'{name}.save.{frame:06d}') for name in ('all', 'all4'))
         assert not physical_differences(a, b), f'frame {frame} differs with four threads'
-        different = [key for key in physical_differences(a, c)
-                     if record_name(key) not in OWN_FIELDS + ('darcy flux', 'hydraulic timestep ratio')]
-        assert not different, f'frame {frame}: the fluid changes {different}'
 
 
 def check_cells(exe, out, ndims):
@@ -193,7 +190,8 @@ def check_cells(exe, out, ndims):
               f'{np.abs(after.porosity / porosity - 1).max():.2g}; pressure {after.pressure.min():.4g} to '
               f'{after.pressure.max():.4g}')
         assert abs((growth - 1) / (sign * strain) - 1) < 0.02
-        assert abs(mean / porosity - 1) < 1e-4 and np.abs(after.porosity / porosity - 1).max() < 5e-3
+        # Where the fluid moves, its pressure differs, and with it how much each part compacts.
+        assert abs(mean / porosity - 1) < 1e-4 and np.abs(after.porosity / porosity - 1).max() < 0.02
         if name in ('sealed', 'valve'):
             pressure = -FLUID_BULK * np.log(1 + (growth - 1) / phi0)
             assert abs(np.average(after.pressure, weights=after.volume) / pressure - 1) < 1e-3
@@ -208,15 +206,20 @@ def layers(porosity):
             ('ic', 'porosity_by_mattype', str(porosity)), ('mat', 'percolation_threshold', '[0.]'))
 
 
-def check_floor(exe, out, ndims):
+def check_rock_without_pores(exe, out, ndims):
     run_des(exe, out, 'floor', stiff_column(ndims, 'floor', 800. if ndims == 2 else 1300., 3e10, changes=[
         *layers([0.1, 0.]), ('control', 'gravity', 0), ('control', 'inertial_scaling', 1e3),
         ('control', 'characteristic_speed', 0), ('ic', 'pore_pressure_option', 0),
         ('mat', 'bulk_modulus', '[5e10]'), ('mat', 'shear_modulus', '[3e10]'), ('bc', 'vbc_val_x1', -1e-10)]))
     before, after = State(out, 'floor', 0), State(out, 'floor', 1)
-    print(f'rock without pores: {after.balance[8]:.3g} added at a porosity of zero, liquid open '
-          f'{liquid_error(before, after):.2g}')
-    assert after.balance[8] > 0 and after.porosity.min() == 0
+    solid = before.porosity == 0
+    shortening = 1 - after.volume[solid].sum() / before.volume[solid].sum()
+    stress = Dynearthsol(str(out / 'floor')).read_field(1, 'stress')[solid, :ndims].mean(axis=1)
+    bulk = -np.average(stress, weights=after.volume[solid]) / shortening
+    exact = 5e10 if ndims == 3 else 5e10 + 3e10 / 3     # in 2D of the stresses in the plane
+    print(f'rock without pores: loses {shortening:.3g} of its volume, with {bulk / exact:.4f} of its own bulk modulus; '
+          f'liquid open {liquid_error(before, after):.2g}')
+    assert np.all(after.porosity[solid] == 0) and shortening > 5e-4 and abs(bulk / exact - 1) < 0.05
     assert abs(liquid_error(before, after)) < 1e-12
 
 
@@ -227,16 +230,19 @@ def check_two_rocks(exe, out, ndims):
                ('mat', 'permeability_exponent', exponent),
                ('mat', 'permeability_reference_porosity', f'[{reference}]'), ('mat', 'rho0', f'[{RHO_SOLID}, 2900]'),
                ('mat', 'bulk_modulus', '[5e10, 2e10]'), ('mat', 'shear_modulus', '[3e10, 1e10]'), ('bc', 'hbc_z1', 2),
-               ('control', 'hydraulic_dt_multiplier', 1000)]
+               ('control', 'hydraulic_dt_multiplier', 1000), ('mesh', 'conservative_material_remap', 'yes')]
     run_des(exe, out, 'rocks', with_fluid(ndims, 'rocks', changes))
     last = len(list(out.glob('rocks.save.*.vtkhdf'))) - 1
-    des = Dynearthsol(str(out / 'rocks'))
+    des, fractions = Dynearthsol(str(out / 'rocks')), 'material volume fractions'
     for frame in (0, last):
         porosity, permeability = (des.read_field(frame, field) for field in ('porosity', 'permeability'))
-        markers = des.read_markers(frame, 'markerset')
-        count = np.zeros((len(porosity), 2))
-        element, rock = (np.asarray(markers[f'markerset.{key}']).astype(int).ravel() for key in ('elem', 'mattype'))
-        np.add.at(count, (element, rock), 1)
+        if frame:
+            count = des.read_field(frame, fractions).reshape(-1, 2)
+        else:       # the first remesh takes the fractions from the markers
+            markers = des.read_markers(frame, 'markerset')
+            count = np.zeros((len(porosity), 2))
+            element, rock = (np.asarray(markers[f'markerset.{key}']).astype(int).ravel() for key in ('elem', 'mattype'))
+            np.add.at(count, (element, rock), 1)
         law = np.array([k * (np.maximum(porosity - c, 0) / (reference - c))**n
                         for k, c, n in zip(perm, threshold, exponent)]).T
         with np.errstate(divide='ignore', invalid='ignore'):
@@ -244,10 +250,17 @@ def check_two_rocks(exe, out, ndims):
         mixed = (count > 0).all(axis=1).sum()
         error = np.abs(permeability - expected).max() / expected.max()
         assert mixed > 0 and error < 1e-12, (frame, mixed, error)
-    first, end = State(out, 'rocks', 0), State(out, 'rocks', last)
+    states = [State(out, 'rocks', frame) for frame in range(last + 1)]
+    first, end, rounding = states[0], states[-1], surface_rounding(states)
+    # The rock below has no share in the surface, which a remesh rounds off.
+    below = [((1 - state.porosity) * state.volume) @ des.read_field(frame, fractions).reshape(-1, 2)[:, 1]
+             for frame, state in ((last - 1, states[-2]), (last, end))]
+    lost = below[1] / below[0] - 1
     print(f'two rocks: {len(first.volume)} to {len(end.volume)} elements, {mixed} mixed at the end, permeability '
-          f'off by {error:.2g}, liquid open {liquid_error(first, end):.2g}')
-    assert len(first.volume) != len(end.volume) and abs(liquid_error(first, end)) < 1e-5
+          f'off by {error:.2g}, liquid open {liquid_error(first, end):.2g}, volume of the box {rounding:.2g}, solid of '
+          f'the rock below {lost:.2g} in the last remesh')
+    assert len(first.volume) != len(end.volume) and abs(liquid_error(first, end)) < 3 * rounding + 1e-12
+    assert abs(lost) < 1e-12
 
     again = with_fluid(ndims, 'again', changes)
     again['sim'].update(is_restarting='yes', restarting_from_modelname=str(out / 'rocks'), restarting_from_frame='1')
@@ -264,11 +277,12 @@ def check_contrast(exe, out, ndims):
             *layers(porosity),
             ('mat', 'permeability_exponent', '[3]'), ('control', 'hydraulic_dt_multiplier', 50)]))
         states = [State(out, name, frame) for frame in range(5)]
-        largest = [np.abs(state.excess()).max() / (EXCESS * SIZE[2]) for state in states]
-        print(f'{name}: largest excess pressure', *(f'{value:.3g}' for value in largest),
-              'of the lithostat at the base')
-        # How far it leaves the range in the rock without pores depends on the mesh, and so on the compiler.
-        assert max(largest) < 5
+        wet, dry = ([np.abs(state.excess()[pores]).max() / (EXCESS * SIZE[2]) for state in states]
+                    for pores in (states[0].porosity > 0, states[0].porosity == 0))
+        print(f'{name}: largest excess pressure', *(f'{value:.3g}' for value in wet), 'of the lithostat at the base; '
+              'in the rock without pores', *(f'{value:.3g}' for value in dry))
+        # How far the second leaves the range depends on the mesh: 0.93 to 3.3 on those of four compilers.
+        assert max(wet) < 1.01 * wet[0] and max(dry) < 5
         assert max(abs(liquid_error(states[0], state)) for state in states) < 1e-12
 
 
@@ -284,7 +298,7 @@ def main():
     check_fed_column(exe, out, args.ndims)
     check_cells(exe, out, args.ndims)
     check_budget(exe, out, args.ndims)
-    check_floor(exe, out, args.ndims)
+    check_rock_without_pores(exe, out, args.ndims)
     check_two_rocks(exe, out, args.ndims)
     check_contrast(exe, out, args.ndims)
     print('PASS')

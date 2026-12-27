@@ -228,7 +228,7 @@ constexpr int slow_updates_interval = 10;
                                                                                                                      ALWAYS,                                     "plastic strain") \
  F(delta_plstrain,                   output(STEP, "run_physical_step_pt, update_stress", CHKPT, NEAREST),            ALWAYS,                                     "plastic strain increment") \
  F(plstrain_remesh,                  state(INIT|REMESH|SURFACE, "surface_processes", CHKPT, REBUILT),                ALWAYS,                                     "plstrain_remesh") \
- F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
+ F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, compact_solid, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
  F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT),            ALWAYS,                                     "viscosity") \
@@ -264,7 +264,7 @@ constexpr int slow_updates_interval = 10;
 
 #define MPI_ELEMENT_ARRAYS(F) \
  /* field            kind                               held when             datasets */ \
- F(stress,           state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance, rotate_stress", FRAME, RECOVERED), \
+ F(stress,           state(STEP, "run_physical_step_pt, update_stress, NMD_stress, compact_solid, surface_processes, HydraulicStep::advance, rotate_stress", FRAME, RECOVERED), \
                                                         ALWAYS,               "stress") \
  F(strain,           state(STEP, "run_physical_step_pt, update_stress, surface_processes, rotate_stress", FRAME, NEAREST), \
                                                         ALWAYS,               "strain") \
@@ -676,7 +676,8 @@ constexpr bool names_members(const FieldList& list)
  F(update_stress,              STEP|ISOSTASY,  !param.control.has_PT) \
  F(NMD_stress,                 ISOSTASY,       !param.control.has_PT && param.control.is_using_mixed_stress) \
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.is_using_mixed_stress && \
-                                               param.control.fluid_mass_option == 0) \
+                                               param.control.fluid_mass_option == 0 && !param.control.is_compaction_flow()) \
+ F(compact_solid,              STEP,           param.control.is_compaction_flow()) \
  F(update_force,               STEP|ISOSTASY,  !param.control.has_PT && \
                                                (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
  F(update_velocity,            STEP|ISOSTASY,  !param.control.has_PT && \
@@ -696,7 +697,7 @@ constexpr bool names_members(const FieldList& list)
  F(surface_processes,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
  F(update_element_volumes,     STEP,           param.control.has_moving_mesh && !has_surface_exchange(param)) \
  F(update_element_volumes,     ISOSTASY,       param.control.has_moving_mesh) \
- F(keep_liquid_volume,         STEP|ISOSTASY,  param.control.is_compaction_flow()) \
+ F(keep_liquid_volume,         STEP,           param.control.is_compaction_flow()) \
  F(restore_surface_porosity,   EVENT,          false) \
  F(compute_dt,                 STEP,           chooses_dt_every_step(param) && param.control.fluid_mass_option == 0) \
  F(HydraulicStep::surface_exchange, STEP,      has_surface_exchange(param)) \

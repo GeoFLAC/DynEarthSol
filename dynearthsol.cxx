@@ -1022,6 +1022,9 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
                           "The frame holds no fluid pressure, as its run had no compaction flow.",
                           "Invalid fluid pressure in the restart frame.", finite_pore_value);
             bin.read_array(*var.liquid_balance, "liquid balance");
+        } else if (bin.has_array("fluid pressure")) {
+            die(EXIT_IO_RESTART, "The frame is of a run with compaction flow: its stress is that of the solid without "
+                "the fluid, which this run lacks. Set control.porosity_evolution_option = 3.");
         }
         if (!var.matrix_pressure && bin.has_array("matrix pressure"))
             die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
@@ -1724,9 +1727,11 @@ static void run_physical_step_explicit(const Param &param, Variables &var,
         *var.dyn_fric_coeff, *var.state_variable);
 
     // With finite density, smooth the corrected stress after flow.
-    if (param.control.is_using_mixed_stress && !correct_motion_after_flow)
+    if (param.control.is_using_mixed_stress && !correct_motion_after_flow && !var.fluid_pressure)
         NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                    param.mat.is_plane_strain ? var.stressyy : nullptr);
+
+    if (var.fluid_pressure) compact_solid(param, var);
 
     // Finite-density flow corrects the motion after pressure recovery.
     // A moving mesh still needs a velocity before that correction.
@@ -2029,6 +2034,7 @@ int main(int argc, const char* argv[])
 
     const int first_step = var.steps;  // a restart resumes the step count
     ShearHeatReport heat_report;
+    int open_balance_frames = 0;
     HydraulicStep hydraulic_step;
     const bool finite_density = param.control.fluid_mass_option == 1;
 
@@ -2207,6 +2213,7 @@ int main(int argc, const char* argv[])
                     following = std::max(following, static_cast<int>(
                         (var.steps - var.output_start_step) / param.sim.output_step_interval + 1));
                 var.output_next_regular_frame = following;
+                if (var.fluid_pressure) warn_of_open_balance(param, var, open_balance_frames);
                 var.output->write(var);
 
                 next_regular_frame = following;

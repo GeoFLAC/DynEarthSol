@@ -217,8 +217,8 @@ double ref_pressure(const Param& param, double z)
     double p = 0;
 
     if (param.control.ref_pressure_option == 0) {
-        if (param.control.has_hydraulic_diffusion) {
-        // Modified density considering porosity for hydraulic diffusion
+        if (param.control.has_pore_fluid()) {
+            // The weight of the rock and the fluid in its pores
             const int ref = param.mat.mattype_ref;
             const double phi = param.ic.porosity[ref];
             p = (param.mat.rho0[ref]*(1 - phi) + param.mat.fluid_rho0*phi)
@@ -749,6 +749,8 @@ MatProps::MatProps(const Param& p, const Variables& var) :
     hydraulic_perm = p.mat.hydraulic_perm;
     permeability_exponent = p.mat.permeability_exponent;
     percolation_threshold = p.mat.percolation_threshold;
+    compaction_viscosity_ratio = p.mat.compaction_viscosity_ratio;
+    compaction_viscosity_exponent = p.mat.compaction_viscosity_exponent;
     if (p.mat.permeability_reference_porosity != porosity0)
         permeability_reference_porosity = p.mat.permeability_reference_porosity;
     pore_recovery_time = p.mat.pore_recovery_time;
@@ -1108,6 +1110,7 @@ MatProps::~MatProps()
     // Deleting hydraulic properties
     #pragma acc exit data delete(porosity0,hydraulic_perm,biot_coeff,grain_compressibility,failure_pressure_coefficients)
     #pragma acc exit data delete(permeability_exponent,permeability_reference_porosity,percolation_threshold,critical_state_porosity)
+    #pragma acc exit data delete(compaction_viscosity_ratio,compaction_viscosity_exponent)
     #pragma acc exit data delete(pore_recovery_time,pore_recovery_temperature,pore_recovery_energy)
     // Deleting rate-and-state friction properties
     #pragma acc exit data delete(direct_a,evolution_b,characteristic_velocity,characteristic_distance)
@@ -2395,6 +2398,21 @@ double MatProps::perm(int e) const
         total += w;
     }
     return total/resistance;
+}
+
+// The materials of an element carry one effective pressure, so their compaction rates add up.
+double MatProps::compaction_viscosity(int e, double visc) const
+{
+    const double pore = phi(e);
+    double rate = 0, total = 0;
+    for (int m = 0; m < nmat; ++m) {
+        const double w = material_weight(e,m);
+        if (!w) continue;
+        const double exponent = compaction_viscosity_exponent[m];
+        rate += w * (exponent == 0 ? 1. : portable::pow(pore, exponent)) / compaction_viscosity_ratio[m];
+        total += w;
+    }
+    return visc * total / rate;
 }
 
 double MatProps::pore_recovery_rate(int e) const

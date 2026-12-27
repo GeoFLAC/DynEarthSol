@@ -1063,7 +1063,9 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
-            TensorAccessor s = (*var.stress)[e];
+            double s[NSTR];
+            for (int i=0; i<NSTR; ++i) s[i] = (*var.stress)[e][i];
+            if (var.fluid_pressure) mixture_stress(var, e, s);
             double vol = (*var.volume)[e];
             ElemCacheAccessor tr = tmp_result[e];
 
@@ -1071,7 +1073,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             if (param.control.gravity != 0) {
                 // Unsaturated pores carry only S of their water weight.
                 const double density = partial ? partial_bulk_density(var, e)
-                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(param, var, e)
+                    : param.control.has_pore_fluid() ? hydraulic_bulk_density(param, var, e)
                     : var.mat->rho(e);
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }

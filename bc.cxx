@@ -1121,7 +1121,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 // or advance surface processes while testing a mechanical trial.
                 const bool winkler = i==iboundz0 && param.bc.has_winkler_foundation;
                 const bool water = i==iboundz1 && param.bc.has_water_loading;
-                const double density = !winkler ? 0. : param.control.has_hydraulic_diffusion
+                const double density = !winkler ? 0. : param.control.has_pore_fluid()
                     ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
                 // c: a point of the facet, at its candidate height.
                 const auto pressure = [&](const double* c) {

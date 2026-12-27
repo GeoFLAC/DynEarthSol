@@ -292,6 +292,8 @@ struct Control {
     // A fluid at its own element pressure (Variables::fluid_pressure) in a solid that can compact.
     // It has none of the Biot pore state.
     bool is_compaction_flow() const { return porosity_evolution_option == 3; }
+    // The pores hold a fluid that adds to the weight and loads the solid.
+    bool has_pore_fluid() const { return has_hydraulic_diffusion || is_compaction_flow(); }
     // The Biot pore volume evolves (Variables::pore_strain).
     bool hydraulic_porosity_evolves() const
     { return porosity_evolution_option == 1 || porosity_evolution_option == 2; }
@@ -706,6 +708,8 @@ struct Mat {
     int permeability_evolution_option;
     double_vec permeability_exponent, permeability_reference_porosity;
     double_vec percolation_threshold;   // at or below it the pores are disconnected: no permeability
+    // zeta = ratio * viscosity * porosity^-exponent resists the viscous compaction of compaction flow.
+    double_vec compaction_viscosity_ratio, compaction_viscosity_exponent;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.

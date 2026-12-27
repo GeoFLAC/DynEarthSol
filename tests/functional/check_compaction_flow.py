@@ -3,15 +3,16 @@
 
 The fluid is so soft that neither its flow nor the strain of the solid changes its pressure.
 
-1. The start against its formulas, at the element centroids: a uniform porosity with a blob, and
-   the fluid pressure on the hydrostat, below loading water and on the lithostat.
+1. The start against its formulas, at the element centroids: a uniform porosity with a blob, the
+   fluid pressure on the hydrostat, below loading water and on the lithostat, and the stress of
+   rock and fluid together, which is the reference pressure.
 2. The permeability at a uniform porosity below, at and above mat.percolation_threshold, at the
    reference porosity, and with no threshold, where the law is the power law.
-3. A run on a moving mesh that remeshes. Without the compaction-flow keys the same run must hold
-   the same bytes in every other field: the fluid does not load the solid. A remesh must keep the
-   pore volume of the elements, and the fluid pressure no farther from the lithostat than before.
+3. A run on a moving mesh that remeshes. A remesh must keep the pore volume of the elements, and the
+   fluid pressure no farther from the lithostat than before.
 4. A restart with compaction flow from a frame of the run without it, which holds no fluid pressure,
-   stops with exit code 22.
+   stops with exit code 22. So does a restart without compaction flow from a frame of the run with
+   it, whose stress is that of the solid alone.
 5. A deposit on the top elements, dry and below loading water, in 2D: the deposition has no 3D form.
    It settles at the load of the surface, so the fluid pressure is the volume average of the old one
    and that load, and the plastic strain, which the deposit does not have, gives the volume share of
@@ -28,7 +29,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol
-from des_test_utils import fields, physical_differences, read_config, record_name, run_des, simplex_volumes
+from des_test_utils import read_config, run_des, simplex_volumes
 
 GRAVITY, RHO_SOLID, RHO_FLUID, RHO_WATER, SEA_LEVEL = 10., 3300., 2700., 1030., 400.
 SIZE = np.array([12e3, 6e3, 9e3])
@@ -49,7 +50,8 @@ COMPACTION_FLOW = {
                 percolation_threshold=f'[{THRESHOLD}]'),
 }
 ELEMENT_FIELDS = ('porosity', 'fluid pressure', 'permeability')
-OWN_FIELDS = ELEMENT_FIELDS + ('liquid balance',)
+# Of the rock and the fluid in its pores, at the porosity of the reference pressure.
+RHO_MIXTURE = (1 - BACKGROUND) * RHO_SOLID + BACKGROUND * RHO_FLUID
 
 
 def solid(ndims, name):
@@ -96,8 +98,8 @@ class Frame:
 
     def lithostat_error(self):
         """Pressure against the lithostat below a flat top at z = 0, over that of the base."""
-        return np.abs(self.pressure + RHO_SOLID * GRAVITY * self.centroid[:, -1]).max() / (
-            RHO_SOLID * GRAVITY * SIZE[2])
+        return np.abs(self.pressure + RHO_MIXTURE * GRAVITY * self.centroid[:, -1]).max() / (
+            RHO_MIXTURE * GRAVITY * SIZE[2])
 
 
 def close(value, expected, what):
@@ -116,7 +118,7 @@ def check_start(exe, out, ndims):
     low = np.array([0., 0., -SIZE[2]])   # the box: its top is at z = 0
     center = (low + CENTER * SIZE)[axes]
     for name, changes, slope, surface in (
-            ('lithostat', (), RHO_SOLID, 0.),
+            ('lithostat', (), RHO_MIXTURE, 0.),
             ('hydrostat', [('ic', 'pore_pressure_option', 0)], RHO_FLUID, 0.),
             ('water', [('ic', 'pore_pressure_option', 0), ('bc', 'has_water_loading', 'yes')],
              RHO_FLUID, RHO_WATER * GRAVITY * SEA_LEVEL)):
@@ -125,6 +127,10 @@ def check_start(exe, out, ndims):
         porosity = BACKGROUND + AMPLITUDE * np.exp(-r2 / (2 * (RADIUS * SIZE[2])**2))
         close(frame.porosity, porosity, f'{name}: porosity')
         close(frame.pressure, surface - slope * GRAVITY * frame.centroid[:, -1], f'{name}: fluid pressure')
+        # The solid carries what the fluid does not of the reference pressure and the loading water.
+        stress = Dynearthsol(str(out / name)).read_field(0, 'stress')[:, :ndims]
+        mixture = (1 - porosity[:, None]) * stress - (porosity * frame.pressure)[:, None]
+        close(mixture, (RHO_MIXTURE * GRAVITY * frame.centroid[:, -1] - surface)[:, None], f'{name}: mixture stress')
         assert np.ptp(porosity) > 0.5 * AMPLITUDE, 'The mesh does not see the blob'
 
 
@@ -143,14 +149,8 @@ def check_permeability(exe, out, ndims):
 
 def check_run(exe, out, ndims):
     run_des(exe, out, 'fluid', with_fluid(ndims, 'fluid'))
-    run_des(exe, out, 'solid', solid(ndims, 'solid'))
     frames = sorted(int(path.name.split('.')[2]) for path in out.glob('fluid.save.*.vtkhdf'))
     assert len(frames) >= 5, f'The run wrote only frames {frames}: it did not remesh'
-    for frame in frames:
-        a, b = (fields(out / f'{name}.save.{frame:06d}') for name in ('fluid', 'solid'))
-        different = [key for key in physical_differences(a, b)
-                     if record_name(key) not in OWN_FIELDS]
-        assert not different, f'frame {frame}: the fluid changes {different}'
 
     before, after = Frame(out, 'fluid', 2), Frame(out, 'fluid', 3)   # the frames around the first remesh
     assert before.centroid.shape != after.centroid.shape or np.any(before.centroid != after.centroid)
@@ -160,15 +160,18 @@ def check_run(exe, out, ndims):
     pore_change = abs(new_pores / old_pores - 1)
     print(f'remesh: volume changes by {volume_change:.3g}, pore volume by {pore_change:.3g}; pressure off '
           f'the lithostat by {before.lithostat_error():.4g} before and {after.lithostat_error():.4g} after')
-    assert volume_change < 1e-5 and pore_change <= 2 * volume_change + ROUNDOFF
+    assert volume_change < 1e-6 and pore_change < 1e-6
     assert after.lithostat_error() <= 1.05 * before.lithostat_error()
 
 
 def check_restart_rules(exe, out):
-    cfg = with_fluid(2, 'fluid1')
-    cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out / 'solid'), restarting_from_frame='1')
-    done = run_des(exe, out, 'fluid1', cfg, check=False)
-    assert done.returncode == 22 and 'holds no fluid pressure' in done.stdout, (done.returncode, done.stdout[-500:])
+    run_des(exe, out, 'solid', solid(2, 'solid'))
+    for name, source, cfg, why in (('fluid1', 'solid', with_fluid(2, 'fluid1'), 'holds no fluid pressure'),
+                                   ('without', 'fluid', solid(2, 'without'),
+                                    'its stress is that of the solid without the fluid')):
+        cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(out / source), restarting_from_frame='1')
+        done = run_des(exe, out, name, cfg, check=False)
+        assert done.returncode == 22 and why in done.stdout, (name, done.returncode, done.stdout[-500:])
 
 
 def check_deposit(exe, out):

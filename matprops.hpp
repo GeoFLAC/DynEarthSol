@@ -307,6 +307,9 @@ public:
     double mu_fluid() const { return fluid_visc; }
     #pragma acc routine seq
     double alpha_biot(int e) const;
+    // Resistance of the porous solid to viscous compaction, at its shear viscosity visc.
+    #pragma acc routine seq
+    double compaction_viscosity(int e, double visc) const;
     #pragma acc routine seq
     double failure_pressure_coeff(int e) const;
     #pragma acc routine seq
@@ -583,6 +586,7 @@ private:
     double_vec porosity0, hydraulic_perm;
     double_vec dual_porosity_storage, dual_porosity_exchange;
     double_vec permeability_exponent, permeability_reference_porosity, percolation_threshold;
+    double_vec compaction_viscosity_ratio, compaction_viscosity_exponent;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     const double_vec *pore_strain, *structural_porosity, *new_porosity_at_vertex;
     double fluid_rho0, fluid_alpha, fluid_compressibility, fluid_visc;

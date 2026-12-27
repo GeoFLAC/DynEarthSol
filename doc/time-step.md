@@ -37,7 +37,7 @@ flow, which changes the porosity itself (section 2.6).
 |---|---|---|
 | explicit, strain form (`control.fluid_mass_option = 0`, hydraulic diffusion with feedback or dynamic) | before `update_stress()`, which reads the new pressure | step 1 |
 | explicit, reduced quasi-static flow (no feedback) | after the mechanics | step 1 |
-| explicit, compaction flow (`control.porosity_evolution_option = 3`) | before `update_stress()`, which does not read it | step 1 |
+| explicit, compaction flow (`control.porosity_evolution_option = 3`) | before `update_stress()`; after it, `compact_solid()` sets the mean stress of the solid | step 1 |
 | pseudo-transient, linear (`control.has_PT`, `fluid_mass_option = 0`) | after the solve | step 1 |
 | finite density (`fluid_mass_option = 1`), explicit | after deformation, before surface diffusion if enabled. The final force and velocity use the corrected stress | with the water, including the shear heat accepted in this step |
 | finite density, pseudo-transient | once after the solve and any mesh motion, before surface diffusion if enabled. No second force update | with the water |
@@ -138,7 +138,8 @@ $$
 
 with $\rho$ the physical density and $M_s$ the shear modulus by default
 (`control.mass_scaling_reference_speed = shear`) or the bulk modulus. The fictitious density
-then never falls below $\rho K/M_s$. In dynamic runs the
+then never falls below $\rho K/M_s$. With compaction flow $K$ in (4) and (5) is that of the mixture while no fluid can
+flow, $K + c^2/(\phi\beta_f)$ with the terms of section 2.6. In dynamic runs the
 physical density is used; with pore fluid, the bulk density of solid and water. The same pass
 lumps the thermal capacitance (C13-41) and, with hydraulic diffusion, the hydraulic storage.
 
@@ -475,19 +476,21 @@ mechanics uses the last two methods. A failed stage can trigger a shorter hydrau
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.
 
-**Compaction flow.** Option 3 of `control.porosity_evolution_option` (`compaction_flow.cxx`) holds a fluid pressure
-$p_f$ and a porosity $\phi$ per element in place of the nodal pressure. The grains are incompressible, so with the
-fluid compressibility $\beta_f$
+**Compaction flow.** Option 3 of `control.porosity_evolution_option` (`compaction_flow.cxx`) moves a fluid through a
+solid that compacts (McKenzie, 1984). It holds a fluid pressure $p_f$ and a porosity $\phi$ per element in place of
+the nodal pressure. The grains are incompressible, so with the fluid compressibility $\beta_f$
 
 $$
-\phi\beta_f \dot p_f = -\nabla\cdot\mathbf q - \dot\epsilon_v ,\qquad
-\dot\phi = -\nabla\cdot\mathbf q - \phi\beta_f \dot p_f = \dot\epsilon_v ,\qquad
-\mathbf q = -\frac{k(\phi)}{\mu_f}\nabla\psi . \tag{12a}
+\phi\beta_f \dot p_f = -\nabla\cdot\mathbf q - c \dot\epsilon_v ,\qquad
+\dot\phi = -\nabla\cdot\mathbf q - \phi\beta_f \dot p_f = c \dot\epsilon_v ,\qquad
+\mathbf q = -\frac{k(\phi)}{\mu_f}\nabla\psi , \tag{12a}
 $$
 
-The permeability is $k = k_{ref} [\max(\phi-\phi_c, 0)/(\phi_{ref}-\phi_c)]^n$: nothing flows at or below the
-percolation threshold $\phi_c$ (`mat.permeability_evolution_option = 3`). $\psi$ is the potential $p_f + \rho_f g z$
-at the nodes, a mean of the elements around. Their weights are those of a linear fit,
+with $c = 1$. The permeability is $k = k_{ref} [\max(\phi-\phi_c, 0)/(\phi_{ref}-\phi_c)]^n$
+(`mat.permeability_evolution_option = 3`), with `mat.hydraulic_perm` for $k_{ref}$,
+`mat.permeability_reference_porosity` for $\phi_{ref}$ and `mat.permeability_exponent` for $n$. Nothing flows at or
+below $\phi_c$, `mat.percolation_threshold`. $\psi$ is the potential $p_f + \rho_f g z$ at the nodes, a mean of the
+elements around. Their weights are those of a linear fit,
 $w_e \propto \Omega_e (1 + \mathbf s\cdot(\mathbf x_e - \bar{\mathbf x}))$ with the slope $\mathbf s$ limited so that
 no weight leaves $0$ to $2\Omega_e$. $\nabla\cdot\mathbf q$ is the adjoint of that mean and its gradient, so the flow
 lowers the energy of $p_f$ at any contrast of $k$, and a side passes nothing unless `bc.hbc_*` says so. The nodes do
@@ -504,14 +507,52 @@ $$
 
 with $\langle\cdot\rangle_n$ the mean by volume around node $n$ and $h$ the lowest height of an element; $k$, $\phi$ and
 $\dot\epsilon_v$ stay those of the start of the step. After the mesh update, `keep_liquid_volume()` scales $\phi$ by the
-ratio of old to new volume, so each element keeps its liquid. The fluid does not load the solid.
+ratio of old to new volume, so each element keeps its liquid. In all, $\dot\phi = (c-\phi) \dot\epsilon_v$, for $c = 1$
+the balance of a solid that keeps its volume.
 
-The mean around a node is taken of the difference to the reference pressure of the solid, so a fluid on the
+The stress $\boldsymbol\sigma$ of the frames is that of the solid. The force balance (1) takes the stress and the weight of
+solid and fluid together, $(1-\phi)\boldsymbol\sigma - \phi p_f\mathbf I$ and
+$(1-\phi)\rho_s + \phi\rho_f$, and so does the reference pressure. The solid resists compaction with the effective
+pressure $P_e = P_t - c p_f$, where $P_t = (1-\phi)P_s + \phi p_f$ is the pressure of the mixture and $P_s$ that of the
+solid:
+
+$$
+\dot\epsilon_v = -\frac{\dot P_e}{K} - c \frac{P_t - p_f}{(1-\phi) \zeta} ,\qquad \zeta = r \eta \phi^{-m} , \tag{12b}
+$$
+
+with $r$ `mat.compaction_viscosity_ratio`, $\eta$ the viscosity of the rock, $m$ `mat.compaction_viscosity_exponent` and
+$K$ the bulk modulus of the drained rock (Yarushina and Podladchikov, 2015, for incompressible grains). The
+second term, for a Maxwell rheology, is the creep of Räss et al. (2019, Eq. 6); their $\zeta$ has $m = 1$ and also
+weakens as the pores open, which is not included here. `compact_solid()` takes the elastic change from
+`update_stress()`, the creep implicitly, and the new $p_f$. It averages the change of $P_t$ as (8) does, in place of
+`NMD_stress()`, and writes the mean stress. With incompressible grains the flow (12a) does not depend on $P_e$, so
+one pass solves the pair. The shear stress follows section 2.3 at the shear modulus and viscosity of the solid.
+
+The solid follows the fluid only if the mass (4) is small enough. At each regular frame `warn_of_open_balance()`
+compares the residual force on the inner nodes with the weight of the solid in excess of the fluid, which drives the
+flow, and it warns if this is above 0.01 twice in a row. A stiff fluid raises the mass, so the waves of the drained solid
+are slower than those of the mixture by $\sqrt{K/(K + c^2/(\phi\beta_f))}$.
+
+The strain in (12a) is that of the patches (7), also below the open surface. What the pressure of an element does to the
+solid through a node and what the strain at that node does to the pressure must match, or the surface does work on the
+solid.
+
+Rock without pores must not feel a fluid. Below $\phi = 0.001$, $c = \phi/0.001$ and the storage is that of 0.001:
+solid and fluid lose their hold on each other, and the step limit does not go to zero.
+
+Known limits, both at a contact of creeping rock with many pores and rock with few or none. The strain is averaged across
+the contact, so in the one to three rows of elements there they exchange volume of the solid: with a compaction of 5 % by
+up to a tenth of their volume. And where the few pores are above 0.001, $p_f$ alternates between the elements of that
+rock, over up to seven rows. Against the weight of the solid in excess of the fluid above the contact, this is 3 to 6
+times in 2D and up to 16 times with a stiff fluid in 3D. Below a lid that conducts 1,000 times worse it grows as melt
+gathers, from 3 to 13 times in 400 kyr, and single elements of the lid lose all their pores. Averages over several rows
+stay smooth. $P_t$, which the force balance sees, alternates by less than half of that weight. Both fall on a finer mesh:
+with elements half as large, $p_f$ alternates half as much.
+
+The mean around a node is taken of the difference to the reference pressure, so a fluid on the
 lithostat is exact on any mesh. Another linear pressure is exact only where the limit of the weights does not act. It
 acts at the sides and in lopsided patches: a fluid that starts on its hydrostat, `ic.pore_pressure_option = 0`, is not
-quite at rest there. Where $\phi$ is below 0.001 the storage is
-that of 0.001. The strain of such rock then gives a $p_f$ without a physical meaning, which the nodes pass on to the
-elements around.
+quite at rest there.
 
 ## 2.7 The pseudo-transient alternative
 
@@ -648,8 +689,18 @@ After the averages and before the frames, once per step, rank zero looks for a s
 and for the end of `sim.max_walltime`. Such a stop writes a frame and ends the loop before the remesh of
 the step, which a restart from that frame does.
 
-## Reference
+## References
 
 Choi, E., Tan, E., Lavier, L. L., and Calo, V. M. (2013). DynEarthSol2D: An efficient
 unstructured finite element method to study long-term tectonic deformation. *J. Geophys. Res.
 Solid Earth*, 118, 2429–2444. doi:10.1002/jgrb.50148
+
+McKenzie, D. (1984). The generation and compaction of partially molten rock. *J. Petrology*, 25, 713–765.
+doi:10.1093/petrology/25.3.713
+
+Räss, L., Duretz, T., and Podladchikov, Y. Y. (2019). Resolving hydromechanical coupling in two and three dimensions:
+spontaneous channelling of porous fluids owing to decompaction weakening. *Geophys. J. Int.*, 218, 1591–1616.
+doi:10.1093/gji/ggz239
+
+Yarushina, V. M., and Podladchikov, Y. Y. (2015). (De)compaction of porous viscoelastoplastic media: Model
+formulation. *J. Geophys. Res. Solid Earth*, 120, 4146–4170. doi:10.1002/2014JB011258

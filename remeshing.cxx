@@ -5763,7 +5763,7 @@ std::optional<double> transfer_material_fractions(
 {
     auto &fractions = (*var.material_fractions)[e];
     const int nmat = fractions.size();
-    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    const bool hydraulic = param.control.has_pore_fluid();
     // A cell that repeats an old cell takes that cell's fractions and porosity.
     const auto target = var.coord->view_const((*var.connectivity)[e]);
     const int whole = matching_cell_donor(overlaps,target,*interfaces.coord,*interfaces.connectivity);

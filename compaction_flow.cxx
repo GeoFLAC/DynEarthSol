@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <iostream>
 #include <limits>
 #include <type_traits>
 
@@ -20,12 +21,15 @@ namespace {
 enum ElementSlot {
     slot_outflow,                       // from the part of each corner, in m^3/s
     slot_conductance = NODES_PER_ELEM,  // volume * permeability / fluid viscosity
-    slot_storage,                       // porosity * fluid compressibility
+    slot_storage,                       // fluid_storage()
+    slot_coupling,                      // fluid_coupling()
     slot_reference,                     // reference pressure at the centroid
     slot_start,                         // fluid pressure at the start of the step
     slot_relief,                        // outflow of the element by its own excess, in m^3/s
     element_slots
 };
+// And from there to compact_solid(): pressures at the start of the step.
+enum PairSlot { slot_solid, slot_mixture, slot_effective };
 static_assert(element_slots <= NODES_PER_ELEM*3, "tmp_result has too few slots for the flow");
 
 // The columns of flow_weights: the weight of the element in the potential of each corner, then
@@ -44,14 +48,10 @@ enum NodeSlot {
 };
 static_assert(std::is_same_v<flow_cache, Array2D<double,node_slots>>, "flow_nodes has another number of slots");
 
-// Below this porosity an element stores fluid as if it had it. Without a floor, rock without pores would
-// need steps of zero length. A compromise: beside a porosity of 0.1 the steps are about 100 times shorter than there.
-constexpr double min_storage_porosity = 1e-3;
-
 #pragma acc routine seq
-inline double fluid_storage(const Variables &var, int e)
+inline double solid_pressure(const Param &param, const Variables &var, int e)
 {
-    return var.mat->beta_fluid() * std::max((*var.porosity)[e], min_storage_porosity);
+    return -mean_normal_stress((*var.stress)[e], param.mat.is_plane_strain ? &(*var.stressyy)[e] : nullptr);
 }
 
 // 1/height^2 of the lowest height of element e.
@@ -195,6 +195,7 @@ void start_flow(const Param &param, const Variables &var, double duration, doubl
         ElemCacheAccessor tr = (*var.tmp_result)[e];
         tr[slot_conductance] = (*var.volume)[e] * var.mat->perm(e) / viscosity;
         tr[slot_storage] = fluid_storage(var, e);
+        tr[slot_coupling] = fluid_coupling((*var.porosity)[e]);
         tr[slot_reference] = ref_pressure(param, center[NDIMS-1]);
         tr[slot_start] = (*var.fluid_pressure)[e];
         (*var.etmp)[e] = tr[slot_conductance] * steepest_square(var, e);
@@ -316,9 +317,10 @@ void update_flow(const Variables &var)
     if (close_surface_nodes(var)) update_loss(var);
 }
 
-// porosity*compressibility*dp/dt = -div q - e, with e the strain rate of compute_edvoldt(). An element answers for
-// the loss of its corners by its weight in their potential. What an open surface node gains leaves through the
-// surface.
+// storage*dp/dt = -div q - coupling*e, with e the strain rate of compute_edvoldt(). An element answers for the loss
+// of its corners by its weight in their potential. What an open surface node gains leaves through the surface. The
+// strain at that node still changes the pressure of its elements, as their pressure loads the solid there too: with
+// only one of the two the surface does work on the solid, and with a small mass its velocity runs wild.
 void update_fluid_pressure(const Variables &var, double dt)
 {
 #ifndef ACC
@@ -338,7 +340,7 @@ void update_fluid_pressure(const Variables &var, double dt)
     for (int e = 0; e < var.nelem; ++e) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         ConstElemCacheAccessor tr = (*var.tmp_result)[e];
-        double rate = tr[slot_relief] / (*var.volume)[e] + (*var.edvoldt)[e];
+        double rate = tr[slot_relief] / (*var.volume)[e] + tr[slot_coupling] * (*var.edvoldt)[e];
         for (int i = 0; i < NODES_PER_ELEM; ++i) {
             flow_cache::ConstAccessor node = (*var.flow_nodes)[conn[i]];
             if (node[node_held] == 0) rate += (*var.flow_weights)[e][i] * node[node_loss] / (*var.volume)[e];
@@ -413,16 +415,103 @@ void advance_compaction_flow(const Param &param, const Variables &var)
     for (int side = 0; side < nbdrytypes_hydro; ++side) balance[liquid_inflow + side] -= outflow[side] * var.dt;
     for (int n = 0; n < var.nnode; ++n) balance[liquid_inflow + iboundz1] -= (*var.flow_nodes)[n][node_drained];
     for (int e = 0; e < var.nelem; ++e) {
-        ConstElemCacheAccessor tr = (*var.tmp_result)[e];
-        const double volume = (*var.volume)[e];
-        balance[liquid_expansion] -= tr[slot_storage] * ((*var.fluid_pressure)[e] - tr[slot_start]) * volume;
-        double &porosity = (*var.porosity)[e];
-        porosity += (*var.edvoldt)[e] * var.dt;
-        if (porosity < 0) {
-            balance[liquid_floor] -= porosity * volume;
-            porosity = 0;
-        }
+        ElemCacheAccessor tr = (*var.tmp_result)[e];
+        const double start = tr[slot_start], coupling = tr[slot_coupling];
+        balance[liquid_expansion] -= tr[slot_storage] * ((*var.fluid_pressure)[e] - start) * (*var.volume)[e];
+        double &phi = (*var.porosity)[e];
+        tr[slot_solid] = solid_pressure(param, var, e);
+        tr[slot_mixture] = (1 - phi) * tr[slot_solid] + phi * start;
+        tr[slot_effective] = tr[slot_mixture] - coupling * start;
+        phi += coupling * (*var.edvoldt)[e] * var.dt;
+        if (!(phi >= 0))
+            die_error(EXIT_RUNTIME_NAN, "The porosity of an element is ", phi, " at step ", var.steps,
+                      ": the solid closes more pores in a step than there are.");
     }
+}
+
+void compact_solid(const Param &param, const Variables &var)
+{
+    MARK_CALL(var);
+    PROFILE_RANGE(__FUNCTION__);
+    const bool creeps = param.mat.rheol_type & MatProps::rh_viscous;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var) firstprivate(creeps)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(creeps)
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstElemCacheAccessor tr = (*var.tmp_result)[e];
+        const double phi = (*var.porosity)[e], coupling = fluid_coupling(phi), fluid = (*var.fluid_pressure)[e];
+        // update_stress() has changed the pressure of the solid by its elastic part.
+        double effective = tr[slot_effective] + solid_pressure(param, var, e) - tr[slot_solid];
+        // Creep, driven by the pressure of the mixture over that of the fluid (Räss et al. 2019, Eq. 6). Implicit, so
+        // that a small compaction viscosity needs no small step.
+        if (creeps) {
+            const double rate = coupling * var.mat->bulkm(e) * var.dt /
+                                ((1 - phi) * var.mat->compaction_viscosity(e, (*var.viscosity)[e]));
+            effective = (effective + rate * (1 - coupling) * fluid) / (1 + rate);
+        }
+        (*var.etmp)[e] = effective + coupling * fluid - tr[slot_mixture];
+    }
+
+    // An element answers to a volume strain that is averaged over its patches. So the answer is averaged too, as in
+    // NMD_stress(). Otherwise, where a rock that creeps meets one that does not, the pressures of single
+    // elements run away from each other.
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int n = 0; n < var.nnode; ++n) {
+        const int npatch = var.support.size(n);
+        const int *patch = var.support.patch(n);
+        double sum = 0;
+        for (int i = 0; i < npatch; ++i) sum += (*var.etmp)[patch[i]] * (*var.volume)[patch[i]];
+        (*var.ntmp)[n] = sum / (*var.volume_n)[n];
+    }
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
+    for (int e = 0; e < var.nelem; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        const double phi = (*var.porosity)[e];
+        double mixture = (*var.tmp_result)[e][slot_mixture];
+        for (int i = 0; i < NODES_PER_ELEM; ++i) mixture += (*var.ntmp)[conn[i]] / NODES_PER_ELEM;
+        const double change = (mixture - phi * (*var.fluid_pressure)[e]) / (1 - phi) - solid_pressure(param, var, e);
+        for (int d = 0; d < NDIMS; ++d) (*var.stress)[e][d] -= change;
+        if (param.mat.is_plane_strain) (*var.stressyy)[e] -= change;
+    }
+}
+
+void warn_of_open_balance(const Param &param, const Variables &var, int &open_frames)
+{
+    // The force on the nodes inside over the weight of the solid in excess of the fluid, which drives the flow. A
+    // solitary wave is 1 % slow at 0.003 and 7 % at 0.03.
+    constexpr double limit = 0.01;
+    #pragma acc wait
+    double open = 0, driving = 0;
+    for (int n = 0; n < var.nnode; ++n) {
+        if ((*var.bcflag)[n]) continue;
+        const int npatch = var.support.size(n);
+        const int *patch = var.support.patch(n);
+        double weight = 0;
+        for (int i = 0; i < npatch; ++i) {
+            const int e = patch[i];
+            weight += (1 - (*var.porosity)[e]) * (var.mat->rho(e) - param.mat.fluid_rho0) * param.control.gravity *
+                      (*var.volume)[e] / NODES_PER_ELEM;
+        }
+        const double force = (*var.force_residual)[n][NDIMS-1];
+        open += force * force;
+        driving += weight * weight;
+    }
+    if (driving == 0 || open <= limit * limit * driving) {
+        open_frames = 0;
+        return;
+    }
+    if (++open_frames != 2) return;     // one can be a start that settles
+    std::cerr << "Warning: at step " << var.steps << " the solid of compaction flow lags behind the fluid: the force "
+                 "that is not in balance is " << std::sqrt(open / driving) << " of the weight that drives the flow, "
+                 "above " << limit << ". Raise control.characteristic_speed or control.inertial_scaling.\n";
 }
 
 double top_liquid_volume(const Variables &var, const double_vec &volume)

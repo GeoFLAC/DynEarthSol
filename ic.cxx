@@ -400,6 +400,11 @@ void initial_stress_state(const Param &param, const Variables &var,
             param.control.ref_pressure_option == 2) {
             ks = var.mat->bulkm(e);
         }
+        // The reference holds up the rock and its fluid together: the solid carries what the fluid does not.
+        if (var.fluid_pressure) {
+            const double phi = (*var.porosity)[e];
+            p = (p - phi * (*var.fluid_pressure)[e]) / (1 - phi);
+        }
 
         for (int i=0; i<NDIMS; ++i) {
             stress[e][i] = -p;
@@ -527,7 +532,7 @@ void initial_porosity_blob(const Param &param, const Variables &var, double_vec 
 
 // The fluid pressure of compaction flow at the element centroids. Hydrostatic: a fluid column hung from
 // the rock surface, under the loading water above it. Lithostatic (ic.pore_pressure_option = 3): the
-// reference pressure of the solid, toward which a compacting solid brings the fluid.
+// reference pressure of rock and fluid, toward which a compacting solid brings the fluid.
 void initial_fluid_pressure(const Param &param, const Variables &var,
                             const SurfaceReference &surface, double_vec &fluid_pressure)
 {

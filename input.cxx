@@ -178,7 +178,8 @@ static void declare_parameters(opt::Registry &cfg,
          "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame, "
          "below the frame's surface as control.ref_pressure_option says, with the water of "
          "bc.has_water_loading: the background the initial stress starts from, at the frame's state. "
-         "The overpressure is -(stress I) minus it, as the stress is tension positive.\n"
+         "The overpressure is -(stress I) minus it, as the stress is tension positive. Under compaction flow it is "
+         "that of rock and fluid, and the stress that of the solid alone.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -873,15 +874,23 @@ static void declare_parameters(opt::Registry &cfg,
          "from the start that ic.porosity_option and ic.pore_pressure_option set. The fluid flows by Darcy's law "
          "with the permeability of model 3 (mat.permeability_evolution_option) through the sides that bc.hbc_* open, "
          "in substeps (control.hydraulic_dt_multiplier). The volume strain of the solid opens and closes the pores. "
+         "What the pressure of rock and fluid together has above that of the fluid resists it: with mat.bulk_modulus, "
+         "and in a maxwell rheology by creep with mat.compaction_viscosity_ratio. The output field 'stress' is that "
+         "of the solid alone; rock and fluid together have (1-phi)*stress - phi*pf. "
          "The dataset 'liquid balance' holds what the liquid volume has gained since the start: through each side (x0, "
-         "x1, y0, y1, z0, z1), by expansion, with the pores of deposits, and from porosities below zero, set to zero. "
-         "Known limits: the fluid does not load the solid. Below a porosity of 0.001 an element stores fluid as at "
-         "0.001, so the strain of rock almost without pores gives it a pressure without a physical meaning, which the "
-         "elements around it feel. It requires mat.biot_coeff = 1 "
-         "without mat.bulk_modulus_s, one permeability for every direction, a moving mesh, and a rheology without "
-         "plasticity. It does not support MPI, "
+         "x1, y0, y1, z0, z1), by expansion, and with the pores of deposits. "
+         "The solid follows the fluid only if its elastic waves, at control.characteristic_speed * "
+         "control.inertial_scaling, cross the model much faster than the porosity changes: the run warns if its "
+         "force balance is open at two regular frames in a row (not with control.use_global_velocity_scaling). "
+         "Below a porosity of 0.001 solid and fluid lose their hold on each other. "
+         "Known limits: where creeping rock with many pores meets rock with few or none, the elements at the contact "
+         "exchange volume of the solid, and the fluid pressure alternates between them. "
+         "It requires mat.biot_coeff = 1 "
+         "without mat.bulk_modulus_s, one permeability for every direction, a moving mesh, and an elastic or maxwell "
+         "rheology. It does not support MPI, "
          "control.has_PT, control.has_hydraulic_diffusion, control.fluid_mass_option = 1, "
-         "control.has_highpass_damping or mesh.force_balanced_stress_remap. "
+         "control.is_quasi_static = no, control.is_using_mixed_stress = no, control.has_highpass_damping, "
+         "ic.isostasy_adjustment_time_in_yr or mesh.force_balanced_stress_remap. "
          "Models 1 and 2 retain elastic water storage, and with them initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
@@ -1437,7 +1446,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.pore_pressure_option", opt::value<int>(&p.ic.pore_pressure_option)->default_value(0),
          "Initial pressure: 0 hydrostatic plus the undrained response to ic.undrained_uniaxial_load, "
          "1 linear over the mesh x extent between prescribed face pressures, 2 uniform, "
-         "3 lithostatic: the reference pressure of the solid. Compaction flow takes 0 or 3, and hangs the "
+         "3 lithostatic: the reference pressure, of rock and fluid. Compaction flow takes 0 or 3, and hangs the "
          "hydrostatic column from the surface, below the loading water, without ic.hydrostatic_head or "
          "ic.undrained_uniaxial_load; 3 is for compaction flow only.")
         ("ic.pore_pressure_value", opt::value<double>(&p.ic.pore_pressure_value)->default_value(0),
@@ -1469,7 +1478,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("ic.initial_stress_option", opt::value<int>(&p.ic.initial_stress_option)->default_value(0),
          "How to initialize stress?\n"
          "0: lithostatic stress and strain from gravity; zero stress when gravity = 0.\n"
-         "1: prescribe a homogeneous absolute Cauchy stress tensor; requires gravity=0.\n")
+         "1: prescribe a homogeneous absolute Cauchy stress tensor; requires gravity=0. Under compaction flow it is that "
+         "of the solid alone.\n")
 #ifdef THREED
         ("ic.initial_stress", opt::list()->default_value("[0,0,0,0,0,0]"),
          "Homogeneous absolute Cauchy stress [sxx,syy,szz,sxy,sxz,syz] in Pa; "
@@ -1756,6 +1766,12 @@ static void declare_parameters(opt::Registry &cfg,
          "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2, "
          "and in k=k_ref*max((phi-phi_c)/(phi_ref-phi_c),0)^n for option 3. "
          "Evaluate each material at the transport porosity before taking the harmonic mean.")
+        ("mat.compaction_viscosity_ratio", opt::list()->default_value("[1e3]"),
+         "Compaction flow with a maxwell rheology: ratio r in zeta = r * viscosity * porosity^-m, which resists the "
+         "viscous compaction of the solid. The default is a numerical one: set that of the rock. "
+         "The compaction length (McKenzie 1984) is about sqrt(permeability*zeta/fluid_visc).")
+        ("mat.compaction_viscosity_exponent", opt::list()->default_value("[0]"),
+         "Exponent m of the porosity in mat.compaction_viscosity_ratio.")
         ("mat.percolation_threshold", opt::list()->default_value("[0]"),
          "Porosity phi_c at or below which the pores are disconnected and the permeability is zero, for "
          "permeability_evolution_option=3.")
@@ -3033,6 +3049,8 @@ static void read_pore_properties(const opt::Registry &vm, Param &p, const char *
 {
     get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
     get_numbers(vm, "mat.percolation_threshold", p.mat.percolation_threshold, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.compaction_viscosity_ratio", p.mat.compaction_viscosity_ratio, p.mat.nmat, nmat_key, true);
+    get_numbers(vm, "mat.compaction_viscosity_exponent", p.mat.compaction_viscosity_exponent, p.mat.nmat, nmat_key, true);
     if (p.mat.permeability_evolution_option != 3 &&
         std::any_of(p.mat.percolation_threshold.begin(), p.mat.percolation_threshold.end(),
                     [](double phi_c) { return phi_c != 0; }))
@@ -3072,17 +3090,24 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
         {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion",
          "the nodal pore pressure of the Biot model would load the solid a second time"},
         {p.control.fluid_mass_option != 0, "control.fluid_mass_option = 1", "it is a content of the Biot model"},
+        {!p.control.is_quasi_static, "control.is_quasi_static = no",
+         "the waves of the undrained mixture would need a smaller step"},
+        {!p.control.is_using_mixed_stress, "control.is_using_mixed_stress = no",
+         "the mean stress must be averaged between elements like the volume strain"},
         {!p.control.has_moving_mesh, "control.has_moving_mesh = no",
          "the porosity follows the volumes of the elements"},
         {!p.mat.permeability_shapes.empty(), "mat.ti_permeability_ratios or mat.permeability_factor_tensor",
          "its permeability is the same in every direction"},
         {p.bc.hbc_hydrostatic != 0, "bc.hbc_reference_depth_*", "its open top follows the surface"},
+        {p.ic.isostasy_adjustment_time_in_yr > 0, "ic.isostasy_adjustment_time_in_yr", "its steps do not move the fluid"},
         {p.control.has_highpass_damping, "control.has_highpass_damping",
          "it would damp the velocity of the mixture, not of the solid"},
         {p.mesh.force_balanced_stress_remap, "mesh.force_balanced_stress_remap",
          "its force balance has no fluid pressure"},
         {(p.mat.rheol_type & MatProps::rh_plastic) != 0, "a plastic mat.rheology_type",
          "the yield limits would not read the fluid pressure"},
+        {p.mat.rheol_type == MatProps::rh_viscous, "mat.rheology_type = viscous",
+         "it keeps no elastic stress, from which the solid compacts; use maxwell"},
         {vm.count("mat.bulk_modulus_s") != 0 ||
              std::any_of(p.mat.biot_coeff.begin(), p.mat.biot_coeff.end(), [](double a) { return a != 1; }),
          "mat.biot_coeff other than 1 or mat.bulk_modulus_s", "its grains are incompressible"}};
@@ -3115,6 +3140,12 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
                   std::isfinite(p.ic.porosity_blob_x_center) && std::isfinite(p.ic.porosity_blob_y_center) &&
                   std::isfinite(p.ic.porosity_blob_z_center)))
         die(EXIT_CONFIG_VALUE, "The porosity blob requires a positive ic.porosity_blob_radius and a finite center.");
+
+    for (int m = 0; m < p.mat.nmat; ++m)
+        if (!(p.mat.compaction_viscosity_ratio[m] > 0 && std::isfinite(p.mat.compaction_viscosity_ratio[m]) &&
+              p.mat.compaction_viscosity_exponent[m] >= 0 && std::isfinite(p.mat.compaction_viscosity_exponent[m])))
+            die(EXIT_CONFIG_VALUE, "Compaction flow requires a positive finite mat.compaction_viscosity_ratio and a "
+                "nonnegative finite mat.compaction_viscosity_exponent.");
 
     // No fallback to the initial porosity, which can lie below the threshold.
     double_vec given;

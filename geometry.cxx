@@ -2411,7 +2411,8 @@ void compute_mass(const Param &param, const Variables &var,
                     ? std::min(pseudo_speed_ATP,
                                std::sqrt(mass_scaling_modulus(param, bulk, shear) / var.mat->rho(e)))
                     : pseudo_speed;
-                rho = bulk / (speed * speed);
+                // The fluid stiffens the pores against a fast change of volume.
+                rho = (var.fluid_pressure ? bulk + undrained_stiffness(var, e) : bulk) / (speed * speed);
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.
                 rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)
