@@ -191,8 +191,10 @@ finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwi
 steps, at the slow updates of section 2.0.
 
 **Pressure feedback and the wave limit.** In explicit coupling, pressure can stiffen
-the rock. DES adds the undrained stiffness increment $B_e$ to the wave estimate
-once. For a homogeneous saturated material $B_e=\alpha^2 M$, with Biot coefficient
+the rock by the undrained increment $B_e$. Without `control.local_time_stepping`, the
+step is at most a fifth of the crossing time $h_e/\sqrt{(K_e+4G_e/3+B_e)/\rho_e}$, with
+the lightest density at residual saturation, or the scaled density in quasi-static runs.
+With it, DES adds $B_e$ to the dry wave estimate once. For a homogeneous saturated material $B_e=\alpha^2 M$, with Biot coefficient
 $\alpha$ and Biot modulus $M$. For evolving pores DES bounds the response over the
 element corners. With dry elastic limit $t_d$ before `dt_fraction`, the
 [wave estimate](../benchmarks/poromechanics/README.md#mechanical-wave-limit-with-pore-pressure)
@@ -209,25 +211,25 @@ larger of two lower bounds on $\min_e \rho_e h_e^2/B_e$, one from the scaled den
 and one from the density floor in (5). As porosity and $\alpha$ go to zero,
 $B_e$ vanishes and $r$ approaches one, recovering the dry wave limit.
 
-**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$) controls how diffusion
-limits $H$. The pressure solver still checks its own stability limit in all three cases.
+**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$, default 1) controls how
+diffusion limits $H$. The pressure solver still checks its own stability limit.
 With hydraulic diffusivity bound $D_e$ in element $e$,
 
-- $m=0$ leaves diffusion entirely to the pressure solver.
-- $m=1$ keeps the original global limit $h_{\min}^2/(2\max_e D_e)$.
-- $m>1$ uses $m\min_{e:D_e>0} h_e^2/(2D_e)$, pairing each height with its own diffusivity.
+- $m=1$ keeps the global limit $h_{\min}^2/(2\max_e D_e)$.
+- $m>1$ multiplies it by $m$. With `control.local_time_stepping`, it uses
+  $m\min_{e:D_e>0} h_e^2/(2D_e)$ instead, pairing each height with its own diffusivity.
+- With `control.local_time_stepping`, `control.fluid_mass_option = 1`, explicit hydraulic
+  coupling and `control.fixed_dt = 0`, omitting $m$ leaves diffusion entirely to the
+  pressure solver.
 
-If all $D_e$ vanish, diffusion imposes no limit. The default is **0** for
-`control.fluid_mass_option = 1` with explicit hydraulic coupling and `control.fixed_dt = 0`.
-It is **1** otherwise. Zero requires explicit hydraulic coupling (no PT and, in a
-quasi-static run, pressure feedback). Values other than one require
+If all $D_e$ vanish, diffusion imposes no limit. Values above one require
 hydraulic diffusion and `control.fixed_dt = 0`.
 
 **Choosing the next interval.** After the pressure correction and velocity constraints,
 `prepare_next_coupled_step()` chooses the next finite-density step and rebuilds the
-nodal masses. With explicit coupling, positive diffusivity and $m=0$ or $m>1$, DES can
-shorten $H$ when it predicts first yield at a wet edge or sees rapid changes in water
-mass at nodes where pressure changed. The mass excludes the splitting buffer.
+nodal masses. With `control.local_time_stepping`, explicit coupling, positive diffusivity
+and $m\ne1$, DES can shorten $H$ when it predicts first yield at a wet edge or sees rapid
+changes in water mass at nodes where pressure changed. The mass excludes the splitting buffer.
 The stress and flow updates supply the opening and relative water mass rates for
 this estimate. `compute_dt()` uses the largest rates across MPI ranks and clears
 them after reading them. A restart uses the saved step size.
@@ -582,7 +584,7 @@ ties with the full candidate list. Counts are accumulated in sample order.
 The stress of rheologies with a viscous part is instead
 recovered by superconvergent patch recovery through the nodes. Experimental options
 (`mesh.conservative_plstrain_remap`, `_material_remap`, `_radiogenic_remap`,
-`_temperature_remap`) replace these by the conservative overlap transfer of
+`_temperature_remap`, off by default) replace these by the conservative overlap transfer of
 (C13-43)–(C13-45) on exact simplex intersections. For dry temperature and
 centered stress alone, the nearest old cell suffices if its vertices
 match and its intersection covers the receiving volume within tolerance.
