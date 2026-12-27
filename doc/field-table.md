@@ -33,7 +33,7 @@ python3 tests/functional/check_field_table.py # find a member or a dataset witho
 | change when or where a step calls a function | change the cadence, the `when` or the place of its row, and [time-step.md](time-step.md) |
 | add an option that turns a field on or off | change the row's `held when` |
 | remove or rename a member | change its row; the compiler finds a row that names no member |
-| keep state in a static variable, or in a class other than `Variables` | add a row in `OTHER_DATA`; no check finds it for you |
+| keep state in a static variable, in a class other than `Variables`, or in a file that a restart reads | add a row in `OTHER_DATA`; no check finds it for you |
 
 ## Add a field
 
@@ -325,7 +325,7 @@ the row, and the check then protects the field.
 
 - an input of a derived field without a row in `INPUTS`;
 - a saved field that no step updates although it should, such as an assignment that is missing beside
-  the calls, or `viscosity` in the frame after a remesh;
+  the calls;
 - in a distributed MPI run, an input that changed after its derived fields were computed, except the
   markers and the material fractions: rank 0 does not hold the other present fields. Runs without MPI, or
   on one CPU rank, check the same main loop;
