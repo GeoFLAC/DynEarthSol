@@ -730,7 +730,7 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
          "Enable optional local explicit stepping where supported (off by default). Isothermal Darcy flow can use "
          "local clocks, stabilized stages and exponential pressure updates when cheaper. With local stepping "
-         "enabled, explicit finite-density flow and fixed_dt=0 are not capped by the global hydraulic diffusion limit.")
+         "enabled, see control.hydraulic_dt_multiplier for finite-density hydraulic timing.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
