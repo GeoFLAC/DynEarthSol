@@ -52,6 +52,10 @@ def column(ndims, res, tend, dt, *, law_options, table=-1.0, flux=0.9 * KS, flui
     width = repr(2 * res)
     cfg['mesh'].update(xlength=width, ylength=width, zlength='1', resolution=repr(res),
                        largest_size=repr(res), smallest_size=repr(res))
+    if ndims == 3:
+        # An unstructured mesh depends on the platform: one thin cell in it can multiply
+        # the explicit hydraulic substeps.
+        cfg['mesh']['meshing_elem_shape'] = '1'
     # Above the water table the soil weighs less than the saturated lithostatic
     # initial stress assumes; the initial PT equilibrium removes that imbalance.
     cfg['control'].update(gravity=repr(G), fixed_dt=repr(dt), has_thermal_diffusion='false',
@@ -59,8 +63,8 @@ def column(ndims, res, tend, dt, *, law_options, table=-1.0, flux=0.9 * KS, flui
     cfg['bc'].update(vbc_x1='1', hbc_x1='0', hbc_z0='2', hbc_z1='3',
                      hbc_val_z1=repr(-flux))
     cfg['ic'].update(hydrostatic_head=repr(table), porosity_by_mattype='[0.4]')
-    cfg['mat'].update(hydraulic_perm=f'[{PERM!r}]', fluid_visc=f'[{MU!r}]',
-                      fluid_bulk_modulus=f'[{fluid_bulk!r}]', **law_options)
+    cfg['mat'].update(hydraulic_perm=f'[{PERM!r}]', fluid_visc=repr(MU),
+                      fluid_bulk_modulus=repr(fluid_bulk), **law_options)
     return cfg
 
 
@@ -222,7 +226,7 @@ def sharp_front(exe, out, ndims):
     In 2D both errors must fall under refinement, to at most dz/2 on the
     finest mesh, and between the frames the front must move at the wave's
     speed within 1%. 3D runs the 5 cm mesh only, as the next one takes
-    hours; its four spacings per frame interval hold both errors within
+    hours; its five spacings per frame interval hold both errors within
     dz/2 and the speed within 2%. The solid is stiff, so the dilatation
     term of the content stays below 1e-6 of the front's gain.
     """

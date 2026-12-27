@@ -45,7 +45,8 @@ def reference_volume(a, b):
 
 def build_driver(output, dimension):
     exe = output/f'overlap{dimension}d'
-    command = [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2',
+    # -pthread: nanoflann starts threads, and glibc before 2.34 keeps them in a library of its own.
+    command = [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2', '-pthread',
                '-ffunction-sections', '-fdata-sections', '-Wno-unknown-pragmas',
                '-DGPP1X', '-DSOA', '-I'+str(ROOT), '-I'+str(ROOT/'nanoflann/include')]
     if dimension == 3:

@@ -86,10 +86,12 @@ def legacy_dt_checkpoint(exe, legacy_exe, folder):
     cfg['ic'].update(temperature_option='0', oceanic_plate_age_in_yr='1')
     # Use equal, temperature-independent capacities to isolate the checkpoint schema.
     cfg['ic']['porosity_by_mattype'] = '[0.25]'
-    cfg['mat'].update(alpha='[0]', heat_capacity='[1000]', fluid_rho0=cfg['mat']['rho0'],
-                      fluid_heat_capacity='[1000]')
+    cfg['mat'].update(alpha='[0]', heat_capacity='[1000]', fluid_rho0=str(json.loads(cfg['mat']['rho0'])[0]),
+                      fluid_heat_capacity='1000')
     old_cfg = copy.deepcopy(cfg)
     del old_cfg['mat']['fluid_heat_capacity']
+    for key in ('fluid_rho0', 'fluid_alpha', 'fluid_bulk_modulus', 'fluid_visc'):
+        old_cfg['mat'][key] = f"[{old_cfg['mat'][key]}]"
     legacy = heat.run(legacy_exe, folder, old_cfg, 'legacy')
     fresh = heat.run(exe, folder, cfg, 'fresh')
     assert np.ptp(legacy.read_field(0, 'temperature')) > 1
@@ -263,8 +265,8 @@ def rsf_case(exe, folder, dim, dt=.005, steps=12, coupled=False, method='pt1'):
         # Derive grain stiffness from the shear cell's drained modulus and Biot coefficient.
         cfg['mat'].pop('bulk_modulus_s', None)
         cfg['mat'].update(biot_coeff=repr([BIOT]), failure_pressure_coeff=repr([FAILURE_COEFF]),
-                          fluid_bulk_modulus=repr([FLUID_BULK]), hydraulic_perm='[0]',
-                          fluid_rho0='[1000]', fluid_heat_capacity='[4180]', fluid_alpha=repr([FLUID_ALPHA]))
+                          fluid_bulk_modulus=repr(FLUID_BULK), hydraulic_perm='[0]',
+                          fluid_rho0='1000', fluid_heat_capacity='4180', fluid_alpha=repr(FLUID_ALPHA))
         capacity = WET_CAPACITY
         if method.startswith('pt'):
             split_storage = BIOT**2/(heat.BULK+(heat.SHEAR/3 if dim == 2 else 0))

@@ -82,6 +82,7 @@ jobs:
           OMP_NUM_THREADS: 2
         run: tests/backward-compat/make_old_output.sh make old-output < "$RUNNER_TEMP/merges.txt"
 
+      # Without fieldcheck=1, so that CI also restarts the build that users run.
       - name: make 2d
         run: make -j"$(nproc)" ndims=2 opt=2 openmp=1
 

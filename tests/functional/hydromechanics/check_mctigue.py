@@ -72,12 +72,12 @@ def config(ndims, h, steps, start=None):
                      pore_pressure_option='0', has_body_force_adjustment='false')
     cfg['ic']['porosity_by_mattype'] = f"[{MAT['porosity']!r}]"
     cfg['mat'].update(rho0=f"[{MAT['rho']!r}]", heat_capacity=f"[{MAT['cp']!r}]", therm_cond=f"[{MAT['conductivity']!r}]",
-                      fluid_rho0=f"[{MAT['fluid_rho']!r}]", fluid_heat_capacity=f"[{MAT['fluid_cp']!r}]",
-                      alpha=f"[{MAT['alpha_solid']!r}]", fluid_alpha=f"[{MAT['alpha_fluid']!r}]",
+                      fluid_rho0=repr(MAT['fluid_rho']), fluid_heat_capacity=repr(MAT['fluid_cp']),
+                      alpha=f"[{MAT['alpha_solid']!r}]", fluid_alpha=repr(MAT['alpha_fluid']),
                       bulk_modulus=f"[{MAT['bulk']!r}]", shear_modulus=f"[{MAT['shear']!r}]",
                       biot_coeff=f"[{MAT['biot']!r}]",
-                      fluid_bulk_modulus=f"[{MAT['fluid_bulk']!r}]", bulk_modulus_s=f"[{MAT['grain_bulk']!r}]",
-                      hydraulic_perm=f"[{MAT['permeability']!r}]", fluid_visc=f"[{MAT['viscosity']!r}]",
+                      fluid_bulk_modulus=repr(MAT['fluid_bulk']), bulk_modulus_s=f"[{MAT['grain_bulk']!r}]",
+                      hydraulic_perm=f"[{MAT['permeability']!r}]", fluid_visc=repr(MAT['viscosity']),
                       pore_saturation_option='[0]')
     return cfg
 
