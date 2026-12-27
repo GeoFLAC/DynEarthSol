@@ -350,7 +350,8 @@ inline bool hydraulic_dilation_predictor(const Param &param, const Variables &va
 #pragma acc routine seq
 inline bool hydraulic_adaptive_step(const Param &param, const Variables &var)
 {
-    return param.control.hydraulic_dt_multiplier != 1 && !param.control.fixed_dt &&
+    return param.control.local_time_stepping && param.control.hydraulic_dt_multiplier != 1 &&
+           !param.control.fixed_dt &&
            var.fixed_stress_buffer && hydraulic_explicit_coupling(param);
 }
 
