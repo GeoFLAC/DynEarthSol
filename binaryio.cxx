@@ -549,6 +549,24 @@ void HDF5Output::write_array_alias(const char *src, const char *name, bool is_ce
     }
 }
 
+static herr_t add_name(hid_t, const char *name, const H5L_info_t *, void *names)
+{
+    static_cast<std::set<std::string>*>(names)->insert(name);
+    return 0;
+}
+
+static void add_group_names(hid_t file_id, std::set<std::string>& names, const char *group)
+{
+    if (H5Literate_by_name(file_id, group, H5_INDEX_NAME, H5_ITER_NATIVE, nullptr, add_name, &names,
+                           H5P_DEFAULT) < 0)
+        die_error(EXIT_IO_RW, "cannot list the group ", group, " of an HDF5 file.");
+}
+
+void HDF5Output::add_names(std::set<std::string>& names, const char *group) const
+{
+    add_group_names(file_id, names, group);
+}
+
 // 2D array
 template<typename T, int N>
 void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t len, Group group)
@@ -791,6 +809,11 @@ bool HDF5Input::has_array(const char *name) const
     return H5Lexists(file_id, name, H5P_DEFAULT) > 0;
 }
 
+void HDF5Input::add_names(std::set<std::string>& names) const
+{
+    add_group_names(file_id, names, "/");
+}
+
 bool HDF5Input::same_object(const char *a, const char *b) const
 {
 #if H5_VERSION_GE(1, 12, 0)
@@ -829,6 +852,7 @@ std::size_t HDF5Input::rows(const char *name) const
 template <typename T>
 void HDF5Input::read_scalar(T& A, const std::string& name)
 {
+    mark_read(name);
     hid_t dset_id = H5Dopen2(file_id, name.c_str(), H5P_DEFAULT);
     if (dset_id < 0) {
         die_error(EXIT_IO_RW, "cannot open dataset: ", name);
@@ -877,6 +901,7 @@ void HDF5Input::read_scalar<std::uint64_t>(std::uint64_t& A, const std::string& 
 template <typename T>
 void HDF5Input::read_array(std::vector<T>& A, const char *name, std::size_t size)
 {
+    mark_read(name);
     size = size > 0 ? size : A.size();
     if (size == 0) {
         die_error(EXIT_IO_RW, "array size is 0: ", name);
@@ -921,6 +946,7 @@ void HDF5Input::read_array(std::vector<T>& A, const char *name, std::size_t size
 template <typename T, int N>
 void HDF5Input::read_array(Array2D<T,N>& A, const char *name, std::size_t size)
 {
+    mark_read(name);
     /* The caller must ensure A is of right size to hold the array */
 
     size = size > 0 ? size : A.size();

@@ -197,6 +197,15 @@ static void run_update_force(Fixture& m) {
     update_force(m.param, m.var, m.force, m.force_residual, m.tmp_result);
 #else
     update_force(m.param, m.var, m.force, m.force_residual, m.tmp_result, &m.force_undamped);
+    // The residual is the undamped force, bit for bit.
+    for (int n=0; n<m.var.nnode; ++n)
+        for (int d=0; d<NDIMS; ++d) {
+            const double r = m.force_residual[n][d], u = m.force_undamped[n][d];
+            if (std::memcmp(&r, &u, sizeof(double))) {
+                ++nfail;
+                std::printf("FAIL residual differs from the undamped force at %d,%d\n", n, d);
+            } else ++npass;
+        }
     // Supplying force_undamped must not change force or force_residual: reevaluate
     // the same assembly with the default null argument and compare exact bits.
     std::vector<double> force_before, residual_before;
@@ -232,30 +241,14 @@ static void test_cancellation() {
 
     run_update_force(*m);
 
-    // BASE records force_residual at the shared node, which each incident element
-    // overwrites: it equals the last element's term, not the assembled sum, so
-    // with identical stress in both elements it is nonzero while the true
-    // assembled internal force is exactly 0.
-#ifdef BASE
-    {
-        std::printf("  [measure] legacy force_residual@shared = (%.17g", m->force_residual[0][0]);
-        for (int d = 1; d < NDIMS; ++d)
-            std::printf(", %.17g", m->force_residual[0][d]);
-        std::printf(")\n");
-        bool residual_nonzero = false;
-        for (int d = 0; d < NDIMS; ++d)
-            if (!close(m->force_residual[0][d], 0.0)) residual_nonzero = true;
-        if (!residual_nonzero) {
-            ++nfail;
-            std::printf("FAIL cancel legacy-residual-nonzero: expected nonzero legacy defect, got ~0\n");
-        } else { ++npass; }
-    }
-#endif
-
+    // The residual at the shared node is the assembled sum, not one element's
+    // term: with identical stress in both elements it is 0, as the force is.
     for (int d = 0; d < NDIMS; ++d) {
         char name[64];
         snprintf(name, sizeof name, "cancel f0[%d]", d);
         check(name, m->force[0][d], 0.0);
+        snprintf(name, sizeof name, "cancel r0[%d]", d);
+        check(name, m->force_residual[0][d], 0.0);
 #ifdef B0
         snprintf(name, sizeof name, "cancel u0[%d]", d);
         check(name, m->force_undamped[0][d], 0.0);
@@ -642,9 +635,9 @@ static void test_body_force() {
     p.bulk_modulus = {1e9}; p.shear_modulus = {1e9};
     p.visc_exponent = {1.0}; p.visc_coefficient = {1.0};
     p.biot_coeff = {1.0}; p.heat_capacity = {1.0};
-    p.therm_cond = {1.0}; p.fluid_bulk_modulus = {2e9}; p.grain_compressibility = {1.0/37e9};
-    p.fluid_rho0 = {1200};
-    p.hydraulic_perm = {1e-12}; p.fluid_visc = {1e-3};
+    p.therm_cond = {1.0}; p.fluid_bulk_modulus = 2e9; p.grain_compressibility = {1.0/37e9};
+    p.fluid_rho0 = 1200;
+    p.hydraulic_perm = {1e-12}; p.fluid_visc = 1e-3;
     m->param.control.gravity = 9.8;
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.damping_option = 2;
@@ -910,7 +903,7 @@ struct MaterialFixture {
         p.visc_exponent={1}; p.visc_coefficient={1};
         p.visc_activation_energy={0}; p.visc_activation_volume={0};
         p.visc_min=p.visc_max=1e9;
-        p.biot_coeff={alpha}; p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9}; p.grain_compressibility={1.0/37e9};
+        p.biot_coeff={alpha}; p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus=2e9; p.grain_compressibility={1.0/37e9};
         p.pls0={1}; p.pls1={2}; p.cohesion0=p.cohesion1={1e8};
         p.friction_angle0=p.friction_angle1={0};
         p.dilation_angle0=p.dilation_angle1={0}; p.tension_max=1e8;
@@ -1229,6 +1222,7 @@ static void test_material_trials() {
                 delete flags; delete normals;
             }
             delete baseline; delete heat; delete pending_heat;
+            delete m->var.plastic_volume_strain_increment; delete m->var.recoverable_dilation;
         }
     }
 }
@@ -1696,7 +1690,7 @@ static void mix_two_materials(MaterialFixture& f, bool pure_2d) {
     for(auto* v : {&p.rho0,&p.alpha,&p.bulk_modulus,&p.shear_modulus,
                    &p.visc_exponent,&p.visc_coefficient,&p.visc_activation_energy,
                    &p.visc_activation_volume,&p.biot_coeff,&p.heat_capacity,&p.therm_cond,
-                   &p.fluid_bulk_modulus,&p.friction_angle0,&p.friction_angle1,
+                   &p.friction_angle0,&p.friction_angle1,
                    &p.dilation_angle0,&p.dilation_angle1})
         v->resize(2,v->front());
     for(auto& marks : f.m->markers) marks={1,1};
@@ -1710,7 +1704,7 @@ static void test_material_cache() {
     auto& p = m.param.mat;
     p.bulk_modulus = {4e9, 12e9};
     p.shear_modulus = {3e9, 6e9};
-    p.fluid_bulk_modulus = {2e9, 4e9};
+    p.fluid_bulk_modulus = 2e9;
     p.biot_coeff = {.5, 1};
     p.failure_pressure_coeff = {.75, 1};
     p.heat_capacity = {800, 1200};
@@ -1734,15 +1728,15 @@ static void test_material_cache() {
             values[e][2] = mat->existing_biot(e);
             values[e][3] = mat->failure_pressure_coeff(e);
             values[e][4] = mat->phi0(e);
-            values[e][5] = mat->beta_fluid(e)*1e9;
+            values[e][5] = mat->beta_fluid()*1e9;
             values[e][6] = mat->cp(e);
             values[e][7] = mat->k(e);
         }
         // Reference from the coupled equations in spherical_mixture().
         // Neither the Voigt nor Reuss limits solve both residuals.
         const double expected[][8] = {{4, 3, .5, .75, .125, .5, 800, 2},
-                                        {6.82897656020234, 4.24744645766738, .676811035012646, .875, .25, .3125, 1000, 5},
-                                        {12, 6, 1, 1, .375, .25, 1200, 8}};
+                                        {6.82897656020234, 4.24744645766738, .676811035012646, .875, .25, .5, 1000, 5},
+                                        {12, 6, 1, 1, .375, .5, 1200, 8}};
         for (int j = 0; j < 8; ++j) {
             check("untouched material row", values[0][j], expected[0][j]);
             check("mixed then replaced material row", values[1][j], expected[pass+1][j]);
@@ -1772,14 +1766,14 @@ static void test_mixture_tangents() {
     p.grain_compressibility[1] = 1./25e9;
     p.biot_coeff[1] = .6;
     m.param.ic.porosity[1] = .3;
-    p.fluid_bulk_modulus = {2e9, 4e9};
+    p.fluid_bulk_modulus = 2e9;
     f.set_material();
     mat = m.var.mat;
     const double s = hydraulic_inverse_biot_modulus(*mat,0,mat->phi0(0));
     // With equal shear moduli the bulk polarization is known exactly.
     const double l = 4.*10/3, v = (10+l)/(50+2*l);
     const double a = .2*v+.6*(1-v), k = 40*v+10*(1-v);
-    check("storage per GPa", s*1.e9, .5*(.1/2+.3/4)+(a-.2)*(1-a)/k);
+    check("storage per GPa", s*1.e9, .2/2+(a-.2)*(1-a)/k);
     m.markers[0] = {0, 2};
     const int_vec changed{0};
     mat->refresh_elem_cache(&changed);
@@ -2606,7 +2600,7 @@ static void test_mixed_stress_trace()
     m.param.mat.is_plane_strain = true;
     m.param.mat.visc_exponent = {1, 1};
     m.param.mat.visc_coefficient = {1, 1};
-    m.param.mat.fluid_bulk_modulus = {2e9, 2e9};
+    m.param.mat.fluid_bulk_modulus = 2e9;
     m.param.ic.porosity = {0, 0.3};
     m.markers = {{1, 0}, {0, 1}};
     reset_material(m);
@@ -2643,8 +2637,8 @@ static void bind_darcy_material(Fixture *m) {
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
-    p.fluid_visc={1e-3}; p.fluid_rho0={1200}; p.fluid_alpha={0};
+    p.fluid_bulk_modulus=2e9; p.hydraulic_perm={1e-12}; p.grain_compressibility={1.0/37e9};
+    p.fluid_visc=1e-3; p.fluid_rho0=1200; p.fluid_alpha=0;
     reset_material(*m);
 }
 
@@ -2730,7 +2724,7 @@ static void test_darcy_gravity_limit() {
     {
         const bool thermal_pressurization = m->param.control.has_thermal_pressurization;
         m->param.control.has_thermal_pressurization = true;
-        p.alpha={3e-5}; p.fluid_alpha={2e-4}; p.biot_coeff={0.6};
+        p.alpha={3e-5}; p.fluid_alpha=2e-4; p.biot_coeff={0.6};
         reset_material(*m);
         auto& old_temperature=m->old_temperature;
         old_temperature.assign(nn,273);
@@ -2774,7 +2768,7 @@ static void test_darcy_gravity_limit() {
         std::fill(flags->begin(),flags->end(),0); m->param.bc.hbc_type[iboundz1]=hbc_no_flow;
         m->param.control.has_thermal_pressurization = thermal_pressurization;
         m->var.old_temperature=nullptr;
-        p.alpha={0}; p.fluid_alpha={0};
+        p.alpha={0}; p.fluid_alpha=0;
     }
     reset_material(*m);
     {
@@ -3048,8 +3042,8 @@ static void test_thermal_subcycling() {
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
     p.biot_coeff={1}; p.heat_capacity={1}; p.therm_cond={1};
-    p.fluid_bulk_modulus={2e9}; p.hydraulic_perm={0}; p.grain_compressibility={0};
-    p.fluid_visc={1e-3}; p.fluid_rho0={1}; p.fluid_heat_capacity={1};
+    p.fluid_bulk_modulus=2e9; p.hydraulic_perm={0}; p.grain_compressibility={0};
+    p.fluid_visc=1e-3; p.fluid_rho0=1; p.fluid_heat_capacity=1;
     m->param.control.has_hydraulic_diffusion = true;
     m->param.control.gravity = 0;
     reset_material(*m);
@@ -3241,9 +3235,9 @@ static void test_fluid_state(bool reject_transfer = false) {
     p.rho0={2650}; p.alpha={3e-5}; m->param.ic.porosity={.2}; p.biot_coeff={.6};
     p.bulk_modulus={2e7}; p.shear_modulus={1e7};
     p.visc_exponent={1}; p.visc_coefficient={1};
-    p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus={1e8};
-    p.grain_compressibility={1.0/1e8}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
-    p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    p.heat_capacity={1000}; p.therm_cond={1}; p.fluid_bulk_modulus=1e8;
+    p.grain_compressibility={1.0/1e8}; p.fluid_rho0=1000; p.fluid_alpha=2e-4;
+    p.hydraulic_perm={0}; p.fluid_visc=1e-3;
     double_vec strain(m->var.nelem,0.);
     m->var.pore_strain = &strain;
     p.biot_coeff[0] = .2; // A fixed host has no inverse for a new volume.
@@ -3294,9 +3288,9 @@ static void test_strain_pressure(bool scaled = false) {
     p.rho0={2500}; p.alpha={3e-5}; m->param.ic.porosity={.2}; p.biot_coeff={.6};
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
-    p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus={2e9};
-    p.grain_compressibility={1.0/37e9}; p.fluid_rho0={1000}; p.fluid_alpha={2e-4};
-    p.hydraulic_perm={0}; p.fluid_visc={1e-3};
+    p.heat_capacity={1}; p.therm_cond={1}; p.fluid_bulk_modulus=2e9;
+    p.grain_compressibility={1.0/37e9}; p.fluid_rho0=1000; p.fluid_alpha=2e-4;
+    p.hydraulic_perm={0}; p.fluid_visc=1e-3;
     m->param.control.has_hydraulic_diffusion=true;
     m->param.control.has_thermal_pressurization=true;
     m->param.control.is_quasi_static=scaled;
@@ -3507,9 +3501,9 @@ static void test_fluid_heat_transport() {
     p.rho0={2500}; p.alpha={0}; m->param.ic.porosity={.2}; p.biot_coeff={1};
     p.bulk_modulus={1e9}; p.shear_modulus={1e9};
     p.visc_exponent={1}; p.visc_coefficient={1};
-    p.heat_capacity={1000}; p.therm_cond={0}; p.fluid_bulk_modulus={2e9};
-    p.grain_compressibility={0}; p.fluid_rho0={1200}; p.fluid_heat_capacity={4000};
-    p.fluid_alpha={0}; p.hydraulic_perm={1e-12}; p.fluid_visc={1e-3};
+    p.heat_capacity={1000}; p.therm_cond={0}; p.fluid_bulk_modulus=2e9;
+    p.grain_compressibility={0}; p.fluid_rho0=1200; p.fluid_heat_capacity=4000;
+    p.fluid_alpha=0; p.hydraulic_perm={1e-12}; p.fluid_visc=1e-3;
     m->param.control.has_hydraulic_diffusion=true;
     m->param.control.has_thermal_diffusion = true;
     reset_material(*m);
@@ -3576,7 +3570,7 @@ static void test_fluid_heat_transport() {
     m->param.bc.mantle_temperature=400;
     m->param.control.gravity=10;
     m->param.control.has_darcy_thermal_buoyancy=true;
-    p.fluid_alpha={.001};
+    p.fluid_alpha=.001;
     reset_material(*m);
     for (bool fixed_ends : {false,true}) {
         m->param.bc.tbc[iboundz0]=m->param.bc.tbc[iboundz1]=fixed_ends ? 1:0;
@@ -3602,7 +3596,7 @@ static void test_fluid_heat_transport() {
     // At zero flow, enabling advection must retain the ordinary conduction
     // operator, including positive off-diagonals on an obtuse simplex. Hold
     // the mixed thermal mass fixed when comparing the two update paths.
-    p.fluid_alpha={0}; p.therm_cond={10};
+    p.fluid_alpha=0; p.therm_cond={10};
     m->param.control.gravity=0;
     m->param.control.has_thermal_diffusion=true;
     m->param.bc.tbc[iboundz0]=m->param.bc.tbc[iboundz1]=0;
@@ -3909,9 +3903,9 @@ static void test_directional_transport()
     auto& p = m.param.mat;
     // I + 3*n*n^T for the unit axis n = (0.6, 0, 0.8).
     p.permeability_shapes = p.conductivity_shapes = {{2.08, 1, 2.92, 0, 1.44, 0}};
-    p.fluid_rho0 = {1200};
-    p.fluid_heat_capacity = {1};
-    p.hydraulic_perm = p.fluid_visc = {1e-3};
+    p.fluid_rho0 = 1200;
+    p.fluid_heat_capacity = 1;
+    p.hydraulic_perm = {1e-3}; p.fluid_visc = 1e-3;
     m.param.control.has_thermal_diffusion = true;
     f.set_material();
     m.param.control.gravity = 10;

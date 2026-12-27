@@ -105,13 +105,13 @@ def main():
     cfg['control'].update(has_PT='false', gravity=str(G), fixed_dt='.01')
     cfg['ic'].update(pore_pressure_option='1', weakzone_option='0', has_body_force_adjustment='false',
                      porosity_by_mattype=f'[{PHI}]')
-    cfg['mat'].update(hydraulic_perm=f'[{K0}]', fluid_visc=f'[{MU}]', fluid_rho0=f'[{RHO_F}]')
+    cfg['mat'].update(hydraulic_perm=f'[{K0}]', fluid_visc=repr(MU), fluid_rho0=repr(RHO_F))
     suction = {'pore_saturation_option': '[3]', 'pore_saturation_alpha': f'[{ALPHA}]'}
     # Fixed top and bottom temperatures make the linear profile; option 5 adds the anomaly. At
     # 0.5 m the 3D mesh has no node between the two fixed faces, so none carries the anomaly.
     buoyancy = {'control': {'has_darcy_thermal_buoyancy': 'yes'},
                 'mesh': {'zlength': str(DEPTH), 'resolution': '0.25'},
-                'mat': {'fluid_alpha': f'[{ALPHA_F}]'},
+                'mat': {'fluid_alpha': repr(ALPHA_F)},
                 'bc': {'tbc_z0': '1', 'tbc_z1': '1', 'surface_temperature': str(T_TOP),
                        'mantle_temperature': str(T_BOTTOM)},
                 'ic': {'temperature_option': '5', 'temperature_anomaly_amplitude': str(ANOMALY),
