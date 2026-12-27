@@ -10,6 +10,13 @@ struct MonitorCheckpoint {
     double_vec weights;     // NODES_PER_ELEM per point
 };
 
+// Whether the run writes the state right after a remesh, in a frame or in a row of the monitor.
+inline bool writes_after_remesh(const Param& param)
+{
+    return param.sim.has_output_during_remeshing ||
+        (param.monitor.enabled && param.monitor.remesh_output == monitor_remesh_both);
+}
+
 // A restart passes the checkpoint's state; an empty one locates the configured points.
 void monitor_initialize(const Param& param, Variables& var, const MonitorCheckpoint& saved);
 void monitor_write_if_due(const Param& param, Variables& var);

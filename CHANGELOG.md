@@ -484,6 +484,14 @@ For a release, the full auto-generated list of merged pull requests is in its
   `utils/convert_checkpoint.py` (a direct restart stops with exit 22), and
   free-normal walls then take the support below that frame's surface, not the
   one its stress started from ([#210]).
+- **Breaking.** Frames of runs with rate-and-state friction hold the earthquake
+  in progress, and the revision of all frames is now 5.4. Earlier frames of such
+  runs restart only after `utils/convert_checkpoint.py` ([#259]).
+- **Breaking.** A restart with GoSPL stops with exit 22 after its first
+  coupling, and after step 0 from a frame that does not record the coupling (of
+  an earlier revision, or of a run without GoSPL).
+  `control.gospl_allow_inexact_restart = yes` allows it, with a warning
+  ([#259]).
 - **Breaking.** In 2D the root arrays `s1`, `s3` and `heat flux` hold two
   columns, as `velocity` does, and so do the 2D vectors that `2vtk.py -u`
   writes; ParaView's arrays keep three, the third a virtual 0 ([#204]).
@@ -798,8 +806,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Restarts from older mixed-material checkpoints now recover pressure
   or filling fraction from the water mass saved at each node. This lets
   compatible runs continue when the mixture law changes. Invalid or
-  physically inconsistent water masses still stop the restart. New
-  checkpoints use restart revision 5.3. DES still reads 5.2 directly.
+  physically inconsistent water masses still stop the restart.
 - Solid heat capacity in a mixed cell now sums the mass times the
   specific heat of each constituent, including thermal expansion.
 - On GPU, remeshing a moving bottom boundary could intermittently stop
@@ -823,6 +830,18 @@ For a release, the full auto-generated list of merged pull requests is in its
   checkpoint written before this, or with another `mat.mattype_ref` or other
   material moduli, densities or thermal expansion, recomputes its first step
   instead of reusing the saved one ([#239]).
+- With rate-and-state friction, a restart continues an earthquake in progress
+  and reads the friction coefficient of the frame. With GoSPL, it keeps the
+  coupling interval ([#259]).
+- On a fixed mesh with nonzero `mat.alpha`, the nodal masses follow the
+  temperature. Results of such runs change slightly ([#259]).
+- With `markers.replenishment_option = 1` and two or more materials, a restart
+  draws the same materials for new markers. Results of such runs change
+  ([#259]).
+- After a remesh, the frame holds the current `viscosity` and `mass`, and the
+  monitor's row the current strain rate, force and viscosity. With
+  `control.fixed_dt`, the log and the frames report the largest speed instead of
+  0, and a NaN velocity stops the run ([#259]).
 - On a 2D regular grid, remeshing now interpolates between the two
   walls at the same elevation, including when the right wall tilts.
 - In 2D creep calculations, the GPU reads out-of-plane stress only
@@ -1570,3 +1589,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
 [#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
+[#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
