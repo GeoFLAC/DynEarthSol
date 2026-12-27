@@ -63,7 +63,7 @@ every process.
 | Outer interval | `control.fixed_dt`, `control.dt_fraction` | A positive `fixed_dt` prescribes the interval. Otherwise DES applies the active limits and `dt_fraction`. |
 | Local integration | `control.local_time_stepping` (default `false`) | Enables local explicit updates where supported. |
 | Wave work limit | `control.local_wave_max_substeps` (default 2) | Sets the local wave-step ceiling from 2 to 4. |
-| Hydraulic timing | `control.hydraulic_dt_multiplier` (default 1) | 1 keeps the global diffusion limit; values above 1 scale the global or elementwise limit. |
+| Hydraulic timing | `control.hydraulic_dt_multiplier` | 1 keeps the global diffusion limit; values above 1 scale it. Omission selects automatic coupling only under the conditions below. |
 | RSF accuracy | `control.rsf_dtheta_max` (default 0) | Optionally limits aging-law state change per outer interval; it does not enable local stepping. |
 
 Omitting `hydraulic_dt_multiplier` selects automatic coupling only when local
@@ -241,8 +241,10 @@ larger of two lower bounds on $\min_e \rho_e h_e^2/B_e$, one from the scaled den
 and one from the density floor in (5). As porosity and $\alpha$ go to zero,
 $B_e$ vanishes and $r$ approaches one, recovering the dry wave limit.
 
-**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$, default 1) controls how
-diffusion limits $H$. The pressure solver still checks its own stability limit.
+**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$) controls how
+diffusion limits $H$. Its effective default is 1, except that omission selects
+automatic coupling under the conditions above. The pressure solver still checks
+its own stability limit.
 With hydraulic diffusivity bound $D_e$ in element $e$,
 
 - $m=1$ keeps the global limit $h_{\min}^2/(2\max_e D_e)$.
