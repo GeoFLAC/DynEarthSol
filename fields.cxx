@@ -6,6 +6,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
+#include "compaction_flow.hpp"
 #include "matprops.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
@@ -60,8 +61,11 @@ static void allocate_pore_fields(const Param &param, Variables &var, bool saved_
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
     }
-    if (param.control.is_compaction_flow())
+    if (param.control.is_compaction_flow()) {
         var.fluid_pressure = new double_vec(e, 0);
+        var.flow_nodes = new flow_cache(n);
+        var.flow_weights = new flow_weight_cache(e);
+    }
     if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
@@ -163,6 +167,10 @@ void reallocate_tmp(const Param& param, Variables& var)
     renew(var.tmp_result, e);
     renew(var.etmp, e);
     renew(var.etmp_int, e);
+    if (var.flow_nodes) {
+        renew(var.flow_nodes, n);
+        renew(var.flow_weights, e);
+    }
 }
 
 

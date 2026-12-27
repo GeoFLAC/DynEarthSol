@@ -236,7 +236,8 @@ constexpr int slow_updates_interval = 10;
  F(radiogenic_source,                state(INIT|REMESH, FRAME, NEAREST),                                             ALWAYS,                                     "radiogenic source") \
  F(dyn_fric_coeff,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
  F(state_variable,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "friction state variable") \
- F(porosity,                         state(SURFACE, "surface_processes", FRAME, INTEGRAL),                           var.porosity && !var.pore_strain,           "porosity") \
+ F(porosity,                         state(STEP, "advance_compaction_flow, surface_processes", FRAME, INTEGRAL), \
+                                                                                                                     var.porosity && !var.pore_strain,           "porosity") \
  F(pending_shear_heat,               state(STEP, "update_temperature, accumulate_shear_heat, HydraulicStep::advance", FRAME|CHKPT, INTEGRAL), \
                                                                                                                      var.pending_shear_heat,                     "pending shear heat, shear heat version") \
  F(shear_heating_rate,               state(STEP, "run_physical_step_pt, update_stress, accumulate_shear_heat", FRAME, NEAREST), \
@@ -412,7 +413,10 @@ constexpr int slow_updates_interval = 10;
  F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "bottom inflow") \
  /* compaction flow */ \
- F(fluid_pressure,               state(SURFACE, "surface_processes", FRAME, RECOVERED),               param.control.is_compaction_flow(), "fluid pressure") \
+ F(fluid_pressure,               state(STEP, "advance_compaction_flow, surface_processes", FRAME, RECOVERED), \
+                                                                                                      param.control.is_compaction_flow(), "fluid pressure") \
+ F(flow_nodes,                   scratch(STEP, RESET),                                                param.control.is_compaction_flow(), "") \
+ F(flow_weights,                 scratch(STEP, RESET),                                                param.control.is_compaction_flow(), "") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
@@ -666,6 +670,7 @@ constexpr bool names_members(const FieldList& list)
  F(compute_dvoldt,             STEP|ISOSTASY,  !param.control.has_PT) \
  F(compute_edvoldt,            STEP|ISOSTASY,  !param.control.has_PT) \
  F(update_pore_pressure,       STEP,           hydraulic_strain_form(param)) \
+ F(advance_compaction_flow,    STEP,           param.control.is_compaction_flow()) \
  F(update_stress,              STEP|ISOSTASY,  !param.control.has_PT) \
  F(NMD_stress,                 ISOSTASY,       !param.control.has_PT && param.control.is_using_mixed_stress) \
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.is_using_mixed_stress && \

@@ -12,6 +12,15 @@
 #include "fields.hpp"
 #include "hydraulic_response.hpp"
 
+// The bc.hbc_* values of the sides: a pressure at time var.time + stop, a flux as its exact mean from
+// var.time + start to there.
+struct HydraulicBoundaryValues {
+    double value[nbdrytypes_hydro] = {}, depth[nbdrytypes_hydro] = {};
+    double weight = 0., beta = 0.;
+    uint hydrostatic = 0;
+};
+HydraulicBoundaryValues hydraulic_boundary_values(const Param &param, const Variables &var, double start, double stop);
+
 // Constant-compressibility fluid density; rho0 is referenced to p=0 and T0.
 #pragma acc routine seq
 inline double fluid_density(double rho0, double beta, double alpha, double p, double t, double t0)

@@ -649,6 +649,7 @@ SRCS =	\
 	brc-interpolation.cxx \
 	bc.cxx \
 	binaryio.cxx \
+	compaction_flow.cxx \
 	dynearthsol.cxx \
 	earthquake_state.cxx \
 	fields.cxx \
@@ -689,6 +690,7 @@ INCS =	\
 	bc.hpp \
 	binaryio.hpp \
 	brc-interpolation.hpp \
+	compaction_flow.hpp \
 	constants.hpp \
 	earthquake_state.hpp \
 	fields.hpp \

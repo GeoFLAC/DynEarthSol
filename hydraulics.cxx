@@ -110,12 +110,6 @@ inline int pressure_boundary(int n, const Variables &var, PressureFaces faces, c
     return fixed;
 }
 
-struct HydraulicBoundaryValues {
-    double value[nbdrytypes_hydro] = {}, depth[nbdrytypes_hydro] = {};
-    double weight = 0., beta = 0.;
-    uint hydrostatic = 0;
-};
-
 #pragma acc routine seq
 inline bool prescribed_pressure(PressureFaces faces, int side, const HydraulicBoundaryValues &boundary,
                                 double z, double &value)
@@ -162,7 +156,8 @@ double well_period_mean(const BC &bc, double origin, double start, double stop)
         period_mean(bc.well_period_time, bc.well_period_ratio, origin, start, stop) : 0.0;
 }
 
-// Evaluate each face once: pressure at the endpoint and flux over the interval.
+} // namespace
+
 HydraulicBoundaryValues hydraulic_boundary_values(const Param &param, const Variables &var, double start, double stop)
 {
     const BC &bc = param.bc;
@@ -182,6 +177,8 @@ HydraulicBoundaryValues hydraulic_boundary_values(const Param &param, const Vari
     }
     return values;
 }
+
+namespace {
 
 bool same_prescribed_pressure(const BC &bc, int i, int j)
 {

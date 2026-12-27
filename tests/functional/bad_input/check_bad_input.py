@@ -372,7 +372,8 @@ REJECTED.append(("mesh.is_restoring_bottom_every_step with one layer of elements
                  EXIT_MESH_QUALITY, "touches the top and the bottom"))
 
 # Compaction flow: what it cannot run with, and what its fluid, its permeability law and its start need.
-COMPACTION_FLOW = section_lines("control", "porosity_evolution_option = 3")
+COMPACTION_FLOW = chain(section_lines("control", "porosity_evolution_option = 3"),
+                        replace("has_moving_mesh = no", "has_moving_mesh = yes"))
 THRESHOLD_LAW = mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]")
 TWO_MATERIALS = replace("num_materials = 1", "num_materials = 2")
 REJECTED += [
@@ -385,6 +386,9 @@ REJECTED += [
         ("control.has_highpass_damping",
          section_lines("control", "has_highpass_damping = yes", "highpass_averaging_time = 1e9")),
         ("mesh.force_balanced_stress_remap", section_lines("mesh", "force_balanced_stress_remap = yes")),
+        ("control.has_moving_mesh = no", replace("has_moving_mesh = yes", "has_moving_mesh = no")),
+        ("mat.ti_permeability_ratios", mat_lines("ti_permeability_ratios = [2, 1]")),
+        ("bc.hbc_reference_depth_*", section_lines("bc", "hbc_z1 = 2", "hbc_reference_depth_z1 = 0")),
         *(("a plastic mat.rheology_type", replace("rheology_type = elastic", f"rheology_type = {law}"))
           for law in ("elasto-plastic", "elasto-visco-plastic", "elasto-plastic-rate-state-friction",
                       "elasto-duvautlions")),
@@ -395,6 +399,12 @@ REJECTED += [
 REJECTED += [
     ("a porosity option that has no code", section_lines("control", "porosity_evolution_option = 4"),
      EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3"),
+    ("a prescribed pressure at a side of compaction flow",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("bc", "hbc_x1 = 2")),
+     EXIT_CONFIG_VALUE, "Compaction flow takes bc.hbc_x1 = 0, 3, not 2"),
+    ("an open top of compaction flow that holds its first pressure",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("bc", "hbc_z1 = 1")),
+     EXIT_CONFIG_VALUE, "Compaction flow takes bc.hbc_z1 = 0, 3 or 2, not 1"),
     ("a fluid without weight under compaction flow",
      chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("fluid_rho0 = 0")),
      EXIT_CONFIG_VALUE, "requires positive finite mat.fluid_rho0"),
@@ -476,6 +486,9 @@ ACCEPTED = [
                   mmg_remesh_defensive_tiny_ratio="1", mmg_aniso_wall_ratio="1"), None),
     ("TI stiffness in place of bulk_modulus and shear_modulus", TI_ELASTIC, None),
     ("compaction flow", chain(COMPACTION_FLOW, THRESHOLD_LAW), None),
+    ("compaction flow through the top and the base",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("bc", "hbc_z1 = 2", "hbc_z0 = 3", "hbc_val_z0 = -1e-12")),
+     None),
     ("compaction flow with a reference porosity and a threshold for each material",
      chain(COMPACTION_FLOW, TWO_MATERIALS,
            mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05, 0.1]",

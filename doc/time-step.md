@@ -36,6 +36,7 @@ finite-density water, `update_porosity()` follows the mechanics in every mode.
 |---|---|---|
 | explicit, strain form (`control.fluid_mass_option = 0`, hydraulic diffusion with feedback or dynamic) | before `update_stress()`, which reads the new pressure | step 1 |
 | explicit, reduced quasi-static flow (no feedback) | after the mechanics | step 1 |
+| explicit, compaction flow (`control.porosity_evolution_option = 3`) | before `update_stress()`, which does not read it | step 1 |
 | pseudo-transient, linear (`control.has_PT`, `fluid_mass_option = 0`) | after the solve | step 1 |
 | finite density (`fluid_mass_option = 1`), explicit | after deformation, before surface diffusion if enabled. The final force and velocity use the corrected stress | with the water, including the shear heat accepted in this step |
 | finite density, pseudo-transient | once after the solve and any mesh motion, before surface diffusion if enabled. No second force update | with the water |
@@ -159,7 +160,8 @@ dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat
 capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
 stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
-time, thermal diffusion, the hydraulic limits below, the change of the
+time, thermal diffusion, the hydraulic limits below (with compaction flow, 0.9 of the limit in section 2.6),
+the change of the
 rate-and-state state variable per step when `control.rsf_dtheta_max` is set, and Darcy heat
 advection. Without global velocity scaling or `control.characteristic_speed`, $V$ in these
 terms also covers half the fastest surface speed when surface processes are on; for GoSPL that
@@ -169,7 +171,7 @@ scaling, $V$ in the first two terms is $|\mathbf u|_{\max}$, and the elastic lim
 smaller than $\min_e h_e\big/\!\left(5\sqrt{M_s/\rho}\right)$, the step that the density
 floor of (5) allows.
 
-The step is recomputed every step with global velocity scaling, evolving porosity or
+The step is recomputed every step with global velocity scaling, evolving Biot porosity or
 finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwise every 10
 steps, at the slow updates of section 2.0.
 
@@ -443,8 +445,7 @@ calls it on the deformed elements before erosion and deposition. Otherwise the m
 calls it after any mesh motion. In either form the porosity follows
 `control.porosity_evolution_option`: 0, fixed; 1, Eulerian Biot porosity from the volumetric
 strain, the pressure and the temperature, with the plastic pore-volume change; 2, the same with a
-porosity from the plastic strain that sets the permeability. Option 3, compaction flow, holds a
-fluid pressure per element in place of the nodal one; no stage of the step moves this fluid.
+porosity from the plastic strain that sets the permeability.
 
 **Inside a finite-density step.** `HydraulicStep::advance()` assembles the Darcy
 fluxes and local limits for the remaining time. It selects a method, advances the
@@ -472,6 +473,43 @@ constant pressure or sealed boundaries and no wells or point sources. Only expli
 mechanics uses the last two methods. A failed stage can trigger a shorter hydraulic
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.
+
+**Compaction flow.** Option 3 of `control.porosity_evolution_option` (`compaction_flow.cxx`) holds a fluid pressure
+$p_f$ and a porosity $\phi$ per element in place of the nodal pressure. The grains are incompressible, so with the
+fluid compressibility $\beta_f$
+
+$$
+\phi\beta_f \dot p_f = -\nabla\cdot\mathbf q - \dot\epsilon_v ,\qquad
+\dot\phi = -\nabla\cdot\mathbf q - \phi\beta_f \dot p_f = \dot\epsilon_v ,\qquad
+\mathbf q = -\frac{k(\phi)}{\mu_f}\nabla\psi . \tag{12a}
+$$
+
+The permeability is $k = k_{ref} [\max(\phi-\phi_c, 0)/(\phi_{ref}-\phi_c)]^n$: nothing flows at or below the
+percolation threshold $\phi_c$ (`mat.permeability_evolution_option = 3`). $\psi$ is the potential $p_f + \rho_f g z$
+at the nodes, a mean of the elements around. Their weights are those of a linear fit,
+$w_e \propto \Omega_e (1 + \mathbf s\cdot(\mathbf x_e - \bar{\mathbf x}))$ with the slope $\mathbf s$ limited so that
+no weight leaves $0$ to $2\Omega_e$. $\nabla\cdot\mathbf q$ is the adjoint of that mean and its gradient, so the flow
+lowers the energy of $p_f$ at any contrast of $k$, and a side passes nothing unless `bc.hbc_*` says so. The nodes do
+not see a pressure that alternates between elements, so each element also exchanges its excess over the mean of its
+corners with the parts of these corners. At an open top (type 2) the surface nodes hold the potential of the surface,
+except where fluid would come in: these are closed. A node with hardly any outflow can switch from step to step. This
+amplifies round-off, so runs of two compilers, or of CPU and GPU, then agree only to about 1e-4 of the pressure.
+Builds with `nofma=1` give the same bits on both ([cpu-gpu-comparison.md](cpu-gpu-comparison.md)). The step of
+`advance_compaction_flow()` is explicit, so the time step is at most
+
+$$
+\Delta t_f = \min_e \frac{\phi_e\beta_f}{2\max_{n\in e}\left\langle k/(\mu_f h^2)\right\rangle_n} ,
+$$
+
+with $\langle\cdot\rangle_n$ the mean by volume around node $n$ and $h$ the lowest height of an element; $k$, $\phi$ and
+$\dot\epsilon_v$ stay those of the start of the step. The fluid does not load the solid.
+
+The mean around a node is taken of the difference to the reference pressure of the solid, so a fluid on the
+lithostat is exact on any mesh. Another linear pressure is exact only where the limit of the weights does not act. It
+acts at the sides and in lopsided patches: a fluid that starts on its hydrostat, `ic.pore_pressure_option = 0`, is not
+quite at rest there. Where $\phi$ is below 0.001 the storage is
+that of 0.001. The strain of such rock then gives a $p_f$ without a physical meaning, which the nodes pass on to the
+elements around.
 
 ## 2.7 The pseudo-transient alternative
 

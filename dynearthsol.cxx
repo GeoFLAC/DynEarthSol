@@ -23,6 +23,7 @@
 #include "ats_output_scheduler.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "compaction_flow.hpp"
 #include "earthquake_state.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
@@ -1711,6 +1712,7 @@ static void run_physical_step_explicit(const Param &param, Variables &var,
             compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                          *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result, false);
     }
+    if (var.fluid_pressure) advance_compaction_flow(param, var);
     update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
         *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
         *var.strain_rate,

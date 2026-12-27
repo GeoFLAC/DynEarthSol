@@ -20,6 +20,7 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "compaction_flow.hpp"
 #include "earthquake_state.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
@@ -230,6 +231,11 @@ void write_heat_flux(HDF5Output& bin, const Variables& var)
 void write_darcy_flux(HDF5Output& bin, const Param& param, const Variables& var)
 {
     Array2D<double,NDIMS> flux(var.nelem);
+    if (var.fluid_pressure) {
+        compaction_darcy_flux(param, var, flux);
+        bin.write_cell_vec_array(flux, "darcy flux");
+        return;
+    }
     #pragma omp parallel for default(none) shared(param, var, flux)
     for (int e = 0; e < var.nelem; ++e) {
         double q[NDIMS];
@@ -795,7 +801,8 @@ void check_remesh(const Param& param, const Variables& var)
     MPI_NODE_VECTORS(PER_NODE) MPI_NODE_ARRAYS(PER_NODE)
     MPI_ELEMENT_VECTORS(PER_ELEMENT) MPI_ELEMENT_ARRAYS(PER_ELEMENT)
     MPI_ELEMENT_CORNERS(PER_CORNER) MPI_IMMUTABLE_ELEMENT_TABLES(PER_ELEMENT)
-    PER_NODE(bcflag) PER_NODE(vel_highpass_mean) PER_ELEMENT(fluid_pressure) PER_NODE(surfinfo.dhacc)
+    PER_NODE(bcflag) PER_NODE(vel_highpass_mean) PER_ELEMENT(fluid_pressure) PER_NODE(flow_nodes) PER_ELEMENT(flow_weights)
+    PER_NODE(surfinfo.dhacc)
     PER_NODE(surfinfo.total_dx) PER_NODE(surfinfo.total_slope) PER_NODE(ntmp)
     PER_ELEMENT(connectivity) PER_ELEMENT(ref_pressure_e) PER_ELEMENT(elemmarkers)
     PER_ELEMENT(markers_in_elem) PER_ELEMENT(etmp) PER_ELEMENT(etmp_int) PER_ELEMENT(tmp_result)

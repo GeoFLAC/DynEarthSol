@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check the state of compaction flow (control.porosity_evolution_option = 3).
 
+The fluid is so soft that neither its flow nor the strain of the solid changes its pressure.
+
 1. The start against its formulas, at the element centroids: a uniform porosity with a blob, and
    the fluid pressure on the hydrostat, below loading water and on the lithostat.
 2. The permeability at a uniform porosity below, at and above mat.percolation_threshold, at the
@@ -41,12 +43,13 @@ COMPACTION_FLOW = {
                porosity_blob_amplitude=str(AMPLITUDE), porosity_blob_radius=str(RADIUS),
                porosity_blob_x_center=str(CENTER[0]), porosity_blob_y_center=str(CENTER[1]),
                porosity_blob_z_center=str(CENTER[2]), pore_pressure_option='3'),
-    'mat': dict(fluid_rho0=str(RHO_FLUID), fluid_visc='10', fluid_bulk_modulus='2e10',
+    'mat': dict(fluid_rho0=str(RHO_FLUID), fluid_visc='10', fluid_bulk_modulus='1e-12',
                 permeability_evolution_option='3', hydraulic_perm=f'[{K_REF}]',
                 permeability_reference_porosity=f'[{PHI_REF}]', permeability_exponent=f'[{EXPONENT}]',
                 percolation_threshold=f'[{THRESHOLD}]'),
 }
-OWN_FIELDS = ('porosity', 'fluid pressure', 'permeability')
+ELEMENT_FIELDS = ('porosity', 'fluid pressure', 'permeability')
+OWN_FIELDS = ELEMENT_FIELDS
 
 
 def solid(ndims, name):
@@ -89,7 +92,7 @@ class Frame:
         self.centroid = nodes[conn].mean(axis=1)
         self.volume = simplex_volumes(nodes, conn)
         self.porosity, self.pressure, self.permeability = (
-            des.read_field(frame, field) for field in OWN_FIELDS)
+            des.read_field(frame, field) for field in ELEMENT_FIELDS)
 
     def lithostat_error(self):
         """Pressure against the lithostat below a flat top at z = 0, over that of the base."""

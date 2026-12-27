@@ -173,7 +173,8 @@ static void declare_parameters(opt::Registry &cfg,
          "in m/s: -(k kr/mu_f)(grad p + rho_f g e_z), z up, with the permeability tensor. "
          "With control.fluid_mass_option=1, rho_f is the element mean of the nodal densities from the "
          "equation of state. Otherwise it is the reference density, adjusted for temperature with "
-         "control.has_darcy_thermal_buoyancy. Requires control.has_hydraulic_diffusion.\n"
+         "control.has_darcy_thermal_buoyancy. Requires control.has_hydraulic_diffusion or compaction flow, "
+         "whose element pressures it averages to the nodes.\n"
          "reference-pressure: \"reference pressure\", ref_pressure() at each element centroid of the frame, "
          "below the frame's surface as control.ref_pressure_option says, with the water of "
          "bc.has_water_loading: the background the initial stress starts from, at the frame's state. "
@@ -869,9 +870,14 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.porosity_evolution_option", opt::value<int>(&p.control.porosity_evolution_option)->default_value(0),
          "Porosity: 0 fixed, 1 Eulerian Biot, 2 plastic strain for permeability, 3 compaction flow. "
          "Model 3 gives each element a fluid pressure (output field 'fluid pressure') beside its porosity, "
-         "from the start that ic.porosity_option and ic.pore_pressure_option set. Known limit: the fluid "
-         "does not move and does not load the solid. It requires mat.biot_coeff = 1 "
-         "without mat.bulk_modulus_s, and a rheology without plasticity. It does not support MPI, "
+         "from the start that ic.porosity_option and ic.pore_pressure_option set. The fluid flows by Darcy's law "
+         "with the permeability of model 3 (mat.permeability_evolution_option) through the sides that bc.hbc_* open. "
+         "The volume strain of the solid opens and closes the pores. "
+         "Known limits: the fluid does not load the solid. Below a porosity of 0.001 an element stores fluid as at "
+         "0.001, so the strain of rock almost without pores gives it a pressure without a physical meaning, which the "
+         "elements around it feel. It requires mat.biot_coeff = 1 "
+         "without mat.bulk_modulus_s, one permeability for every direction, a moving mesh, and a rheology without "
+         "plasticity. It does not support MPI, "
          "control.has_PT, control.has_hydraulic_diffusion, control.fluid_mass_option = 1, "
          "control.has_highpass_damping or mesh.force_balanced_stress_remap. "
          "Models 1 and 2 retain elastic water storage, and with them initially zero porosity requires "
@@ -1000,7 +1006,9 @@ static void declare_parameters(opt::Registry &cfg,
     // pore pressure boundary condition
     const char *hydraulic_boundary_help = "Hydraulic boundary type. 0: no normal flow; "
          "1: hold the initial nodal pressure; 2: prescribed pressure; 3: prescribed Darcy flux. "
-         "Types 2 and 3 use the face's value and period table. Y faces apply only in 3D.";
+         "Types 2 and 3 use the face's value and period table. Y faces apply only in 3D. "
+         "Compaction flow (control.porosity_evolution_option=3) takes 0 and 3, and 2 at the top: its fluid leaves there "
+         "against the face's value plus the weight of the loading water, and none comes back.";
     for (int i = 0; i < nbdrytypes_hydro; ++i) {
         const std::string side = side_name[i];
         cfg.add_options()
@@ -3061,6 +3069,11 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
         {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion",
          "the nodal pore pressure of the Biot model would load the solid a second time"},
         {p.control.fluid_mass_option != 0, "control.fluid_mass_option = 1", "it is a content of the Biot model"},
+        {!p.control.has_moving_mesh, "control.has_moving_mesh = no",
+         "the porosity follows the volumes of the elements"},
+        {!p.mat.permeability_shapes.empty(), "mat.ti_permeability_ratios or mat.permeability_factor_tensor",
+         "its permeability is the same in every direction"},
+        {p.bc.hbc_hydrostatic != 0, "bc.hbc_reference_depth_*", "its open top follows the surface"},
         {p.control.has_highpass_damping, "control.has_highpass_damping",
          "it would damp the velocity of the mixture, not of the solid"},
         {p.mesh.force_balanced_stress_remap, "mesh.force_balanced_stress_remap",
@@ -3079,6 +3092,14 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
         if (!(value > 0 && std::isfinite(value)))
             die(EXIT_CONFIG_VALUE, "Compaction flow requires positive finite mat.fluid_rho0, mat.fluid_visc and "
                 "mat.fluid_bulk_modulus.");
+
+    for (int side = 0; side < nbdrytypes_hydro; ++side) {
+        const int type = p.bc.hbc_type[side];
+        if (type != hbc_no_flow && type != hbc_outward_flux &&
+            !(side == iboundz1 && type == hbc_prescribed_pressure))
+            die_error(EXIT_CONFIG_VALUE, "Compaction flow takes bc.hbc_", side_name[side], " = 0, 3",
+                      side == iboundz1 ? " or 2" : "", ", not ", type, ".");
+    }
 
     const bool blob = p.ic.porosity_option == 1;
     for (double phi : p.ic.porosity) {
@@ -3453,8 +3474,10 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         // The list is checked also with the switch off, so a wrong name fails before the run
         // that turns the switch on.
         if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
-        if ((p.sim.derived_fields & derived_darcy_flux) && ! p.control.has_hydraulic_diffusion)
-            die(EXIT_CONFIG_VALUE, "sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true.");
+        if ((p.sim.derived_fields & derived_darcy_flux) && ! p.control.has_hydraulic_diffusion &&
+            ! p.control.is_compaction_flow())
+            die(EXIT_CONFIG_VALUE, "sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true or "
+                "compaction flow.");
     }
 
     //
