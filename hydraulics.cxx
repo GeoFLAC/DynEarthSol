@@ -1937,6 +1937,11 @@ void initialize_fluid_content(const Param &param, Variables &var)
     if (var.mpi && var.mpi->dispatch(MpiOp::FluidContent, var)) return;
 #endif
     #pragma acc wait
+#ifdef USEMPI
+    // Fixed-mesh fluid volume depends on total strain, which is owned per element.
+    if (var.mpi && var.mpi->in_kernel() && !param.control.has_moving_mesh)
+        var.mpi->exchange(MpiEntity::Element, {{var.strain->data(),NSTR}});
+#endif
     const int owned = mpi_node_end(var);
     std::fill(var.fixed_stress_buffer->begin(), var.fixed_stress_buffer->end(), 0.);
     std::fill(var.pending_temperature->begin(), var.pending_temperature->end(), 0.);
