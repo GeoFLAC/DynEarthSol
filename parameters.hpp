@@ -263,6 +263,7 @@ struct Control {
     double gospl_mesh_resolution;  // GoSPL mesh spacing (default: -1 = auto)
     double gospl_mesh_perturbation;  // Grid perturbation factor 0-1 (default: 0, 0.3=moderate)
     double gospl_mesh_padding;       // Fractional padding beyond DES domain on each side (default: 0.1)
+    bool gospl_allow_inexact_restart;   // after a coupling, or without its record in the frame
     double terrig_sediment_volume;
     double terrig_sediment_area;
     double terrig_sediment_diffusivity;
@@ -1103,6 +1104,16 @@ enum CheckpointStage {
     checkpoint_after_remesh = 2
 };
 
+// GoSPL's coupling since its last event, which each frame saves. GoSPL's own surface is not saved.
+struct GoSPLCoupling {
+    int steps = 0;
+    double years = 0.;
+    double_vec surface;     // x, y, z of the top nodes after the last event, in the order of the node
+                            // numbers; empty before the first event
+    int remeshes = 0;       // of the whole run at the last event; a later one renumbers the top nodes
+};
+
+
 struct Variables {
 #ifdef USEMPI
     MpiSimulation *mpi = nullptr; // owned by main; null in ordinary serial builds
@@ -1132,13 +1143,15 @@ struct Variables {
     int steps;
     int nremesh;        // this run's remeshes, which the time summary and the manifest count
     int nremesh_prior;  // remeshes before this run (the checkpoint's "nremesh"), so the log's
-                        // remesh #N continues across a restart
+                        // remesh #N and GoSPL's coupling continue across a restart
     int noutput;
     int nphasechange;
     int nsurface;
     int info_display_next_step;
     Time func_time;
     Output *output = nullptr;
+    struct EarthquakeState *earthquake = nullptr;   // of a run with rate-and-state friction
+    GoSPLCoupling *gospl_coupling = nullptr;        // of a run with GoSPL
     // Of field_table.hpp, only in a build with fieldcheck=1:
     int_vec *stale_fields = nullptr;   // one mark per member and row of UPDATE_CALLS
     struct FieldWatch *field_watch = nullptr;
