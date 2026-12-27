@@ -322,7 +322,7 @@ def wet_wave_config(dim):
     cfg = configuration()
     cfg['control'].update(gravity='0', fixed_dt='0', has_PT='false', dt_fraction='.5', is_quasi_static='true',
                           characteristic_speed='5e-4', damping_option='0', has_moving_mesh='false',
-                          hydraulic_dt_multiplier='0', local_time_stepping='true')
+                          local_time_stepping='true')
     cfg['mesh'].update(resolution='.09', meshing_option='2', meshing_elem_shape='0', largest_size=str(4**dim),
                        refined_zonex='[.4,.6]', refined_zoney='[.4,.6]', refined_zonez='[.4,.6]')
     cfg['debug'] = {'dt': 'true'}
@@ -448,7 +448,7 @@ def layered_aquifers(dim):
                        refined_zonex='[.45, .55]', refined_zoney='[.45, .55]', refined_zonez='[.72, .82]')
     cfg['control'].update(fixed_dt='0', has_PT='false', dt_fraction='.35', is_quasi_static='true', characteristic_speed='5e-4',
                           damping_option='0', has_thermal_diffusion='true', has_darcy_heat_advection='true',
-                          has_thermal_pressurization='true', local_time_stepping='true', hydraulic_dt_multiplier='0')
+                          has_thermal_pressurization='true', local_time_stepping='true')
     cfg['debug'] = {'dt': 'true'}
     cfg['ic'].update(mattype_option='1', num_mattype_layers='3', layer_mattypes='[0, 1, 2]',
                      mattype_layer_depths='[.17, .38]', porosity_by_mattype='[.25, .25, 0]',
