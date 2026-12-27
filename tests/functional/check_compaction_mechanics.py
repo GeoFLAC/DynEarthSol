@@ -11,7 +11,7 @@ All cases but one have an exact solution. The solid grains are incompressible.
    pressure far from that face first rises. The plates move as in the exact solution, and must then feel the force.
    Checked like the column. 2D only.
 5. A creeping rock with pores on one with few or none: the pressure of rock and fluid must stay smooth across the
-   contact.
+   contact. Three threads must give the same bytes as one.
 6. A creeping box on a closed base, whose fluid leaves through the open top: the solid must sink evenly.
 7. A solitary wave of porosity in a viscous column, with a compaction viscosity that falls with the porosity. It must
    keep its shape and speed, in 2D on refined meshes, and through remeshes. With too large a scaled mass the run must
@@ -31,7 +31,7 @@ from scipy.optimize import minimize_scalar
 
 from check_compaction_flow import GRAVITY, RHO_FLUID, RHO_MIXTURE, RHO_SOLID, ROOT, SIZE, with_fluid
 from check_compaction_transport import DARCY_FLUX, YEAR, State, layers, liquid_error
-from des_test_utils import edit_checkpoint, read_config, run_des
+from des_test_utils import edit_checkpoint, fields, physical_differences, read_config, run_des
 sys.path[:0] = [str(ROOT), str(ROOT / 'benchmarks' / 'poromechanics'), str(ROOT / 'benchmarks' / 'compaction_flow')]
 from compaction_reference import Rock, Wave
 from Dynearthsol import Dynearthsol
@@ -309,7 +309,7 @@ def check_rest(exe, out, ndims):
 def check_contact(exe, out, ndims):
     # A stiff fluid in few pores makes the mixture stiff, so the scaled mass must follow, or the run ends at once.
     for name, porosity, fluid_bulk, end in (('contact', 0., 2e9, 8e3), ('few_pores_below', 0.002, 2e10, 2e3)):
-        run_des(exe, out, name, with_fluid(ndims, name, [
+        cfg = with_fluid(ndims, name, [
             ('sim', 'max_steps', 10000000), ('sim', 'max_time_in_yr', end), ('sim', 'output_step_interval', 10000000),
             ('sim', 'output_time_interval_in_yr', end), ('sim', 'is_outputting_averaged_fields', 'no'), *DARCY_FLUX,
             *layers([0.1, porosity]), ('mesh', 'resolution', 500 if ndims == 2 else 1000), ('mesh', 'ylength', 2e3),
@@ -319,7 +319,12 @@ def check_contact(exe, out, ndims):
             ('mat', 'hydraulic_perm', '[1e-12]'),
             ('mat', 'permeability_reference_porosity', '[0.1]'), ('mat', 'compaction_viscosity_ratio', '[100]'),
             ('ic', 'porosity_option', 0), ('ic', 'pore_pressure_option', 0), ('bc', 'vbc_val_x1', 0),
-            ('mat', 'is_plane_strain', 'yes' if ndims == 2 else 'no')]))
+            ('mat', 'is_plane_strain', 'yes' if ndims == 2 else 'no')])
+        run_des(exe, out, name, cfg)
+        cfg['sim']['modelname'] = f'{name}3'
+        run_des(exe, out, f'{name}3', cfg, threads=3)
+        one, three = (fields(out / f'{run}.save.000001') for run in (name, f'{name}3'))
+        assert not physical_differences(one, three), 'The result differs with three threads'
         before, after = State(out, name, 0), State(out, name, 1)
         conn = Dynearthsol(str(out / name)).read_field(1, 'connectivity')
         pressure = -mixture_stress(out, name, 1).mean(axis=1) - RHO_MIXTURE * GRAVITY * after.depth
