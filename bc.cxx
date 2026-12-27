@@ -2153,6 +2153,13 @@ void restore_boundary_volumes(const Variables& var, const int_vec& elems, double
     #pragma acc wait   // update_mesh swaps the pointers that these kernels read
 }
 
+// Finite-density surface transport has advanced the element volume before boundary correction.
+static inline bool uses_updated_surface_volume(const Param& param, const Variables& var)
+{
+    return var.fixed_stress_buffer && var.porosity &&
+           param.control.surface_process_option != 0 && var.steps != 0;
+}
+
 // The pores and materials of top element E, the I-th of top_elems, which the surface move
 // scaled by RDV.
 #pragma acc routine seq
@@ -2162,19 +2169,19 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
 {
     // Only volume added by the surface process contributes new pores and sediment.
     const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
-    const double phi0 = pore_volume_fractions ? var.mat->phi(e) :
+    const double host_porosity = pore_volume_fractions ? var.mat->existing_porosity(e) :
         (var.porosity ? (*var.porosity)[e] : 0.);
     if (pore_volume_fractions) {
         // Newly created voids are separate corner volumes. Only host pores
         // enter the inverse for the pre-existing pore component.
-        const double host = var.mat->existing_porosity(e);
-        pore_volume_fractions[2*i] = host + (sediment_phi - host) * added;
+        pore_volume_fractions[2*i] = host_porosity + (sediment_phi - host_porosity) * added;
         if (var.structural_porosity && added > 0.) {
             double &transport = (*var.structural_porosity)[e];
             transport += (sediment_phi-transport)*added;
         }
         const double recoverable = var.recoverable_dilation
-            ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),host,(*var.recoverable_dilation)[e])
+            ? recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),host_porosity,
+                                 (*var.recoverable_dilation)[e])
             : 0.;
         pore_volume_fractions[2*i+1] = recoverable * (1. - added);
     }
@@ -2187,7 +2194,7 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
             // Fractions of the solid, which is the whole cell in a dry run, as in
             // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
             // solid (1 - sediment_phi) added, per new volume.
-            const double kept = (hydraulic ? 1 - phi0 : 1.) * (1 - added);
+            const double kept = (hydraulic ? 1 - host_porosity : 1.) * (1 - added);
             const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
             if (kept + deposited > 0) {
                 double* f = (*var.material_fractions)[e].data();
@@ -2207,10 +2214,8 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
     double *pore_volume_fractions)
 {
-    // Only the material step keeps these volumes after the surface move.
-    const bool material_step = var.fixed_stress_buffer && var.porosity &&
-                               param.control.surface_process_option != 0 && var.steps != 0;
-    MARK_CALL_IF(material_step, var);
+    const bool use_updated_surface_volume = uses_updated_surface_volume(param, var);
+    MARK_CALL_IF(use_updated_surface_volume, var);
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // The pore index, the sediment mixing and the water load below hold for the top elements only.
     if (&elems != var.top_elems)
@@ -2232,12 +2237,14 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 #ifndef ACC
     #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
         shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
-        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, material_step, \
+        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         deviceptr(pore_volume_fractions) \
-        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, material_step, \
+        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+                     use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<n; i++) {
         const int e = elems[i];
@@ -2246,8 +2253,8 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
         double new_volumes = compute_volume(coord1);
         // With finite-density flow the material update has already swapped
         // the volumes. Scale the previous volume by surface growth alone.
-        const double rdv = new_volumes / (material_step ? volume[e] : (*var.volume_old)[e]);
-        (*var.volume_old)[e] = (material_step ? (*var.volume_old)[e] : volume[e]) * rdv;
+        const double rdv = new_volumes / (use_updated_surface_volume ? volume[e] : (*var.volume_old)[e]);
+        (*var.volume_old)[e] = (use_updated_surface_volume ? (*var.volume_old)[e] : volume[e]) * rdv;
         volume[e] = new_volumes;
         mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
                              mix_fractions, sediment, nmat, hydraulic);
@@ -2565,8 +2572,9 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     // With no moving node the element correction changes nothing, but on a marker step it puts
     // the volume at the present coordinates in volume for the marker updates.
     const bool update_top_elements = nodes_move || marker_step;
-    const bool use_material_volumes = var.fixed_stress_buffer && nodes_move && var.steps != 0;
-    if (update_top_elements && !use_material_volumes) save_boundary_volumes(var, elems, *var.volume_old);
+    const bool use_updated_surface_volume = uses_updated_surface_volume(param, var);
+    if (update_top_elements && !use_updated_surface_volume)
+        save_boundary_volumes(var, elems, *var.volume_old);
     update_surface_topography(param, var, coord, surfinfo);
     if (update_top_elements)
         correct_boundary_elements(param, var, elems, volume, stress, strain, strain_rate, plstrain,
@@ -2575,8 +2583,9 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     if (marker_step)
         correct_boundary_markers(param, var, elems, volume, markersets, elemmarkers, markers_in_elem);
     // Last: the marker updates read the volume after the move.
-    if (update_top_elements && !use_material_volumes) restore_boundary_volumes(var, elems, volume);
-    if (use_material_volumes) {
+    if (update_top_elements && !use_updated_surface_volume)
+        restore_boundary_volumes(var, elems, volume);
+    if (use_updated_surface_volume) {
         #pragma acc wait   // The host reads the composition and pore targets.
     }
 }
