@@ -537,6 +537,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Porosity);
         OP_NAME(FluidStep);
         OP_NAME(SurfaceExchange);
+        OP_NAME(FluidContent);
         OP_NAME(ShearHeat);
         OP_NAME(StrainRate);
         OP_NAME(Stress);
@@ -1106,6 +1107,8 @@ struct MpiSimulation::Impl {
         Fields fields;
         fields.add(var.volume);
         fields.add(var.plstrain);
+        fields.add(var.plastic_pore_content);
+        fields.add(var.pending_plastic_pore_content);
         fields.add(var.stress);
         fields.add(var.strain);
         fields.add(var.strain_rate);
@@ -1121,9 +1124,10 @@ struct MpiSimulation::Impl {
         return fields;
     }
 
-    // Correct each rank's surface elements for their growth by the surface move, restore their
-    // volumes and share the corrected element fields: the ghost rows get the restored volume
-    // of their owners. The caller saves the top volumes before the move.
+    // Correct each rank's surface elements for their growth by the surface move and share the
+    // corrected element fields with the ghost rows. Without finite-density water, the volumes
+    // go back to those the caller saved before the move. Finite-density water keeps the moved
+    // volumes, which the surface exchange reads.
     void correct_surface() {
         Variables& var = local;
         if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);
@@ -1141,7 +1145,10 @@ struct MpiSimulation::Impl {
             {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0},
             {var.pore_strain ? var.pore_strain->data() : nullptr, var.pore_strain ? 1 : 0},
             {var.structural_porosity ? var.structural_porosity->data() : nullptr, var.structural_porosity ? 1 : 0},
-            {var.recoverable_dilation ? var.recoverable_dilation->data() : nullptr, var.recoverable_dilation ? 1 : 0}});
+            {var.recoverable_dilation ? var.recoverable_dilation->data() : nullptr, var.recoverable_dilation ? 1 : 0},
+            {var.plastic_pore_content ? var.plastic_pore_content->data() : nullptr, var.plastic_pore_content ? 1 : 0},
+            {var.pending_plastic_pore_content ? var.pending_plastic_pore_content->data() : nullptr,
+             var.pending_plastic_pore_content ? 1 : 0}});
     }
 
     void boundary() {
@@ -1349,6 +1356,9 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::SurfaceExchange:
             hydraulic_step.surface_exchange(param,var);
+            break;
+        case MpiOp::FluidContent:
+            initialize_fluid_content(param,var);
             break;
         case MpiOp::FluidStep:
             hydraulic_step.advance(param, var);

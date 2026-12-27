@@ -1458,7 +1458,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
     if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);
 
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
-    if (var.steps != 0 && can_deposit(param, var, var.steps)) {
+    if (deposits_fractions || (var.steps != 0 && can_deposit(param, var, var.steps))) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
@@ -1537,7 +1537,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
 
 static void initialize_local_steps(const Param &param, Variables &var)
 {
-    if (!param.control.local_time_stepping) return;
+    if (!local_mechanics_steps(param)) return;
     // Start with the ordinary coupled interval until an accepted step
     // supplies the error estimate. A restart may already have that approval.
     const bool resume = var.local_step.resume_local_waves;
@@ -1914,7 +1914,7 @@ int main(int argc, const char* argv[])
             var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
     }
 
-    const bool local_steps = param.control.local_time_stepping;
+    const bool local_steps = local_mechanics_steps(param);
     array_t wave_displacement;
     const int first_step = var.steps;  // a restart resumes the step count
     ShearHeatReport heat_report;
