@@ -16,6 +16,7 @@
 #include "parameters.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "earthquake_state.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
@@ -453,6 +454,29 @@ static std::uint64_t sum_of(const SideProfile (&profiles)[NSIDEWALL])
     return checksum.sum;
 }
 
+static std::uint64_t sum_of(EarthquakeState *const& earthquake)
+{
+    field_table::Checksum checksum;
+    if (earthquake) {
+        checksum.add(earthquake->in_earthquake_mode);
+        checksum.add(earthquake->last_output_step);
+        checksum.add(earthquake->cumulative_moment_by_mat);
+    }
+    return checksum.sum;
+}
+
+static std::uint64_t sum_of(GoSPLCoupling *const& coupling)
+{
+    field_table::Checksum checksum;
+    if (coupling) {
+        checksum.add(coupling->steps);
+        checksum.add(coupling->years);
+        checksum.add(coupling->surface);
+        checksum.add(coupling->remeshes);
+    }
+    return checksum.sum;
+}
+
 static std::uint64_t sum_of(VirtualTopology *const& grid)
 {
     field_table::Checksum checksum;
@@ -745,18 +769,10 @@ void check_remesh(const Param& param, const Variables& var)
     check_calls(var, "The remesh skipped ");
     check_steps(Look::REMESH_ENDS, param, var);
     compare_inputs(param, var);
-    bool old_mass = false;
-    for (int i = 0; i < member_count; ++i) {
-        if (!(*var.stale_fields)[i] || !member_rows[i].held(param, var)) continue;
-        if (is_carried(member_kinds[i].at_remesh)) stop("The remesh did not carry ", member_names[i], ".");
-        // remesh() computes the mass before it restores the pore pressure; the next step computes
-        // it again.
-        old_mass = i == FIELD(mass) && !param.control.is_quasi_static && any_partial_saturation(param);
-        if (!old_mass) stop("The remesh did not rebuild ", member_names[i], ".");
-        std::cerr << "Warning: the remesh leaves mass out of date until the next step, and a restart from "
-                     "its frame rebuilds it (known gap).\n";
-    }
-    if (old_mass) mark_computed(var, "compute_mass");   // no further warning for it
+    for (int i = 0; i < member_count; ++i)
+        if ((*var.stale_fields)[i] && member_rows[i].held(param, var))
+            stop(is_carried(member_kinds[i].at_remesh) ? "The remesh did not carry " : "The remesh did not rebuild ",
+                 member_names[i], ".");
     check_allocated(param, var);
 
     const std::size_t nn = var.nnode, ne = var.nelem;
@@ -778,25 +794,6 @@ void check_remesh(const Param& param, const Variables& var)
 }
 
 
-// Compares a field that restart() rebuilt with the frame's.
-template <class Saved, class T>
-static void check_rebuilt_value(HDF5Input& bin, int field, const char *dataset, const std::vector<T>& rebuilt)
-{
-    const field_table::Row& row = field_table::member_rows[field];
-    const bool only_warns = row.kind.at_frame == field_table::GAP;
-    if (!bin.has_array(dataset) || !(field_table::field_check || only_warns)) return;
-    std::vector<Saved> saved(rebuilt.size());
-    bin.read_array(saved, dataset);
-    if (std::equal(rebuilt.begin(), rebuilt.end(), saved.begin(),
-                   [](T a, Saved b) { return a == static_cast<T>(b); })) return;
-    if (!only_warns)
-        field_table::stop("The restart rebuilt ", row.name, " to another value than '", dataset,
-                          "' of the frame.");
-    std::cerr << "Warning: the restart rebuilds " << row.name << " to another value than the frame's "
-                 "(known gap).\n";
-}
-
-
 void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
                    const HDF5Input& markers)
 {
@@ -808,14 +805,6 @@ void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
     };
     for (const Row& row : member_rows) warn(row);
     for (const Row& row : other_rows) warn(row);
-    // A run on a fixed mesh that chooses dt at every step also computes the masses at every step.
-    if (var.steps > 0 && is_known_gap(param, FIELD(tmass)) && !chooses_dt_every_step(param) &&
-        any_thermal_expansion(param) && has_temperature_transport(param))
-        std::cerr << "Warning: the restart rebuilds the masses from the present temperature; the run can "
-                     "have those of an earlier one (known gap).\n";
-    if (member_rows[FIELD(dyn_fric_coeff)].held(param, var))
-        check_rebuilt_value<double>(bin, FIELD(dyn_fric_coeff), "dynamic friction coefficient",
-                                    *var.dyn_fric_coeff);
     if (!field_check) return;
 
     std::set<std::string> unread;
@@ -839,7 +828,13 @@ void check_restart(const Param& param, const Variables& var, HDF5Input& bin,
         if ((*var.stale_fields)[i] && member_rows[i].held(param, var))
             stop("The restart did not rebuild ", member_names[i], ".");
     // A saved and rebuilt field. max_vbc_val is not here: a restart can change the speed.
-    check_rebuilt_value<int>(bin, FIELD(bcflag), "bcflag", *var.bcflag);
+    if (bin.has_array("bcflag")) {
+        int_vec saved(var.nnode);
+        bin.read_array(saved, "bcflag");
+        if (!std::equal(saved.begin(), saved.end(), var.bcflag->begin(),
+                        [](int a, uint b) { return static_cast<uint>(a) == b; }))
+            stop("The restart rebuilt bcflag to another value than 'bcflag' of the frame.");
+    }
 }
 
 
@@ -1492,6 +1487,17 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
     bin.write_cell_array(*var.delta_plstrain, "plastic strain increment");
     bin.write_scalar(var.max_global_vel_mag, "max_global_vel_mag");
     bin.write_scalar(var.reference_frame_time, "reference_frame_time");
+    if (var.earthquake) {
+        bin.write_scalar(int(var.earthquake->in_earthquake_mode), "earthquake in progress");
+        bin.write_scalar(var.earthquake->last_output_step, "earthquake last output step");
+        bin.write_aux_array(var.earthquake->cumulative_moment_by_mat, "earthquake moment");
+    }
+    if (var.gospl_coupling) {
+        bin.write_scalar(var.gospl_coupling->steps, "gospl coupling steps");
+        bin.write_scalar(var.gospl_coupling->years, "gospl coupling years");
+        bin.write_scalar(var.gospl_coupling->remeshes, "gospl coupling remeshes");
+        bin.write_aux_array(var.gospl_coupling->surface, "gospl coupling surface");
+    }
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");
     {

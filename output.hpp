@@ -25,8 +25,7 @@ void check_allocated(const Param& param, const Variables& var);
 void check_calls(const Variables& var, const char *where);
 
 // At the end of remesh(): stops if it skipped a function of UPDATE_CALLS, if a field was not
-// carried onto or rebuilt on the new mesh (a known gap of the mass only warns), or if a nodal or
-// element array does not have its length.
+// carried onto or rebuilt on the new mesh, or if a nodal or element array does not have its length.
 void check_remesh(const Param& param, const Variables& var);
 
 // At the end of restart(): stops if a field that the table says is read or rebuilt was not, or was

@@ -68,8 +68,13 @@ void init_var(const Param& param, Variables& var)
     var.output_next_regular_frame = 1;
     var.output_schedule_restored = false;
     var.checkpoint_stage = checkpoint_regular;
-    // fixed_dt returns before compute_dt fills these diagnostics. Initialize
-    // them explicitly for heap-backed GPU state as well as static CPU state.
+    if (param.mat.rheol_type & MatProps::rh_rsf) {
+        var.earthquake = new EarthquakeState;
+        init_earthquake_state(param, *var.earthquake);
+    }
+    if (param.control.surface_process_option == 11) var.gospl_coupling = new GoSPLCoupling;
+    // compute_dt() leaves global_dt_min with fixed_dt. Initialize both explicitly
+    // for heap-backed GPU state as well as static CPU state.
     var.max_global_vel_mag = 0.0;
     var.global_dt_min = 0.0;
 
@@ -239,10 +244,7 @@ void init(const Param& param, Variables& var)
     }
     gwb_release();   // the initial fields are set: nothing queries the world after this
 
-    // init viscosity
-    #pragma omp parallel for default(none) shared(var)
-    for (int e=0; e<var.nelem; ++e)
-        (*var.viscosity)[e] = var.mat->visc(e);
+    update_viscosity(var, *var.viscosity);
 
     initialize_fluid_content(param,var);
     place_sources(param, var);
@@ -399,31 +401,99 @@ static const char *no_free_normal_side_wall(const Param &param)
     return nullptr;
 }
 
-// The earlier restart revisions that a restart reads, each with what the run's keys must allow
-// (the function returns why they do not, or nullptr). Others need utils/convert_checkpoint.py.
-struct AcceptedRevision {
-    int revision;
+static const char *no_rate_state_friction(const Param &param)
+{
+    return param.mat.rheol_type & MatProps::rh_rsf ? "the rheology has rate-and-state friction" : nullptr;
+}
+
+// What the frames of the earlier restart revisions from 1 on lack: the last revision without the
+// record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
+// records it does not need. Others need utils/convert_checkpoint.py. Not listed: the mixture version of
+// revision 3, without which restart() recovers the pore state itself, and GoSPL's coupling, on which
+// read_gospl_coupling() decides.
+struct MissingRecord {
+    int last_revision;
     const char *(*refusal)(const Param &param);
 };
-static const AcceptedRevision accepted_revisions[] = {
+static const MissingRecord missing_records[] = {
     {1, no_free_normal_side_wall},
-    {2, [](const Param&) -> const char * { return nullptr; }},
+    {3, no_rate_state_friction},
 };
 
 // Dies unless a restart of this run reads the file path, of restart revision rev.
 static void check_restart_revision(const Param &param, const std::string &path, int rev)
 {
     if (rev == RESTART_REVISION) return;
-    for (const AcceptedRevision &a : accepted_revisions) {
-        if (a.revision != rev) continue;
-        if (const char *why = a.refusal(param))
-            die_error(EXIT_IO_RESTART, path, " is of restart revision ", rev, ", and ", why,
-                      ". Convert it with utils/convert_checkpoint.py.");
+    if (rev >= 1 && rev < RESTART_REVISION) {
+        for (const MissingRecord &record : missing_records) {
+            if (rev > record.last_revision) continue;
+            if (const char *why = record.refusal(param))
+                die_error(EXIT_IO_RESTART, path, " is of restart revision ", rev, ", and ", why,
+                          ". Convert it with utils/convert_checkpoint.py.");
+        }
         return;
     }
     die_error(EXIT_IO_RESTART, "mismatching revision in HDF5 file ", path, "\n  Expect: ", FILE_REVISION,
               ".", RESTART_REVISION, "  Got: ", FILE_REVISION, ".", rev,
               "\n  utils/convert_checkpoint.py converts the checkpoint of an earlier revision.");
+}
+
+// Whether the frame holds these records, which one run writes together. Dies if it holds only some.
+static bool has_records(const HDF5Input &bin, std::initializer_list<const char*> names)
+{
+    const auto held = [&](const char *name) { return bin.has_array(name); };
+    if (std::none_of(names.begin(), names.end(), held)) return false;
+    const auto lacking = std::find_if_not(names.begin(), names.end(), held);
+    if (lacking != names.end()) die_error(EXIT_IO_RESTART, "The checkpoint lacks '", *lacking, "'.");
+    return true;
+}
+
+// Reads the array name, which can be empty, with the length that the frame has.
+static void read_whole_array(HDF5Input &bin, double_vec &values, const char *name)
+{
+    values.resize(bin.rows(name));
+    if (values.empty()) bin.mark_read(name);
+    else bin.read_array(values, name);
+}
+
+// GoSPL itself starts again at a restart, so once it has coupled the run would go on in another way.
+static void read_gospl_coupling(const Param &param, HDF5Input &bin, int steps, GoSPLCoupling &coupling)
+{
+    // A frame of a run without GoSPL or of an earlier revision has no record.
+    const bool has_record = has_records(bin, {"gospl coupling steps", "gospl coupling years",
+                                              "gospl coupling remeshes", "gospl coupling surface"});
+    if (has_record) {
+        bin.read_scalar(coupling.steps, "gospl coupling steps");
+        bin.read_scalar(coupling.years, "gospl coupling years");
+        bin.read_scalar(coupling.remeshes, "gospl coupling remeshes");
+        read_whole_array(bin, coupling.surface, "gospl coupling surface");
+    }
+    if (has_record ? coupling.surface.empty() : steps == 0) return;
+    if (!param.control.gospl_allow_inexact_restart)
+        die_error(EXIT_IO_RESTART, has_record ? "GoSPL coupled before this frame"
+                                              : "The frame does not say whether GoSPL coupled before it",
+                  ". After a restart GoSPL starts again: its sediment is lost, its time is time.start, and its "
+                  "surface is that of DES. To restart anyway, or to start GoSPL at this frame, set "
+                  "control.gospl_allow_inexact_restart = yes.");
+    // check_restart() warns of a frame with the record.
+    if (!has_record)
+        std::cerr << "Warning: the frame does not say whether GoSPL coupled before it: GoSPL and its first "
+                     "interval start at this step.\n";
+}
+
+static void read_earthquake_state(const Param &param, HDF5Input &bin, EarthquakeState &state)
+{
+    int in_progress = 0;
+    bin.read_scalar(in_progress, "earthquake in progress");
+    state.in_earthquake_mode = in_progress != 0;
+    bin.read_scalar(state.last_output_step, "earthquake last output step");
+    // One value per material of the frame's run; a new material has none yet. A frame converted from an
+    // earlier revision has no value at all, and is outside an earthquake.
+    double_vec &moment = state.cumulative_moment_by_mat;
+    read_whole_array(bin, moment, "earthquake moment");
+    if (state.in_earthquake_mode && moment.empty())
+        die_error(EXIT_IO_RESTART, "The checkpoint has an earthquake in progress, but its 'earthquake moment' is empty.");
+    moment.resize(param.mat.nmat, 0.);
 }
 
 static void read_pending_shear_heat(HDF5Input &bin, Variables &var)
@@ -893,8 +963,8 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         update_ref_pressure_e(param, var, *var.ref_pressure_e);
         // The side-wall support below the initial surface (init()). utils/convert_checkpoint.py
         // gives a checkpoint of an earlier version, which lacks that surface, an empty one: the
-        // support is then built below the checkpoint's own surface, as for a frame of an accepted
-        // earlier revision without the record (accepted_revisions), to the same bits.
+        // support is then built below the checkpoint's own surface, as for a frame of an
+        // earlier revision without the record (missing_records), to the same bits.
         if (param.control.gravity != 0) {
             const bool direct = !bin.has_array("side wall support reference");
             if (direct && bin.restart_revision() >= 2)
@@ -1185,27 +1255,28 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             (*var.plstrain_remesh)[e] += (*var.plstrain)[e] - old_plstrain[e];
     }
 
-    // Restore the RSF state variable when available, then rebuild the derived
-    // dynamic friction coefficient from the restored state and current fields.
+    // Restore the RSF state, the friction and the earthquake. A frame of a run without RSF holds none
+    // of them: the friction then follows from the initial state and the current fields, and the run
+    // starts outside an earthquake.
     if (param.mat.rheol_type & MatProps::rh_rsf) {
-        bool restored_state_variable = false;
-        if (bin.has_array("friction state variable")) {
+        if (has_records(bin, {"friction state variable", "dynamic friction coefficient",
+                              "earthquake in progress", "earthquake last output step", "earthquake moment"})) {
             bin.read_array(*var.state_variable, "friction state variable");
-            restored_state_variable = true;
+            // That of the stress update, which read the velocity of the start of its step.
+            bin.read_array(*var.dyn_fric_coeff, "dynamic friction coefficient");
+            read_earthquake_state(param, bin, *var.earthquake);
         } else {
-            initial_state_variable(param, var, *var.state_variable);
-        }
-
-        if (!restored_state_variable) {
             std::cout << "  RSF restart fallback applied for missing state variable dataset.\n";
+            initial_state_variable(param, var, *var.state_variable);
+            if (param.control.rsf_slip_rate_projection_option ==
+                rsf_slip_rate_projection_total_strain_rate) {
+                update_strain_rate(var, *var.strain_rate);
+                #pragma acc wait
+            }
+            refresh_rsf_friction(param, var, *var.dyn_fric_coeff, *var.state_variable);
         }
-        if (param.control.rsf_slip_rate_projection_option ==
-            rsf_slip_rate_projection_total_strain_rate) {
-            update_strain_rate(var, *var.strain_rate);
-            #pragma acc wait
-        }
-        refresh_rsf_friction(param, var, *var.dyn_fric_coeff, *var.state_variable);
     }
+    if (var.gospl_coupling) read_gospl_coupling(param, bin, var.steps, *var.gospl_coupling);
 
     bool dt_controls_changed = false;
     bool missing_surface_limit = false;
@@ -1307,10 +1378,22 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
 void end(Variables& var) {
     delete var.output;
+    delete var.earthquake;
+    delete var.gospl_coupling;
     delete var.material_fractions;
 
     for (size_t i=0; i<var.markersets.size(); i++)
         delete var.markersets[i];
+}
+
+
+// Whether a step on a fixed mesh changes the masses with the temperature or, in partly saturated pores,
+// with the pressure (INPUTS in field_table.hpp). The explicit step computes them after the pressure itself.
+static bool masses_follow_state(const Param& param)
+{
+    return (any_thermal_expansion(param) && has_temperature_transport(param)) ||
+        (param.control.has_PT && !param.control.is_quasi_static && param.control.has_hydraulic_diffusion &&
+         any_partial_saturation(param));
 }
 
 
@@ -1829,9 +1912,7 @@ int main(int argc, const char* argv[])
     const bool local_steps = use_local_steps(param);
     array_t wave_displacement;
     const int first_step = var.steps;  // a restart resumes the step count
-    EarthquakeState earthquake;
     ShearHeatReport heat_report;
-    init_earthquake_state(param, earthquake);
     HydraulicStep hydraulic_step;
     const bool finite_density = param.control.fluid_mass_option == 1;
 
@@ -1926,20 +2007,18 @@ int main(int argc, const char* argv[])
             mesh_update = update_mesh(param, var, finite_density ? &hydraulic_step : nullptr);
             dt_chosen = !finite_density && param.control.use_global_velocity_scaling;
         }
-        else if (!finite_density && update_inertia) {
-            // A fixed mesh still needs the accepted velocity's GVS mass and
-            // timestep together; changing only dt leaves stale inertia.
-            var.dt = compute_dt(param, var, nullptr, local_steps);
-            compute_mass(param, var, var.max_vbc_val, *var.volume_n,
-                         *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
-                         *var.tmp_result, phase_change_step || var.pore_strain);
-            dt_chosen = true;
-        }
-        else if (!finite_density && (phase_change_step || var.pore_strain)) {
-            // A fixed mesh has no update_mesh() to rebuild them.
-            compute_mass(param, var, var.max_vbc_val, *var.volume_n,
-                         *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
-                         *var.tmp_result);
+        else if (!finite_density) {
+            // A fixed mesh has no update_mesh() to rebuild the masses. compute_dt() comes first: it
+            // measures the velocity from which compute_mass() scales the GVS mass.
+            const bool pores_changed = phase_change_step || var.pore_strain;
+            if (update_inertia) {
+                var.dt = compute_dt(param, var, nullptr, local_steps);
+                dt_chosen = true;
+            }
+            if (update_inertia || pores_changed || masses_follow_state(param))
+                compute_mass(param, var, var.max_vbc_val, *var.volume_n,
+                             *var.mass, *var.tmass, *var.nodal_pressure_storage, *var.ymass,
+                             *var.tmp_result, pores_changed);
         }
         if (var.pore_strain && !finite_density && !dt_chosen) {
             var.dt = compute_dt(param, var);
@@ -1996,10 +2075,10 @@ int main(int argc, const char* argv[])
         if (param.sim.is_outputting_averaged_fields)
             var.output->average_fields(var);
 
-        update_earthquake_tracking(param, var, earthquake);
+        if (var.earthquake) update_earthquake_tracking(param, var);
 
         if (param.control.use_global_velocity_scaling) {
-            handle_ats_output(param, var, *var.output, earthquake, next_regular_frame);
+            handle_ats_output(param, var, *var.output, next_regular_frame);
         } else {
             if (regular_output_is_due(param, var, next_regular_frame, false)) {
                 // A step frame held back past later targets (averaged output) counts them too.
