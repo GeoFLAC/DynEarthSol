@@ -46,7 +46,7 @@ def config(dim):
     reset_boundaries(cfg['bc'], vbc='1', hbc='0', tbc='0')
     cfg['bc'].update(stress_bc_z1='0',stress_val_z1='0')
     cfg['mat'].update(rho0='[2500]',alpha='[0]',heat_capacity='[1000]',therm_cond='[0]',
-                     hydraulic_perm='[0]',fluid_heat_capacity='[4000]',fluid_alpha='[0]')
+                     hydraulic_perm='[0]',fluid_heat_capacity='4000',fluid_alpha='0')
     x,y,z='[0.37,0.61]','[0.43,0.57]','[-0.53,-0.41]'
     start,end=json.dumps([.25/YEAR2SEC,.8/YEAR2SEC]),json.dumps([2.75/YEAR2SEC,2.1/YEAR2SEC])
     points=dict(num_points='2',point_x=x,point_z=z,point_start_time_in_yr=start,point_end_time_in_yr=end)
@@ -71,7 +71,7 @@ def check_balance(folder,cfg):
     prop = lambda key: json.loads(cfg['mat'][key])[0]
     capacity = prop('rho0')*prop('heat_capacity')
     if cfg.getboolean('control','has_hydraulic_diffusion'):
-        capacity = (1-phi)*capacity + phi*prop('fluid_rho0')*prop('fluid_heat_capacity')
+        capacity = (1-phi)*capacity + phi*float(cfg['mat']['fluid_rho0'])*float(cfg['mat']['fluid_heat_capacity'])
     p0=model.read_field(0,'pore pressure');t0=model.read_field(0,'temperature')
     report=[]
     for row in scan_frames(str(folder/'fresh')):

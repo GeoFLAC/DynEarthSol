@@ -58,8 +58,8 @@ PORE_WATER = {
                     porosity_evolution_option="1", has_darcy_heat_advection="no"),
     "ic": dict(porosity_by_mattype="[0.3]", pore_pressure_option="2", pore_pressure_value="0"),
     "mat": dict(biot_coeff="[0.6]", bulk_modulus_s="[5e8]", hydraulic_perm="[1e-12]",
-                fluid_bulk_modulus="[2e9]", rho0="[2650]", alpha="[0]", fluid_alpha="[2e-4]",
-                heat_capacity="[1000]", fluid_heat_capacity="[4180]"),
+                fluid_bulk_modulus="2e9", rho0="[2650]", alpha="[0]", fluid_alpha="2e-4",
+                heat_capacity="[1000]", fluid_heat_capacity="4180"),
 }
 
 

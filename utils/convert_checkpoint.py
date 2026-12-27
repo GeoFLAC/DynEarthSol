@@ -56,7 +56,7 @@ HEADERLEN = 4096    # the ASCII header of a des-binary file
 # pair has PAIR_REVISION. A "Serves:" line above a helper for some revisions only names them.
 PAIR_REVISION = 4       # the layout of a .save/.chkpt pair, in both formats
 FILE_REVISION = 5       # one frame holds the checkpoint
-RESTART_REVISION = 2    # the data that a restart reads
+RESTART_REVISION = 3    # the data that a restart reads
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 
@@ -442,6 +442,8 @@ def build_frame(kind, src, out, model, frame):
     sizes = (add_frame_sizes(out, src['save'], model, frame) + add_plastic_strain_increment(out)
              if is_pair else '')
     note = add_element_sizes(out) + sizes + add_surface_speed(out) + add_side_support(out)
+    # Keep the mixture version absent on older frames. DES needs the run's
+    # material parameters to recover the pore state from the saved water mass.
     set_restart_revision(out)
     return note
 
