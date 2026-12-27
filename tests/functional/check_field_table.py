@@ -46,12 +46,12 @@ WITHOUT_ROW = set("""
     run_physical_step_explicit update_explicit_motion update_mesh remesh_if_needed
     prepare_next_coupled_step compute_mass refresh_materials build_serpentinization_grid
 
-    calculate_residual_force monitor_write_if_due update_earthquake_tracking handle_ats_output write
+    calculate_residual_force monitor_write_if_due handle_ats_output write
     regular_output_is_due last_frame_step warn print_time_ns get_nanoseconds
 
     mark_due check_calls require_pt_convergence check_saturation_phase_change
     hydraulic_coupling_control has_temperature_transport has_surface_exchange hydraulic_strain_form hydraulic_mean_stress_source
-    uses_serpentinization_grid can_deposit sediment_limits_dt material_weight side_wall_top_z distributed collect boundary empty resize
+    uses_serpentinization_grid can_deposit sediment_limits_dt masses_follow_state material_weight side_wall_top_z distributed collect boundary empty resize
 """.split())
 
 
