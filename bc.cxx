@@ -2632,15 +2632,17 @@ static const int_vec& moved_elems(const Param& param, const Variables& var)
     return param.mesh.is_restoring_bottom_every_step ? *var.boundary_elems : *var.top_elems;
 }
 
+// Whether a boundary node has moved apart from the rock since the last mesh check. The moves of a restored
+// bottom node can cancel, so its inflow counts too.
 static bool boundary_moves_pending(const Variables& var)
 {
     const double_vec& dhacc = *var.surfinfo.dhacc;
-    const auto moved = [&dhacc](int n) { return dhacc[n] != 0.; };
     const auto& top = *var.surfinfo.top_nodes;
-    if (std::any_of(top.begin(), top.end(), moved)) return true;
-    if (!var.boundary_elems) return false;   // the bottom is not restored
+    if (std::any_of(top.begin(), top.end(), [&](int n) { return dhacc[n] != 0.; })) return true;
+    if (!var.bottom_inflow) return false;   // the bottom is not restored
     const auto& bottom = *var.bnodes[iboundz0];
-    return std::any_of(bottom.begin(), bottom.end(), moved);
+    return std::any_of(bottom.begin(), bottom.end(),
+                       [&](int n) { return dhacc[n] != 0. || (*var.bottom_inflow)[n] != 0.; });
 }
 
 // At a mesh check or before a remesh: puts the markers of the boundary elements back at their places

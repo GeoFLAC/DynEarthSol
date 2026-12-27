@@ -9,6 +9,7 @@ restore that inverts an element must stop the run. In 2D also: a run is restarte
 checks, with the same mesh check interval and with one that puts a mesh check on the restarted step.
 """
 import argparse
+import copy
 from pathlib import Path
 import sys
 
@@ -17,7 +18,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from des_test_utils import (  # noqa: E402
-    checkpoint_arrays, facet_areas, fields, physical_differences, read_config, run_des, simplex_gradients, simplex_volumes)
+    checkpoint_arrays, edit_checkpoint, facet_areas, fields, physical_differences, read_config, run_des, simplex_gradients, simplex_volumes)
 
 LENGTH, WIDTH, DEPTH, SPEED = 40e3, 10e3, 20e3, 1e-9
 PLACE = 50.     # m; a marker or a bottom node this close to its exact place is there
@@ -330,7 +331,11 @@ def check_restart(exe, out):
 
 
 def check_restart_turn(exe, out):
-    """The same after rock has left, while other rock enters, up to a mesh check at zero net move."""
+    """The same after rock has left, while other rock enters, up to a mesh check at zero net move.
+
+    The markers follow the thickness of the rock that entered last too: a restart stops where that is lost, or where
+    nothing would use it, and a remesh in its first step uses it also where the net move is zero.
+    """
     steps, dt = 6000, 8e7
     cfg = config('back', 2, sim__is_outputting_averaged_fields='no', sim__max_steps=steps, sim__output_step_interval=1500,
                  mesh__quality_check_step_interval=steps, control__fixed_dt=dt)
@@ -343,39 +348,66 @@ def check_restart_turn(exe, out):
     assert not different, different
     print('2D restart while other rock enters: the same bytes')
 
-    cfg['mesh']['is_restoring_bottom_every_step'] = 'no'
-    run = run_des(exe, out, 'resumed-back', cfg, check=False)
-    assert run.returncode == 22 and 'have not followed the restored bottom' in run.stdout, run.returncode
+    def stops(restoring):
+        cfg['mesh']['is_restoring_bottom_every_step'] = restoring
+        run = run_des(exe, out, 'resumed-back', cfg, check=False)
+        assert run.returncode == 22 and 'have not followed the restored bottom' in run.stdout, run.returncode
+
+    saved = out/'back.save.000003'
+    pending = checkpoint_arrays(saved, ('dhacc', 'bottom inflow'))
+    stops('no')
+    edit_checkpoint(saved, replace={'dhacc': 0})
+    stops('no')
+    level = copy.deepcopy(cfg)
+    level['sim'].update(modelname='level', max_steps='4501', output_step_interval='1')
+    level['mesh'].update(is_restoring_bottom_every_step='yes', quality_check_step_interval='4500', min_quality='.99')
+    assert 'New mesh' in run_des(exe, out, 'level', level).stdout
+    last = checkpoint_arrays(out/'level.save.000004', ('markerset.coord', 'markerset.genesis'))
+    height, old = last['markerset.coord'].reshape(-1, 2)[:, 1]+DEPTH, last['markerset.genesis'] == 0
+    layer = pending['bottom inflow'].max()
+    print(f'2D remesh with {layer:.0f} m of new rock and no net move: {(~old).sum()} new markers, the old ones from '
+          f'{height[old].min():.0f} m above the bottom')
+    assert layer > PLACE and (~old & (height < layer)).sum() > 20 and height[old].min() > .9*layer
+    edit_checkpoint(saved, replace={'dhacc': pending['dhacc']}, drop=('bottom inflow',))
+    stops('yes')
 
 
-def check_restart_remesh(exe, out):
+def check_restart_remesh(exe, out, case):
     """The restarted step is a mesh check that remeshes: the markers follow the pending moves first.
 
-    Sediment falls on the top meanwhile. Its weight sinks the box by its thickness, about 20 m.
+    'inflow': rock enters, and sediment falls on the top. Its weight sinks the box by its thickness, about 20 m.
+    'outflow': rock leaves, so only the bottom nodes have moved, and no inflow is pending.
     """
-    cfg = config('early', 2, sim__is_outputting_averaged_fields='no', sim__max_steps=3000,
-                 sim__output_step_interval=3000, mesh__quality_check_step_interval=5000,
-                 control__surface_process_option='102', control__surface_diffusivity='0', control__surf_base_level='1e7',
-                 control__hemipelagic_sedimentation_rate='0', control__pelagic_sedimentation_rate='5e-11')
-    run_des(exe, out, 'early', cfg)
-    pending = -frame_dhacc(out/'early.save.000001')
-    assert pending > 2*PLACE, pending
-    cfg['sim'].update(modelname='late', is_restarting='yes', restarting_from_modelname='early',
+    early, late, inflow = case+'-early', case+'-late', case == 'inflow'
+    speed = SPEED if inflow else -SPEED
+    cfg = config(early, 2, sim__is_outputting_averaged_fields='no', sim__max_steps=3000, sim__output_step_interval=3000,
+                 mesh__quality_check_step_interval=5000, bc__vbc_val_x0=-speed, bc__vbc_val_x1=speed)
+    if inflow:
+        cfg['control'].update(surface_process_option='102', surface_diffusivity='0', surf_base_level='1e7',
+                              hemipelagic_sedimentation_rate='0', pelagic_sedimentation_rate='5e-11')
+    run_des(exe, out, early, cfg)
+    saved = checkpoint_arrays(out/f'{early}.save.000001', ('dhacc', 'bottom inflow'))
+    pending = abs(saved['dhacc']).max()
+    assert pending > 2*PLACE and saved['bottom inflow'].any() == inflow, pending
+    cfg['sim'].update(modelname=late, is_restarting='yes', restarting_from_modelname=early,
                       restarting_from_frame='1', max_steps='6000')
     cfg['mesh'].update(quality_check_step_interval='3000', min_quality='.99')
-    log = run_des(exe, out, 'late', cfg).stdout
+    log = run_des(exe, out, late, cfg).stdout
     assert 'step 3000,' in log and 'New mesh' in log
     first, last = (checkpoint_arrays(out/f, ('coordinate', 'markerset.id', 'markerset.coord', 'markerset.genesis'))
-                   for f in ('early.save.000000', 'late.save.000002'))
+                   for f in (f'{early}.save.000000', f'{late}.save.000002'))
     stretch = np.ptp(last['coordinate'].reshape(-1, 2)[:, 0])/LENGTH
     start = dict(zip(first['markerset.id'], first['markerset.coord'].reshape(-1, 2)[:, 1]/stretch))
     height, genesis = last['markerset.coord'].reshape(-1, 2)[:, 1], last['markerset.genesis']
     end = dict(zip(last['markerset.id'][genesis == 0], height[genesis == 0]))
     moved = max(abs(z-start[i]) for i, z in end.items())
-    print(f'2D restart at a mesh check with {pending:.0f} m pending: markers moved by up to {moved:.0f} m, '
-          f'{len(start)} -> {len(end)} + {(genesis == 1).sum()} + {(genesis == 2).sum()} in sediment')
-    assert moved < PLACE and len(end) == len(start), (moved, len(start), len(end))
-    assert (genesis == 2).sum() > 5 and height[genesis == 2].min() > -PLACE, height[genesis == 2]
+    print(f'2D {case}: restart at a mesh check with {pending:.0f} m pending: markers moved by up to {moved:.0f} m, '
+          f'{len(start)} -> {len(end)} (exact {sum(z > -DEPTH for z in start.values())}) + {(genesis == 1).sum()} + '
+          f'{(genesis == 2).sum()} in sediment')
+    wrong = [z for i, z in start.items() if (i in end) != (z > -DEPTH) and abs(z+DEPTH) > PLACE]
+    assert moved < PLACE and not wrong, (moved, wrong)
+    if inflow:
+        assert (genesis == 2).sum() > 5 and height[genesis == 2].min() > -PLACE, height[genesis == 2]
 
 
 def check_inverted(exe, out, dim):
@@ -420,4 +452,5 @@ if __name__ == '__main__':
     if args.ndims == 2:
         check_restart(exe, out)
         check_restart_turn(exe, out)
-        check_restart_remesh(exe, out)
+        check_restart_remesh(exe, out, 'inflow')
+        check_restart_remesh(exe, out, 'outflow')
