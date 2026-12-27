@@ -2244,10 +2244,10 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
             if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
         }
         if (mix_fractions) {
-            // Fractions of the solid, which is the whole cell in a dry run, as in
-            // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
-            // solid (1 - sediment_phi) added, per new volume.
-            const double kept = (hydraulic ? 1 - host_porosity : 1.) * (1 - added);
+            // Material fractions count solid only. Exclude both host and created
+            // pores from the retained solid when a hydraulic pore inventory exists.
+            const double porosity = pore_volume_fractions ? var.mat->phi(e) : host_porosity;
+            const double kept = (hydraulic ? 1 - porosity : 1.) * (1 - added);
             const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
             if (kept + deposited > 0) {
                 double* f = (*var.material_fractions)[e].data();
