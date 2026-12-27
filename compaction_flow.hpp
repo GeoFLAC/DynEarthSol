@@ -20,6 +20,7 @@ enum LiquidBalance {
     liquid_inflow,                          // through each side, from x0 to z1
     liquid_expansion = nbdrytypes_hydro,    // as the fluid pressure falls
     liquid_deposition,                      // in the pores that surface processes add or remove
+    liquid_remesh,                          // in the rock that a remesh adds or removes at a boundary that it moves
     nliquid_balance
 };
 
@@ -72,6 +73,9 @@ void compact_solid(const Param &param, const Variables &var);
 // To be called at each regular frame. Warns if the force balance is far from closed at two in a row: the scaled mass
 // is then too large for the solid to follow the fluid. open_frames: such frames so far in a row, zero at first.
 void warn_of_open_balance(const Param &param, const Variables &var, int &open_frames);
+
+// The liquid volume of the model.
+double liquid_volume(const Variables &var);
 
 // The liquid volume of the top elements at element volumes VOLUME.
 double top_liquid_volume(const Variables &var, const double_vec &volume);

@@ -20,6 +20,7 @@
 #include "barycentric-fn.hpp"
 #include "bc.hpp"
 #include "brc-interpolation.hpp"
+#include "compaction_flow.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "hydraulics.hpp"
@@ -7445,6 +7446,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
+    const double liquid = var.fluid_pressure ? liquid_volume(var) : 0;
     RemeshScratch rs;
     RemapTargets target;
     transfer_to_new_mesh(param, var, rs, fluid_remap, target, bad_quality);
@@ -7458,6 +7460,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     restore_pore_volume_and_temperature(param, var, fluid_remap, target);
     if (rs.force_balanced_stress_remap) apply_vbcs(param, var, *var.vel);
     restore_fluid_and_inertia(param, var, rs, fluid_remap);
+    if (var.fluid_pressure) (*var.liquid_balance)[liquid_remesh] += liquid_volume(var) - liquid;
 
     if (rs.force_balanced_stress_remap)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,target.stress_rebuilt,

@@ -90,9 +90,10 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
   `(1 - porosity) * stress`, minus `porosity * fluid pressure` in the normal components.
 - `sim.has_derived_fields = yes` with `sim.derived_fields = [darcy-flux]` adds `darcy flux`, the flux of the fluid
   through the solid in m/s.
-- `liquid balance` holds eight numbers: what the volume of the fluid has gained since the start, in m³ (m² in 2D). In
-  this order: through the sides x0, x1, y0, y1, z0 and z1, as the fluid expands, and in the pores of deposits. The sum
-  is the change of porosity times volume over all elements.
+- `liquid balance` holds nine numbers: what the volume of the fluid has gained since the start, in m³ (m² in 2D). In
+  this order: through the sides x0, x1, y0, y1, z0 and z1, as the fluid expands, in the pores of deposits, and in the
+  rock that remeshes add where they move a boundary back. The sum is the change of porosity times volume over all
+  elements.
 
 This gives the pressure of the fluid above that of rock and fluid together, which opens the pores. `Dynearthsol.py` is
 in the root of the repository; from another folder, put that root in `PYTHONPATH`.

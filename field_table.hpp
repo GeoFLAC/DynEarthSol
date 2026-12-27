@@ -415,7 +415,7 @@ constexpr int slow_updates_interval = 10;
  /* compaction flow */ \
  F(fluid_pressure,               state(STEP, "advance_compaction_flow, surface_processes", FRAME, RECOVERED), \
                                                                                                       param.control.is_compaction_flow(), "fluid pressure") \
- F(liquid_balance,               state(STEP, "advance_compaction_flow, keep_liquid_volume", FRAME, KEPT), \
+ F(liquid_balance,               state(STEP|REMESH, "advance_compaction_flow, keep_liquid_volume", FRAME, KEPT), \
                                                                                                       param.control.is_compaction_flow(), "liquid balance") \
  F(flow_nodes,                   scratch(STEP, RESET),                                                param.control.is_compaction_flow(), "") \
  F(flow_weights,                 scratch(STEP, RESET),                                                param.control.is_compaction_flow(), "") \

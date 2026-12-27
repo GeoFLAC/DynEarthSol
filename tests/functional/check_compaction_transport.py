@@ -10,7 +10,8 @@
    fluid leaves through the top, enters through the base, or stays and changes its pressure. It stays in a
    stretched box with an open top too, as the top gives nothing back.
 4. A run that does all of this at once, with a blob, a moving surface, in 2D deposits, and remeshes: its liquid
-   volume must change by the sum of "liquid balance". With four threads it must give the same bytes.
+   volume must change by the sum of "liquid balance". With four threads it must give the same bytes. The same for a
+   box that thins above a foundation: each remesh moves its base back down and fills the new space.
 5. Two rocks of other stiffness and permeability, through remeshes: an element with both conducts as the harmonic
    mean of their laws, the balance and the solid volume of each rock must hold, and a restart must give the same bytes.
 6. Rock without pores below rock with them, squeezed: only its own bulk modulus resists, and it gets no pores.
@@ -158,13 +159,24 @@ def check_budget(exe, out, ndims):
     gains = states[-1].balance / (states[0].porosity * states[0].volume).sum()
     rounding = surface_rounding(states)
     print(f'budget: {len(states)} frames, elements {min(elements)} to {max(elements)}, gains of the liquid: base '
-          f'{gains[4]:.2g}, top {gains[5]:.2g}, expansion {gains[6]:.2g}, surface {gains[7]:.2g}; open '
+          f'{gains[4]:.2g}, top {gains[5]:.2g}, expansion {gains[6]:.2g}, surface {gains[7]:.2g}, '
+          f'remeshes {gains[8]:.2g}; open '
           f'{np.abs(errors).max():.2g}, volume of the box {rounding:.2g}')
-    assert np.all(gains[4:8] != 0) and np.abs(errors).max() < 3 * rounding + 1e-12
-    assert abs(errors[0]) < 1e-12, 'The first step frame comes before the first remesh'
+    # A remesh rounds the surface off, which adds or removes some rock and its liquid.
+    assert np.all(gains[4:9] != 0) and np.abs(errors).max() < 1e-12 and abs(gains[8]) < 3 * rounding
     for frame in frames:
         a, b = (fields(out / f'{name}.save.{frame:06d}') for name in ('all', 'all4'))
         assert not physical_differences(a, b), f'frame {frame} differs with four threads'
+
+
+def check_refill(exe, out, ndims):
+    run_des(exe, out, 'refill', with_fluid(ndims, 'refill', [
+        FLUID, *DARCY_FLUX, ('bc', 'vbc_z0', 0), ('bc', 'has_winkler_foundation', 'yes')]))
+    states = [State(out, 'refill', int(path.name.split('.')[2])) for path in sorted(out.glob('refill.save.*.vtkhdf'))]
+    error = max(abs(liquid_error(states[0], state)) for state in states)
+    gain = states[-1].balance[8] / (states[0].porosity * states[0].volume).sum()
+    print(f'refill: remeshes add {gain:.3g} of the liquid; open {error:.2g}')
+    assert gain > 5e-4 and error < 1e-12
 
 
 def check_cells(exe, out, ndims):
@@ -298,6 +310,7 @@ def main():
     check_fed_column(exe, out, args.ndims)
     check_cells(exe, out, args.ndims)
     check_budget(exe, out, args.ndims)
+    check_refill(exe, out, args.ndims)
     check_rock_without_pores(exe, out, args.ndims)
     check_two_rocks(exe, out, args.ndims)
     check_contrast(exe, out, args.ndims)

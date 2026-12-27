@@ -514,6 +514,14 @@ void warn_of_open_balance(const Param &param, const Variables &var, int &open_fr
                  "above " << limit << ". Raise control.characteristic_speed or control.inertial_scaling.\n";
 }
 
+double liquid_volume(const Variables &var)
+{
+    #pragma acc wait
+    double sum = 0;
+    for (int e = 0; e < var.nelem; ++e) sum += (*var.porosity)[e] * (*var.volume)[e];
+    return sum;
+}
+
 double top_liquid_volume(const Variables &var, const double_vec &volume)
 {
     #pragma acc wait

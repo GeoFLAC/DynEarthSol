@@ -878,7 +878,7 @@ static void declare_parameters(opt::Registry &cfg,
          "and in a maxwell rheology by creep with mat.compaction_viscosity_ratio. The output field 'stress' is that "
          "of the solid alone; rock and fluid together have (1-phi)*stress - phi*pf. "
          "The dataset 'liquid balance' holds what the liquid volume has gained since the start: through each side (x0, "
-         "x1, y0, y1, z0, z1), by expansion, and with the pores of deposits. "
+         "x1, y0, y1, z0, z1), by expansion, with the pores of deposits, and with the rock that remeshes add. "
          "The solid follows the fluid only if its elastic waves, at control.characteristic_speed * "
          "control.inertial_scaling, cross the model much faster than the porosity changes: the run warns if its "
          "force balance is open at two regular frames in a row (not with control.use_global_velocity_scaling). "
