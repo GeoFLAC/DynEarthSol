@@ -537,6 +537,12 @@ def wave_controls(exe, out):
     cfg['sim'].update(max_steps='10', output_step_interval='10')
     cfg['control'].update(local_time_stepping='true', has_PT='true')
     expect_exit(exe, out, 'pt', cfg, 11, message='requires explicit mechanics')
+    # Under PT mechanics Darcy flow keeps local time stepping, and the mechanics takes common steps.
+    wet = configuration()
+    wet['sim'].update(max_steps='2', output_step_interval='2')
+    wet['debug'] = {'dt': 'true'}
+    run_model(exe, out, wet, 'pt-wet')
+    assert 'Local wave substeps' not in (out/'pt-wet.log').read_text()
     cfg['control']['has_PT'] = 'false'
     for cap in (1,5):
         cfg['control']['local_wave_max_substeps'] = str(cap)
