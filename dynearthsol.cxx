@@ -1442,7 +1442,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
     if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);
 
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
-    if (var.steps != 0 && can_deposit(param, var, var.steps)) {
+    if (deposits_fractions || (var.steps != 0 && can_deposit(param, var, var.steps))) {
 #ifdef USEMPI
         if (!var.mpi || !var.mpi->distributed())
 #endif
