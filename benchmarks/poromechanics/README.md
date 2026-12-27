@@ -55,7 +55,9 @@ python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechan
 
 ### Mechanical wave limit with pore pressure
 
-An intact solid takes the same mechanical step with hydraulics on or off.
+With `control.local_time_stepping`, an intact solid takes the same mechanical
+step with hydraulics on or off. Without it, DES keeps a fifth of the undrained
+crossing time described in `doc/time-step.md`.
 For a porous solid, start with the existing dry elastic step $t_d$ before
 `dt_fraction`. Account for the change in inertia and add the stiffness
 from pressure feedback once. Let $B_e$ be the local undrained increment
@@ -96,34 +98,32 @@ bypasses the automatic wave estimate.
 
 ### Separate mechanics and Darcy time steps
 
-With explicit finite-density flow and an automatic mechanics step, DES
-defaults to `hydraulic_dt_multiplier = 0`. Omit the multiplier in this case.
+With explicit finite-density flow and an automatic mechanics step, local
+time stepping separates the two clocks. Leave `hydraulic_dt_multiplier` unset.
 
 ```ini
 [control]
 has_hydraulic_diffusion = yes
 fluid_mass_option = 1
 fixed_dt = 0
+local_time_stepping = yes
 ```
 
-The default is 1 for linear storage, prescribed steps and PT. An explicit
-value of 1 keeps the global diffusion limit for automatic stepping.
-Use it to reproduce a run that used that limit, including on restart.
-
-At zero, DES takes the minimum of the wave CFL and all other applicable
+DES then takes the minimum of the coupled wave CFL and all other applicable
 mechanics, advection and thermal limits, scales it by `dt_fraction`, and
 applies the finite-density predictions below when applicable. Darcy
 diffusion constrains the internal pressure steps. This requires explicit
 pressure coupling (no PT, and pressure feedback in quasistatic runs).
-The linear storage solver uses explicit pressure substeps. The finite-density
-solver can also use stabilized stages, local time stepping and a compact
-exponential response for fast pressure differences.
+The finite-density solver can also use stabilized stages, local clocks and a
+compact exponential response for fast pressure differences. Without local time
+stepping, the linear storage and finite-density solvers use explicit pressure
+substeps, and the mechanics step keeps the diffusion limit below.
 
-For positive values, `control.hydraulic_dt_multiplier` adds a diffusion
-limit to the mechanics step. Let $h_e$ be the smallest altitude of element
-$e$ and $D_e$ its hydraulic diffusivity bound. At a multiplier
-of one DES uses $(\min_e h_e)^2/(2\max_e D_e)$. For a multiplier $m>1$
-DES uses $m\min_{e:D_e>0} h_e^2/(2D_e)$ so a fine, impermeable cell
+`control.hydraulic_dt_multiplier` adds a diffusion limit to the mechanics step.
+Let $h_e$ be the smallest altitude of element $e$ and $D_e$ its hydraulic
+diffusivity bound. At the default of one DES uses $(\min_e h_e)^2/(2\max_e D_e)$.
+A multiplier $m>1$ multiplies this limit. With local time stepping DES uses
+$m\min_{e:D_e>0} h_e^2/(2D_e)$ instead, so a fine, impermeable cell
 cannot set the diffusion scale for distant permeable rock. If every
 $D_e$ vanishes, diffusion imposes no limit. The pressure solver uses
 its assembled bound to choose the substeps. The explicit hydraulic wave limit
@@ -771,8 +771,8 @@ does not ensure that mechanical loading or a wetting transient is resolved.
 
 The regression compares a high-permeability Terzaghi column with a finer
 common step. A wave-limited case with physical inertia and zero damping
-compares three settings: omitting the multiplier, setting it to 1, and setting it
-above 1.
+compares three settings with local time stepping: omitting the multiplier,
+setting it to 1, and setting it above 1.
 
 ```sh
 python3 tests/functional/hydromechanics/check_hydraulic_multirate.py ./dynearthsol2d benchmarks/poromechanics/results/multirate-2d 2
@@ -895,18 +895,7 @@ storage and transport pore volumes across repeated remeshing and restart.
 The 2D case also covers a mixed material contact, an impermeable barrier
 and plastic compaction.
 
-At a wetting front, a small overlap with an empty opening can vent a
-pressurized node during remeshing. Each changed simplex keeps the geometric
-pore volume of each corner. Where filled openings dominate the overlap and
-the interpolated pressure is positive, DES exchanges the empty volume for
-an equal volume of liquid from the partially filled side of that simplex.
-Water mass and sensible heat move together. The equation of state then
-determines pressure. If the local liquid is insufficient, a material
-interface is reconstructed, or a pressure or temperature boundary constrains
-the simplex, DES keeps the geometric projection. Neither the front position
-nor pressure is guaranteed to remain unchanged on a coarser mesh.
-
-`check_mass.py --cases surface` restores a displaced base across a partially
+`check_mass.py --cases opening` restores a displaced base across a partially
 filled layer. At the same physical time it checks total pore volume, water
 mass and the excess mass due to compression in the isothermal test.
 

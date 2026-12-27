@@ -350,7 +350,8 @@ inline bool hydraulic_dilation_predictor(const Param &param, const Variables &va
 #pragma acc routine seq
 inline bool hydraulic_adaptive_step(const Param &param, const Variables &var)
 {
-    return param.control.hydraulic_dt_multiplier != 1 && !param.control.fixed_dt &&
+    return param.control.local_time_stepping && param.control.hydraulic_dt_multiplier != 1 &&
+           !param.control.fixed_dt &&
            var.fixed_stress_buffer && hydraulic_explicit_coupling(param);
 }
 
@@ -769,6 +770,8 @@ void update_porosity(const Param &param, const Variables &var);
 double restore_host_porosity(const Variables &var, int e, double phi);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
 void restore_checkpoint_water_mass(const Param &param, Variables &var, const double_vec &saved);
+// Lump the solid mass and heat capacity of the present mesh and materials onto the nodes.
+// Under MPI each rank lumps them for its own nodes from the fields it holds.
 void initialize_fluid_content(const Param &param, Variables &var);
 double_vec hydraulic_reference(const Param &param);
 
