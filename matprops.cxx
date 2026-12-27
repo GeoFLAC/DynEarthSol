@@ -1594,7 +1594,7 @@ MatProps::ElasticFrame MatProps::elastic_frame(int e, double x, double opened, b
     return {f.bulk,f.shear,slope,f.biot,phi};
 }
 
-double MatProps::bulkm(int e) const
+double MatProps::porous_bulkm(int e) const
 {
     if (mixed_frame(e)) {
         const auto &curve = mixtures[e].shear_curve;
@@ -1622,10 +1622,9 @@ double MatProps::bulkm(int e) const
 }
 
 
-double MatProps::shearm(int e) const
+double MatProps::porous_shearm(int e) const
 {
-    if (!frames.empty()) return drained_frame(e).shear;
-    return cache_props[e][MPC_SHEARM];
+    return drained_frame(e).shear;
 }
 
 const DiffusionShape& MatProps::permeability_shape_at(int e) const

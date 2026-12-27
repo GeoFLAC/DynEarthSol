@@ -181,10 +181,18 @@ public:
     #pragma acc routine seq
     const DiffusionShape& conductivity_shape_at(int e) const;
 
+    // Inline for the loops over all elements: without pores that soften the frame it is a stored mean.
     #pragma acc routine seq
-    double bulkm(int e) const;
+    double bulkm(int e) const
+    {
+        return frames.empty() && !finite_density ? cache_props[e][MPC_BULKM] : porous_bulkm(e);
+    }
     #pragma acc routine seq
-    double shearm(int e) const;
+    double porous_bulkm(int e) const;
+    #pragma acc routine seq
+    double shearm(int e) const { return frames.empty() ? cache_props[e][MPC_SHEARM] : porous_shearm(e); }
+    #pragma acc routine seq
+    double porous_shearm(int e) const;
     #pragma acc routine seq
     double visc(int e) const;
 
