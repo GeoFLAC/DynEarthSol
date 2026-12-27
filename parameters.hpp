@@ -246,6 +246,7 @@ struct Mesh {
 };
 
 struct Control {
+    bool local_time_stepping;
     double gravity;
     double characteristic_speed;
     double inertial_scaling;
