@@ -42,6 +42,11 @@ Three cadences therefore exist: every step, every 10 steps (the "slow" updates: 
 changes and, when no other branch has chosen it, the next time step), and every quality
 check (surface marker correction, remeshing and the end of an averaging window).
 
+`dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
+fields that each one changes, and for each field the steps in which it can change. A build with
+`fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
+step or a call that the field's row does not name; see [field-table.md](field-table.md).
+
 ## 2.1 Equation of motion
 
 The momentum balance (C13-1) is solved in Lagrangian form on linear triangles (2D) or
@@ -59,7 +64,7 @@ as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $
 today. With pore fluid, the body force of an element uses the bulk density of its solid and
 water, and only the saturated share of the water weight in partly saturated pores. An elastic
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
-their boundary forces.
+their boundary forces. The force before damping is kept as the residual force.
 
 ### 2.1.1 Damping
 
@@ -130,7 +135,8 @@ $$
 
 with $h_{\min}$ the smallest element height. The terms are the scaled elastic wave (in
 dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat.mattype_ref`,
-or of material 0 under global velocity scaling; with transversely isotropic elasticity, also the
+capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
+stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
 time, thermal diffusion, the hydraulic limits below, the change of the
 rate-and-state state variable per step when `control.rsf_dtheta_max` is set, Darcy heat
@@ -214,6 +220,9 @@ hydraulic diffusion and `control.fixed_dt = 0`.
 nodal masses. With explicit coupling, positive diffusivity and $m=0$ or $m>1$, DES can
 shorten $H$ when it predicts first yield at a wet edge or sees rapid changes in water
 mass at nodes where pressure changed. The mass excludes the splitting buffer.
+The stress and flow updates supply the opening and relative water mass rates for
+this estimate. `compute_dt()` uses the largest rates across MPI ranks and clears
+them after reading them. A restart uses the saved step size.
 
 At $m=0$, DES also checks how much the pressure correction changed the stress and
 how much the volumetric loading of the water changed during the completed step $h$.
@@ -228,6 +237,8 @@ For $R=0$, $H_c=H$. DES takes the smaller of $H_c$ and the wetting estimate.
 This predicts the next interval without repeating the completed step. Check accuracy
 by refining the step. Remeshing can shorten the interval further. An automatic
 finite-density restart keeps the saved next interval when the controls are unchanged.
+The checkpoint records `hydraulic timestep ratio` for both $m=0$ and $m>1$.
+If the entry is absent, the saved calculation used $m=1$.
 
 ## 2.2 Nodal mixed discretization
 
@@ -399,6 +410,12 @@ water), Darcy heat advection by the pore fluid
 (`control.has_darcy_heat_advection`), and point heat sources.
 
 ## 2.6 Pore fluid
+
+All rocks share one fluid. Its reference density, thermal expansivity,
+bulk modulus, viscosity and specific heat each take one value. At a given
+nodal pressure and temperature, the mass solve uses the same density in
+all incident elements. Their storage and saturation depend on the solid
+and the local pore geometry.
 
 With `control.has_hydraulic_diffusion`, the pore pressure $p$ on the nodes obeys Biot's
 poroelasticity,

@@ -58,7 +58,7 @@ def inertia_config(dim, gravity):
                      pore_pressure_option='2', porosity_by_mattype=f'[{PHI!r}]')
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
     cfg['mat'].update(is_plane_strain=str(dim == 2).lower(), rho0=f'[{RHO_S!r}]',
-                      fluid_rho0=f'[{RHO_F!r}]', bulk_modulus=f'[{BULK!r}]',
+                      fluid_rho0=repr(RHO_F), bulk_modulus=f'[{BULK!r}]',
                       shear_modulus=f'[{SHEAR!r}]', biot_coeff='[0.6]', alpha='[0]',
                       **pore_saturation_options(LAW))
     return cfg

@@ -6,6 +6,7 @@
 #include "point_sources.hpp"
 #include "hydraulics.hpp"
 #include "mpi_simulation.hpp"
+#include "field_table.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "utils.hpp"
@@ -180,6 +181,7 @@ SourcePositions configured_source_positions(const Param &param)
 
 void place_sources(const Param &param, Variables &var, const SourcePositions *at)
 {
+    mark_carried(var, {FIELD(fluid_points), FIELD(heat_points), FIELD(well_pieces)});
     #pragma acc wait
     place_point_sources(param.fluid_point_sources, var, var.fluid_points, at ? &at->fluid : nullptr);
     place_point_sources(param.heat_point_sources, var, var.heat_points, at ? &at->heat : nullptr, false);
