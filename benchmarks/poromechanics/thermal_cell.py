@@ -50,9 +50,9 @@ def configuration(method, boundary, dt):
     cfg['ic'].update(temperature_option='4', temperature_background=repr(T0), temperature_anomaly_amplitude='0')
     cfg['ic']['porosity_by_mattype'] = f'[{PHI}]'
     cfg['mat'].update(bulk_modulus=f'[{K}]', shear_modulus=f'[{G}]', biot_coeff=f'[{ALPHA}]',
-                      fluid_bulk_modulus=f'[{KF}]', bulk_modulus_s=f'[{KS}]',
-                      hydraulic_perm='[0]', alpha='[0]', fluid_alpha=f'[{EXPANSION}]',
-                      heat_capacity='[1000]', fluid_heat_capacity='[4180]', therm_cond='[0]')
+                      fluid_bulk_modulus=repr(KF), bulk_modulus_s=f'[{KS}]',
+                      hydraulic_perm='[0]', alpha='[0]', fluid_alpha=repr(EXPANSION),
+                      heat_capacity='[1000]', fluid_heat_capacity='4180', therm_cond='[0]')
     return cfg
 
 

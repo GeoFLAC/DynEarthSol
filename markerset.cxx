@@ -9,6 +9,7 @@
 
 #include "constants.hpp"
 #include "parameters.hpp"
+#include "field_table.hpp"
 #include "barycentric-fn.hpp"
 #include "binaryio.hpp"
 #include "markerset.hpp"
@@ -1805,11 +1806,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
                    const conn_t &old_connectivity, const SplitParents &split)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
-    var.elemmarkers->resize(var.nelem);
-    for (auto &row : *var.elemmarkers) row.assign(param.mat.nmat, 0);
-    // Capacity survives a mesh change. The old indices and counts do not.
-    var.markers_in_elem->resize(var.nelem);
-    for (auto &row : *var.markers_in_elem) row.clear();
+    create_elemmarkers(param, var);
 
     // Locating markers in new elements
     {
@@ -1913,7 +1910,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
         die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
                   param.markers.replenishment_option);
     }
-
+    mark_carried(var, {FIELD(markersets)});
 }
 
 // Correct STRAY marker mattypes in the inflow band (remeshing_option 13), right after

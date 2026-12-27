@@ -9,8 +9,8 @@ column.cfg up or down by 50 m, in 3D by 25 m. The markers must keep their place 
 erosion must remove those above the new surface. A deposition must add sediment markers in the new layer,
 in 2D as many as option 102 does (3D has no such option).
 
-make runs with its default variables: export HDF5_INCLUDE_DIR and HDF5_LIB_DIR if your build names
-them.
+make runs with fieldcheck=1, as for the build that run_tests.py needs, and its other default
+variables: export HDF5_INCLUDE_DIR and HDF5_LIB_DIR if your build names them.
 """
 import argparse
 from pathlib import Path
@@ -48,7 +48,7 @@ def build(folder, dim):
     assert source.count(TEMPLATE) == 1, 'bc.cxx has no single template of option 101'
     (folder/'bc.cxx').write_text(source.replace(
         TEMPLATE, TEMPLATE.replace('= 0;', '= var.steps ? var.surfinfo.surf_diff * var.dt : 0;')))
-    make = subprocess.run(['make', f'ndims={dim}'], cwd=folder, text=True, stdout=subprocess.PIPE,
+    make = subprocess.run(['make', f'ndims={dim}', 'fieldcheck=1'], cwd=folder, text=True, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT)
     assert make.returncode == 0, f'make with option 101 filled in stops:\n{make.stdout[-3000:]}'
     return folder/f'dynearthsol{dim}d'

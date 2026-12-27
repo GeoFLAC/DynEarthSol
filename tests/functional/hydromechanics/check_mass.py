@@ -30,7 +30,7 @@ import check_fluid_remap as remap_tests
 from mass_reference import Cell, Transport, saturated_volumes, spherical_factors, spherical_mixture
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from unsaturated_reference import SaturationLaw, retention_pressure
-from des_case import expect_exit, reset_boundaries, run_des, run_model, write_json, write_poly
+from des_case import expect_exit, material_one_fraction, reset_boundaries, run_des, run_model, write_json, write_poly
 from des_test_utils import (compare_continuation, edit_checkpoint, facet_areas, lumped_volumes,
                             probe_interpolation, simplex_gradients, simplex_heights, simplex_volumes)
 
@@ -53,8 +53,8 @@ def configuration():
     cfg['ic']['porosity_by_mattype'] = '[0.25]'
     cfg['control']['porosity_evolution_option'] = '1'
     cfg['mat'].update(biot_coeff='[.98]',rho0='[2650]',
-                      bulk_modulus='[2e7]',shear_modulus='[1e7]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
-                      alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',
+                      bulk_modulus='[2e7]',shear_modulus='[1e7]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='1e8',
+                      alpha='[0]',fluid_alpha='.0002',heat_capacity='[1000]',fluid_heat_capacity='4180',
                       therm_cond='[0]',hydraulic_perm='[0]')
     return cfg
 
@@ -94,14 +94,14 @@ def fast_pressure_check(exe, out, timeout, name='fast-block'):
     cfg['control'].update(fixed_dt='.01', has_PT='false')
     cfg['debug'] = {'dt': 'true'}
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='50000')
-    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]')
+    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='.001')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='30000', hbc_x1='2', hbc_val_x1='60000')
     gravity = 0.
     if name == 'hydrostatic-drift':
         # Perturb a one-metre hydrostatic column by 100 Pa at its base.
         gravity = 1000.
-        bulk = literal_eval(cfg['mat']['fluid_bulk_modulus'])[0]
-        density = literal_eval(cfg['mat']['fluid_rho0'])[0]
+        bulk = float(cfg['mat']['fluid_bulk_modulus'])
+        density = float(cfg['mat']['fluid_rho0'])
         bottom = -bulk*math.log1p(-density*gravity/bulk)
         cfg['control'].update(gravity=str(gravity), fixed_dt='.2', characteristic_speed='1e-12')
         cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='0')
@@ -209,7 +209,7 @@ def layered_timestep(exe, out, timeout):
                           characteristic_speed='1e-11', hydraulic_dt_multiplier='4')
     cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.65]',
                      num_mattype_layers='2')
-    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-12,1e-10]', fluid_visc='[.001]')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-12,1e-10]', fluid_visc='.001')
     model = run_model(exe, out, cfg, 'automatic', timeout=timeout)
     h = simplex_heights(model.read_field(0,'coordinate'), model.read_field(0,'connectivity'))
     k = model.read_field(0,'permeability')
@@ -305,11 +305,11 @@ def layered_transport(exe, out, name, dt, timeout, jump=30000, gravity=0.):
     cfg['debug'] = {'dt':'true'}
     cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.25]',
                      num_mattype_layers='2', porosity_by_mattype='[.25]', pore_pressure_value='50000')
-    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='[.001]')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='.001')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0=str(50000-jump), hbc_x1='2', hbc_val_x1=str(50000+jump))
     if gravity:
         cfg['control'].update(gravity=str(gravity), characteristic_speed='1e-12')
-        cfg['mat'].update(fluid_bulk_modulus='[1e6]', hydraulic_perm='[1e-8,1e-10]')
+        cfg['mat'].update(fluid_bulk_modulus='1e6', hydraulic_perm='[1e-8,1e-10]')
     model = run_model(exe, out, cfg, name, timeout=timeout)
     assert model.frames[-1] == steps
     log = (out/f'{name}.log').read_text()
@@ -383,7 +383,7 @@ def long_substeps_check(exe, out, timeout=600):
     cfg['control']['fixed_dt'] = '.5'
     reset_boundaries(cfg['bc'], hbc='0')
     cfg['bc'].update(hbc_z0='2', hbc_z1='3', hbc_val_z1='-1e-6')
-    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_bulk_modulus='[2.17e9]',
+    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_bulk_modulus='2.17e9',
                       bulk_modulus='[1e10]', shear_modulus='[1e10]', biot_coeff='[1]')
     cfg['mat'].pop('bulk_modulus_s')
     model = run_model(exe, out, cfg, 'flow', timeout=timeout)
@@ -402,8 +402,8 @@ def hydrostatic_checks(exe, out, timeout=600):
     cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
     cfg['control'].update(gravity=str(gravity), fixed_dt='.0001')
     cfg['ic'].update(pore_pressure_option='0', hydrostatic_head='0', temperature_background=str(temperature))
-    cfg['mat'].update(fluid_bulk_modulus=repr([bulk]), fluid_rho0=repr([rho0]),
-                      fluid_alpha=repr([alpha]), hydraulic_perm='[1e-8]')
+    cfg['mat'].update(fluid_bulk_modulus=repr(bulk), fluid_rho0=repr(rho0),
+                      fluid_alpha=repr(alpha), hydraulic_perm='[1e-8]')
     model = run_model(exe, out, cfg, 'column', timeout=timeout)
     z = model.read_field(0, 'coordinate')[:, -1]
     weight = rho0*gravity*np.exp(-alpha*(temperature-t0))
@@ -494,6 +494,37 @@ def check_reversible_frame(exe, folder, initial, timeout, retention=None):
                                    rtol=0,atol=tol)
 
 
+def check_rigidity_limit(exe, folder, initial, timeout):
+    """Open a drained two-rock mesh through its rigidity limit in two tensile steps."""
+    cfg = copy.deepcopy(initial)
+    cfg['sim'].update(modelname='stretch', max_steps='2', output_step_interval='1', has_marker_output='true')
+    cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0,1]',
+                     mattype_layer_depths='[.5]', porosity_by_mattype='[.499,.499]')
+    cfg['mat'].update(num_materials='2', bulk_modulus='[3.2e7,6.4e7]', shear_modulus='[2.4e7,4.8e7]',
+                      bulk_modulus_s='[5e7,1e8]', hydraulic_perm='[0]')
+    reset_boundaries(cfg['bc'], hbc='2', hbc_val='0')
+    cfg['bc']['vbc_val_z1'] = '0.1'
+    expect_exit(exe, folder, 'stretch', cfg, 50, timeout,
+                message='Accepted pore state outside the DEM rigidity range')
+    model = Dynearthsol(str(folder/'stretch'))
+    assert model.frames == [0, 1]
+    phi = model.read_field(1, 'porosity')
+    assert np.all((model.read_field(0, 'porosity') < phi) & (phi < .5))
+    # Both rocks have G/K = 3/4, so the same DEM factor scales their mixture.
+    f = material_one_fraction(model, 1, len(phi))
+    mixed = (0 < f) & (f < 1)
+    assert mixed.any()
+    k, g, _ = spherical_mixture(np.column_stack((1-f, f)), [5e7, 1e8], [3.75e7, 7.5e7], [0])
+    factor = (1-2*phi)**2
+    alpha = model.read_field(1, 'Biot coefficient')
+    # The mixed frame uses K/Ks = 1 - alpha. Check alpha on its own scale
+    # before testing that identity near loss of rigidity.
+    np.testing.assert_allclose(alpha, 1-factor, rtol=0, atol=4*np.finfo(float).eps)
+    np.testing.assert_allclose(model.read_field(1, 'drained bulk modulus')/k,
+                               np.where(mixed, 1-alpha, factor), rtol=1e-10, atol=0)
+    np.testing.assert_allclose(model.read_field(1, 'drained shear modulus')/g, factor, rtol=1e-10, atol=0)
+
+
 def check_material_reference(exe, folder, timeout):
     """One sealed rock measured at different porosities. For G/K = 3/4,
     both moduli follow (1-phi/limit)^2 exactly. Use limit=.5, Ks=50 MPa.
@@ -504,7 +535,7 @@ def check_material_reference(exe, folder, timeout):
     cfg['bc']['vbc_val_z1'] = '-1e-4'
     cfg['ic'].pop('porosity_by_mattype')
     cfg['mat'].update(reference_porosity='[0.1]', bulk_modulus='[3.2e7]', shear_modulus='[2.4e7]',
-                      bulk_modulus_s='[5e7]', biot_coeff='[0.36]', fluid_bulk_modulus='[1e6]',
+                      bulk_modulus_s='[5e7]', biot_coeff='[0.36]', fluid_bulk_modulus='1e6',
                       permeability_evolution_option='1', hydraulic_perm='[1e-14]')
     def run(name, case):
         return run_model(exe, folder, case, name, timeout=timeout)
@@ -534,6 +565,7 @@ def check_material_reference(exe, folder, timeout):
         for field, solid in [('drained bulk modulus',5e7), ('drained shear modulus',3.75e7)]:
             np.testing.assert_allclose(soft.read_field(f,field), solid*factor, rtol=1e-11)
     assert soft.read_field(f,'porosity').max() < .499
+    check_rigidity_limit(exe, folder, cfg, timeout)
 
     cfg['ic']['porosity_by_mattype'] = '[0.2]'
     check_reversible_frame(exe, folder/'cycle', cfg, timeout)
@@ -598,7 +630,7 @@ def check_phase_volumes(exe, folder, timeout):
     cfg['control'].update(has_PT='false', fixed_dt='.01')
     cfg['ic']['porosity_by_mattype'] = '[.1]'
     cfg['mat'].pop('bulk_modulus_s')
-    cfg['mat'].update(biot_coeff='[1]', rho0=repr([rho_s]), fluid_rho0=repr([rho_l]))
+    cfg['mat'].update(biot_coeff='[1]', rho0=repr([rho_s]), fluid_rho0=repr(rho_l))
     reset_boundaries(cfg['bc'], hbc='2', hbc_val='0')
     for name, discharge in [('drain', .01), ('fill', -.01)]:
         bulk, liquid = volumes(0., discharge)
@@ -638,7 +670,7 @@ def biot_limit_checks(exe, out, timeout=600):
                                  pore_pressure_value='0')
                 cfg['mat'].update(biot_coeff=repr([cell.alpha]), bulk_modulus=repr([drained]),
                                   shear_modulus=repr([shear]),
-                                  bulk_modulus_s=repr([cell.grain_bulk]), fluid_bulk_modulus=repr([cell.fluid_bulk]))
+                                  bulk_modulus_s=repr([cell.grain_bulk]), fluid_bulk_modulus=repr(cell.fluid_bulk))
                 cfg['bc']['vbc_val_z1'] = repr(sign*magnitude/.1)
                 cfg['debug'] = {'dt': 'true'}
                 model = run_model(exe, folder, cfg, 'column', timeout=timeout)
@@ -742,7 +774,7 @@ def check_opening_remap(exe, folder, initial, timeout, connected=None):
     cfg['control']['has_moving_mesh'] = 'true'
     thermal = cfg['control'].getboolean('has_thermal_diffusion', fallback=False)
     kf = 2.2e9 if connected is None and not thermal else 1e6
-    cfg['mat']['fluid_bulk_modulus'] = f'[{kf}]'
+    cfg['mat']['fluid_bulk_modulus'] = repr(kf)
     cfg['sim'].update(output_step_interval='20', has_output_during_remeshing='true')
     cfg['mesh'].update(quality_check_step_interval='20', min_quality='.001',
                        max_boundary_distortion='1', smallest_size='.01', largest_size='1')
@@ -956,7 +988,7 @@ def check_closure(exe, out, cfg, timeout):
     host['control'].update(has_PT='false', fixed_dt='.01')
     host['sim'].update(max_steps='100', output_step_interval='10', has_marker_output='true')
     host['ic'].update(porosity_by_mattype='[.02]', pore_pressure_option='2', pore_pressure_value='0')
-    host['mat'].update(biot_coeff='[.6]', bulk_modulus_s='[5e7]', fluid_bulk_modulus='[1e6]')
+    host['mat'].update(biot_coeff='[.6]', bulk_modulus_s='[5e7]', fluid_bulk_modulus='1e6')
     reset_boundaries(host['bc'], hbc='2')
     host['bc']['vbc_val_z1'] = '-.08'
     drained = run_model(exe, out, host, 'drained', timeout=timeout)
@@ -1051,10 +1083,8 @@ def check_remeasured_opening(exe, out, initial, timeout):
                        shear_modulus='[9.6e6,5.4e6]',biot_coeff='[.36,.64]',
                        hydraulic_perm='[1e-9,1.0125e-8]')
     b = run_model(exe,out,case,'second',timeout=timeout)
-    types = a.read_field(0,'markerset.mattype').astype(int)
-    elems = a.read_field(0,'markerset.elem').astype(int)
-    counts = np.bincount(elems*2+types, minlength=2*len(a.read_field(0,'connectivity')))
-    assert (counts.reshape(-1,2)>0).all(axis=1).any()
+    f = material_one_fraction(a, 0, len(a.read_field(0, 'connectivity')))
+    assert np.any((0 < f) & (f < 1))
     for model in (a,b):
         for f in model.frames:
             phi = model.read_field(f,'porosity')
@@ -1092,7 +1122,7 @@ def draining_history(exe, folder, timeout=600):
     cfg = corner_configuration()
     cfg['debug'] = dict(dt='true')
     cfg['control'].update(has_moving_mesh='false', gravity='10')
-    cfg['mat'].update(fluid_bulk_modulus='[1e7]', hydraulic_perm='[1e-5]', fluid_visc='[.001]')
+    cfg['mat'].update(fluid_bulk_modulus='1e7', hydraulic_perm='[1e-5]', fluid_visc='.001')
     seed_draining_film(exe, folder, cfg, 1.e-8, timeout)
     model = run_model(exe, folder, cfg, 'result', timeout=timeout)
     x = model.read_field(0, 'coordinate')
@@ -1116,8 +1146,8 @@ def check_draining_retry(exe, folder, timeout):
     cfg = corner_configuration()
     cfg['control'].update(has_moving_mesh='false', gravity='10', has_thermal_diffusion='true',
                           has_darcy_heat_advection='true', has_thermal_pressurization='true')
-    cfg['mat'].update(fluid_bulk_modulus='[1e6]', hydraulic_perm='[1e-8]',
-                      fluid_heat_capacity='[4180]', heat_capacity='[1000]', therm_cond='[3e7]')
+    cfg['mat'].update(fluid_bulk_modulus='1e6', hydraulic_perm='[1e-8]',
+                      fluid_heat_capacity='4180', heat_capacity='[1000]', therm_cond='[3e7]')
     seed, x, water = seed_draining_film(exe, folder, cfg, 1.e-7, timeout)
     # Remove just over one node's initial sensible energy. A full
     # Euler prediction is inadmissible. Two halves stay positive
@@ -1157,7 +1187,7 @@ def opening_heat_checks(exe, out, timeout=600):
         cfg['ic'].update(porosity_by_mattype='[0]',temperature_option='4',
                          temperature_background='273',temperature_anomaly_amplitude='0')
         cfg['mat'].update(biot_coeff='[0]',hydraulic_perm='[0]',alpha='[3e-5]',
-                          fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',
+                          fluid_alpha='.0002',heat_capacity='[1000]',fluid_heat_capacity='4180',
                           therm_cond='[0]')
         cfg['bc'].update(vbc_val_z1='-.02',surface_temperature='273',mantle_temperature='273')
         reset_boundaries(cfg['bc'], tbc='0', hbc='0')
@@ -1533,8 +1563,8 @@ def pore_cycle_checks(exe, out, timeout=600):
         warm = copy.deepcopy(cfg)
         warm['control'].update(has_PT='true', PT_max_iter='5000', has_thermal_diffusion='true',
                                has_darcy_heat_advection='true', has_thermal_pressurization='true')
-        warm['mat'].update(alpha='[3e-5]', fluid_alpha='[.0002]', heat_capacity='[1000]',
-                           therm_cond='[2]', fluid_heat_capacity='[4180]')
+        warm['mat'].update(alpha='[3e-5]', fluid_alpha='.0002', heat_capacity='[1000]',
+                           therm_cond='[2]', fluid_heat_capacity='4180')
         warm['ic'].update(temperature_option='4', temperature_background='273',
                           temperature_anomaly_amplitude='0')
         reset_boundaries(warm['bc'], tbc='0')
@@ -1590,7 +1620,7 @@ def retention_column(exe, out, option, law, pressure, timeout):
     cfg['control'].update(fixed_dt='.01',has_PT='true')
     cfg['ic'].update(porosity_by_mattype='[.2]',pore_pressure_option='2',pore_pressure_value='0')
     cfg['mat'].update(bulk_modulus='[1.8e7]',shear_modulus='[1.35e7]',biot_coeff='[.64]',
-                      bulk_modulus_s='[5e7]',fluid_bulk_modulus='[1e6]',hydraulic_perm='[0]',
+                      bulk_modulus_s='[5e7]',fluid_bulk_modulus='1e6',hydraulic_perm='[0]',
                       pore_saturation_option=str([option]),pore_saturation_alpha=str([law.alpha]),
                       pore_saturation_n=str([law.n]),pore_saturation_residual=str([law.sr]))
     reset_boundaries(cfg['bc'], hbc='0')
@@ -1722,6 +1752,9 @@ def check_mixed_checkpoint(exe, out, cfg, model, old_strain, old_cell_mass, time
     # Invalid input must fail before any pressure correction.
     invalid = saved.copy()
     invalid[0] = -saved[0]
+    import h5py
+    with h5py.File(str(checkpoint) + '.vtkhdf', 'r+') as stream:
+        stream.attrs.modify('restart_revision', 2)
     edit_checkpoint(checkpoint, drop=['mixture version'], replace={
         'pore closure version': 1, 'pore strain': old_strain, 'fluid mass': invalid})
     expect_exit(exe, out, 'invalid-mass', restart, 22, timeout=timeout,
@@ -1863,7 +1896,7 @@ def unsaturated_flux_check(exe, out, timeout=600):
     reset_boundaries(cfg['bc'], hbc='0')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='-6000', hbc_x1='2', hbc_val_x1='-1000')
     cfg['ic']['pore_pressure_option'] = '1'
-    cfg['mat'].update(hydraulic_perm=repr([permeability]), fluid_visc='[.001]',
+    cfg['mat'].update(hydraulic_perm=repr([permeability]), fluid_visc='.001',
                       pore_saturation_option='[1]', pore_saturation_alpha='[2e-4]',
                       pore_saturation_n='[2]', pore_saturation_residual='[.1]')
     model = run_model(exe,out,cfg,'column',timeout=timeout)
@@ -1897,7 +1930,7 @@ def shear_checks(exe, out, timeout=600):
     cfg['ic']['porosity_by_mattype'] = '[.25]'
     cfg['control']['porosity_evolution_option'] = '1'
     cfg['mat'].update(hydraulic_perm='[0]',
-                      fluid_rho0='[1000]',fluid_heat_capacity='[4180]')
+                      fluid_rho0='1000',fluid_heat_capacity='4180')
     model = plastic.run(exe,out,cfg,timeout=timeout)
     def inspect(model, initial_energy=None):
         records = []
@@ -2007,7 +2040,7 @@ def check_mass_history(exe, out, timeout):
         if drained:
             reset_boundaries(cfg['bc'], hbc='2')
         cfg['control']['porosity_evolution_option'] = '1'
-        cfg['mat'].update(biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]')
+        cfg['mat'].update(biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='1e8')
         cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0')
         return cfg
     reports=[]
@@ -2059,7 +2092,7 @@ def check_periodic_face_flux(exe, out, timeout, dt, density):
     cfg['sim'].update(max_steps='2', output_step_interval='1')
     cfg['control'].update(fixed_dt=repr(dt), has_PT='false')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
-    cfg['mat'].update(fluid_rho0=repr([density]), fluid_bulk_modulus='[1e20]')
+    cfg['mat'].update(fluid_rho0=repr(density), fluid_bulk_modulus='1e20')
     shut_in = .5*dt
     cfg['bc'].update(hbc_x0='3', hbc_val_x0='1e-5', num_hbc_period_x0='2',
                      hbc_period_x0_time_in_yr=f'[0, {2*dt/YEAR2SEC}]', hbc_period_x0_ratio='[0,1]',
@@ -2086,7 +2119,7 @@ def check_well_balance(exe, out, timeout, dt, density):
         cfg['sim'].update(max_steps='1', output_step_interval='1')
         cfg['control']['fixed_dt'] = repr(dt)
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
-        cfg['mat']['fluid_rho0'] = repr([density])
+        cfg['mat']['fluid_rho0'] = repr(density)
         cfg['fluid_source'] = dict(num_wells='1', well_x='[.5]', well_y='[.5]',
                                    well_screen_bottom='[-1]', well_screen_top='[0]',
                                    well_rate=repr([rate]))
@@ -2129,8 +2162,8 @@ def heat_checks(exe, out, timeout=600):
     cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
     reset_boundaries(cfg['bc'], tbc='0')
     cfg['control']['porosity_evolution_option'] = '1'
-    cfg['mat'].update(biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='[1e8]',
-        rho0='[2650]',alpha='[0]',fluid_alpha='[.0002]',heat_capacity='[1000]',fluid_heat_capacity='[4180]',therm_cond='[0]')
+    cfg['mat'].update(biot_coeff='[.98]',bulk_modulus_s='[1e9]',fluid_bulk_modulus='1e8',
+        rho0='[2650]',alpha='[0]',fluid_alpha='.0002',heat_capacity='[1000]',fluid_heat_capacity='4180',therm_cond='[0]')
     cfg['ic'].update(temperature_option='4',temperature_background='273',temperature_anomaly_amplitude='0')
     seed=out/'mesh';seed.mkdir();m=run_model(exe,seed,cfg,'column',timeout=timeout)
     x,conn=(m.read_field(0,key) for key in ('coordinate','connectivity'));dim=int(m.ndims)
@@ -2154,7 +2187,7 @@ def heat_checks(exe, out, timeout=600):
                     point_rate=fluid_rates,point_temperature=f'[{inlet}]')
                 if dim==3:case['fluid_source']['point_y']=source_y
                 expansion=0 if kind=='mixing' else .0002
-                case['mat']['fluid_alpha']=repr([expansion])
+                case['mat']['fluid_alpha']=repr(expansion)
                 cell=Cell(fluid_expansion=expansion)
             else:
                 case['heat_source']=dict(num_points=num_sources,point_x=source_x,
@@ -2209,7 +2242,7 @@ def heat_checks(exe, out, timeout=600):
                 for field in ('fluid mass','hydraulic split buffer','solid heat capacity','pore pressure','temperature','pending temperature increment'):
                     np.testing.assert_array_equal(model.read_field(frame,field),boundary_model.read_field(frame,field))
             incompatible=copy.deepcopy(resume);incompatible['sim']['modelname']='bad-law'
-            incompatible['mat']['fluid_bulk_modulus']='[2e8]'
+            incompatible['mat']['fluid_bulk_modulus']='2e8'
             expect_exit(exe,path,'bad-law',incompatible,22,timeout=timeout)
             np.savetxt(path/'history.csv',history,delimiter=',',comments='',header='time_s,p_Pa,T_K,M_kg,R_kg,Q_J,well_heat_J,boundary_heat_J,thermal_reaction_J,E_J')
             reports.append(dict(kind=kind,steps=steps,reference_error=worst,exact_restart_payloads=count))
@@ -2328,7 +2361,7 @@ def check_remap_case(exe, out, timeout, kind, partly_saturated, repeated):
                         z = model.read_field(row['frame'], 'coordinate')[nodes.ravel(), -1]
                         weights = c.material_properties(cfg)
                         bulk = weights['fluid_bulk']
-                        rho = json.loads(cfg['mat'].get('fluid_rho0','[1000]'))[0]
+                        rho = float(cfg['mat'].get('fluid_rho0',1000))
                         expected = value - bulk*np.log1p((rho*10./bulk)*np.exp(value/bulk)*(z+1.))
                         np.testing.assert_allclose(pressure[nodes], expected, rtol=0, atol=3e-10)
                     else:
@@ -2432,9 +2465,9 @@ def large_remap_check(exe, out, timeout=600):
     rows = scan_frames(model.modelname)
     assert len([row for row in rows if row['steps'] == 1]) >= 2, rows
     phi = json.loads(cfg['ic']['porosity_by_mattype'])[0]
-    rho_f = json.loads(cfg['mat']['fluid_rho0'])[0]
+    rho_f = float(cfg['mat']['fluid_rho0'])
     rho_s = json.loads(cfg['mat']['rho0'])[0]
-    cf = json.loads(cfg['mat']['fluid_heat_capacity'])[0]
+    cf = float(cfg['mat']['fluid_heat_capacity'])
     cs = json.loads(cfg['mat']['heat_capacity'])[0]
     temperature = float(cfg['ic']['temperature_background'])
     expected_mass = phi*rho_f
@@ -2540,7 +2573,7 @@ def check_vented_front(exe, folder, timeout):
                        min_quality='.01', max_boundary_distortion='.01',
                        resolution='.5', smallest_size='.01', largest_size='4')
     bulk = 1.e6
-    cfg['mat']['fluid_bulk_modulus'] = f'[{bulk}]'
+    cfg['mat']['fluid_bulk_modulus'] = repr(bulk)
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     x, c = (seed.read_field(1, k) for k in ('coordinate', 'connectivity'))
     bottom = x[:, -1] < -.75
@@ -2605,7 +2638,7 @@ def check_relaxed_corner(exe, folder, timeout):
     folder.mkdir()
     cfg = corner_configuration()
     cfg['debug'] = {'dt': 'true'}
-    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='[.001]')
+    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='.001')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
     x, c = (seed.read_field(0, k) for k in ('coordinate', 'connectivity'))
@@ -2687,7 +2720,7 @@ def check_connected_corners(exe, folder, timeout):
     cfg = corner_configuration()
     cfg['mesh']['resolution'] = '.4'
     cfg['debug'] = {'dt': 'true'}
-    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='[.001]')
+    cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_visc='.001')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
     x, c = (seed.read_field(0, key) for key in ('coordinate', 'connectivity'))
@@ -2779,7 +2812,7 @@ def check_partial_pressure_rows(exe, folder, timeout):
     cfg['control']['has_moving_mesh'] = 'false'
     # Approach the rigid-frame limit so that the independent mass
     # law depends on liquid compressibility alone.
-    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='[.001]',
+    cfg['mat'].update(hydraulic_perm='[1e-8]', fluid_visc='.001',
                       bulk_modulus='[2e13]', shear_modulus='[1e13]')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
@@ -2961,7 +2994,7 @@ def check_wet_dilation(exe, folder, timeout, *, tau=None):
     cfg = corner_configuration()
     cfg['bc']['vbc_val_z1'] = '-.1'
     cfg['mat'].update(rheology_type='elasto-plastic', critical_state_porosity='[.1]',
-                      dilation_angle0='[10]', dilation_angle1='[10]', fluid_visc='[.001]')
+                      dilation_angle0='[10]', dilation_angle1='[10]', fluid_visc='.001')
     if tau is not None:
         cfg['mat'].update(rheology_type='elasto-duvautlions', duvaut_lions_time=f'[{tau}]')
     seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
@@ -3188,7 +3221,7 @@ def opening_tip_configuration(loading, tau, stiff, slower):
     if tau is not None:
         # A compressible liquid keeps the explicit filling test short.
         cfg['mat'].update(rheology_type='elasto-duvautlions', duvaut_lions_time=f'[{tau}]',
-                          critical_state_porosity='[.1]', fluid_bulk_modulus='[1e4]')
+                          critical_state_porosity='[.1]', fluid_bulk_modulus='1e4')
     if loading:
         cfg['control']['has_moving_mesh'] = 'false'
     if loading == 'tension':
@@ -3246,7 +3279,7 @@ def check_opening_tip(exe, folder, timeout, *, stiff=False, loading=None, slower
             trial = (2*shear+(1-n)*(k-2*shear/3))*.2*model.time[1]
         active = 1-margin/trial
         assert np.all((0 < active) & (active < 1))
-    bulk = json.loads(cfg['mat']['fluid_bulk_modulus'])[0]
+    bulk = float(cfg['mat']['fluid_bulk_modulus'])
     supply = check_tip_supply(model, c, tip, corners, fill, pressure, bulk, active)
     if loading == 'tension':
         contact = margin/((k+4*shear/3)*.1)
@@ -3322,8 +3355,8 @@ def surface_checks(exe, out, timeout=600):
         cfg['bc'].update(vbc_val_z1='0', surface_temperature='273', mantle_temperature='273')
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0', temperature_option='4',
                          temperature_background='273', temperature_anomaly_amplitude='0')
-        cfg['mat'].update(fluid_rho0='[1000]', rho0='[2600]', alpha='[0]', fluid_alpha='[0]',
-                          heat_capacity='[800]', fluid_heat_capacity='[4180]', therm_cond='[0]')
+        cfg['mat'].update(fluid_rho0='1000', rho0='[2600]', alpha='[0]', fluid_alpha='0',
+                          heat_capacity='[800]', fluid_heat_capacity='4180', therm_cond='[0]')
         if layered:
             cfg['sim']['max_steps'] = '1'
             cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.5]',
@@ -3354,6 +3387,11 @@ def surface_checks(exe, out, timeout=600):
                         'solid heat capacity': capacity})
         cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
         cfg['control']['surface_process_option'] = '1'
+        if layered:
+            cfg['mesh']['conservative_material_remap'] = 'false'
+            expect_exit(exe, folder, 'nonconservative', cfg, 11,
+                        message='requires conservative material fractions')
+            del cfg['mesh']['conservative_material_remap']
         model = run_model(exe, folder, cfg, 'slope', timeout=timeout)
         phi = np.full(len(c), initial)
         for frame in model.frames[1:]:
@@ -3368,7 +3406,8 @@ def surface_checks(exe, out, timeout=600):
             erosion = outgoing*(1-phi)*density
             deposit = incoming*(1-sediment)*(3200 if layered else 2600)
             solid += lumped_volumes(x, c, erosion+deposit)
-            capacity += lumped_volumes(x, c, erosion*heat+deposit*(1200 if layered else 800))
+            capacity_change = erosion*heat + deposit*(1200 if layered else 800)
+            capacity += lumped_volumes(x, c, capacity_change)
             phi += (sediment-phi)*incoming/after
             volumes = after
             np.testing.assert_allclose(get('pore pressure'), 0, atol=1e-6)
@@ -3382,6 +3421,9 @@ def surface_checks(exe, out, timeout=600):
             np.testing.assert_allclose(get('fluid mass balance')[[0,3]], exchange, rtol=0, atol=1e-10)
             if thermal:
                 np.testing.assert_allclose(get('temperature'), 273, rtol=0, atol=1e-10)
+                sensible_heat = 273*(capacity_change.sum() + 4180*exchange)
+                np.testing.assert_allclose(get('sensible energy balance')[[0, 3]], sensible_heat,
+                                           rtol=0, atol=1e-5)
         if layered:
             assert len(np.unique(material)) == 2
             results[folder.name] = dict(ndims=int(model.ndims), steps=1)
