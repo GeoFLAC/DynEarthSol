@@ -1862,7 +1862,7 @@ void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volum
                 marker.eta[d] = eta[d];
                 marker.eta[NDIMS] -= eta[d];
             }
-            marker.mattype = dominant_material(elemmarkers[e]);
+            marker.mattype = dominant_material(var, e);
             marker.genesis = 1;
             added.push_back(marker);
         }

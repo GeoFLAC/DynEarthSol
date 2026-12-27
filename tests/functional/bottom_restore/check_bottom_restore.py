@@ -262,6 +262,48 @@ def check_turn(exe, out, dim, name, first_speed):
     assert (last['markerset.mattype'] == 1).sum() == (kept & second).sum()
 
 
+def check_mixed_elements(exe, out, dim):
+    """New markers take the main material by volume of the element at their facet.
+
+    A conservative remap leaves elements whose marker counts give another one. The lowest 700 m are of a second
+    material with the same properties.
+    """
+    cfg = config('mixed', dim, sim__is_outputting_averaged_fields='no', sim__has_output_during_remeshing='yes',
+                 sim__max_steps=2, sim__output_step_interval=1, mesh__quality_check_step_interval=1, mesh__min_quality='.99',
+                 mesh__conservative_material_remap='yes', control__fixed_dt='8e7', markers__markers_per_element='8',
+                 ic__mattype_option='1', ic__num_mattype_layers='2', ic__layer_mattypes='[0, 1]',
+                 ic__mattype_layer_depths='[0.965]', mat__num_materials='2')
+    if dim == 2:
+        cfg['mesh']['resolution'] = '1.5e3'
+    run_des(exe, out, 'mixed', cfg)
+    number = len(list(out.glob('mixed.save.*.vtkhdf')))-1
+    cfg['sim'].update(modelname='mixed-on', is_restarting='yes', restarting_from_modelname='mixed',
+                      restarting_from_frame=str(number), max_steps='6000', output_step_interval='3000')
+    cfg['mesh'].update(quality_check_step_interval='6000', min_quality='.1')
+    run_des(exe, out, 'mixed-on', cfg)
+    before, after = (checkpoint_arrays(out/f'mixed-on.save.{number+i:06d}', (
+        'coordinate', 'connectivity', 'material volume fractions', 'markerset.id', 'markerset.elem', 'markerset.mattype',
+        'markerset.genesis', 'markerset.coord')) for i in (1, 2))
+    assert np.array_equal(before['connectivity'], after['connectivity'])
+    x, conn = after['coordinate'].reshape(-1, dim), after['connectivity'].reshape(-1, dim+1)
+    volume = after['material volume fractions'].reshape(len(conn), 2)
+    count = np.zeros_like(volume)
+    np.add.at(count, (before['markerset.elem'], before['markerset.mattype']), 1)
+
+    new = (after['markerset.genesis'] == 1) & ~np.isin(after['markerset.id'], before['markerset.id'])
+    place = np.vstack([after['markerset.coord'].reshape(-1, dim)[new, :-1].T, np.ones(new.sum())])
+    owner = np.full(new.sum(), -1)      # the element whose facet a marker is above
+    for e, row in enumerate(conn):
+        facet = x[row[x[row, -1] == -DEPTH]]
+        if len(facet) == dim:
+            owner[(np.linalg.solve(np.vstack([facet[:, :-1].T, np.ones(dim)]), place) >= -1e-9).all(axis=0)] = e
+    main, by_count = volume[owner].argmax(axis=1), count[owner].argmax(axis=1)
+    wrong = after['markerset.mattype'][new] != main
+    print(f'{dim}D mixed elements: {new.sum()} new markers, {(main != by_count).sum()} where the marker counts give another '
+          f'main material, {wrong.sum()} not of the main material by volume')
+    assert owner.min() >= 0 and np.any(main != by_count) and not wrong.any()
+
+
 def turn_around(cfg, time, speed):
     """Let the walls move apart at SPEED for the first half of TIME, and together for the second."""
     half = time/2/(365.2422*86400)
@@ -373,6 +415,7 @@ if __name__ == '__main__':
     check_few_markers(exe, out, args.ndims)
     check_turn(exe, out, args.ndims, 'in-out', SPEED)
     check_turn(exe, out, args.ndims, 'out-in', -SPEED)
+    check_mixed_elements(exe, out, args.ndims)
     check_inverted(exe, out, args.ndims)
     if args.ndims == 2:
         check_restart(exe, out)
