@@ -211,6 +211,42 @@ max_time_in_yr = 4e6   # 4 Myr
 * Without `is_inheriting_frame_cfg`, the input file is the base and its layout and comments stay;
   with it, the stored cfg is the base.
 
+### Restore the cfg of a frame
+
+```bash
+python utils/recreate_cfg.py <model>.save.000012.vtkhdf -o run.cfg    # without -o: to the screen
+```
+
+The tool (h5py) writes the stored cfg below a header:
+
+```ini
+# ==== restored by utils/recreate_cfg.py from result.save.000012.vtkhdf (written 2026-12-28T10:02:11-06:00 CST) ====
+# Restart: no
+#
+# Executable: DynEarthSol v2.0.2-1330-g<hash>, clean, branch master
+#   git clone https://github.com/GeoFLAC/DynEarthSol.git && cd DynEarthSol
+#   git checkout <hash>
+#   make ndims=2 opt=2 openmp=1
+# Toolchain:  compiler=Apple LLVM 21.0.0 (clang-2100.5.3.3) target=arm64-darwin
+# Libraries:  hdf5=2.1.0(brew) openmp=202011(brew) libcxx=220106(toolchain) cli11=2.7.2(vendored)
+# Compile:    -O2 -std=c++17 -g -Xpreprocessor -fopenmp   Defines: -DGPP1X -DSOA
+# Ran on:     macos-26.6, Apple M3 Max, omp_threads=6, CPU kernel
+# Input files that this cfg sets (not stored): rifting-2d.poly
+# ==== end of the recreate_cfg.py header ====
+```
+
+* A build from a changed tree gets a warning line with the `code_dirty` counts: the revision alone
+  does not rebuild it.
+* The list of input files holds the files that the cfg sets: a file that the run reads through a
+  default (`mesh.poly_filename = mesh.poly`) is not listed.
+* The cfg of a restart leg is a restart cfg: `Restart:` names the frame that its rerun needs.
+* A header that an earlier restore wrote, and that a rerun stored, is replaced: a cfg restored twice
+  has one header.
+* The tool does not read `defaults`. A fresh rerun on another revision takes that revision's
+  defaults without a word: compare the frame's `defaults` with the executable's first
+  (`h5dump -d /provenance/defaults -b -o defaults.txt` on a frame of each).
+* Not promised: the same bits on another machine, compiler or thread count. The header names them.
+
 ### Health over the run
 
 Each frame also samples the run and the machine at its write, so a run's frames form a time

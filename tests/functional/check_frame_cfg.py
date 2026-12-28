@@ -16,6 +16,8 @@
 - A restart with sim.is_inheriting_frame_cfg and a four-line cfg, a restart with the full cfg and a
   fresh run write the same fields. The cfg of a restart leg keeps each changed key's old line as a
   note, a dropped key as a note, and a retired key as a note. Each refusal stops the run.
+- utils/recreate_cfg.py restores a cfg whose rerun writes the fields of the original frames; a
+  second restore gives one header, a restart frame says so, and a frame without a cfg is refused.
 - With --mpi, on 2 ranks: a four-line restart and a full-cfg restart write the same fields, and
   each refusal prints its message once, with the serial exit code.
 """
@@ -34,6 +36,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 CONVERTER = HERE.parents[1]/'utils'/'convert_checkpoint.py'
+RECREATE = HERE.parents[1]/'utils'/'recreate_cfg.py'
 sys.path.insert(0, str(CONVERTER.parent))
 from convert_checkpoint import RESTART_REVISION   # the revisions' one place
 TAG = '[restart][defaults] '
@@ -322,6 +325,57 @@ def check_inherit(exe, out):
     print('inherit: each refusal stops the run with its message')
 
 
+def recreate(frame, *args, check=True):
+    return subprocess.run([sys.executable, str(RECREATE), str(frame), *map(str, args)],
+                          capture_output=True, text=True, check=check)
+
+
+def check_recreate(exe, out):
+    rerun = out/'rerun'
+    rerun.mkdir()
+    recreate(out/'small.save.000002.vtkhdf', '-o', rerun/'small.cfg')
+    restored = (rerun/'small.cfg').read_text()
+    assert restored.count('# ==== restored by utils/recreate_cfg.py from small.save.000002.vtkhdf') == 1
+    assert '# Restart: no\n' in restored and '#   make ndims=' in restored, restored[:600]
+    assert restored.endswith((out/'small.cfg').read_text()), 'the stored cfg follows the header'
+    run_des(exe, rerun, 'small', None)
+    for frame in (0, 1, 2):
+        a, b = (frame_data(d/f'small.save.{frame:06d}.vtkhdf') for d in (out, rerun))
+        assert a == b, (frame, sorted(k for k in a if a[k] != b.get(k))[:5])
+    again = recreate(rerun/'small.save.000002.vtkhdf').stdout
+    assert again.count('# ==== restored by utils/recreate_cfg.py') == 1, again[:800]
+    assert again.count('# ==== end of the recreate_cfg.py header ====') == 1, again[:800]
+    # A header whose last line a user deleted stays, with the cfg below it.
+    shutil.copyfile(rerun/'small.save.000002.vtkhdf', out/'cut.save.000002.vtkhdf')
+    with h5py.File(out/'cut.save.000002.vtkhdf', 'r+') as f:
+        cut = f['provenance/cfg'][()].decode().replace('# ==== end of the recreate_cfg.py header ====\n', '')
+        del f['provenance/cfg']
+        f['provenance'].create_dataset('cfg', data=np.bytes_(cut.encode()))
+    assert recreate(out/'cut.save.000002.vtkhdf').stdout.endswith(cut)
+    print('recreate: the rerun of a restored cfg writes the original fields; a second restore has one header')
+
+    # A cfg in another encoding than UTF-8 comes back byte for byte.
+    shutil.copyfile(out/'small.save.000002.vtkhdf', out/'latin.save.000002.vtkhdf')
+    with h5py.File(out/'latin.save.000002.vtkhdf', 'r+') as f:
+        latin = b'# T in \xb0C\n' + f['provenance/cfg'][()].rstrip(b'\0')
+        del f['provenance/cfg']
+        f['provenance'].create_dataset('cfg', data=np.bytes_(latin))
+    recreate(out/'latin.save.000002.vtkhdf', '-o', out/'latin.cfg')
+    assert (out/'latin.cfg').read_bytes().endswith(latin)
+    piped = subprocess.run([sys.executable, str(RECREATE), str(out/'latin.save.000002.vtkhdf')],
+                           capture_output=True, check=True).stdout
+    assert piped.endswith(latin)
+    print('recreate: a cfg in another encoding comes back byte for byte')
+
+    leg = recreate(out/'inherit.save.000003.vtkhdf').stdout
+    assert '# Restart: yes, from small:1: a rerun of this cfg needs that frame\n' in leg, leg[:400]
+    assert '# max_steps was 2 in small:1' in leg, leg
+    r = recreate(out/'converted'/'old.save.000001.vtkhdf', check=False)
+    assert r.returncode == 1 and 'holds no cfg' in r.stderr, (r.returncode, r.stderr)
+    assert recreate(out/'small.save.000002.vtkhdf', '-o', rerun/'small.cfg', check=False).returncode == 1
+    print('recreate: a restart frame says so; a frame without a cfg and an existing file are refused')
+
+
 def check_mpi(mpi, launcher, out):
     out.mkdir(parents=True, exist_ok=True)
     def run(name, text, check=True):
@@ -365,6 +419,7 @@ def main():
     check_marker_file(exe, args.out)
     check_restart_defaults(exe, args.out)
     check_inherit(exe, args.out)
+    check_recreate(exe, args.out)
 
 
 if __name__ == '__main__':

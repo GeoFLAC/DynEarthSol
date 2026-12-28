@@ -491,6 +491,10 @@ small examples and expected results for CPU MPI and multiple GPUs.
   revision 5.1, if also no side wall has a free normal or the run has no gravity. A frame of 5.4
   restarts directly; it holds no cfg or defaults, so the restart compares no defaults. With GoSPL, see
   [its Known Limitations](gospl_driver/README.md#known-limitations).
+* **Restart from the cfg that a frame stores**: `sim.is_inheriting_frame_cfg = yes` with four keys
+  restarts a run, and `python utils/recreate_cfg.py FRAME -o run.cfg` restores the cfg of any frame,
+  below a header that says how to rebuild its executable
+  ([doc/provenance.md](doc/provenance.md#a-restart-from-the-stored-cfg)).
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use
   the generated wrapper; in the Docker image the environment is already active.
   ```bash
