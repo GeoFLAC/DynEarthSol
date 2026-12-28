@@ -91,7 +91,8 @@ The requirements in detail:
 * [HDF5](https://www.hdfgroup.org/solutions/hdf5/): DES writes its results in
   the HDF5-based [vtkhdf](https://docs.vtk.org/en/latest/vtk_file_formats/vtkhdf_file_format)
   format, which is compressed (up to 50 % smaller) and opens directly in ParaView.
-  * HDF5 must be version 1.10.3 or newer and have its deflate filter, as it has by default.
+  * HDF5 must be version 1.10.3 or newer, which `make check-deps` checks, and have
+    its deflate filter, as it has by default.
   * The build locates it via `pkg-config` and then the usual install layouts,
     picking the prefix that matches the host architecture: on a Mac that has
     used both Homebrew prefixes, `h5cc` and `pkg-config` on `PATH` are often the
