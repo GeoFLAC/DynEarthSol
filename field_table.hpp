@@ -175,7 +175,7 @@ constexpr int slow_updates_interval = 10;
 
 #define MPI_NODE_VECTORS(F) \
  /* field                          kind                                                    held when                              datasets */ \
- F(volume_n,                       derived("compute_mass", STEP, "HydraulicStep::advance, compute_mass", REBUILT), \
+ F(volume_n,                       derived("compute_mass", STEP, "HydraulicStep::advance, HydraulicStep::surface_exchange, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
  F(mass,                           derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
  F(tmass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
@@ -194,8 +194,8 @@ constexpr int slow_updates_interval = 10;
  F(heat_source,                    scratch(STEP, RESET),                                   var.heat_source,                       "") \
  F(injected_heat_rate,             scratch(STEP, RESET),                                   var.injected_heat_rate,                "") \
  F(injected_volume_rate,           scratch(STEP, RESET),                                   var.injected_volume_rate,              "") \
- F(solid_mass,                     state(INIT|REMESH, FRAME, INTEGRAL),                    var.fixed_stress_buffer,               "solid mass") \
- F(solid_capacity,                 state(INIT|REMESH, FRAME, INTEGRAL),                    var.fixed_stress_buffer,               "solid heat capacity") \
+ F(solid_mass,                     state(INIT|REMESH|SURFACE, "HydraulicStep::surface_exchange", FRAME, INTEGRAL),  var.fixed_stress_buffer,  "solid mass") \
+ F(solid_capacity,                 state(INIT|REMESH|SURFACE, "HydraulicStep::surface_exchange", FRAME, INTEGRAL),  var.fixed_stress_buffer,  "solid heat capacity") \
  F(fixed_stress_buffer,            state(STEP, "HydraulicStep::advance", FRAME|CHKPT, INTEGRAL), \
                                                                                            var.fixed_stress_buffer,               "hydraulic split buffer, hydraulic content model, " \
                                                                                                                                   "hydraulic coupling version") \
@@ -218,7 +218,8 @@ constexpr int slow_updates_interval = 10;
 
 #define MPI_ELEMENT_VECTORS(F) \
  /* field                            kind                                                                            held when                                   datasets */ \
- F(volume,                           derived("update_volume, update_element_volumes", STEP, "surface_processes, update_element_volumes", REBUILT), \
+ F(volume,                           derived("update_volume, update_element_volumes, correct_boundary_elements", STEP, \
+                                             "surface_processes, update_element_volumes", REBUILT), \
                                                                                                                      ALWAYS,                                     "") \
  F(volume_old,                       state(STEP, "surface_processes, update_element_volumes", CHKPT, NEAREST),       ALWAYS,                                     "volume_old") \
  F(edvoldt,                          scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
@@ -256,7 +257,7 @@ constexpr int slow_updates_interval = 10;
 // One contiguous row per simplex in local corner order.
 #define MPI_ELEMENT_CORNERS(F) \
  /* field                  kind                          held when                   datasets */ \
- F(new_porosity_at_vertex, state(STEP, "HydraulicStep::advance", CHKPT, INTEGRAL), \
+ F(new_porosity_at_vertex, state(STEP, "HydraulicStep::advance, HydraulicStep::surface_exchange", CHKPT, INTEGRAL), \
                                                          var.new_porosity_at_vertex, "created pore volume fractions")
 
 #define MPI_ELEMENT_ARRAYS(F) \
@@ -320,8 +321,8 @@ constexpr int slow_updates_interval = 10;
  /* fluid and heat */ \
  F(fluid_points,                state(INIT|REMESH, CHKPT, RELOCATED),                                      !var.fluid_points.element.empty(),     "fluid point count, fluid point elements, fluid point weights") \
  F(heat_points,                 state(INIT|REMESH, CHKPT, RELOCATED),                                      !var.heat_points.element.empty(),      "heat point count, heat point elements, heat point weights") \
- F(fluid_balance,               state(STEP, "update_pore_pressure, HydraulicStep::advance", CHKPT, KEPT),  param.control.has_hydraulic_diffusion, "fluid balance?, fluid mass balance?") \
- F(energy_balance,              state(STEP, "HydraulicStep::advance", CHKPT, KEPT),                        var.energy_balance,                    "sensible energy balance") \
+ F(fluid_balance,               state(STEP, "update_pore_pressure, HydraulicStep::advance, HydraulicStep::surface_exchange", CHKPT, KEPT),  param.control.has_hydraulic_diffusion, "fluid balance?, fluid mass balance?") \
+ F(energy_balance,              state(STEP, "HydraulicStep::advance, HydraulicStep::surface_exchange", CHKPT, KEPT), var.energy_balance,                    "sensible energy balance") \
  F(split_energy_balance,        state(STEP, "HydraulicStep::advance", CHKPT, KEPT),                        var.energy_balance,                    "fixed-stress energy balance") \
  F(fluid_pressure_consumed,     state(STEP, "HydraulicStep::advance", CHKPT, RESET),                       var.fixed_stress_buffer,               "hydraulic pressure consumed") \
  F(fluid_reference_temperature, state(INIT, CHKPT, KEPT),                                                  var.fixed_stress_buffer,               "fluid reference temperature, hydraulic reference law") \
@@ -666,11 +667,15 @@ constexpr bool names_members(const FieldList& list)
  F(apply_vbcs,                 STEP,           !param.control.has_PT) \
  F(update_highpass_mean,       STEP,           var.vel_highpass_mean) \
  F(update_coordinate,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
+ F(update_element_volumes,     STEP,           has_surface_exchange(param)) \
+ F(HydraulicStep::advance,     STEP,           has_surface_exchange(param)) \
  F(surface_processes,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
- F(update_element_volumes,     STEP|ISOSTASY,  param.control.has_moving_mesh) \
+ F(update_element_volumes,     STEP,           param.control.has_moving_mesh && !has_surface_exchange(param)) \
+ F(update_element_volumes,     ISOSTASY,       param.control.has_moving_mesh) \
  F(restore_surface_porosity,   EVENT,          false) \
  F(compute_dt,                 STEP,           chooses_dt_every_step(param) && param.control.fluid_mass_option == 0) \
- F(HydraulicStep::advance,     STEP,           var.fixed_stress_buffer) \
+ F(HydraulicStep::surface_exchange, STEP,      has_surface_exchange(param)) \
+ F(HydraulicStep::advance,     STEP,           var.fixed_stress_buffer && !has_surface_exchange(param)) \
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && \
                                                param.control.is_using_mixed_stress) \
  F(update_force,               STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \

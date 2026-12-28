@@ -82,7 +82,7 @@ CASES = {
                      'Output: before this frame, the run skipped rotate_stress(), at step 93'),
     'second-update': ('dynearthsol.cxx', 'if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);', '',
                       'The run calls update_coordinate() before apply_vbcs()'),
-    'rebuild': ('dynearthsol.cxx', 'update_element_volumes(var);', '',
+    'rebuild': ('dynearthsol.cxx', 'if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);', '',
                 'The isostasy adjustment skipped update_element_volumes()'),
     'step': ('dynearthsol.cxx', UPDATE_STRAIN_RATE, UPDATE_STRAIN_RATE.split('\n')[1],
              'The run calls compute_dvoldt() before update_strain_rate()'),

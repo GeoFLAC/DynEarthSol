@@ -31,7 +31,7 @@ from mass_reference import Cell, Transport, saturated_volumes, spherical_factors
 from Dynearthsol import Dynearthsol, YEAR2SEC, scan_frames
 from unsaturated_reference import SaturationLaw, retention_pressure
 from des_case import expect_exit, material_one_fraction, reset_boundaries, run_des, run_model, write_json, write_poly
-from des_test_utils import (compare_continuation, edit_checkpoint, facet_areas, lumped_volumes,
+from des_test_utils import (checkpoint_arrays, compare_continuation, edit_checkpoint, facet_areas, lumped_volumes,
                             probe_interpolation, simplex_gradients, simplex_volumes)
 
 
@@ -2594,11 +2594,252 @@ def opening_checks(exe, out, timeout=600):
     return dict(passed=True)
 
 
+def surface_checks(exe, out, timeout=600):
+    """Surface diffusion exchanges sediment and water without straining stationary rock."""
+    out.mkdir()
+    results = {}
+    for method, thermal, initial, sediment in [('explicit', False, .25, .25),
+                                              ('explicit', True, .25, .25),
+                                              ('pt', True, .25, .35),
+                                              ('explicit', False, 0., .35),
+                                              ('explicit', False, .25, 0.)]:
+        layered = thermal and initial == sediment
+        folder = out/('layered' if layered else 'deposit' if sediment == 0 else 'intact' if initial == 0 else method)
+        folder.mkdir()
+        cfg = cell_tests.moving_surface_configuration(method, 0)
+        cfg['sim'].update(max_steps='4', output_step_interval='1')
+        cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5',
+                           conservative_material_remap='true')
+        cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2',
+                              surface_diffusivity='8', gravity='0', fixed_dt='.001',
+                              has_thermal_diffusion=str(thermal), has_darcy_heat_advection=str(thermal),
+                              has_thermal_pressurization=str(thermal))
+        reset_boundaries(cfg['bc'], tbc='0', hbc='0')
+        cfg['bc'].update(vbc_val_z1='0', surface_temperature='273', mantle_temperature='273')
+        cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0', temperature_option='4',
+                         temperature_background='273', temperature_anomaly_amplitude='0')
+        cfg['mat'].update(fluid_rho0='1000', rho0='[2600]', alpha='[0]', fluid_alpha='0',
+                          heat_capacity='[800]', fluid_heat_capacity='4180', therm_cond='[0]')
+        if layered:
+            cfg['sim']['max_steps'] = '1'
+            cfg['ic'].update(mattype_option='1', layer_mattypes='[0,1]', mattype_layer_depths='[.5]',
+                             num_mattype_layers='2', porosity_by_mattype='[.25,.25]')
+            cfg['mat'].update(num_materials='2', mattype_sediment='1', biot_coeff='[1,1]',
+                              rho0='[2600,3200]', heat_capacity='[800,1200]')
+        elif initial != sediment:
+            cfg['mat'].update(num_materials='2', mattype_sediment='1',
+                              biot_coeff=repr([int(initial > 0), int(sediment > 0)]))
+            cfg['ic']['porosity_by_mattype'] = repr([initial, sediment])
+        if sediment == 0:
+            # Deposit on only part of the mesh between full MPI redistributions.
+            cfg['mesh'].update(resolution='.125', smallest_size='.125', largest_size='.125',
+                               quality_check_step_interval='10')
+            cfg['control']['surface_diffusivity'] = '.5'
+        seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+        x, c = (seed.read_field(0, name) for name in ('coordinate', 'connectivity'))
+        x[:, -1] += .15*x[:, 0]*(x[:, -1]+1)
+        volumes = simplex_volumes(x, c)
+        dual = lumped_volumes(x, c, volumes)
+        material = seed.read_field(0, 'material').astype(int) if layered else np.zeros(len(c), int)
+        density = np.array([2600., 3200.])[material]
+        heat = np.array([800., 1200.])[material]
+        solid = lumped_volumes(x, c, volumes*(1-initial)*density)
+        capacity = lumped_volumes(x, c, volumes*(1-initial)*density*heat)
+        edit_checkpoint(folder/'seed.save.000000', replace={'coordinate': x, 'coord0': x,
+                        'fluid mass': 1000*initial*dual, 'solid mass': solid,
+                        'solid heat capacity': capacity})
+        cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+        cfg['control']['surface_process_option'] = '1'
+        if layered:
+            cfg['mesh']['conservative_material_remap'] = 'false'
+            expect_exit(exe, folder, 'nonconservative', cfg, 11,
+                        message='requires conservative material fractions')
+            del cfg['mesh']['conservative_material_remap']
+        model = run_model(exe, folder, cfg, 'slope', timeout=timeout)
+        phi = np.full(len(c), initial)
+        for frame in model.frames[1:]:
+            get = lambda key: model.read_field(frame, key)
+            after = simplex_volumes(get('coordinate'), c)
+            dv = after-volumes
+            assert dv.min() < -1e-6 and dv.max() > 1e-6
+            incoming = np.maximum(dv, 0)
+            outgoing = np.minimum(dv, 0)
+            exchange = 1000*(incoming*sediment+outgoing*phi).sum()
+            # Integrate each material's actual swept volume independently.
+            erosion = outgoing*(1-phi)*density
+            deposit = incoming*(1-sediment)*(3200 if layered else 2600)
+            solid += lumped_volumes(x, c, erosion+deposit)
+            capacity_change = erosion*heat + deposit*(1200 if layered else 800)
+            capacity += lumped_volumes(x, c, capacity_change)
+            phi += (sediment-phi)*incoming/after
+            volumes = after
+            np.testing.assert_allclose(get('pore pressure'), 0, atol=1e-6)
+            np.testing.assert_allclose(get('stress'), 0, atol=1e-6)
+            for field in ('porosity', 'structural porosity'):
+                np.testing.assert_allclose(get(field), phi, rtol=0, atol=2e-14)
+            np.testing.assert_allclose(get('solid mass'), solid, rtol=2e-13)
+            np.testing.assert_allclose(get('solid heat capacity'), capacity, rtol=2e-13)
+            np.testing.assert_allclose(get('fluid mass'), 1000*lumped_volumes(x, c, phi*after),
+                                       rtol=2e-13, atol=1e-12)
+            np.testing.assert_allclose(get('fluid mass balance')[[0,3]], exchange, rtol=0, atol=1e-10)
+            if thermal:
+                np.testing.assert_allclose(get('temperature'), 273, rtol=0, atol=1e-10)
+                sensible_heat = 273*(capacity_change.sum() + 4180*exchange)
+                np.testing.assert_allclose(get('sensible energy balance')[[0, 3]], sensible_heat,
+                                           rtol=0, atol=1e-5)
+        if layered:
+            assert len(np.unique(material)) == 2
+            results[folder.name] = dict(ndims=int(model.ndims), steps=1)
+            continue
+        cfg['sim'].update(restarting_from_modelname='slope', restarting_from_frame='2')
+        resumed = run_model(exe, folder, cfg, 'resumed', timeout=timeout)
+        assert compare_continuation(folder, 'slope', resumed) > 0
+        results[folder.name] = dict(ndims=int(model.ndims), steps=len(model.frames)-1)
+    results['created-pores-pressure-temperature'] = surface_opening_check(
+        exe, out/'created-pores-pressure-temperature', timeout)
+    return write_summary(out, results)
+
+
+def surface_opening_check(exe, folder, timeout):
+    """Check opened-pore dilution and thermally expanded sediment exchange."""
+    folder.mkdir()
+    cfg = cell_tests.moving_surface_configuration('explicit', 0)
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5',
+                       conservative_material_remap='true')
+    cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2', gravity='0',
+                          fixed_dt='.001', surface_diffusivity='8', has_thermal_diffusion='true',
+                          has_darcy_heat_advection='true', has_thermal_pressurization='true')
+    reset_boundaries(cfg['bc'], tbc='0', hbc='0')
+    cfg['bc'].update(vbc_val_z1='0', surface_temperature='273', mantle_temperature='273')
+    cfg['ic'].update(porosity_by_mattype='[0,.35]', pore_pressure_option='2', pore_pressure_value='50000',
+                     temperature_option='4', temperature_background='273', temperature_anomaly_amplitude='0')
+    cfg['mat'].update(num_materials='2', mattype_sediment='1', rheology_type='elasto-plastic',
+                      critical_state_porosity='[.5,.5]', biot_coeff='[0,.6]', hydraulic_perm='[0,0]',
+                      fluid_rho0='1000', fluid_bulk_modulus='1e8', fluid_alpha='.0002',
+                      rho0='[2600,3200]', alpha='[3e-5,5e-5]', heat_capacity='[800,1200]',
+                      cohesion0='[1e9,1e9]', cohesion1='[1e9,1e9]',
+                      fluid_heat_capacity='4180', therm_cond='[0,0]')
+    seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
+    x, conn = (seed.read_field(0, name) for name in ('coordinate', 'connectivity'))
+    x[:, -1] += .15*x[:, 0]*(x[:, -1]+1)
+    volume = simplex_volumes(x, conn)
+    created = .03
+    pressure = np.full(len(x), 50000.)
+    z = x[:, -1]
+    temperature = 263. + 30.*(z-z.min())/(z.max()-z.min())
+    rho_fluid = 1000.*np.exp(pressure/1e8-.0002*(temperature-273.))
+    created_water_volume = lumped_volumes(x, conn, volume*created)
+    host_temperature = temperature[conn].mean(axis=1)
+    host_density = 2600.*(1-3e-5*(host_temperature-273.))
+    solid_mass = lumped_volumes(x, conn, volume*(1-created)*host_density)
+    solid_capacity = lumped_volumes(x, conn, volume*(1-created)*host_density*800.)
+    edit_checkpoint(folder/'seed.save.000000', replace={
+        'coordinate': x, 'coord0': x, 'pore pressure': pressure, 'temperature': temperature,
+        'created pore volume fractions': np.full(conn.size, created),
+        'created pore saturation': np.ones(len(x)), 'structural porosity': np.zeros(len(conn)),
+        'fluid mass': rho_fluid*created_water_volume,
+        'solid mass': solid_mass, 'solid heat capacity': solid_capacity})
+    cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
+
+    reference_cfg = copy.deepcopy(cfg)
+    reference_cfg['control']['surface_process_option'] = '0'
+    reference = run_model(exe, folder, reference_cfg, 'reference', timeout=timeout)
+    cfg['control']['surface_process_option'] = '1'
+    surface = run_model(exe, folder, cfg, 'surface', timeout=timeout)
+    assert reference.ndims == surface.ndims
+    np.testing.assert_array_equal(surface.read_field(1, 'pore pressure'),
+                                  reference.read_field(1, 'pore pressure'))
+    np.testing.assert_array_equal(surface.read_field(1, 'temperature'),
+                                  reference.read_field(1, 'temperature'))
+    x_before = reference.read_field(1, 'coordinate')
+    x_after = surface.read_field(1, 'coordinate')
+    volume_before = simplex_volumes(x_before, conn)
+    volume_after = simplex_volumes(x_after, conn)
+    change = volume_after-volume_before
+    assert change.min() < -1e-8 and change.max() > 1e-8
+
+    pore_name = 'created pore volume fractions'
+    pore_before = checkpoint_arrays(folder/'reference.save.000001', (pore_name,))[pore_name].reshape(conn.shape)
+    pore_after = checkpoint_arrays(folder/'surface.save.000001', (pore_name,))[pore_name].reshape(conn.shape)
+    growth = change > 1e-8
+    expected_pores = pore_before.copy()
+    expected_pores[growth] *= (volume_before[growth]/volume_after[growth])[:, None]
+    np.testing.assert_allclose(pore_after, expected_pores, rtol=3e-12, atol=3e-14)
+
+    # Material fractions describe the solid, so retained rock excludes both
+    # host pores and created pores before incoming sediment is mixed in.
+    fraction_name = 'material volume fractions'
+    fraction_after = checkpoint_arrays(folder/'surface.save.000001', (fraction_name,))[fraction_name]
+    fraction_before = np.zeros((len(conn), 2))
+    fraction_before[:, 0] = 1.
+    fraction_after = fraction_after.reshape(len(conn), 2)
+    porosity = reference.read_field(1, 'porosity')
+    expected_fractions = fraction_before.copy()
+    added = np.maximum(change, 0.)/volume_after
+    for e in np.flatnonzero(growth):
+        kept = fraction_before[e]*(1-porosity[e])*(1-added[e])
+        deposited = (1-.35)*added[e]
+        kept[1] += deposited
+        expected_fractions[e] = kept/kept.sum()
+    np.testing.assert_allclose(fraction_after, expected_fractions, rtol=3e-12, atol=3e-14)
+
+    # Independently account for erosion by old cell inventories and deposition
+    # with the sediment's temperature-dependent solid density.
+    temperature = surface.read_field(1, 'temperature')
+    fractions = fraction_before
+    temperature_e = temperature[conn].mean(axis=1)
+    material_rho = np.array([2600., 3200.])[:, None] * (
+        1-np.array([3e-5, 5e-5])[:, None]*(temperature_e[None, :]-273.))
+    density = (fractions*material_rho.T).sum(axis=1)/fractions.sum(axis=1)
+    porosity_before = reference.read_field(1, 'porosity')
+    cell_mass = volume_before*(1-porosity_before)*density
+    cell_capacity = cell_mass*800.
+    loss_fraction = np.maximum(0., -change/volume_before)
+    nodal_mass = reference.read_field(1, 'solid mass')
+    nodal_capacity = reference.read_field(1, 'solid heat capacity')
+    mass_support = lumped_volumes(x_before, conn, cell_mass)
+    capacity_support = lumped_volumes(x_before, conn, cell_capacity)
+    lost_mass = lumped_volumes(x_before, conn, cell_mass*loss_fraction)*nodal_mass/mass_support
+    lost_capacity = (lumped_volumes(x_before, conn, cell_capacity*loss_fraction)*
+                     nodal_capacity/capacity_support)
+    added_node_volume = lumped_volumes(x_before, conn, np.maximum(change, 0.))
+    incoming_mass = (1-.35)*3200.*(1-5e-5*(temperature-273.))*added_node_volume
+    expected_mass = nodal_mass+incoming_mass-lost_mass
+    expected_capacity = nodal_capacity+incoming_mass*1200.-lost_capacity
+    np.testing.assert_allclose(surface.read_field(1, 'solid mass'), expected_mass,
+                               rtol=3e-12, atol=2e-10)
+    np.testing.assert_allclose(surface.read_field(1, 'solid heat capacity'), expected_capacity,
+                               rtol=3e-12, atol=2e-8)
+    assert np.ptp(temperature) > 20 and np.any(5e-5*(temperature-273.) != 0)
+
+    pressure = surface.read_field(1, 'pore pressure')
+    fluid_mass = surface.read_field(1, 'fluid mass')
+    # The cell porosity output averages the new-pore corners. At positive
+    # pressure, each corner's opening responds to its own pressure path, so
+    # that cell average is not an exact nodal fluid-mass reconstruction.
+    # Check the independently reported water and heat budgets below instead.
+    assert np.all(pressure > 0) and np.all(fluid_mass > 0)
+    water_change = surface.read_field(1, 'fluid mass')-reference.read_field(1, 'fluid mass')
+    assert np.any(np.abs(water_change) > 1e-10)
+    balance = surface.read_field(1, 'fluid mass balance')
+    np.testing.assert_allclose(balance[[0, 3]], water_change.sum(), rtol=2e-11, atol=2e-10)
+    energy_change = (surface.read_field(1, 'solid heat capacity')-nodal_capacity+
+                     4180.*water_change)*temperature
+    energy = surface.read_field(1, 'sensible energy balance')
+    np.testing.assert_allclose(energy[[0, 3]], energy_change.sum(), rtol=2e-11, atol=2e-7)
+    return dict(ndims=int(surface.ndims), grown_elements=int(growth.sum()),
+                eroded_elements=int(np.count_nonzero(change < -1e-8)),
+                maximum_created_pore_fraction_error=float(np.max(np.abs(pore_after-expected_pores))),
+                maximum_material_fraction_error=float(np.max(np.abs(fraction_after-expected_fractions))))
+
+
 def main():
     checks = {
         'mass': mass_checks,
         'opening': opening_checks,
         'relaxed-opening': relaxed_opening_checks,
+        'surface': surface_checks,
         'biot-limit': biot_limit_checks,
         'pore-cycle': pore_cycle_checks,
         'opening-heat': opening_heat_checks,

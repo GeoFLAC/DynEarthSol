@@ -350,6 +350,12 @@ inline bool hydraulic_strain_form(const Param &param)
     return param.control.fluid_mass_option == 0 && hydraulic_explicit_coupling(param);
 }
 
+// This step exchanges sediment with the water inventory after Darcy flow.
+inline bool has_surface_exchange(const Param &param)
+{
+    return param.control.fluid_mass_option == 1 && param.control.surface_process_option == 1;
+}
+
 inline bool hydraulic_uses_drained_wave_limit(const Param &param)
 {
     // Pure viscosity also has an explicit momentum diffusion limit.
@@ -746,6 +752,8 @@ void update_porosity(const Param &param, const Variables &var);
 double restore_host_porosity(const Variables &var, int e, double phi);
 double nodal_fluid_mass(const Param &param, const Variables &var, int n);
 void restore_checkpoint_water_mass(const Param &param, Variables &var, const double_vec &saved);
+// Lump the solid mass and heat capacity of the present mesh and materials onto the nodes.
+// Under MPI each rank lumps them for its own nodes from the fields it holds.
 void initialize_fluid_content(const Param &param, Variables &var);
 double_vec hydraulic_reference(const Param &param);
 
@@ -756,6 +764,7 @@ public:
     void begin(const Param &param, const Variables &var);
     void project_trial(const Param &param, Variables &var);
     void advance(const Param &param, Variables &var);
+    void surface_exchange(const Param &param, Variables &var);
 private:
     double prepare_motion(const Param &param, Variables &var, bool trial);
     void correct_mechanics(const Param &param, Variables &var);

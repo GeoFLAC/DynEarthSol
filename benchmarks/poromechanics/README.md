@@ -190,6 +190,10 @@ storage and transport pore volumes across repeated remeshing and restart.
 The 2D case also covers a mixed material contact, an impermeable barrier
 and plastic compaction.
 
+`check_mass.py --cases opening` restores a displaced base across a partially
+filled layer. At the same physical time it checks total pore volume, water
+mass and the excess mass due to compression in the isothermal test.
+
 For evolving porosity with a retention law, set `fluid_mass_option=1`
 and disable heat transport. The water mass is $V\rho_w\phi S_w$, and relative
 permeability multiplies the current intrinsic permeability. The porosity law

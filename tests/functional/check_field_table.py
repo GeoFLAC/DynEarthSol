@@ -36,7 +36,7 @@ LOOPS = {
     "the time loop": r"while \(continues\(\)\) {",
     "run_physical_step_explicit()": r"static void run_physical_step_explicit\([^{;]*{",
     "update_explicit_motion()": r"static inline void update_explicit_motion\([^{;]*{",
-    "update_mesh()": r"static bool update_mesh\([^{;]*{",
+    "update_mesh()": r"static MeshUpdate update_mesh\([^{;]*{",
     "the isostasy adjustment": r"for \(int n=0; n<iso_steps; n\+\+\) {",
 }
 # The functions that they call without a row in UPDATE_CALLS. First those whose fields or calls the run
@@ -49,7 +49,7 @@ WITHOUT_ROW = set("""
     regular_output_is_due last_frame_step warn print_time_ns get_nanoseconds
 
     mark_due check_calls require_pt_convergence check_saturation_phase_change
-    has_temperature_transport hydraulic_strain_form hydraulic_mean_stress_source
+    has_temperature_transport has_surface_exchange hydraulic_strain_form hydraulic_mean_stress_source
     uses_serpentinization_grid can_deposit sediment_limits_dt masses_follow_state material_weight side_wall_top_z distributed collect boundary empty resize
 """.split())
 
