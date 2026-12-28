@@ -219,7 +219,7 @@ defaults are not what you want.
     [gospl_extensions](https://github.com/GeoFLAC/gospl_extensions) C++
     interface library, built in it:
     ```bash
-    conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11
+    conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11 zlib
     conda activate gospl
     git clone https://github.com/GeoFLAC/gospl_extensions.git ~/opt/gospl_extensions
     cd ~/opt/gospl_extensions/cpp_interface

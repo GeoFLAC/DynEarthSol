@@ -24,7 +24,7 @@ To skip the setup below, use the Docker image ([Run with Docker](#run-with-docke
    Earlier releases do not read the letter boundary codes the example uses (see
    [GoSPL YAML](#gospl-yaml)). conda and mamba take the same arguments:
    ```bash
-   conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11
+   conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11 zlib
    conda activate gospl
    ```
    With mamba, write `mamba` for `conda`; mamba 2 needs
