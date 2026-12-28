@@ -3453,6 +3453,8 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.elem_and_nodes = new segment_t(etop);
 
     surfinfo.src_locs = new double_vec(2,0.);
+    surfinfo.basin_work = new double_vec;
+    surfinfo.basin_report = new int_vec(6);
 
     surfinfo.total_dx = new double_vec(var.nnode,0.);
     surfinfo.total_slope = new double_vec(var.nnode,0.);
