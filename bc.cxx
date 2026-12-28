@@ -1240,15 +1240,15 @@ static double platen_average(const Variables& var, const array_t& field, bool we
 {
     // The preceding force/velocity update can still be on an async queue.
     #pragma acc wait
+    const int_vec& top = *var.bnodes[iboundz1];
+    const int count = top.size();
     double t = 0, m = 0;
     double low = std::numeric_limits<double>::max(), high = -low;
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, field) firstprivate(weighted) \
+    // On one CPU thread: on several, the last digits of the sums change from run to run.
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
         reduction(+:t,m) reduction(min:low) reduction(max:high)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:t,m) reduction(min:low) reduction(max:high)
-    for (int n=0; n<var.nnode; ++n) {
-        if (!((*var.bcflag)[n] & BOUNDZ1)) continue;
+    for (int i=0; i<count; ++i) {
+        const int n = top[i];
         const double mn = (*var.mass)[n];
         const double value = field[n][NDIMS-1];
         t += (weighted ? mn : 1.0) * value;

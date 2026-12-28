@@ -184,7 +184,8 @@ coupled heat and water transport on its compact mesh. With finite-density
 flow, each node owner computes storage and fluxes over its full element patch.
 Ranks agree on the shortest stable substep and retry together if any local
 inverse fails. Neighboring ranks share the accepted pressure, temperature
-when coupled, and donor mass or final filling fraction for opening pores.
+when coupled, the new nodal volumes of a moving mesh, and donor mass or final
+filling fraction for opening pores.
 The owner of a draining node also shares its total outflow when the
 water supply limits the flux. Water and energy budgets count each owned
 node once. Only the sums can differ by reduction order. Element corners

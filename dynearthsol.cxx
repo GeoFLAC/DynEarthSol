@@ -195,11 +195,12 @@ void init(const Param& param, Variables& var)
     apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
-    validate_temperature_bcs(param, var, var.temperature);
-    if (var.old_temperature) *var.old_temperature = *var.temperature;
-    // Use the final initial material classification to seed the pore fraction.
+    // initial_temperature() can turn deep markers into the asthenosphere. The pore fraction
+    // and the boundary temperatures follow the final materials.
     if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
     if (refresh_materials(var)) initialize_porosity(param, var);
+    validate_temperature_bcs(param, var, var.temperature);
+    if (var.old_temperature) *var.old_temperature = *var.temperature;
     if (var.structural_porosity)
         for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);

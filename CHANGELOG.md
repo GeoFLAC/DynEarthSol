@@ -784,6 +784,18 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- With `ic.temperature_option = 3`, a fixed adiabatic boundary
+  (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
+  where the initial geotherm placed it. The start temperature changes at a
+  few boundary nodes ([#264]).
+- Finite-density flow no longer loses a part of the pore strain in steps whose
+  substeps add up to just below the step. The pressure changes in such
+  steps ([#264]).
+- **Breaking.** A run that cannot write a complete frame or `.info` row, as on
+  a full disk, stops with exit 21 instead of going on. `.info` lists only
+  complete frames ([#264]).
+- The motion of a rigid top plate (`bc.vbc_z1 = 8`) no longer depends on the
+  number of threads ([#264]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
@@ -1579,3 +1591,4 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
 [#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
 [#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
+[#264]: https://github.com/GeoFLAC/DynEarthSol/pull/264

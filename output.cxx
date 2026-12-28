@@ -137,7 +137,8 @@ void Output::write_info(const Variables& var, double dt)
         if (std::FILE *w = std::fopen(filename.c_str(), "w")) {
             for (const auto& line : kept_lines)
                 std::fputs(line.c_str(), w);
-            std::fclose(w);
+            const bool failed = std::ferror(w) != 0;
+            if (std::fclose(w) != 0 || failed) die_error(EXIT_IO_RW, "Writing '", filename, "' failed.");
         }
     }
 
@@ -158,7 +159,8 @@ void Output::write_info(const Variables& var, double dt)
         die(EXIT_IO_RW);
     }
 
-    std::fclose(f);
+    // The row is smaller than the buffer, so a full disk shows only here.
+    if (std::fclose(f) != 0) die_error(EXIT_IO_RW, "Writing '", filename, "' failed.");
 }
 
 
@@ -1217,6 +1219,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         check_frame(var, names, checkpoint_names);
     }
 
+    bin.close();   // .info lists only frames that are written completely
     write_info(var, dt);
 
     if(dt / YEAR2SEC > 0.001)

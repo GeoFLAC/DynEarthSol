@@ -28,18 +28,24 @@ vectors that 2vtk.py -u -p adds (2) or, with -o, writes over DES's (5).
 Each box also needs its restart state in the /Checkpoint group, outside VTKHDF, where ParaView
 does not list it: none of its names is in PointData, CellData or the grid block, and each has
 its root name.
+6. A run that cannot write all of a frame, as on a full disk, stops with exit 21 (I/O). Here a
+   limit on the size of a file makes the writes fail: from half of the frame on, where the
+   error names an array, and in its last bytes, which HDF5 writes when it closes the file.
+   The .info file must not list the frame.
 The output directory keeps the configs, logs and frames.
 """
 import argparse
 from pathlib import Path
+import resource
 import shutil
+import signal
 import subprocess
 import sys
 
 import h5py
 import numpy as np
 
-from des_test_utils import check_same_fields, read_config, run_des
+from des_test_utils import check_same_fields, read_config, run_des, write_config
 
 ROOT = Path(__file__).resolve().parents[2]
 TWO_VTK = ROOT / '2vtk.py'
@@ -84,6 +90,32 @@ def run_box(executable, source, output, name, resolution, timeout):
                      f'{sorted(checkpoint & shown)}; without a root name: '
                      f'{sorted(n for n in checkpoint if n not in f)}')
     return sizes, groups
+
+
+def check_failed_writes(executable, source, output, timeout):
+    cfg = read_config(source)
+    cfg['sim'].update(modelname='cut', max_steps='0')
+    write_config(output / 'cut.cfg', cfg)
+
+    def run_cut(limit):
+        def limit_file_size():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)   # a write then fails instead of killing the run
+            resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+        return subprocess.run([str(executable), 'cut.cfg'], cwd=output, text=True, timeout=timeout,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, preexec_fn=limit_file_size)
+
+    result = run_cut(resource.RLIM_INFINITY)
+    size = (output / 'cut.save.000000.vtkhdf').stat().st_size
+    if result.returncode:
+        sys.exit(f'FAIL: without a limit the run ends with exit {result.returncode}')
+    (output / 'cut.info').unlink()
+    for limit, error in (size // 2, "Error: Writing '/"), (size - 1, "Error: Writing 'cut.save.000000.vtkhdf'"):
+        result = run_cut(limit)
+        if result.returncode != 21 or error not in result.stdout:
+            sys.exit(f'FAIL: a frame of {size} bytes cut at {limit} must give exit 21 and "{error}", not '
+                     f'exit {result.returncode} and:\n{result.stdout[-2000:]}')
+        if (output / 'cut.info').exists():
+            sys.exit(f'FAIL: cut.info lists a frame of {size} bytes that was cut at {limit}')
 
 
 def column_fields(f):
@@ -274,13 +306,17 @@ def main():
             if tie[group] != apart[group]:
                 sys.exit(f'FAIL: {group} differs where {name}: only there '
                          f'{sorted(tie[group] - apart[group])}, missing {sorted(apart[group] - tie[group])}')
+
+    # 6. A frame that is not written completely
+    check_failed_writes(executable, config, output, args.timeout)
     print(f'PASS: the column fields are virtual datasets of their columns in {len(derived)} '
           'DES frames; 2vtk.py -u adds them so, -u -o keeps them, and the .vtu holds them; '
           'in 2D the nodal and element vectors are virtual datasets of their 2 columns, '
           'also those 2vtk.py -u -p writes; '
           f'where nnode == nelem ({tn}) and where nnode == nseg ({bn}), the {len(apart["PointData"])} nodal and '
           f'{len(apart["CellData"])} element arrays are in the groups of a mesh with neither; '
-          'the restart state is in /Checkpoint only, with its root names')
+          'the restart state is in /Checkpoint only, with its root names; '
+          'a frame that cannot be written stops the run with exit 21')
 
 
 if __name__ == '__main__':
