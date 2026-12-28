@@ -618,7 +618,8 @@ CXXFLAGS += -I$(HDF5_INCLUDE_DIR)
 ## conda one names itself @rpath/... on macOS. Apple ld takes this spelling, not -rpath=.
 LDFLAGS += $(HDF5_LIB)
 ## zlib, for HDF5's deflate filter: DES compresses the chunks of a frame itself.
-LDFLAGS += -lz
+## A conda env has it beside its HDF5, where the linker does not look by itself.
+LDFLAGS += $(firstword $(call firstfile,libz.$(HDF5_SHLIB_EXT),$(HDF5_LIB_DIR)) -lz)
 HDF5_RPATH := $(call needs_rpath,$(abspath $(HDF5_LIB_DIR)))
 ifneq ($(HDF5_RPATH),)
 LDFLAGS += -Wl,-rpath,$(HDF5_RPATH)
