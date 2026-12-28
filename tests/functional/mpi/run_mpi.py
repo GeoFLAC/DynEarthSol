@@ -520,7 +520,7 @@ def main():
 
     for ndims in ((2, 3) if args.serial3d else (2,)):
         suffix = "" if ndims == 2 else "3d"
-        for case in ("recovery", "opening", "pt-opening-heat", "pt-frame"):
+        for case in ("recovery", "opening", "pt-opening-heat", "pt-frame", "weight"):
             if case == "recovery":
                 cfg = check_recovery.configuration("explicit", 10, sealed=True)
                 cfg["control"].update(has_thermal_diffusion="true", has_shear_heating="true",
@@ -535,6 +535,17 @@ def main():
                 cfg["sim"]["has_marker_output"] = "true"
                 cfg["bc"]["vbc_val_z1"] = "-.001"
                 required = {"PoreStart", "PhysicalPT", "FluidStep"}
+            elif case == "weight":
+                # After the water step, the weight of an element reads the new volume
+                # around all of its nodes, also of those that another rank owns.
+                cfg = check_mass.configuration()
+                cfg["sim"]["has_marker_output"] = "true"
+                size = ".035" if ndims == 2 else ".25"
+                cfg["mesh"].update(resolution=size, largest_size=size, smallest_size=size)
+                cfg["control"].update(has_PT="false", is_quasi_static="true", has_moving_mesh="true",
+                                      gravity="10", fixed_dt=".01")
+                cfg["bc"]["vbc_val_z1"] = "-.001"
+                required = {"PoreStart", "FluidStep"}
             else:
                 cfg = check_plastic_content.configuration("pt" if case == "pt-opening-heat" else "explicit", 10)
                 cfg["control"].update(fluid_mass_option="1", porosity_evolution_option="2",
