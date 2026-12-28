@@ -4048,12 +4048,14 @@ void VirtualTopology::clear_dominant()
     dominant_.assign(dominant_.size(), 0);
     xext_.clear();
     xext_built_ = false;
+    below_steps_ = -1;
 }
 
 
 void VirtualTopology::set_dominant(int cell)
 {
     dominant_[cell] = 1;
+    below_steps_ = -1;
 }
 
 
@@ -4090,23 +4092,57 @@ bool VirtualTopology::dominant_xext_ok(int cell, const double* p, double margin)
 }
 
 
-void VirtualTopology::cells_with_dominant_below(int nsteps, std::vector<char>& below) const
+int* VirtualTopology::lost_cells()
 {
-    below.assign(num_cells(), 0);
-    for (int dom = 0; dom < num_cells(); ++dom) {
-        if (!dominant_[dom]) continue;
-        int c = neighbor_cell(dom, NDIMS-1, +1);
-        for (int k = 0; c >= 0 && k < nsteps; ++k) {
-            below[c] = 1;
-            c = neighbor_cell(c, NDIMS-1, +1);
-        }
-    }
+    if (static_cast<int>(lost_.size()) != num_cells())
+        lost_.assign(num_cells(), 0);
+    return lost_.data();
 }
 
 
-void VirtualTopology::invalidate_dominant_cell(int cell)
+void VirtualTopology::drop_lost_cells()
 {
-    dominant_[cell] = 0;
+    // Locals: nvc++ ignores default(none) where a class member appears.
+    const int ncells = num_cells();
+    char* dominant = dominant_.data();
+    int* lost = lost_.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) firstprivate(ncells, dominant, lost)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ncells)
+    for (int c=0; c<ncells; ++c) {
+        if (lost[c]) {
+            dominant[c] = 0;
+            lost[c] = 0;
+        }
+    }
+    below_steps_ = -1;
+}
+
+
+void VirtualTopology::update_below(int nsteps)
+{
+    if (below_steps_ == nsteps) return;
+    if (static_cast<int>(below_.size()) != num_cells())
+        below_.resize(num_cells());   // once per grid, before any kernel reads it
+    const int ncol = ncol_, nz = nz_;
+    const char* dominant = dominant_.data();
+    char* below = below_.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) firstprivate(ncol, nz, nsteps, dominant, below)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(ncol, nz, nsteps)
+    for (int col=0; col<ncol; ++col) {
+        int left = 0;                    // cells still in reach of the last dominant cell
+        #pragma acc loop seq
+        for (int k=0; k<nz; ++k) {       // upwards
+            const int c = col*nz + k;    // as in cell_of()
+            below[c] = left > 0;
+            left = dominant[c] ? nsteps : std::max(left-1, 0);
+        }
+    }
+    below_steps_ = nsteps;
 }
 
 
