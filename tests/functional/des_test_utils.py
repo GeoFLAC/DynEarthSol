@@ -238,6 +238,17 @@ def write_config(path, cfg):
             cfg.write(stream)
 
 
+def write_surface_poly(path, x, z, depth, max_area):
+    """Write the .poly of a 2D box from z = -depth up to the surface through (x, z), x ascending."""
+    points = [(x[0], -depth), (x[-1], -depth), *zip(x[::-1], z[::-1])]
+    n = len(points)
+    flags = [16, 2, *[32]*(n-3), 1]      # bottom, right, top, left
+    Path(path).write_text('\n'.join([
+        f'{n} 2 0 0', *(f'{i} {px:.17g} {pz:.17g}' for i, (px, pz) in enumerate(points)),
+        f'{n} 1', *(f'{i} {i} {(i+1) % n} {flag}' for i, flag in enumerate(flags)),
+        '0', '1', f'0 {(x[0]+x[-1])/2} {-depth/2} 0 {max_area}', '']))
+
+
 def run_des(exe, folder, name, cfg, timeout=120, *, threads=1, check=True):
     """Run folder/name.cfg, written from cfg unless it is None, logging to name.log.
 
