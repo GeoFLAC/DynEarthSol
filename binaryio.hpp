@@ -27,7 +27,7 @@
 // 5: the cfg, defaults and build texts of /provenance.
 #define RESTART_REVISION 5
 // The first restart revision whose frames hold the cfg, defaults and build texts of /provenance:
-// restart() reads them from a frame of this revision on.
+// a restart reads them (get_input_parameters()) from a frame of this revision on.
 #define RECORDS_RESTART_REVISION 5
 // A file of an earlier restart revision opens too: restart() reads it or refuses it
 // (missing_records in dynearthsol.cxx).

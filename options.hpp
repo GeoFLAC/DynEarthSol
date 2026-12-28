@@ -32,6 +32,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -503,13 +504,12 @@ public:
     // True if name is a registered key.
     bool knows(const std::string &name) const { return find(name) != nullptr; }
 
-    // The keys that the text read sets.
-    std::set<std::string> set_keys() const
+    // The default of a key as defaults_text() writes it; nothing for a key without one.
+    std::optional<std::string> default_of(const std::string &name) const
     {
-        std::set<std::string> keys;
-        for (const auto &kv : entries_)
-            if (kv.second.opt->count() > 0) keys.insert(kv.first);
-        return keys;
+        const detail::Entry *e = find(name);
+        if (! e || ! e->has_default) return std::nullopt;
+        return e->default_text;
     }
 
     // The default of every key, one "section.key = default" line each, sorted by name; a key

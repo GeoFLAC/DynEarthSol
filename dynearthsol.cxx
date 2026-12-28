@@ -414,8 +414,8 @@ static const char *no_rate_state_friction(const Param &param)
 // record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
 // records it does not need. Others need utils/convert_checkpoint.py. Not listed: the mixture version of
 // revision 3, without which restart() recovers the pore state itself, GoSPL's coupling, on which
-// read_gospl_coupling() decides, and the texts of /provenance, which restart() reads from
-// RECORDS_RESTART_REVISION on.
+// read_gospl_coupling() decides, and the texts of /provenance, which get_input_parameters() reads
+// from RECORDS_RESTART_REVISION on.
 struct MissingRecord {
     int last_revision;
     const char *(*refusal)(const Param &param);
@@ -669,7 +669,7 @@ static bool check_hydraulic_order(const Param &param, HDF5Input &bin, Variables 
 }
 
 
-void restart(const Param& param, const RunRecords& records, Variables& var, MonitorCheckpoint& monitor)
+void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 {
     std::cout << "Initializing mesh and field data from a checkpoint frame...\n";
 
@@ -677,15 +677,6 @@ void restart(const Param& param, const RunRecords& records, Variables& var, Moni
                                                      param.sim.restarting_from_frame);
     HDF5Input bin(filename_save.c_str());
     check_restart_revision(param, filename_save, bin.restart_revision());
-    // A frame of an earlier restart revision has no records; utils/convert_checkpoint.py gives it
-    // empty ones.
-    if (bin.restart_revision() >= RECORDS_RESTART_REVISION) {
-        const std::string defaults = bin.read_text("provenance/defaults");
-        if (!defaults.empty())
-            std::cout << defaults_report(param.sim.restarting_from_modelname + ":"
-                                         + std::to_string(param.sim.restarting_from_frame),
-                                         defaults, bin.read_text("provenance/build"), records);
-    }
     std::cout << "  Reading " << filename_save << "...\n";
 
     // The step and the mesh sizes come from the frame, which holds them as every frame of
@@ -1752,7 +1743,7 @@ int main(int argc, const char* argv[])
     else {
         // The serpentinization grid is not built here: restart() restores it
         // or leaves var.vtopo null (see the gate there).
-        restart(param, records, var, monitor_checkpoint_state);
+        restart(param, var, monitor_checkpoint_state);
     }
 
 

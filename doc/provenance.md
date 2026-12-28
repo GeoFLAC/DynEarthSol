@@ -154,20 +154,35 @@ h5dump -d /provenance/cfg -b -o run.cfg <model>.save.000000.vtkhdf
   or `1`.
 * A record is in the frame only, not in a marker file (`sim.has_separate_marker_file`).
 
-A restart compares the frame's `defaults` with the list of its own executable, and prints a
-`[restart][defaults]` line for each key that differs:
+A restart prints one block after the cfg check and before the `[build]` report. It names the
+frame and both build revisions, then each key whose value differs from the parent's cfg, then each
+default that differs between the frame's executable and this one:
 
 ```
-[restart][defaults] result:12 is from v2.0.2-960-g<hash>; this executable is v2.0.2-971-g<hash>
-[restart][defaults] changed, in effect: control.key_a  1e-12 -> 1e-10  (set the key to keep 1e-12)
+Warning: control.key_a takes this build's default 1e-10; result:12 ran with 1e-12. Set it in the cfg to keep 1e-12.
+[restart][frame] result:12, written by v2.0.2-960-g<hash>; this executable is v2.0.2-971-g<hash>
+[restart][cfg] sim.max_time_in_yr = 4e6  (was 2e6)
+[restart][cfg] mesh.min_quality = 0.5  (was the default 0.4)
+[restart][cfg] control.damping_factor = the default 0.8  (was 0.3)
+[restart][cfg] sim.key_e: retired in this build  (was 7)
+[restart][defaults] changed, in effect: control.key_a  1e-12 -> 1e-10
 [restart][defaults] changed, set in cfg: mesh.key_b  0.01 -> 0.05
-[restart][defaults] retired: mat.key_c  (was 3)
+[restart][defaults] changed, set in the parent's cfg: control.key_f  0.7 -> 0.8
 [restart][defaults] new: sim.key_d = 0
+[restart][defaults] retired: mat.key_c  (was 3)
 ```
 
-* "In effect": the cfg of the restart does not set the key, so the run takes the new default.
-* Equal lists print nothing. A frame of restart revision 5.4 or earlier holds no records, and one
-  that `utils/convert_checkpoint.py` converted holds empty ones: the restart compares nothing.
+* `[restart][cfg]`, with and without `is_inheriting_frame_cfg`: a changed value; a key that the
+  parent's cfg did not set, with the default that the parent used; a key that a full cfg drops, with
+  the default that the run now takes; a key of the parent's cfg that this build retired.
+* "Set in cfg": the input file of the restart sets the key. "In effect": neither the input file
+  nor the parent's cfg sets it, so the run takes another value than the parent did. This kind
+  changes the run, so it comes first, and each such key also gets a `Warning:` line on stderr,
+  with the warnings of the cfg check. "Set in the parent's cfg": the parent did not use its
+  default; the `[restart][cfg]` line gives the value now.
+* Equal lists print no `[restart][defaults]` line. A frame of restart revision 5.4 or earlier holds
+  no records, and one that `utils/convert_checkpoint.py` converted holds empty ones: the restart
+  prints no block.
 * `defaults` holds the declared defaults only. A default that DES resolves from other keys at
   start (`mat.porosity`, `mat.biot_coeff`, ...) is not compared.
 
@@ -185,7 +200,7 @@ restarting_from_frame = 12
 max_time_in_yr = 4e6   # 4 Myr
 ```
 
-The run prints each key that the file replaced, as `[restart][cfg]` lines. A frame of restart
+The block above lists each key that the file replaced, as `[restart][cfg]` lines. A frame of restart
 revision 5.4 or earlier, or a converted one, holds no cfg: restart with a full cfg.
 
 The frames of a restart leg store the merged cfg, with and without `is_inheriting_frame_cfg`, so
@@ -204,8 +219,8 @@ max_time_in_yr = 4e6   # 4 Myr
 * A key that the leg changes keeps the parent's line above it as a note, `# <key> was <value> in
   <model>:<frame>`, with the parent's comment. A key that the parent did not set has its default
   as the old value. Values compare as values: `4e6` and `4000000` give no note.
-* A key that a full cfg drops: `# <key> = <value> in <model>:<frame>, now the default`; a key that
-  this build retired: `..., retired in this build`.
+* A key that a full cfg drops: `# <key> = <value> in <model>:<frame>, now the default <default>`;
+  a key that this build retired: `..., retired in this build`.
 * The notes of earlier legs stay. `is_restarting` and `restarting_from_*` get no note, and
   `is_inheriting_frame_cfg` is not stored.
 * Without `is_inheriting_frame_cfg`, the input file is the base and its layout and comments stay;

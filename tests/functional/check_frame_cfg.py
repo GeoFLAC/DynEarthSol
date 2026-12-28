@@ -10,9 +10,10 @@
   back to the value.
 - build is the build.snapshot block embedded in EXE.
 - A separate marker file holds none of the records.
-- A restart prints a [restart][defaults] line for each default that differs between the frame and
-  the executable, and none if the lists are equal, if the frame is of the restart revision before, or if
-  utils/convert_checkpoint.py gave it empty records.
+- A restart prints one block between the cfg check and the [build] report: a [restart][frame] line,
+  the [restart][cfg] lines, then a [restart][defaults] line for each default that differs, a default
+  in effect first, as a warning. No defaults line if the lists are equal; no block if the frame is of
+  the restart revision before, or if utils/convert_checkpoint.py gave it empty records.
 - A restart with sim.is_inheriting_frame_cfg and a four-line cfg, a restart with the full cfg and a
   fresh run write the same fields. The cfg of a restart leg keeps each changed key's old line as a
   note, a dropped key as a note, and a retired key as a note. Each refusal stops the run.
@@ -145,14 +146,47 @@ def check_marker_file(exe, out):
     print(f'marker files: {len(paths)}, none holds a record')
 
 
+def restart_block(log):
+    """The restart lines of a log, checked to be one block between the cfg check and [build]."""
+    lines = log.splitlines()
+    at = [i for i, line in enumerate(lines) if line.startswith('[restart][')]
+    if not at:
+        return []
+    assert at == list(range(at[0], at[-1] + 1)), 'the restart lines are not one block'
+    assert lines[at[0]].startswith('[restart][frame] '), lines[at[0]]
+    check = next(i for i, line in enumerate(lines) if line.startswith('Checking consistency'))
+    build = next(i for i, line in enumerate(lines) if line.startswith('[build][code]'))
+    assert check < at[0] and at[-1] < build, (check, at, build)
+    return [lines[i] for i in at]
+
+
 def restart(exe, out, name, source, frame=1):
-    """Restart from frame of source, and return the [restart][defaults] lines of its log."""
+    """Restart from frame of source with a full cfg, and return its [restart][defaults] lines,
+    the whole block and the log."""
     cfg = read_config()
     cfg.read_string(cfg_text(name))
     cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(source),
                       restarting_from_frame=str(frame), max_steps='3')
     log = run_des(exe, out, name, cfg).stdout
-    return [line for line in log.splitlines() if line.startswith(TAG)]
+    block = restart_block(log)
+    if block:
+        assert block[0].startswith(f'[restart][frame] {source}:{frame}, written by '), block[0]
+    return [line for line in block if line.startswith(TAG)], block, log
+
+
+def in_effect_warnings(log):
+    """The warning lines of the changed defaults in effect."""
+    return [l for l in log.splitlines() if l.startswith('Warning: ') and " takes this build's default " in l]
+
+
+def stored_defaults(frame):
+    """The defaults record of frame, as a dict of key -> text or None."""
+    data, _ = record(frame, 'defaults')
+    stored = {}
+    for line in data.decode().splitlines():
+        key, eq, value = line.partition(' = ')
+        stored[key] = value if eq else None
+    return stored
 
 
 def edit_defaults(frame, change):
@@ -169,9 +203,9 @@ def edit_defaults(frame, change):
 
 
 def check_restart_defaults(exe, out):
-    lines = restart(exe, out, 'same', 'small')
-    assert not lines, lines
-    print('restart: equal defaults print nothing')
+    lines, block, _ = restart(exe, out, 'same', 'small')
+    assert not lines and '[restart][cfg] sim.max_steps = 3  (was 2)' in block, block
+    print('restart: equal defaults print no defaults line; the block names the frame and the changed keys')
 
     cfg = read_config()
     cfg.read_string(cfg_text('x'))
@@ -182,22 +216,31 @@ def check_restart_defaults(exe, out):
     in_effect = next(k for k, _ in numeric if k not in set_in_cfg)
     set_key = next(k for k, _ in numeric if k in set_in_cfg)
     new_key = next(k for k, _ in numeric if k not in (in_effect, set_key))
+    # A list default in another form of the same values prints no line.
+    listed = next(k for k, v in sorted(stored_defaults(out/'small.save.000001.vtkhdf').items())
+                  if v and re.fullmatch(r'\[[-+0-9.e, ]+\]', v))
     def change(stored):
         stored[in_effect] = '12345'
         stored[set_key] = '12345'
         del stored[new_key]
         stored['sim.retired_key'] = '3'
+        stored[listed] = '[' + ', '.join('%.17e' % float(t) for t in stored[listed][1:-1].split(',')) + ']'
     shutil.copyfile(out/'small.save.000001.vtkhdf', out/'edited.save.000001.vtkhdf')
     edit_defaults(out/'edited.save.000001.vtkhdf', change)
-    lines = restart(exe, out, 'from-edited', 'edited')
-    expected = [f'changed, in effect: {in_effect}  12345 -> ', f'changed, set in cfg: {set_key}  12345 -> ',
-                'retired: sim.retired_key  (was 3)', f'new: {new_key} = ']
-    assert len(lines) == 1 + len(expected), lines
-    assert lines[0].startswith(TAG + 'edited:1 is from '), lines[0]
-    for want in expected:
-        assert sum((TAG + want) in line for line in lines) == 1, (want, lines)
-    assert '(set the key to keep 12345)' in next(l for l in lines if in_effect in l), lines
-    print(f'restart: edited defaults print {len(lines) - 1} lines, each kind once')
+    lines, _, log = restart(exe, out, 'from-edited', 'edited')
+    # The kinds in their order: the default in effect first; it also gets a warning line.
+    expected = [TAG + f'changed, in effect: {in_effect}  12345 -> ',
+                TAG + f'changed, set in cfg: {set_key}  12345 -> ', TAG + f'new: {new_key} = ',
+                TAG + 'retired: sim.retired_key  (was 3)']
+    assert len(lines) == len(expected) and all(l.startswith(w) for l, w in zip(lines, expected)), lines
+    assert lines[0] == TAG + f"changed, in effect: {in_effect}  12345 -> {lines[0].split(' -> ')[1]}", lines[0]
+    assert ' ' not in lines[0].split(' -> ')[1], 'the block line carries no advice'
+    assert in_effect_warnings(log) == [f"Warning: {in_effect} takes this build's default "
+                                       f"{lines[0].split(' -> ')[1]}; edited:1 ran with 12345. "
+                                       "Set it in the cfg to keep 12345."], in_effect_warnings(log)
+    assert log.index(in_effect_warnings(log)[0]) < log.index('[restart][frame] '), 'warning after the block'
+    print(f'restart: edited defaults print {len(lines)} lines, each kind once, in their order, '
+          'and one warning for the default in effect')
 
     old = out/'old.save.000001.vtkhdf'
     shutil.copyfile(out/'small.save.000001.vtkhdf', old)
@@ -205,14 +248,14 @@ def check_restart_defaults(exe, out):
         f.attrs['restart_revision'] = np.int32(RESTART_REVISION - 1)
         for name in ('cfg', 'defaults', 'build'):
             del f['provenance/' + name]
-    assert not restart(exe, out, 'from-old', 'old')
+    assert restart(exe, out, 'from-old', 'old') [:2] == ([], [])
     converted = out/'converted'
     subprocess.run([sys.executable, str(CONVERTER), str(out/'old'), '1', '-o', str(converted)],
                    check=True, capture_output=True)
     with h5py.File(converted/'old.save.000001.vtkhdf', 'r') as f:
         assert all(f['provenance/' + n][()] in (b'', b'\0') for n in ('cfg', 'defaults', 'build'))
-    assert not restart(exe, out, 'from-converted', converted/'old')
-    print(f'restart: a frame of restart revision {RESTART_REVISION - 1}, and its conversion with empty records, print nothing')
+    assert restart(exe, out, 'from-converted', converted/'old') [:2] == ([], [])
+    print(f'restart: a frame of restart revision {RESTART_REVISION - 1}, and its conversion with empty records, print no block')
 
 
 def frame_data(path):
@@ -253,7 +296,18 @@ def check_inherit(exe, out):
     assert text.startswith('# Records of a frame: a check.\n'), text[:80]
     assert '# max_steps was 2 in small:1 # two steps\nmax_steps = 3   # three steps\n' in text, text
     assert '# modelname was small in small:1\nmodelname = inherit\n' in text, text
-    run_des(exe, out, 'leg3', four_line('leg3', 'inherit', 3, 'max_steps = 4'))
+    block = restart_block(run_des(exe, out, 'leg3', four_line('leg3', 'inherit', 3, 'max_steps = 4',
+                                                             '[mesh]', 'min_quality = 0.5')).stdout)
+    for want in ('[restart][frame] inherit:3, written by ', '[restart][cfg] sim.modelname = leg3  (was inherit)',
+                 '[restart][cfg] sim.max_steps = 4  (was 3)', '[restart][cfg] mesh.min_quality = 0.5  (was the default 0.4)'):
+        assert sum(line.startswith(want) for line in block) == 1, (want, block)
+    # From a frame whose defaults differ: a key that only the parent's cfg sets is labelled so.
+    log = run_des(exe, out, 'inherit-edited', four_line('inherit-edited', 'edited', 1)).stdout
+    block = restart_block(log)
+    assert any(l.startswith(TAG + "changed, set in the parent's cfg: ") for l in block), block
+    assert not any(l.startswith(TAG + 'changed, set in cfg: ') for l in block), block
+    assert sum(l.startswith(TAG + 'changed, in effect: ') for l in block) == 1, block
+    assert len(in_effect_warnings(log)) == 1, log
     text = stored_cfg(out/'leg3.save.000004.vtkhdf')
     assert ('# max_steps was 2 in small:1 # two steps\n# max_steps was 3 in inherit:3 # three steps\n'
             'max_steps = 4\n') in text, text
@@ -263,20 +317,30 @@ def check_inherit(exe, out):
     assert full_text.count('# Records of a frame: a check.') == 1, full_text
     print('inherit: the notes of a leg, of a chain of three legs and of a full-cfg restart')
 
-    # A full cfg that drops a key of the parent, from a parent cfg with a retired key.
+    # A full cfg that drops a key of the parent and sets a key that the parent left at its default,
+    # from a parent cfg with a retired key and with another default of the dropped key.
     shutil.copyfile(out/'small.save.000001.vtkhdf', out/'aged.save.000001.vtkhdf')
     with h5py.File(out/'aged.save.000001.vtkhdf', 'r+') as f:
         cfg = f['provenance/cfg'][()].decode().replace('[sim]\n', '[sim]\nold_key = 7\n', 1)
         del f['provenance/cfg']
         f['provenance'].create_dataset('cfg', data=np.bytes_(cfg.encode()))
-    dropped = re.search(r'^(output_time_interval_in_yr = .*)$', full, re.M).group(1)
-    full_aged = (full.replace(dropped + '\n', '').replace('restarting_from_modelname = small',
-                 'restarting_from_modelname = aged').replace('modelname = full', 'modelname = full-aged'))
-    run_des(exe, out, 'full-aged', full_aged)
+    edit_defaults(out/'aged.save.000001.vtkhdf', lambda d: d.update({'control.damping_factor': '777'}))
+    assert re.search(r'^damping_factor = 0.3$', full, re.M), 'the cfg must set damping_factor = 0.3'
+    full_aged = (re.sub(r'^damping_factor = 0.3\n', '', full, flags=re.M)
+                 .replace('[mesh]\n', '[mesh]\nmin_quality = 0.5\n', 1)
+                 .replace('restarting_from_modelname = small', 'restarting_from_modelname = aged')
+                 .replace('modelname = full', 'modelname = full-aged'))
+    block = restart_block(run_des(exe, out, 'full-aged', full_aged).stdout)
+    for want in ('[restart][cfg] control.damping_factor = the default 0.8  (was 0.3)',
+                 '[restart][cfg] mesh.min_quality = 0.5  (was the default 0.4)',
+                 '[restart][cfg] sim.old_key: retired in this build  (was 7)',
+                 TAG + "changed, set in the parent's cfg: control.damping_factor  777 -> 0.8"):
+        assert want in block, (want, block)
     text = stored_cfg(out/'full-aged.save.000001.vtkhdf')
     assert '# old_key = 7 in aged:1, retired in this build\n' in text, text
-    assert f'# {dropped} in aged:1, now the default\n' in text, text
-    print('inherit: a dropped key and a retired key of the parent become notes')
+    assert '# damping_factor = 0.3 in aged:1, now the default 0.8\n' in text, text
+    assert '# min_quality was 0.4 in aged:1, the default\nmin_quality = 0.5\n' in text, text
+    print('inherit: a dropped, a new and a retired key are reported with their defaults, and become notes')
 
     # Keys written as section.key before any section, in the input and in the parent.
     dotted = ''.join(f'sim.{k} = {v}\n' for k, v in (
@@ -393,7 +457,10 @@ def check_mpi(mpi, launcher, out):
     for frame in (2, 3):
         a, b = (frame_data(out/f'{n}.save.{frame:06d}.vtkhdf') for n in ('mp-inherit', 'mp-full'))
         assert a == b, (frame, sorted(k for k in a if a[k] != b.get(k))[:5])
-    print('mpi: on 2 ranks, a four-line restart and a full-cfg restart write the same fields')
+    block = restart_block(run('mp-inherit-2', four_line('mp-inherit-2', 'mp', 1, 'max_steps = 2'))[1])
+    assert sum(line.startswith('[restart][frame] ') for line in block) == 1, block
+    print('mpi: on 2 ranks, a four-line restart and a full-cfg restart write the same fields; '
+          'rank 0 alone prints the restart block')
     for name, text, code, words in (
             ('mp-missing', four_line('mp-missing', 'mp', 9), 20, 'cannot open the frame'),
             ('mp-no-restart', '[sim]\nis_inheriting_frame_cfg = yes\n', 10, 'needs sim.is_restarting = yes')):
