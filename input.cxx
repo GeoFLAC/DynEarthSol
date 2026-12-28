@@ -3035,6 +3035,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                   << " (must be a multiple of quality_check_step_interval="
                   << q << ")\n";
     }
+    if (p.sim.hdf5_compression_level < 0 || p.sim.hdf5_compression_level > 9) {
+        die(EXIT_CONFIG_VALUE, "sim.hdf5_compression_level must be between 0 and 9.");
+    }
     if (p.sim.earthquake_output_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "sim.earthquake_output_step_interval must be >= 1.");
     }

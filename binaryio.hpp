@@ -60,6 +60,7 @@ private:
     std::string dataset_path(Group group, hsize_t len, const std::string& name) const;
     std::string root_name(const char *name) const;
 
+    void write_compressed(const std::string& path, hid_t space_id, hid_t type, const void *data);
     template <typename T>
     void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);
     template <typename T, int N>

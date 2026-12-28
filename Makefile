@@ -617,6 +617,8 @@ CXXFLAGS += -I$(HDF5_INCLUDE_DIR)
 ## Its directory is an rpath: a conda or hand-built libhdf5 lies off the loader's path, and a
 ## conda one names itself @rpath/... on macOS. Apple ld takes this spelling, not -rpath=.
 LDFLAGS += $(HDF5_LIB)
+## zlib, for HDF5's deflate filter: DES compresses the chunks of a frame itself.
+LDFLAGS += -lz
 HDF5_RPATH := $(call needs_rpath,$(abspath $(HDF5_LIB_DIR)))
 ifneq ($(HDF5_RPATH),)
 LDFLAGS += -Wl,-rpath,$(HDF5_RPATH)
@@ -1007,6 +1009,12 @@ check-deps:
 		echo "         $(if $(strip $(HDF5_LIB_DIR)),No libhdf5.$(HDF5_SHLIB_EXT) or libhdf5.a in '$(HDF5_LIB_DIR)'.,HDF5_LIB_DIR is not set.)"; \
 		echo "         Set both dirs (with one set, detection fills neither):"; \
 		echo "         make HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib"; \
+		exit 1; }
+	@# Asks the preprocessor, as the header can come from an SDK or from CPATH.
+	@echo '#include <zlib.h>' | $(CXX) $(CXXFLAGS) -E -x c++ - > /dev/null 2>&1 || { \
+		echo "Missing: the zlib headers."; \
+		echo "         Install: apt install zlib1g-dev (Debian/Ubuntu), dnf install zlib-devel"; \
+		echo "                  (Fedora/RHEL), conda install zlib (a conda env)"; \
 		exit 1; }
 ifneq ($(MMG_SUBMODULE), 1)
 	@test -n "$(strip $(MMG_INCLUDE))" && test -n "$(strip $(MMG_LIB_DIR))" || { \
