@@ -381,7 +381,7 @@ def long_substeps_check(exe, out, timeout=600):
     cfg = configuration()
     cfg['sim'].update(max_steps='2', output_step_interval='1')
     cfg['mesh'].update(xlength='.1', ylength='.1', resolution='.05', smallest_size='.05', largest_size='.05')
-    cfg['control']['fixed_dt'] = '.5'
+    cfg['control'].update(fixed_dt='.5', has_local_time_stepping='false')
     reset_boundaries(cfg['bc'], hbc='0')
     cfg['bc'].update(hbc_z0='2', hbc_z1='3', hbc_val_z1='-1e-6')
     cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_bulk_modulus='2.17e9',
@@ -2528,6 +2528,8 @@ def check_filling_limit(exe, folder, timeout):
     # A dry first step makes the inflow start at a known, open surface.
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=seed.modelname,
                       restarting_from_frame='1', max_steps='2')
+    # This test prescribes outward flux, which has no local-clock stage quadrature.
+    cfg['control']['has_local_time_stepping'] = 'false'
     volume = lumped_volumes(x, conn)*math.expm1(2*strain)
     share = area/volume
     # Integrate the spherical frame independently at the end of the
