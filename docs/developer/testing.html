@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Testing a change | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/developer/testing"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Testing a change | DynEarthSol Documentation"><meta data-rh="true" name="description" content="How to check that a change to DynEarthSol builds in both dimensions and does not alter results unintentionally."><meta data-rh="true" property="og:description" content="How to check that a change to DynEarthSol builds in both dimensions and does not alter results unintentionally."><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/developer/testing"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/developer/testing" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/developer/testing" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Developer guide","item":"https://geoflac.github.io/DynEarthSol/docs/category/developer-guide"},{"@type":"ListItem","position":2,"name":"Testing a change","item":"https://geoflac.github.io/DynEarthSol/docs/developer/testing"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.460d1342.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.1e4a4394.js" defer="defer"></script>
 <script src="/DynEarthSol/assets/js/main.1365783b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -34,6 +34,15 @@ uninterrupted run. <code>test-tiny.cfg</code> is a one-second smoke test.</p>
 functional tests under <code>tests/functional/</code>, the component checks under
 <code>tests/residual-assembly-test/</code>, or a benchmark under <code>benchmarks/</code>. See
 <a class="" href="/DynEarthSol/docs/benchmarks">Benchmarks</a> for the list.</p>
+</li>
+<li class="">
+<p><strong>Build with <code>make fieldcheck=1</code></strong> while you change the code, as CI does.
+The run then stops with exit code <code>60</code> if a frame, a restart or a remesh
+loses a field, a call is missing or out of order, a field changes in a step
+or call other than those of its row, or a derived field is out of date. <code>dynearthsol2d --list-fields</code> prints every
+field, the steps and calls that change it, the file that saves it and how a
+restart gets it back. A new field needs a row in that table; see
+<a href="https://github.com/GeoFLAC/DynEarthSol/blob/master/doc/field-table.md" target="_blank" rel="noopener noreferrer" class=""><code>doc/field-table.md</code></a>.</p>
 </li>
 </ol>
 <p>Pull requests run the same build matrix and functional tests in continuous

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="generator" content="Docusaurus v3.9.2">
 <title data-rh="true">Surface processes | DynEarthSol Documentation</title><meta data-rh="true" name="viewport" content="width=device-width,initial-scale=1"><meta data-rh="true" name="twitter:card" content="summary_large_image"><meta data-rh="true" property="og:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" name="twitter:image" content="https://geoflac.github.io/DynEarthSol/img/docusaurus-social-card.jpg"><meta data-rh="true" property="og:url" content="https://geoflac.github.io/DynEarthSol/docs/theory/surface-processes"><meta data-rh="true" property="og:locale" content="en"><meta data-rh="true" name="docusaurus_locale" content="en"><meta data-rh="true" name="docsearch:language" content="en"><meta data-rh="true" name="docusaurus_version" content="current"><meta data-rh="true" name="docusaurus_tag" content="docs-default-current"><meta data-rh="true" name="docsearch:version" content="current"><meta data-rh="true" name="docsearch:docusaurus_tag" content="docs-default-current"><meta data-rh="true" property="og:title" content="Surface processes | DynEarthSol Documentation"><meta data-rh="true" name="description" content="How DES changes its top surface by erosion and deposition, from hillslope diffusion to terrigenous, hemipelagic and pelagic sedimentation, and how deposited material becomes sediment markers."><meta data-rh="true" property="og:description" content="How DES changes its top surface by erosion and deposition, from hillslope diffusion to terrigenous, hemipelagic and pelagic sedimentation, and how deposited material becomes sediment markers."><link data-rh="true" rel="icon" href="/DynEarthSol/img/favicon.png"><link data-rh="true" rel="canonical" href="https://geoflac.github.io/DynEarthSol/docs/theory/surface-processes"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/theory/surface-processes" hreflang="en"><link data-rh="true" rel="alternate" href="https://geoflac.github.io/DynEarthSol/docs/theory/surface-processes" hreflang="x-default"><script data-rh="true" type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"Theory","item":"https://geoflac.github.io/DynEarthSol/docs/category/theory"},{"@type":"ListItem","position":2,"name":"Surface processes","item":"https://geoflac.github.io/DynEarthSol/docs/theory/surface-processes"}]}</script><link rel="stylesheet" href="/DynEarthSol/assets/css/styles.7c66492a.css">
-<script src="/DynEarthSol/assets/js/runtime~main.460d1342.js" defer="defer"></script>
+<script src="/DynEarthSol/assets/js/runtime~main.1e4a4394.js" defer="defer"></script>
 <script src="/DynEarthSol/assets/js/main.1365783b.js" defer="defer"></script>
 </head>
 <body class="navigation-with-keyboard">
@@ -18,6 +18,13 @@ top surface by a height change <span class="katex"><span class="katex-html" aria
 material with markers. <code>control.surface_process_option</code> selects how
 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6944em"></span><span class="mord">Δ</span><span class="mord mathnormal">h</span></span></span></span> is computed:</p>
 <table><thead><tr><th>Option</th><th>Surface process</th><th>Dimensions</th></tr></thead><tbody><tr><td>0</td><td>none (default)</td><td>2D, 3D</td></tr><tr><td>1</td><td>diffusion of topography</td><td>2D, 3D</td></tr><tr><td>11</td><td>coupling to the landscape evolution model GoSPL (build with <code>usegospl=1</code>)</td><td>3D</td></tr><tr><td>101</td><td>a custom routine in the source</td><td>2D, 3D</td></tr><tr><td>102</td><td>diffusion with terrigenous, hemipelagic and pelagic deposition</td><td>2D</td></tr></tbody></table>
+<p>A custom routine (option 101, <code>custom_surface_processes()</code> in <code>bc.cxx</code>) sets
+the height change of each top node in <code>surfinfo.dh</code>, entry <code>i</code> for node
+<code>surfinfo.top_nodes[i]</code>, and does not move the nodes itself. Read the
+coordinates through <code>top_nodes</code> rather than assume their order, which is set
+at the start or the last remesh and changes on a restart. DES then
+moves them, updates the markers, and counts the change in the time step and
+the remeshing.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="diffusion-of-topography">Diffusion of topography<a href="#diffusion-of-topography" class="hash-link" aria-label="Direct link to Diffusion of topography" title="Direct link to Diffusion of topography" translate="no">​</a></h2>
 <p>Option 1 treats hillslope transport as diffusion of the surface height
 <span class="katex"><span class="katex-html" aria-hidden="true"><span class="base"><span class="strut" style="height:0.6944em"></span><span class="mord mathnormal">h</span></span></span></span>,</p>
@@ -29,6 +36,12 @@ through the sides. In 2D the base level <code>control.surf_base_level</code> div
 land from sea: erosion above it is scaled by
 <code>control.surf_diff_ratio_terrig</code> and deposition below it by
 <code>control.surf_diff_ratio_marine</code>.</p>
+<p>With finite-density pore water (<code>control.fluid_mass_option = 1</code>), option 1
+needs a moving mesh. Eroded rock leaves with its water and heat, and the
+deposit enters at the local pressure and temperature with the initial
+porosity of <code>mat.mattype_sediment</code>. With several materials DES turns on
+<code>mesh.conservative_material_remap</code> and refuses an explicit <code>false</code>. Other
+surface options stop at input with finite-density water.</p>
 <h2 class="anchor anchorTargetStickyNavbar_Vzrq" id="marine-deposition-2d">Marine deposition (2D)<a href="#marine-deposition-2d" class="hash-link" aria-label="Direct link to Marine deposition (2D)" title="Direct link to Marine deposition (2D)" translate="no">​</a></h2>
 <p>Option 102 adds three sources of sediment to the diffusion.</p>
 <p><strong>Terrigenous.</strong> Sediment arrives from both ends of the profile at the
