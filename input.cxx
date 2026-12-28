@@ -203,8 +203,8 @@ static void declare_parameters(opt::Registry &cfg,
          "all elements, is accumulated during earthquake mode and written with Mw at its end.\n"
          "In 2D V is the element area and M0 is per unit length out of the plane, without Mw.")
         ("sim.hdf5_compression_level", opt::value<int>(&p.sim.hdf5_compression_level)->default_value(4),
-            "HDF5 compression level (0-9). 0: no compression; 9: max. compression. \n"
-            "A higher compression level could slow down the output speed.")
+            "Compression level of the output files (0-9). 0: stored in the same gzip format,\n"
+            "but not made smaller; 9: smallest files. A higher level can slow down the output.")
         ;
 
     cfg.add_options()

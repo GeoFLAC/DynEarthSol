@@ -533,7 +533,7 @@ void HDF5Output::write_compressed(const std::string& path, hid_t space_id, hid_t
                     shuffled[b * values + v] = from[v * value_size + b];
             failed |= compress2(&packed[c * capacity], &packed_size[c], shuffled.data(), chunk_size, level) != Z_OK;
         }
-        if (failed) die_error(EXIT_IO_RW, "The compression failed for '", path, "'");
+        if (failed) die_error(EXIT_IO_RW, "Compressing '", path, "' for '", file_name, "' failed.");
         for (int c = 0; c < nchunks; ++c) {
             const hsize_t offset[2] = {c * chunk[0], 0};
             if (H5Dwrite_chunk(dset_id, H5P_DEFAULT, 0, offset, packed_size[c], &packed[c * capacity]) < 0)
