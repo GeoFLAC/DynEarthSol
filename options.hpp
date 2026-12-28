@@ -336,8 +336,8 @@ public:
 
     Adder add_options() { return Adder(*this); }
 
-    // Read the INI file and fill every bound variable. Returns the file's text. Throws ConfigError.
-    std::string read_file(const char *filename)
+    // The text of the INI file. Throws ConfigError.
+    static std::string load_file(const char *filename)
     {
         // stat(), not std::filesystem: g++ 8 needs -lstdc++fs for the latter.
         struct stat st;
@@ -346,7 +346,6 @@ public:
             throw ConfigError(std::string("cannot open file '") + filename + "'", false);
         std::ostringstream text;
         text << in.rdbuf();
-        read_text(text.str());
         return text.str();
     }
 
@@ -500,6 +499,9 @@ public:
         if (! e) throw std::out_of_range("unknown option " + name);
         return *std::any_cast<T*>(e->ref);
     }
+
+    // True if name is a registered key.
+    bool knows(const std::string &name) const { return find(name) != nullptr; }
 
     // The keys that the text read sets.
     std::set<std::string> set_keys() const

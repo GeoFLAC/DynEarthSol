@@ -12,6 +12,9 @@
 - A restart prints a [restart][defaults] line for each default that differs between the frame and
   the executable, and none if the lists are equal, if the frame is of the restart revision before, or if
   utils/convert_checkpoint.py gave it empty records.
+- A restart with sim.is_inheriting_frame_cfg and a four-line cfg, a restart with the full cfg and a
+  fresh run write the same fields. The cfg of a restart leg keeps each changed key's old line as a
+  note, a dropped key as a note, and a retired key as a note. Each refusal stops the run.
 """
 import argparse
 import math
@@ -30,7 +33,7 @@ sys.path.insert(0, str(CONVERTER.parent))
 from convert_checkpoint import RESTART_REVISION   # the revisions' one place
 TAG = '[restart][defaults] '
 sys.path.insert(0, str(HERE))
-from des_test_utils import read_config, run_des
+from des_test_utils import read_config, run_des, runtime_key
 
 COMPACT, CONTIGUOUS = h5py.h5d.COMPACT, h5py.h5d.CONTIGUOUS
 
@@ -204,6 +207,116 @@ def check_restart_defaults(exe, out):
     print(f'restart: a frame of restart revision {RESTART_REVISION - 1}, and its conversion with empty records, print nothing')
 
 
+def frame_data(path):
+    """Every dataset of a frame but the runtime records, as bytes."""
+    found = {}
+    with h5py.File(path, 'r') as f:
+        f.visititems(lambda n, o: found.__setitem__(n, o[()].tobytes())
+                     if isinstance(o, h5py.Dataset) and not runtime_key(n) else None)
+    return found
+
+
+def stored_cfg(frame):
+    return record(frame, 'cfg')[0].decode()
+
+
+def four_line(name, source, frame, *extra):
+    return '\n'.join(['[sim]', 'is_restarting = yes', 'is_inheriting_frame_cfg = yes',
+                      f'restarting_from_modelname = {source}', f'restarting_from_frame = {frame}',
+                      f'modelname = {name}', *extra]) + '\n'
+
+
+def check_inherit(exe, out):
+    # The fresh run of three steps, and the two kinds of restart from frame 1 of 'small'.
+    fresh = cfg_text('fresh3').replace('max_steps = 2   # two steps', 'max_steps = 3')
+    run_des(exe, out, 'fresh3', fresh)
+    run_des(exe, out, 'inherit', four_line('inherit', 'small', 1, 'max_steps = 3   # three steps'))
+    full = cfg_text('full').replace('max_steps = 2   # two steps', 'max_steps = 3\nis_restarting = yes\n'
+                                    'restarting_from_modelname = small\nrestarting_from_frame = 1')
+    run_des(exe, out, 'full', full)
+    for frame in (2, 3):
+        a, b, c = (frame_data(out/f'{n}.save.{frame:06d}.vtkhdf') for n in ('fresh3', 'inherit', 'full'))
+        assert a == b == c, (frame, sorted(k for k in a if not (a[k] == b.get(k) == c.get(k)))[:5])
+    print('inherit: a four-line restart, a full-cfg restart and a fresh run write the same fields')
+
+    text = stored_cfg(out/'inherit.save.000003.vtkhdf')
+    assert 'is_inheriting_frame_cfg' not in text, text
+    assert '# ---- restart from small:1 ----' in text, text
+    assert text.startswith('# Records of a frame: a check.\n'), text[:80]
+    assert '# max_steps was 2 in small:1 # two steps\nmax_steps = 3   # three steps\n' in text, text
+    assert '# modelname was small in small:1\nmodelname = inherit\n' in text, text
+    run_des(exe, out, 'leg3', four_line('leg3', 'inherit', 3, 'max_steps = 4'))
+    text = stored_cfg(out/'leg3.save.000004.vtkhdf')
+    assert ('# max_steps was 2 in small:1 # two steps\n# max_steps was 3 in inherit:3 # three steps\n'
+            'max_steps = 4\n') in text, text
+    assert text.count('# ---- restart from ') == 2, text
+    full_text = stored_cfg(out/'full.save.000003.vtkhdf')
+    assert '# max_steps was 2 in small:1 # two steps\nmax_steps = 3\n' in full_text, full_text
+    assert full_text.count('# Records of a frame: a check.') == 1, full_text
+    print('inherit: the notes of a leg, of a chain of three legs and of a full-cfg restart')
+
+    # A full cfg that drops a key of the parent, from a parent cfg with a retired key.
+    shutil.copyfile(out/'small.save.000001.vtkhdf', out/'aged.save.000001.vtkhdf')
+    with h5py.File(out/'aged.save.000001.vtkhdf', 'r+') as f:
+        cfg = f['provenance/cfg'][()].decode().replace('[sim]\n', '[sim]\nold_key = 7\n', 1)
+        del f['provenance/cfg']
+        f['provenance'].create_dataset('cfg', data=np.bytes_(cfg.encode()))
+    dropped = re.search(r'^(output_time_interval_in_yr = .*)$', full, re.M).group(1)
+    full_aged = (full.replace(dropped + '\n', '').replace('restarting_from_modelname = small',
+                 'restarting_from_modelname = aged').replace('modelname = full', 'modelname = full-aged'))
+    run_des(exe, out, 'full-aged', full_aged)
+    text = stored_cfg(out/'full-aged.save.000001.vtkhdf')
+    assert '# old_key = 7 in aged:1, retired in this build\n' in text, text
+    assert f'# {dropped} in aged:1, now the default\n' in text, text
+    print('inherit: a dropped key and a retired key of the parent become notes')
+
+    # Keys written as section.key before any section, in the input and in the parent.
+    dotted = ''.join(f'sim.{k} = {v}\n' for k, v in (
+        ('is_restarting', 'yes'), ('is_inheriting_frame_cfg', 'yes'), ('restarting_from_modelname', 'small'),
+        ('restarting_from_frame', '1'), ('modelname', 'dotted'), ('max_steps', '3')))
+    run_des(exe, out, 'dotted', dotted)
+    assert frame_data(out/'dotted.save.000003.vtkhdf') == frame_data(out/'inherit.save.000003.vtkhdf')
+    run_des(exe, out, 'from-dotted', four_line('from-dotted', 'dotted', 3, 'max_steps = 4'))
+    # A parent cfg with a repeated [sim] header.
+    shutil.copyfile(out/'small.save.000001.vtkhdf', out/'twice.save.000001.vtkhdf')
+    with h5py.File(out/'twice.save.000001.vtkhdf', 'r+') as f:
+        cfg = f['provenance/cfg'][()].decode() + '\n[sim]\nhas_marker_output = yes\n'
+        del f['provenance/cfg']
+        f['provenance'].create_dataset('cfg', data=np.bytes_(cfg.encode()))
+    run_des(exe, out, 'from-twice', four_line('from-twice', 'twice', 1, 'max_steps = 3'))
+    assert stored_cfg(out/'from-twice.save.000003.vtkhdf').count('\nis_restarting = yes\n') == 1
+    # A cfg restored from a frame, as a full cfg: the parent's notes once.
+    restored = re.sub(r'^modelname = inherit$', 'modelname = restored',
+                      stored_cfg(out/'inherit.save.000003.vtkhdf'), flags=re.M)
+    restored = (restored.replace('restarting_from_modelname = small', 'restarting_from_modelname = inherit')
+                .replace('restarting_from_frame = 1', 'restarting_from_frame = 3')
+                .replace('max_steps = 3   # three steps', 'max_steps = 4'))
+    run_des(exe, out, 'restored', restored)
+    text = stored_cfg(out/'restored.save.000004.vtkhdf')
+    assert text.count('# max_steps was 2 in small:1') == 1, text
+    assert '# max_steps was 3 in inherit:3 # three steps\nmax_steps = 4\n' in text, text
+    # The same, saved with CRLF line ends.
+    (out/'crlf.cfg').write_bytes(re.sub(r'^modelname = restored$', 'modelname = crlf', restored,
+                                        flags=re.M).replace('\n', '\r\n').encode())
+    run_des(exe, out, 'crlf', None)
+    text = stored_cfg(out/'crlf.save.000004.vtkhdf')
+    assert text.count('# max_steps was 2 in small:1') == 1 and text.count('# ---- restart from inherit:3') == 1
+    assert '\r' not in text, 'the merged cfg keeps a CR'
+    print('inherit: dotted keys, a repeated section and a restored cfg (LF and CRLF) merge as written')
+
+    # Refusals.
+    def refused(name, text, code, words):
+        r = run_des(exe, out, name, text, check=False)
+        assert r.returncode == code and words in r.stdout, (name, r.returncode, r.stdout[-400:])
+    refused('no-restart', '[sim]\nis_inheriting_frame_cfg = yes\n', 10, 'needs sim.is_restarting = yes')
+    refused('no-source', '[sim]\nis_restarting = yes\nis_inheriting_frame_cfg = yes\n', 10,
+            'must set sim.restarting_from_modelname and sim.restarting_from_frame itself')
+    refused('from-old-cfg', four_line('x', 'old', 1), 22, 'holds no cfg')
+    refused('from-missing', four_line('z', 'small', 9), 20, 'cannot open the frame')
+    refused('from-aged', four_line('y', 'aged', 1), 11, 'utils/recreate_cfg.py')
+    print('inherit: each refusal stops the run with its message')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('exe', type=Path)
@@ -215,6 +328,7 @@ def main():
     check_build(exe, args.out)
     check_marker_file(exe, args.out)
     check_restart_defaults(exe, args.out)
+    check_inherit(exe, args.out)
 
 
 if __name__ == '__main__':

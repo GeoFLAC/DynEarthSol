@@ -165,6 +165,7 @@ struct Sim {
     bool is_outputting_averaged_fields;
     bool is_waiting_for_full_window;
     bool is_restarting;
+    bool is_inheriting_frame_cfg;
     bool has_output_during_remeshing;
     bool has_marker_output;
     bool has_separate_marker_file;

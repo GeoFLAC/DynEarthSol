@@ -62,7 +62,7 @@ struct DeviceInfo {
 // The texts of the input that each frame stores in /provenance, beside build_snapshot_block(), so
 // that the frame tells which cfg and which build made it.
 struct RunRecords {
-    std::string cfg;        // the input file, byte for byte
+    std::string cfg;        // the input file, byte for byte; for a restart, the merged cfg
     std::string defaults;   // the default of every key, opt::Registry::defaults_text()
     std::set<std::string> cfg_keys;   // the keys that cfg sets
 };

@@ -140,7 +140,7 @@ Three text datasets of `/provenance` hold what made the frame:
 
 | Dataset | What it holds |
 |---|---|
-| `cfg` | the input file of the run, byte for byte, comments included |
+| `cfg` | the input file of the run, byte for byte, comments included; for a restart leg, the merged cfg (below) |
 | `defaults` | the default of every key of the executable, one `section.key = value` line each, sorted; a key without a default is its name alone |
 | `build` | the executable's `build.snapshot` block |
 
@@ -170,6 +170,46 @@ A restart compares the frame's `defaults` with the list of its own executable, a
   that `utils/convert_checkpoint.py` converted holds empty ones: the restart compares nothing.
 * `defaults` holds the declared defaults only. A default that DES resolves from other keys at
   start (`mat.porosity`, `mat.biot_coeff`, ...) is not compared.
+
+### A restart from the stored cfg
+
+With `sim.is_inheriting_frame_cfg = yes` the stored cfg is the base of the restart, and a key of the
+input file replaces the stored one:
+
+```ini
+[sim]
+is_restarting = yes
+is_inheriting_frame_cfg = yes
+restarting_from_modelname = result
+restarting_from_frame = 12
+max_time_in_yr = 4e6   # 4 Myr
+```
+
+The run prints each key that the file replaced, as `[restart][cfg]` lines. A frame of restart
+revision 5.4 or earlier, or a converted one, holds no cfg: restart with a full cfg.
+
+The frames of a restart leg store the merged cfg, with and without `is_inheriting_frame_cfg`, so
+that the cfg shows the history of the run:
+
+```ini
+# The description of the first run.
+# ---- restart from result:12 ----
+# The description of the restart.
+[sim]
+# max_time_in_yr was 2e6 in result:12 # 2 Myr
+max_time_in_yr = 4e6   # 4 Myr
+```
+
+* The comment block at the top of each leg's cfg stays, below a line that names the parent frame.
+* A key that the leg changes keeps the parent's line above it as a note, `# <key> was <value> in
+  <model>:<frame>`, with the parent's comment. A key that the parent did not set has its default
+  as the old value. Values compare as values: `4e6` and `4000000` give no note.
+* A key that a full cfg drops: `# <key> = <value> in <model>:<frame>, now the default`; a key that
+  this build retired: `..., retired in this build`.
+* The notes of earlier legs stay. `is_restarting` and `restarting_from_*` get no note, and
+  `is_inheriting_frame_cfg` is not stored.
+* Without `is_inheriting_frame_cfg`, the input file is the base and its layout and comments stay;
+  with it, the stored cfg is the base.
 
 ### Health over the run
 
