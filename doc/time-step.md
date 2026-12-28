@@ -577,10 +577,14 @@ After the nodes move, the surface processes (`control.surface_process_option`) c
 elevation of the top nodes: diffusion, sediment deposition, or coupling to the landscape model
 GoSPL. GoSPL runs once per coupling interval, and the change of the whole interval is applied in
 that one step. The top elements then receive their volume change, and new sediment dilutes their
-accumulated plastic strain by the ratio of old to new volume. The fluid pressure of compaction
-flow becomes the volume average of the old one and the load on the surface. Markers in the top
-elements are corrected for the surface change, and sediment markers are created, at each quality
-check.
+accumulated plastic strain by the ratio of old to new volume. Markers in the top elements are
+corrected for the surface change, and sediment markers are created, at each quality check.
+
+With compaction flow, erosion removes the local rock with its fluid. A deposit arrives with its
+initial porosity, full of fluid at the load on the surface, and the fluid pressure becomes the
+average by volume. `liquid balance` counts both. With several materials and
+`mesh.conservative_material_remap`, the elements hold the fractions of the solid from the start, so
+the rock of a deposit is counted before the first remesh too.
 
 With finite-density water, the only supported surface process is diffusion
 (`control.surface_process_option = 1`), on a moving mesh. Only deformation of the

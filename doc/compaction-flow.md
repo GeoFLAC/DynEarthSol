@@ -67,7 +67,8 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
 7. **Choose the start.** `ic.porosity_option = 1` adds a Gaussian blob to the porosity, set by the keys
    `ic.porosity_blob_*`. With `ic.pore_pressure_option = 3` the fluid starts at the pressure of the rock, with 0, the
    default, at a hydrostatic one. The rock then squeezes it, and a soft fluid loses volume: in the example 4 % in
-   50 kyr.
+   50 kyr. If the surface processes lay down another rock, `mesh.conservative_material_remap = yes` keeps the amount
+   of each rock.
 8. **Choose the time step.** Three limits matter:
    - *The scaled mass of the solid.* By default `control.characteristic_speed` is 0, which stands for the speed of the
      fastest boundary. If no boundary moves, set it, or the solid hardly moves and no wave rises. Its elastic waves run

@@ -17,8 +17,8 @@ The fluid is so soft that neither its flow nor the strain of the solid changes i
    It settles at the load of the surface, so the fluid pressure is the volume average of the old one
    and that load, and the plastic strain, which the deposit does not have, gives the volume share of
    the old material.
-6. The same deposit as a second rock with more pores, after remeshes: the material fractions are shares
-   of the solid, so the solid of this rock must grow by what the deposit holds. 2D.
+6. The same deposit as a second rock with more pores, before and after remeshes: the material fractions
+   are shares of the solid, so the solid of this rock must grow by what the deposit holds. 2D.
 
 Usage: check_compaction_flow.py EXECUTABLE OUTPUT_DIRECTORY [--ndims 2|3]
 """
@@ -210,23 +210,16 @@ def check_deposited_solid(exe, out):
         ('control', 'surface_diffusivity', 0),      # it would erode the first rock
         ('bc', 'vbc_val_x1', 0), ('mat', 'num_materials', 2), ('mat', 'mattype_sediment', 1),
         ('ic', 'porosity_by_mattype', f'[{BACKGROUND}, {pores}]'), ('mesh', 'conservative_material_remap', 'yes')]))
-    des, volumes = Dynearthsol(str(out / 'mixed')), []
-    for frame in range(len(list(out.glob('mixed.save.*.vtkhdf')))):
+    des, errors = Dynearthsol(str(out / 'mixed')), []
+    for frame in range(1, len(list(out.glob('mixed.save.*.vtkhdf')))):
         nodes, conn, porosity, balance = (des.read_field(frame, name) for name in
                                           ('coordinate', 'connectivity', 'porosity', 'liquid balance'))
-        try:
-            share = des.read_field(frame, 'material volume fractions').reshape(-1, 2)[:, 1]
-        except KeyError:        # before the first remesh the markers hold the materials
-            continue
-        volumes.append(((share * (1 - porosity) * simplex_volumes(nodes, conn)).sum(),
-                        balance[7] * (1 - pores) / pores))
-    gained, deposited = np.diff(volumes, axis=0).T
-    steps = deposited > 0       # the other intervals are remeshes
-    error = np.abs(gained[steps] / deposited[steps] - 1)
-    print('deposited solid:', *(f'{value:.3g}' for value in deposited[steps]), 'm^2; the second rock gains it to',
-          *(f'{value:.2g}' for value in error))
-    # Elements of different rocks exchange a little solid, as their strain is an average (doc/time-step.md, 2.6).
-    assert steps.sum() > 1 and error.max() < 0.02
+        share = des.read_field(frame, 'material volume fractions').reshape(-1, 2)[:, 1]
+        solid = (share * (1 - porosity) * simplex_volumes(nodes, conn)).sum()
+        deposited = balance[7] * (1 - pores) / pores
+        errors.append(abs(solid / deposited - 1))
+    print(f'deposited solid: {deposited:.4g} m^2 in {len(errors)} frames, the second rock has it to {max(errors):.2g}')
+    assert len(errors) > 4 and max(errors) < 1e-3
 
 
 def main():

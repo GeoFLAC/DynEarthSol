@@ -139,8 +139,10 @@ void init_var(const Param& param, Variables& var)
 // Bind its continuous fractions when MatProps is constructed, also on a staged restart.
 static void initialize_surface_fractions(const Param &param, Variables &var)
 {
-    if (!var.material_fractions && param.mat.nmat > 1 && param.control.has_hydraulic_diffusion &&
-        has_surface_exchange(param)) {
+    const bool deposits = param.control.is_compaction_flow() ?
+        param.control.surface_process_option != 0 && param.mesh.conservative_material_remap :
+        param.control.has_hydraulic_diffusion && has_surface_exchange(param);
+    if (!var.material_fractions && param.mat.nmat > 1 && deposits) {
         var.material_fractions = new double_vec2D;
         seed_material_fractions(param,var,*var.material_fractions);
     }
