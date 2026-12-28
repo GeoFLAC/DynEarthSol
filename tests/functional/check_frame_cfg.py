@@ -2,6 +2,7 @@
 """Check the records of /provenance that each frame stores: cfg, defaults and build.
 
     check_frame_cfg.py EXE OUT
+    check_frame_cfg.py EXE OUT --mpi MPI_EXE --launcher 'mpiexec ...'   (EXE unused)
 
 - cfg is the input file byte for byte, comments included, in every frame; a cfg above the
   compact limit is stored too.
@@ -15,11 +16,15 @@
 - A restart with sim.is_inheriting_frame_cfg and a four-line cfg, a restart with the full cfg and a
   fresh run write the same fields. The cfg of a restart leg keeps each changed key's old line as a
   note, a dropped key as a note, and a retired key as a note. Each refusal stops the run.
+- With --mpi, on 2 ranks: a four-line restart and a full-cfg restart write the same fields, and
+  each refusal prints its message once, with the serial exit code.
 """
 import argparse
 import math
+import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -317,11 +322,42 @@ def check_inherit(exe, out):
     print('inherit: each refusal stops the run with its message')
 
 
+def check_mpi(mpi, launcher, out):
+    out.mkdir(parents=True, exist_ok=True)
+    def run(name, text, check=True):
+        (out/f'{name}.cfg').write_text(text)
+        r = subprocess.run(shlex.split(launcher) + ['-n', '2', str(mpi), f'{name}.cfg'], cwd=out,
+                           env=dict(os.environ, OMP_NUM_THREADS='1'), capture_output=True, timeout=300)
+        log = r.stdout.decode(errors='replace') + r.stderr.decode(errors='replace')
+        assert not check or r.returncode == 0, (name, r.returncode, log[-600:])
+        return r.returncode, log
+    run('mp', cfg_text('mp'))
+    run('mp-inherit', four_line('mp-inherit', 'mp', 1, 'max_steps = 3'))
+    full = cfg_text('mp-full').replace('max_steps = 2   # two steps', 'max_steps = 3\nis_restarting = yes\n'
+                                       'restarting_from_modelname = mp\nrestarting_from_frame = 1')
+    run('mp-full', full)
+    for frame in (2, 3):
+        a, b = (frame_data(out/f'{n}.save.{frame:06d}.vtkhdf') for n in ('mp-inherit', 'mp-full'))
+        assert a == b, (frame, sorted(k for k in a if a[k] != b.get(k))[:5])
+    print('mpi: on 2 ranks, a four-line restart and a full-cfg restart write the same fields')
+    for name, text, code, words in (
+            ('mp-missing', four_line('mp-missing', 'mp', 9), 20, 'cannot open the frame'),
+            ('mp-no-restart', '[sim]\nis_inheriting_frame_cfg = yes\n', 10, 'needs sim.is_restarting = yes')):
+        returncode, log = run(name, text, check=False)
+        assert returncode == code and log.count(words) == 1, (name, returncode, log[-600:])
+    print('mpi: each refusal prints its message once, with the serial exit code')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('exe', type=Path)
     p.add_argument('out', type=Path)
+    p.add_argument('--mpi', type=Path, help='an MPI build: run only the MPI checks')
+    p.add_argument('--launcher', default='mpiexec --oversubscribe --bind-to none')
     args = p.parse_args()
+    if args.mpi:
+        check_mpi(args.mpi.resolve(), args.launcher, args.out)
+        return
     exe = args.exe.resolve()
     check_cfg(exe, args.out)
     check_defaults(exe, args.out)

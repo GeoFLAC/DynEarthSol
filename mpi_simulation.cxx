@@ -1796,6 +1796,14 @@ const std::vector<std::pair<std::string, std::string>>& MpiSimulation::runtime_f
     return impl_->runtime;
 }
 
+std::string MpiSimulation::share_text(const std::string& text) const {
+    unsigned long long size = text.size();
+    MPI_Bcast(&size, 1, MPI_UNSIGNED_LONG_LONG, 0, MPI_COMM_WORLD);
+    std::string shared = is_root() ? text : std::string(size, '\0');
+    MPI_Bcast(&shared[0], int(size), MPI_CHAR, 0, MPI_COMM_WORLD);
+    return shared;
+}
+
 bool MpiSimulation::is_root() const {
     return impl_->rank == 0;
 }

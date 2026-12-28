@@ -4370,7 +4370,32 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 }
 
 
-void get_input_parameters(const char* filename, Param& p, RunRecords& records)
+// Whether the raw value of a bool key in a scan of a cfg is yes; false if the cfg does not set it.
+static bool cfg_flag(const std::map<std::string, std::string>& raw, const char *key)
+{
+    const auto it = raw.find(key);
+    std::string value = it == raw.end() ? "0" : it->second;
+    return opt::detail::normalize_bool(value).empty() && value == "1";
+}
+
+
+bool input_inherits_frame_cfg(const char* filename)
+{
+    opt::Registry cfg;
+    Param p;
+    declare_parameters(cfg, p);
+    try {
+        std::istringstream lines(opt::Registry::load_file(filename));
+        return cfg_flag(cfg.scan_lines(lines), "sim.is_inheriting_frame_cfg");
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+
+
+void get_input_parameters(const char* filename, Param& p, RunRecords& records, bool reads_frames,
+                          const std::function<std::string(const std::string&)>& share)
 {
     opt::Registry cfg;
 
@@ -4418,33 +4443,40 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records)
         std::istringstream lines(input);
         return cfg.scan_lines(lines);
     });
-    const auto flag = [&](const char *key) {
-        const auto it = raw.find(key);
-        std::string value = it == raw.end() ? "0" : it->second;
-        return opt::detail::normalize_bool(value).empty() && value == "1";
-    };
+    const auto flag = [&](const char *key) { return cfg_flag(raw, key); };
     const bool inheriting = flag("sim.is_inheriting_frame_cfg");
+    // main() chose the start order of MPI from input_inherits_frame_cfg(), the same scan.
+    if (inheriting && !reads_frames && !share)
+        die(EXIT_INTERNAL_ASSERT, "an inheriting restart reached a process that reads no frame and gets no cfg.");
     if (inheriting && !flag("sim.is_restarting"))
-        die(EXIT_CONFIG, "sim.is_inheriting_frame_cfg = yes needs sim.is_restarting = yes.");
+        die_together(EXIT_CONFIG, "sim.is_inheriting_frame_cfg = yes needs sim.is_restarting = yes.");
     // The stored cfg of a restart leg holds the restarting_from_* keys of the leg before it.
     if (inheriting && !(raw.count("sim.restarting_from_modelname") && raw.count("sim.restarting_from_frame")))
-        die(EXIT_CONFIG, "With sim.is_inheriting_frame_cfg = yes, the input file must set "
-            "sim.restarting_from_modelname and sim.restarting_from_frame itself.");
+        die_together(EXIT_CONFIG, "With sim.is_inheriting_frame_cfg = yes, the input file must set "
+                     "sim.restarting_from_modelname and sim.restarting_from_frame itself.");
 
-    const ParentRecords parent = flag("sim.is_restarting") ? read_parent_records(raw) : ParentRecords{};
+    const ParentRecords parent = reads_frames && flag("sim.is_restarting") ? read_parent_records(raw)
+                                                                            : ParentRecords{};
     if (inheriting) {
-        if (!parent.exists)
-            die_error(EXIT_IO_OPEN, "cannot open the frame ", parent.path, " to inherit its cfg.");
-        if (parent.cfg.empty())
-            die_error(EXIT_IO_RESTART, parent.path, " holds no cfg (a frame of revision ", FILE_REVISION,
-                      ".", RECORDS_RESTART_REVISION - 1, " or earlier, or a converted one), so the run "
-                      "cannot inherit it. Restart with a full cfg.");
-        const MergedCfg merged = merge_cfg(parent, input, true, cfg);
-        for (const std::string& line : merged.replaced) std::cout << "[restart][cfg] " << line << "\n";
-        read_config("the cfg of " + parent.frame + " merged with " + std::string(filename),
+        std::string merged;
+        if (reads_frames) {
+            if (!parent.exists)
+                die_error(EXIT_IO_OPEN, "cannot open the frame ", parent.path, " to inherit its cfg.");
+            if (parent.cfg.empty())
+                die_error(EXIT_IO_RESTART, parent.path, " holds no cfg (a frame of revision ", FILE_REVISION,
+                          ".", RECORDS_RESTART_REVISION - 1, " or earlier, or a converted one), so the run "
+                          "cannot inherit it. Restart with a full cfg.");
+            const MergedCfg m = merge_cfg(parent, input, true, cfg);
+            for (const std::string& line : m.replaced) std::cout << "[restart][cfg] " << line << "\n";
+            merged = m.text;
+        }
+        else
+            merged = share("");   // rank 0 sends it once it parsed and validated it, below
+        read_config("the cfg of " + raw.at("sim.restarting_from_modelname") + ":"
+                    + raw.at("sim.restarting_from_frame") + " merged with " + std::string(filename),
                     "Restore the stored cfg with utils/recreate_cfg.py, edit it, and restart with it.",
-                    [&] { cfg.read_text(merged.text); });
-        records.cfg = merged.text;
+                    [&] { cfg.read_text(merged); });
+        records.cfg = merged;
     }
     else {
         read_config(filename, "", [&] { cfg.read_text(input); });
@@ -4452,6 +4484,9 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records)
     }
     records.cfg_keys = cfg.set_keys();
     validate_parameters(cfg, p);
+    // After the check on rank 0: an error stops the run there, with its message, while the other
+    // ranks wait; they parse the same text, so they meet no error of their own.
+    if (inheriting && reads_frames && share) share(records.cfg);
 }
 
 namespace {
