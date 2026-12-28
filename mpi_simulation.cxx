@@ -1120,7 +1120,7 @@ struct MpiSimulation::Impl {
         if (var.pore_strain) surface_pores.resize(2*var.ntop_elems);
         correct_boundary_elements(param, var, *var.top_elems, *var.volume, *var.stress, *var.strain, *var.strain_rate,
                                   *var.plstrain, surface_pores.empty() ? nullptr : surface_pores.data());
-        if (!var.fixed_stress_buffer) restore_boundary_volumes(var, *var.top_elems, *var.volume);
+        if (!var.fixed_stress_buffer) restore_boundary_volumes(var, *var.top_elems, var.ntop_elems, *var.volume);
         else {
             #pragma acc wait
         }
@@ -1441,7 +1441,8 @@ struct MpiSimulation::Impl {
             }
             break;
         case MpiOp::SurfaceTopography:
-            if (!var.fixed_stress_buffer) save_boundary_volumes(var, *var.top_elems, *var.volume_old);
+            if (!var.fixed_stress_buffer)
+                save_boundary_volumes(var, *var.top_elems, var.ntop_elems, *var.volume_old);
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
