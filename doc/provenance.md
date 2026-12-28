@@ -154,6 +154,23 @@ h5dump -d /provenance/cfg -b -o run.cfg <model>.save.000000.vtkhdf
   or `1`.
 * A record is in the frame only, not in a marker file (`sim.has_separate_marker_file`).
 
+A restart compares the frame's `defaults` with the list of its own executable, and prints a
+`[restart][defaults]` line for each key that differs:
+
+```
+[restart][defaults] result:12 is from v2.0.2-960-g<hash>; this executable is v2.0.2-971-g<hash>
+[restart][defaults] changed, in effect: control.key_a  1e-12 -> 1e-10  (set the key to keep 1e-12)
+[restart][defaults] changed, set in cfg: mesh.key_b  0.01 -> 0.05
+[restart][defaults] retired: mat.key_c  (was 3)
+[restart][defaults] new: sim.key_d = 0
+```
+
+* "In effect": the cfg of the restart does not set the key, so the run takes the new default.
+* Equal lists print nothing. A frame of restart revision 5.4 or earlier holds no records, and one
+  that `utils/convert_checkpoint.py` converted holds empty ones: the restart compares nothing.
+* `defaults` holds the declared defaults only. A default that DES resolves from other keys at
+  start (`mat.porosity`, `mat.biot_coeff`, ...) is not compared.
+
 ### Health over the run
 
 Each frame also samples the run and the machine at its write, so a run's frames form a time

@@ -501,6 +501,15 @@ public:
         return *std::any_cast<T*>(e->ref);
     }
 
+    // The keys that the text read sets.
+    std::set<std::string> set_keys() const
+    {
+        std::set<std::string> keys;
+        for (const auto &kv : entries_)
+            if (kv.second.opt->count() > 0) keys.insert(kv.first);
+        return keys;
+    }
+
     // The default of every key, one "section.key = default" line each, sorted by name; a key
     // without a default is its name alone.
     std::string defaults_text() const

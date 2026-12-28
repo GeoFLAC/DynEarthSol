@@ -6,6 +6,9 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
+#include <set>
 #include <sstream>
 
 #include "options.hpp"
@@ -4142,5 +4145,67 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records)
     }
     records.defaults = cfg.defaults_text();
     records.cfg = read_parameters_from_file(filename, cfg);
+    records.cfg_keys = cfg.set_keys();
     validate_parameters(cfg, p);
+}
+
+
+namespace {
+
+// key -> its default; a key without one maps to nothing.
+std::map<std::string, std::optional<std::string>> parse_defaults(const std::string& text)
+{
+    std::map<std::string, std::optional<std::string>> result;
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::size_t eq = line.find(" = ");
+        if (eq == std::string::npos) result[line];
+        else result[line.substr(0, eq)] = line.substr(eq + 3);
+    }
+    return result;
+}
+
+// The rev= of the code line of a build.snapshot block.
+std::string build_revision(const std::string& block)
+{
+    const std::size_t at = block.find("rev=");
+    if (at == std::string::npos) return "unknown";
+    return block.substr(at + 4, block.find_first_of(" \n", at) - at - 4);
+}
+
+std::string shown(const std::optional<std::string>& value)
+{
+    return value ? *value : "(no default)";
+}
+
+} // anonymous namespace
+
+
+std::string defaults_report(const std::string& frame, const std::string& stored_defaults,
+                            const std::string& stored_build, const RunRecords& own)
+{
+    const auto old_list = parse_defaults(stored_defaults), new_list = parse_defaults(own.defaults);
+    std::ostringstream out;
+    const char *tag = "[restart][defaults] ";
+    for (const auto& [key, old_value] : old_list) {
+        const auto it = new_list.find(key);
+        if (it == new_list.end())
+            out << tag << "retired: " << key << "  (was " << shown(old_value) << ")\n";
+        else if (it->second == old_value)
+            continue;
+        else if (own.cfg_keys.count(key))
+            out << tag << "changed, set in cfg: " << key << "  " << shown(old_value) << " -> "
+                << shown(it->second) << "\n";
+        else
+            out << tag << "changed, in effect: " << key << "  " << shown(old_value) << " -> "
+                << shown(it->second) << (old_value ? "  (set the key to keep " + *old_value + ")" : "")
+                << "\n";
+    }
+    for (const auto& [key, value] : new_list)
+        if (!old_list.count(key))
+            out << tag << "new: " << key << (value ? " = " + *value : " (no default)") << "\n";
+    if (out.tellp() == 0) return "";
+    return tag + frame + " is from " + build_revision(stored_build) + "; this executable is "
+        + build_revision(build_snapshot_block()) + "\n" + out.str();
 }

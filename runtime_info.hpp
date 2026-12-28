@@ -2,6 +2,7 @@
 #define DYNEARTHSOL_RUNTIME_INFO_HPP
 
 #include <cstdint>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,6 +64,7 @@ struct DeviceInfo {
 struct RunRecords {
     std::string cfg;        // the input file, byte for byte
     std::string defaults;   // the default of every key, opt::Registry::defaults_text()
+    std::set<std::string> cfg_keys;   // the keys that cfg sets
 };
 
 // The embedded build.snapshot block, one "build.snapshot.<topic> : ..." line per topic.

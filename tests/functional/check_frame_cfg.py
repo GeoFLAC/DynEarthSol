@@ -9,17 +9,26 @@
   back to the value.
 - build is the build.snapshot block embedded in EXE.
 - A separate marker file holds none of the records.
+- A restart prints a [restart][defaults] line for each default that differs between the frame and
+  the executable, and none if the lists are equal, if the frame is of the restart revision before, or if
+  utils/convert_checkpoint.py gave it empty records.
 """
 import argparse
 import math
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 import h5py
+import numpy as np
 
 HERE = Path(__file__).resolve().parent
+CONVERTER = HERE.parents[1]/'utils'/'convert_checkpoint.py'
+sys.path.insert(0, str(CONVERTER.parent))
+from convert_checkpoint import RESTART_REVISION   # the revisions' one place
+TAG = '[restart][defaults] '
 sys.path.insert(0, str(HERE))
 from des_test_utils import read_config, run_des
 
@@ -125,6 +134,76 @@ def check_marker_file(exe, out):
     print(f'marker files: {len(paths)}, none holds a record')
 
 
+def restart(exe, out, name, source, frame=1):
+    """Restart from frame of source, and return the [restart][defaults] lines of its log."""
+    cfg = read_config()
+    cfg.read_string(cfg_text(name))
+    cfg['sim'].update(is_restarting='yes', restarting_from_modelname=str(source),
+                      restarting_from_frame=str(frame), max_steps='3')
+    log = run_des(exe, out, name, cfg).stdout
+    return [line for line in log.splitlines() if line.startswith(TAG)]
+
+
+def edit_defaults(frame, change):
+    """Replace the defaults record of frame by change(dict of key -> text or None)."""
+    with h5py.File(frame, 'r+') as f:
+        stored = {}
+        for line in f['provenance/defaults'][()].decode().splitlines():
+            key, eq, value = line.partition(' = ')
+            stored[key] = value if eq else None
+        change(stored)
+        text = ''.join(k + ('' if v is None else ' = ' + v) + '\n' for k, v in sorted(stored.items()))
+        del f['provenance/defaults']
+        f['provenance'].create_dataset('defaults', data=np.bytes_(text.encode()))
+
+
+def check_restart_defaults(exe, out):
+    lines = restart(exe, out, 'same', 'small')
+    assert not lines, lines
+    print('restart: equal defaults print nothing')
+
+    cfg = read_config()
+    cfg.read_string(cfg_text('x'))
+    set_in_cfg = {f'{s}.{k}' for s in cfg.sections() for k in cfg[s]}
+    data, _ = record(out/'small.save.000001.vtkhdf', 'defaults')
+    numeric = [line.split(' = ') for line in data.decode().splitlines()
+               if re.fullmatch(r'\S+ = -?[0-9.]+(e[-+]?[0-9]+)?', line)]
+    in_effect = next(k for k, _ in numeric if k not in set_in_cfg)
+    set_key = next(k for k, _ in numeric if k in set_in_cfg)
+    new_key = next(k for k, _ in numeric if k not in (in_effect, set_key))
+    def change(stored):
+        stored[in_effect] = '12345'
+        stored[set_key] = '12345'
+        del stored[new_key]
+        stored['sim.retired_key'] = '3'
+    shutil.copyfile(out/'small.save.000001.vtkhdf', out/'edited.save.000001.vtkhdf')
+    edit_defaults(out/'edited.save.000001.vtkhdf', change)
+    lines = restart(exe, out, 'from-edited', 'edited')
+    expected = [f'changed, in effect: {in_effect}  12345 -> ', f'changed, set in cfg: {set_key}  12345 -> ',
+                'retired: sim.retired_key  (was 3)', f'new: {new_key} = ']
+    assert len(lines) == 1 + len(expected), lines
+    assert lines[0].startswith(TAG + 'edited:1 is from '), lines[0]
+    for want in expected:
+        assert sum((TAG + want) in line for line in lines) == 1, (want, lines)
+    assert '(set the key to keep 12345)' in next(l for l in lines if in_effect in l), lines
+    print(f'restart: edited defaults print {len(lines) - 1} lines, each kind once')
+
+    old = out/'old.save.000001.vtkhdf'
+    shutil.copyfile(out/'small.save.000001.vtkhdf', old)
+    with h5py.File(old, 'r+') as f:
+        f.attrs['restart_revision'] = np.int32(RESTART_REVISION - 1)
+        for name in ('cfg', 'defaults', 'build'):
+            del f['provenance/' + name]
+    assert not restart(exe, out, 'from-old', 'old')
+    converted = out/'converted'
+    subprocess.run([sys.executable, str(CONVERTER), str(out/'old'), '1', '-o', str(converted)],
+                   check=True, capture_output=True)
+    with h5py.File(converted/'old.save.000001.vtkhdf', 'r') as f:
+        assert all(f['provenance/' + n][()] in (b'', b'\0') for n in ('cfg', 'defaults', 'build'))
+    assert not restart(exe, out, 'from-converted', converted/'old')
+    print(f'restart: a frame of restart revision {RESTART_REVISION - 1}, and its conversion with empty records, print nothing')
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument('exe', type=Path)
@@ -135,6 +214,7 @@ def main():
     check_defaults(exe, args.out)
     check_build(exe, args.out)
     check_marker_file(exe, args.out)
+    check_restart_defaults(exe, args.out)
 
 
 if __name__ == '__main__':

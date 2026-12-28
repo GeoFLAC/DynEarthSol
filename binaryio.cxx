@@ -847,6 +847,23 @@ bool HDF5Input::has_array(const char *name) const
     return H5Lexists(file_id, name, H5P_DEFAULT) > 0;
 }
 
+std::string HDF5Input::read_text(const char *name)
+{
+    mark_read(name);
+    const hid_t dset = H5Dopen2(file_id, name, H5P_DEFAULT);
+    if (dset < 0) die_error(EXIT_IO_RESTART, "cannot open dataset: ", name);
+    const hid_t type = H5Dget_type(dset);
+    if (H5Tget_class(type) != H5T_STRING || H5Tis_variable_str(type) > 0)
+        die_error(EXIT_IO_RESTART, name, " is not a fixed-length string");
+    std::string text(H5Tget_size(type), '\0');
+    if (H5Dread(dset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, &text[0]) < 0)
+        die_error(EXIT_IO_RW, "failed to read dataset: ", name);
+    H5Tclose(type);
+    H5Dclose(dset);
+    text.erase(text.find_last_not_of('\0') + 1);
+    return text;
+}
+
 void HDF5Input::add_names(std::set<std::string>& names) const
 {
     add_group_names(file_id, names, "/");
