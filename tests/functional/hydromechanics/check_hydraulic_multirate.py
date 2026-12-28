@@ -15,7 +15,7 @@ from Dynearthsol import scan_frames
 from check_content import analyze as fluid_balance
 from check_explicit import saturated_block
 from consolidation import make_config, reference_from_config
-from des_case import run_model, write_json
+from des_case import expect_exit, run_model, write_json
 from des_test_utils import simplex_volumes
 
 
@@ -24,7 +24,7 @@ def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1):
     cfg['sim'].update(max_steps=str(steps), output_step_interval=str(output_interval),
                       output_time_interval_in_yr='1')
     cfg['control']['fixed_dt'] = repr(dt)
-    cfg['control']['local_time_stepping'] = 'true'
+    cfg['control']['has_local_time_stepping'] = 'true'
     if ratio is not None:
         cfg['control']['hydraulic_dt_multiplier'] = str(ratio)
     cfg['debug'] = {'dt': 'true'}
@@ -136,6 +136,45 @@ def wave_limited(exe, folder, dim):
                 bit_exact=balance_error == 0, max_balance_difference=balance_error)
 
 
+def unsupported_local_inputs(exe, folder, dim):
+    """Refuse inputs that cannot use hydraulic local clocks in this version."""
+    folder.mkdir(parents=True)
+    base = make_config(dim)
+    base['control'].update(has_local_time_stepping='true', has_thermal_diffusion='false',
+                           has_darcy_heat_advection='false', hydraulic_dt_multiplier='1')
+    cases = []
+
+    thermal = deepcopy(base)
+    thermal['control']['has_thermal_diffusion'] = 'true'
+    cases.append(('thermal', thermal, 'does not support heat transport'))
+
+    source = deepcopy(base)
+    source['fluid_source'] = dict(num_wells='1', well_x='[0.5]', well_screen_top='[-0.25]',
+                                  well_screen_bottom='[-0.75]', well_rate='[0]')
+    if dim == 3:
+        source['fluid_source']['well_y'] = '[0.5]'
+    cases.append(('well', source, 'does not support fluid sources'))
+
+    outward = deepcopy(base)
+    outward['bc'].update(hbc_z0='3', hbc_val_z0='0')
+    cases.append(('outward-flux', outward, 'does not support bc.hbc_z0 = 3'))
+
+    periodic = deepcopy(base)
+    periodic['bc'].update(hbc_z0='2', num_hbc_period_z0='2',
+                          hbc_period_z0_time_in_yr='[0,1]', hbc_period_z0_ratio='[1,0]')
+    cases.append(('periodic-boundary', periodic, 'does not support a time-varying bc.hbc_z0'))
+
+    linear_auto = deepcopy(base)
+    linear_auto['control'].update(has_PT='false', fluid_mass_option='0', fixed_dt='0',
+                                  hydraulic_dt_multiplier='0')
+    cases.append(('linear-automatic', linear_auto,
+                  'control.fluid_mass_option=1'))
+
+    for name, cfg, message in cases:
+        expect_exit(exe, folder, name, cfg, 11, message=message)
+    return dict(rejected_inputs=[name for name, _, _ in cases])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -148,6 +187,8 @@ def main():
     for case in (fast_flow, wave_limited):
         report[case.__name__] = case(args.executable.resolve(), output/case.__name__, args.ndims)
         print(case.__name__, report[case.__name__], flush=True)
+    report['unsupported_local_inputs'] = unsupported_local_inputs(
+        args.executable.resolve(), output/'unsupported-local-inputs', args.ndims)
     write_json(output/'summary.json', report)
 
 

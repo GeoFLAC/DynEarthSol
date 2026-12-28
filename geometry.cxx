@@ -1901,7 +1901,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double dt_diffusion = std::numeric_limits<double>::max();
     // Local time stepping pairs D with each altitude and bounds the coupled
     // wave on the lumped mass. Otherwise the single-rate estimates apply.
-    const bool local_steps = param.control.local_time_stepping;
+    const bool local_steps = param.control.has_local_time_stepping;
     const bool subcycled = local_steps && param.control.hydraulic_dt_multiplier != 1;
     const bool adaptive = hydraulic_adaptive_step(param,var);
     double opening_rate = var.opening_rate, relative_mass_rate = var.max_relative_water_mass_rate;

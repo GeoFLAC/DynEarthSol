@@ -45,14 +45,18 @@ changes and, when no other branch has chosen it, the next time step), and every 
 check (surface marker correction, remeshing and the end of an averaging window).
 
 **Time-step hierarchy.** The existing global-step path is the default:
-`control.local_time_stepping` defaults to `false`. When enabled, eligible stages
-use local clocks or substeps inside a synchronized outer interval; unsupported
-sources and boundary conditions keep their existing path. This switch does not
-replace the solver used by every process. `control.fixed_dt` prescribes the outer
-interval. For explicit finite-density hydraulic coupling, omitting
-`control.hydraulic_dt_multiplier` selects automatic hydraulic timing only when
-local stepping is enabled and `control.fixed_dt = 0`; otherwise omission
-retains the global hydraulic diffusion limit. An entered value of 0 is invalid.
+`control.has_local_time_stepping` defaults to `false`. When enabled, eligible stages
+use local clocks or substeps inside a synchronized outer interval. This switch does not
+replace the solver used by every process. In hydraulic runs, heat transport, fluid
+sources, prescribed outward flux and time-varying hydraulic boundaries are rejected
+with local stepping because their stage quadrature is not supported. Linear storage
+still uses local hydraulic substeps, but automatic multiplier 0 is limited to
+finite-density explicit coupling. `control.fixed_dt` prescribes the outer
+interval. `control.hydraulic_dt_multiplier` defaults to 1 whether it is omitted
+or written explicitly. Set it to 0 to request automatic hydraulic timing; this
+requires local stepping, finite-density explicit hydraulic coupling, and
+`control.fixed_dt = 0`. Unsupported local-step combinations are checked at
+input time.
 The following sections give the process-specific limits and integration methods.
 
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
@@ -166,7 +170,7 @@ finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwi
 steps, at the slow updates of section 2.0.
 
 **Pressure feedback and the wave limit.** In explicit coupling, pressure can stiffen
-the rock by the undrained increment $B_e$. Without `control.local_time_stepping`, the
+the rock by the undrained increment $B_e$. Without `control.has_local_time_stepping`, the
 step is at most a fifth of the crossing time $h_e/\sqrt{(K_e+4G_e/3+B_e)/\rho_e}$, with
 the lightest density at residual saturation, or the scaled density in quasi-static runs.
 With it, DES adds $B_e$ to the dry wave estimate once. For a homogeneous saturated material $B_e=\alpha^2 M$, with Biot coefficient
@@ -191,18 +195,18 @@ diffusion limits $H$. The pressure solver still checks its own stability limit.
 With hydraulic diffusivity bound $D_e$ in element $e$,
 
 - $m=1$ keeps the global limit $h_{\min}^2/(2\max_e D_e)$.
-- $m>1$ multiplies it by $m$. With `control.local_time_stepping`, it uses
+- $m>1$ multiplies it by $m$. With `control.has_local_time_stepping`, it uses
   $m\min_{e:D_e>0} h_e^2/(2D_e)$ instead, pairing each height with its own diffusivity.
-- With `control.local_time_stepping`, `control.fluid_mass_option = 1`, explicit hydraulic
-  coupling and `control.fixed_dt = 0`, omitting $m$ leaves diffusion entirely to the
-  pressure solver.
+- $m=0$ asks the pressure solver to choose its hydraulic interval and is available only
+  with local stepping, `control.fluid_mass_option = 1`, explicit hydraulic coupling and
+  `control.fixed_dt = 0`.
 
 If all $D_e$ vanish, diffusion imposes no limit. Values above one require
 hydraulic diffusion and `control.fixed_dt = 0`.
 
 **Choosing the next interval.** After the pressure correction and velocity constraints,
 `prepare_next_coupled_step()` chooses the next finite-density step and rebuilds the
-nodal masses. With `control.local_time_stepping`, explicit coupling, positive diffusivity
+nodal masses. With `control.has_local_time_stepping`, explicit coupling, positive diffusivity
 and $m\ne1$, DES can shorten $H$ when it predicts first yield at a wet edge or sees rapid
 changes in water mass at nodes where pressure changed. The mass excludes the splitting buffer.
 The stress and flow updates supply the opening and relative water mass rates for

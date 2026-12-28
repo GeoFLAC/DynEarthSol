@@ -2759,15 +2759,14 @@ void HydraulicStep::prepare_transport_heat(const Param &param, const Variables &
 
 void HydraulicStep::initialize_subcycling(const Param &param, const Variables &var, Subcycle &run)
 {
+    // Input validation guarantees this transport has no source, heat, or
+    // time-dependent boundary terms, so every requested local clock is active.
     // Both endpoints share one slow transfer until synchronization
-    // (Hundsdorfer et al., 2015). Timed sources and heat
-    // require their own quadrature.
-    run.multirate = param.control.local_time_stepping && !run.thermal && !run.has_source;
+    // (Hundsdorfer et al., 2015).
+    run.multirate = param.control.has_local_time_stepping;
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
         run.has_flux |= param.bc.hbc_type[side] == hbc_outward_flux;
-        if (param.bc.hbc_period_time[side].size() > 1) run.multirate = false;
     }
-    if (run.has_flux) run.multirate = false;
     // Source quadrature and local clocks are mutually exclusive.
     source_rate.resize(run.has_source || run.multirate ? var.nnode : 0);
     run.fine_elements = var.nelem;
@@ -3396,7 +3395,7 @@ HydraulicStep::HydraulicNodeLimits HydraulicStep::prepare_node_limits(
     limits.well_peak = run.wells ? period_peak(param.bc.well_period_time,param.bc.well_period_ratio,
                                               var.time,run.elapsed-interval,0) : 0;
     limits.internal_flow_only = !run.has_flux && !run.has_source && !run.thermal;
-    limits.local_steps = param.control.local_time_stepping;
+    limits.local_steps = param.control.has_local_time_stepping;
 
     limits.elapsed = run.elapsed;
     limits.span = run.span;

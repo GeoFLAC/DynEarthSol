@@ -48,12 +48,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   at local pressure and temperature with its initial porosity. With several
   materials, DES turns on `mesh.conservative_material_remap` and refuses an
   explicit `false`.
-- `control.local_time_stepping = yes` lets each region take its own
+- `control.has_local_time_stepping = yes` lets each region take its own
   explicit steps. The default `no` keeps the existing step limits and
-  explicit Euler pressure update. For explicit finite-density hydraulic
-  coupling with local stepping enabled and `control.fixed_dt = 0`, omitting
-  `control.hydraulic_dt_multiplier` lets the pressure solver choose its
-  hydraulic steps. Setting it to 1 keeps the global diffusion limit.
+  explicit Euler pressure update. `control.hydraulic_dt_multiplier` now
+  defaults to 1 whether omitted or written: this keeps the global diffusion
+  limit. Set it to 0 to request automatic hydraulic timing with local stepping,
+  finite-density explicit hydraulic coupling and `control.fixed_dt = 0`.
+  Unsupported local hydraulic combinations now fail during input validation.
   Mechanics still chooses the outer interval from the coupled wave limit
   and the other active limits. The finite-density solver can
   use stabilized RKL2 stages and local clocks. Local clocks can
