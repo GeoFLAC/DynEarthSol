@@ -68,7 +68,7 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 FROM base AS env-1
 ARG MINIFORGE_VERSION=26.9.4-1
 ARG GOSPL_VERSION=2026.7.14
-ARG GOSPL_EXT_COMMIT=ea0c01de3e9eb80bbf224ea644d21c72d073a390
+ARG GOSPL_EXT_COMMIT=b61bccb40b5f80555964afc90d0af6f975cef9c8
 RUN curl -fsSL --retry 5 --retry-all-errors \
       "https://github.com/conda-forge/miniforge/releases/download/$MINIFORGE_VERSION/Miniforge3-$MINIFORGE_VERSION-Linux-$(uname -m).sh" -o /tmp/miniforge.sh \
     && bash /tmp/miniforge.sh -b -p /opt/miniforge3 && rm /tmp/miniforge.sh \

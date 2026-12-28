@@ -796,6 +796,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   complete frames ([#264]).
 - The motion of a rigid top plate (`bc.vbc_z1 = 8`) no longer depends on the
   number of threads ([#264]).
+- GoSPL-coupled runs whose coupling interval changes, as in
+  `gospl_coupling_mode = steps`, now diffuse hillslopes over each interval;
+  before, every coupling diffused for the length of the first. The Docker
+  image takes gospl_extensions with the fix, and a source build needs a
+  gospl_extensions checkout from Dec 28, 2026 or later. Results of such runs
+  change ([#235]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
@@ -1585,6 +1591,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
+[#235]: https://github.com/GeoFLAC/DynEarthSol/issues/235
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
