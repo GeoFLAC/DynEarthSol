@@ -41,6 +41,7 @@ class HDF5Output
 {
 private:
     hid_t file_id = -1;
+    const std::string file_name;
     const int compression_level;
     long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
@@ -60,6 +61,7 @@ private:
     std::string dataset_path(Group group, hsize_t len, const std::string& name) const;
     std::string root_name(const char *name) const;
 
+    void write_and_close(hid_t dset_id, hid_t type, const void *data, const std::string& path);
     void write_compressed(const std::string& path, hid_t space_id, hid_t type, const void *data);
     template <typename T>
     void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);

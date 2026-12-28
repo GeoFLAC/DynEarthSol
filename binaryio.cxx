@@ -91,7 +91,7 @@ void rename_to_old_backup(const char *filename) {
 
 HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
                        const bool rename_if_exists)
-    : compression_level(hdf5_compression_level)
+    : file_name(filename), compression_level(hdf5_compression_level)
 {
     if (rename_if_exists) rename_to_old_backup(filename);
 
@@ -113,8 +113,8 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
     write_header();
 }
 
-// End the run after a failed write, as on a full disk.
-[[noreturn]] static void die_writing(const std::string& path)
+// End the run after a failed write of a file or of one array in it, as on a full disk.
+[[noreturn]] static void die_writing(const std::string& file, const std::string& array = "")
 {
     // The exit handler of HDF5 1.10 closes the failed file again and crashes. This one runs before it.
     std::atexit([] {
@@ -122,7 +122,7 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
         std::fflush(nullptr);
         std::_Exit(EXIT_IO_RW);
     });
-    die_error(EXIT_IO_RW, "Writing '", path, "' failed.");
+    die_error(EXIT_IO_RW, "Writing ", array.empty() ? "" : "'" + array + "' in ", "'", file, "' failed.");
 }
 
 HDF5Output::~HDF5Output()
@@ -135,19 +135,17 @@ void HDF5Output::close()
     PROFILE_RANGE(__FUNCTION__);
     if (file_id >= 0) {
         // HDF5 holds data and metadata back until here, so a full disk can show only now.
-        char name[1024] = "";
-        H5Fget_name(file_id, name, sizeof name);
         const bool flushed = H5Fflush(file_id, H5F_SCOPE_GLOBAL) >= 0;
-        if (H5Fclose(file_id) < 0 || !flushed) die_writing(name);
+        if (H5Fclose(file_id) < 0 || !flushed) die_writing(file_name);
         file_id = -1;
     }
 }
 
 // Write data to the new dataset at path and close it: HDF5 can hold data back until the close.
-static void write_and_close(hid_t dset_id, hid_t type, const void *data, const std::string& path)
+void HDF5Output::write_and_close(hid_t dset_id, hid_t type, const void *data, const std::string& path)
 {
     if (dset_id < 0 || H5Dwrite(dset_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) < 0 || H5Dclose(dset_id) < 0)
-        die_writing(path);
+        die_writing(file_name, path);
 }
 
 // Create a group with link creation order tracking (required by VTKHDF Assembly trees)
@@ -514,7 +512,7 @@ void HDF5Output::write_compressed(const std::string& path, hid_t space_id, hid_t
         H5Pset_deflate(dcpl_id, compression_level);
     }
     const hid_t dset_id = H5Dcreate2(file_id, path.c_str(), type, space_id, H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-    if (dset_id < 0) die_error(EXIT_IO_RW, "H5Dcreate2 failed for '", path, "'");
+    if (dset_id < 0) die_writing(file_name, path);
     H5Pclose(dcpl_id);
     if (len > 0) {
         const std::size_t value_size = H5Tget_size(type), values = chunk[0] * chunk[1], chunk_size = values * value_size;
@@ -539,10 +537,10 @@ void HDF5Output::write_compressed(const std::string& path, hid_t space_id, hid_t
         for (int c = 0; c < nchunks; ++c) {
             const hsize_t offset[2] = {c * chunk[0], 0};
             if (H5Dwrite_chunk(dset_id, H5P_DEFAULT, 0, offset, packed_size[c], &packed[c * capacity]) < 0)
-                die_writing(path);
+                die_writing(file_name, path);
         }
     }
-    if (H5Dclose(dset_id) < 0) die_writing(path);
+    if (H5Dclose(dset_id) < 0) die_writing(file_name, path);
 }
 
 // 1D array
