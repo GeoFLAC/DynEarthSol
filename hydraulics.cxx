@@ -2776,7 +2776,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
                 }
             }
         }
-        elapsed += dt;
+        elapsed = next_fraction == 1 ? interval : elapsed+dt;   // the sum can round to just below interval
         if (++steps > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
             die(EXIT_RUNTIME_RESOURCE,"Finite-density transport needs too many explicit substeps.");
     }
