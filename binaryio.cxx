@@ -110,14 +110,41 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
     write_header();
 }
 
+// End the run after a failed write, as on a full disk.
+[[noreturn]] static void die_writing(const std::string& path)
+{
+    // The exit handler of HDF5 1.10 closes the failed file again and crashes. This one runs before it.
+    std::atexit([] {
+        std::cout.flush();
+        std::fflush(nullptr);
+        std::_Exit(EXIT_IO_RW);
+    });
+    die_error(EXIT_IO_RW, "Writing '", path, "' failed.");
+}
+
 HDF5Output::~HDF5Output()
+{
+    close();
+}
+
+void HDF5Output::close()
 {
     PROFILE_RANGE(__FUNCTION__);
     if (file_id >= 0) {
-        H5Fflush(file_id, H5F_SCOPE_GLOBAL);
-        H5Fclose(file_id);
+        // HDF5 holds data and metadata back until here, so a full disk can show only now.
+        char name[1024] = "";
+        H5Fget_name(file_id, name, sizeof name);
+        const bool flushed = H5Fflush(file_id, H5F_SCOPE_GLOBAL) >= 0;
+        if (H5Fclose(file_id) < 0 || !flushed) die_writing(name);
         file_id = -1;
     }
+}
+
+// Write data to the new dataset at path and close it: HDF5 can hold data back until the close.
+static void write_and_close(hid_t dset_id, hid_t type, const void *data, const std::string& path)
+{
+    if (dset_id < 0 || H5Dwrite(dset_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) < 0 || H5Dclose(dset_id) < 0)
+        die_writing(path);
 }
 
 // Create a group with link creation order tracking (required by VTKHDF Assembly trees)
@@ -303,11 +330,10 @@ void HDF5Output::write_fieldData(const T& A, const std::string& name)
     hid_t space_id = H5Screate_simple(1, &one, nullptr);
     hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, &A);
+    write_and_close(dset_id, dtype_id, &A, full_name);
 
     create_virtual_dataset(full_name, name, space_id, dtype_id);
 
-    H5Dclose(dset_id);
     H5Sclose(space_id);
 }
 
@@ -384,7 +410,7 @@ void HDF5Output::write_scalar(const T &A, const std::string& name)
     hid_t space_id = H5Screate_simple(1, &one, nullptr);
     hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, &A);
+    write_and_close(dset_id, dtype_id, &A, full_name);
 
     if (name != "NumberOfConnectivityIds") {
         std::string vis_name = name;
@@ -416,7 +442,6 @@ void HDF5Output::write_scalar(const T &A, const std::string& name)
             create_virtual_dataset(full_name, field_name, space_id, dtype_id); // Create in FieldData for ParaView
         }
     }
-    H5Dclose(dset_id);
     H5Sclose(space_id);
 }
 
@@ -489,7 +514,7 @@ void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_
 
     hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id,
                         H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, A.data());
+    write_and_close(dset_id, dtype_id, A.data(), full_name);
 
     bool skip_virtual = (std::string(name) == "Offsets" || std::string(name) == "Types");
     if (kind == "marker" && std::string(name) == "Connectivity") skip_virtual = true;
@@ -502,7 +527,6 @@ void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_
             create_virtual_dataset(full_name, name, space_id, dtype_id, len);
         }
     }
-    H5Dclose(dset_id);
     H5Pclose(dcpl_id);
     H5Sclose(space_id);
 }
@@ -594,11 +618,10 @@ void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t
     static std::vector<T> buffer;
     A.pack_to(buffer, len);
 
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+    write_and_close(dset_id, dtype_id, buffer.data(), full_name);
 
     create_virtual_dataset(full_name, root_name(name), space_id, dtype_id, len, N);
 
-    H5Dclose(dset_id);
     H5Pclose(dcpl_id);
     H5Sclose(space_id);
 }
@@ -651,12 +674,9 @@ void HDF5Output::write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *
     }
     hid_t dset_id = H5Dcreate2(file_id, root.c_str(), H5T_NATIVE_DOUBLE, space_id,
                                H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-    if (dset_id < 0) die_error(EXIT_IO_RW, "H5Dcreate2 failed for '", root, "'");
     std::vector<double> buffer;
     A.pack_to(buffer, len);
-    if (H5Dwrite(dset_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data()) < 0)
-        die_error(EXIT_IO_RW, "H5Dwrite failed for '", root, "'");
-    H5Dclose(dset_id);
+    write_and_close(dset_id, H5T_NATIVE_DOUBLE, buffer.data(), root);
     H5Pclose(dcpl_id);
 
     hsize_t vds_dims[2] = {len, VTK_VECTOR_SIZE};
