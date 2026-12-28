@@ -1724,6 +1724,7 @@ int main(int argc, const char* argv[])
                   (param.sim.is_restarting) ? param.sim.restarting_from_frame : 0);
 
     MonitorCheckpoint monitor_checkpoint_state;  // filled by restart()
+    std::cout << '\n';   // the start report above, "Initializing mesh and field data..." below
     if (! param.sim.is_restarting) {
         init(param, var);
         var.info_display_next_step = param.sim.info_display_step_interval;
