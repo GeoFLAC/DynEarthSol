@@ -26,7 +26,8 @@ import h5py
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from des_test_utils import check_same_fields, read_config, run_des
-from restart_every_frame import fields, PER_PROCESS
+from des_test_utils import runtime_key
+from restart_every_frame import fields
 
 OUTPUT_EVERY = 500   # steps between regular frames
 CHECK_EVERY = 100    # mesh.quality_check_step_interval, the averaging window
@@ -71,7 +72,7 @@ def same_frames(output, a, b, at_steps):
     for s in at_steps:
         x, y = fields(output, a, fa[s], False), fields(output, b, fb[s], False)
         diff = sorted(k for k in x.keys() | y.keys()
-                      if k.split('/')[-1] not in PER_PROCESS and x.get(k) != y.get(k))
+                      if not runtime_key(k) and x.get(k) != y.get(k))
         assert not diff, f'{b} step {s} differs from {a} in {diff[:6]}'
 
 

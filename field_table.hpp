@@ -499,6 +499,7 @@ constexpr int slow_updates_interval = 10;
  /* the file */ \
  F("frame record",                                    computed(FRAME|MARKER),                    ALWAYS,                                        "frame id, time_yr, dt_sec, walltime_sec") \
  F("groups",                                          computed(FRAME|MARKER),                    ALWAYS,                                        "VTKHDF, Checkpoint, provenance") \
+ F("provenance records cfg, defaults and build",      computed(FRAME),                           ALWAYS,                                        "") \
  F("attributes ndims, revision and restart_revision", output(WRITE, NONE, KEPT),                 ALWAYS,                                        "") \
  F("names that a restart reads in older frames",      output(NEVER, NONE, KEPT),                 ALWAYS,                                        "PT output start time, storage porosity, " \
                                                                                                                                                 "velocity boundary controls") \

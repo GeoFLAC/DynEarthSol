@@ -224,6 +224,24 @@ void HDF5Output::write_run_provenance(const BuildInfo& build, const CpuInfo& cpu
 }
 
 
+// NUL padded. In the object header (compact) while it fits: the limit is 64 KiB less the header,
+// 65 531 bytes measured with HDF5 2.0.0; the margin to 64 000 is for other versions (untuned).
+void HDF5Output::write_text(const std::string& path, const std::string& text)
+{
+    const hid_t type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(type, text.size());
+    H5Tset_strpad(type, H5T_STR_NULLPAD);
+    const hid_t space = H5Screate(H5S_SCALAR);
+    const hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_layout(dcpl, text.size() < 64000 ? H5D_COMPACT : H5D_CONTIGUOUS);
+    const hid_t dset = H5Dcreate2(file_id, path.c_str(), type, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    H5Pclose(dcpl);
+    write_and_close(dset, type, text.data(), path);
+    H5Sclose(space);
+    H5Tclose(type);
+}
+
+
 void HDF5Output::write_block_metadata(const Variables& var, const std::string& base, MarkerSet* ms)
 {
     int cell_type, link_idx;

@@ -139,6 +139,9 @@ public:
                               const DeviceInfo& dev, const std::string& restart_from,
                               double& peak_rss_gib);
 
+    // A text as one fixed-length string dataset, for h5dump -b to return byte for byte.
+    void write_text(const std::string& path, const std::string& text);
+
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& src_space_id, hid_t& dtype_id);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N);

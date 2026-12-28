@@ -1643,6 +1643,7 @@ int main(int argc, const char* argv[])
     mpi_select_device();
 #endif
     Param param;
+    RunRecords records;
 #ifdef USEMPI
     // Every rank reads the input before MPI_Init; only the first reports
     // warnings. Errors stop every rank with the same message from rank 0.
@@ -1653,7 +1654,7 @@ int main(int argc, const char* argv[])
         std::cerr.rdbuf(nullptr);
     }
 #endif
-    get_input_parameters(argv[1], param);
+    get_input_parameters(argv[1], param, records);
 #ifdef USEMPI
     std::cout.rdbuf(cout_buffer);
     std::cout.clear();
@@ -1703,7 +1704,7 @@ int main(int argc, const char* argv[])
 #endif
     init_var(param, var);
 
-    var.output = new Output(param, build, cpu, dev, manifest, var.func_time.start_time,
+    var.output = new Output(param, records, build, cpu, dev, manifest, var.func_time.start_time,
                   (param.sim.is_restarting) ? param.sim.restarting_from_frame : 0);
 
     MonitorCheckpoint monitor_checkpoint_state;  // filled by restart()

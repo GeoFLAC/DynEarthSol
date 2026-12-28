@@ -198,7 +198,9 @@ def compare_physical_hdf5(reference, current, frame, prefix="result", finite=Tru
         def datasets(file):
             found = {}
             def visit(path, obj):
-                if isinstance(obj, h5py.Dataset) and path.split("/")[-1] not in ("walltime_sec", "frame id"):
+                # /provenance names the run, its cfg and its build, which differ between the two.
+                if (isinstance(obj, h5py.Dataset) and path.split("/")[-1] not in ("walltime_sec", "frame id")
+                        and not obj.name.startswith("/provenance/")):
                     found[obj.name] = obj
             for group in groups:
                 if group in file:

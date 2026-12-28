@@ -1839,10 +1839,10 @@ static void declare_parameters(opt::Registry &cfg,
 }
 
 
-static void read_parameters_from_file(const char* filename, opt::Registry &cfg)
+static std::string read_parameters_from_file(const char* filename, opt::Registry &cfg)
 {
     try {
-        cfg.read_file(filename);
+        return cfg.read_file(filename);
     }
     catch (const opt::ConfigError& e) {
         std::cerr << "Error reading config_file '" << filename << "'\n";
@@ -4098,7 +4098,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 }
 
 
-void get_input_parameters(const char* filename, Param& p)
+void get_input_parameters(const char* filename, Param& p, RunRecords& records)
 {
     opt::Registry cfg;
 
@@ -4140,6 +4140,7 @@ void get_input_parameters(const char* filename, Param& p)
         print_field_table(std::cout);
         std::exit(EXIT_OK);
     }
-    read_parameters_from_file(filename, cfg);
+    records.defaults = cfg.defaults_text();
+    records.cfg = read_parameters_from_file(filename, cfg);
     validate_parameters(cfg, p);
 }

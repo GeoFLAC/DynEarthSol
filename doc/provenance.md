@@ -134,6 +134,26 @@ h5dump -A -g /provenance <model>.save.000000.vtkhdf
 estimate. The static host inventory (physical, performance and efficiency cores, free memory at
 start) is in the `.manifest` only.
 
+### The cfg, the defaults and the build
+
+Three text datasets of `/provenance` hold what made the frame:
+
+| Dataset | What it holds |
+|---|---|
+| `cfg` | the input file of the run, byte for byte, comments included |
+| `defaults` | the default of every key of the executable, one `section.key = value` line each, sorted; a key without a default is its name alone |
+| `build` | the executable's `build.snapshot` block |
+
+Read one without a DES tool:
+
+```bash
+h5dump -d /provenance/cfg -b -o run.cfg <model>.save.000000.vtkhdf
+```
+
+* Numbers in `defaults` have the fewest digits (6 to 17) that read back to the value; a bool is `0`
+  or `1`.
+* A record is in the frame only, not in a marker file (`sim.has_separate_marker_file`).
+
 ### Health over the run
 
 Each frame also samples the run and the machine at its write, so a run's frames form a time
