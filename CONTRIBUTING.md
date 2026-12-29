@@ -244,3 +244,8 @@ project first, and this repository then moves the pointer (step 5). To modify
 3. Make your changes, `git add`, `git commit`, and `git push` from **within** the submodule directory.
 4. `cd` back to the main repository root. The main repo will now see that the submodule pointer has changed. 
 5. `git add` the submodule directory and commit this pointer update to the main repository.
+
+**3. Adding a submodule:**
+`make` gets each submodule with its own `make/get_submodule.sh` line in the
+`prepare` rule of the Makefile. A submodule inside a submodule needs one too, after that of
+its parent.

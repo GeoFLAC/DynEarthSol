@@ -19,8 +19,8 @@ runs:
       id: key
       shell: bash
       # The key holds what decides the build: the image, the compiler, the mmg submodule
-      # commit and the Makefile lines that set up and build MMG. Not the whole Makefile,
-      # which changes far more often.
+      # commit, the Makefile lines that set it up and the script that builds it. Not the
+      # whole Makefile, which changes far more often.
       run: |
         set -euo pipefail
         case '${{ inputs.compiler }}' in gcc|clang) ;; *)
@@ -30,12 +30,9 @@ runs:
           echo "::error::mmg is not checked out: use actions/checkout with submodules before mmg-cache"; exit 1; }
         mmg=$(git rev-parse HEAD:mmg)
         vars=$(sed -n '/^## MMG, built from the mmg submodule/,/^ifeq (\$(usegwb), 1)/p' Makefile)
-        recipe=$(sed -n '/^prepare:/,/^build:/p' Makefile)
         grep -q 'MMG_CC = gcc' <<< "$vars" || {
           echo "::error::the Makefile's MMG block moved: update .github/actions/mmg-cache"; exit 1; }
-        grep -q 'cmake -G' <<< "$recipe" && grep -q 'libmmg2d_a' <<< "$recipe" || {
-          echo "::error::the Makefile's prepare recipe moved: update .github/actions/mmg-cache"; exit 1; }
-        lines=$(printf '%s\n%s\n' "$vars" "$recipe" | sha256sum | cut -c1-12)
+        lines=$({ echo "$vars"; cat make/build_mmg.sh; } | sha256sum | cut -c1-12)
         echo "key=mmg-${{ inputs.image }}-${{ inputs.compiler }}-${mmg:0:12}-$lines" >> "$GITHUB_OUTPUT"
 
     - uses: actions/cache@v4
