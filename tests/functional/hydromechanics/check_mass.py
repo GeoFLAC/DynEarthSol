@@ -2126,7 +2126,8 @@ def check_last_substep(exe, out, timeout):
     times = [(step + offset)*dt/YEAR2SEC for step in range(steps) for offset in (1e-4, 1e-4, .01, .01)]
     ratios = [ratio for step in range(steps) for ratio in ((0, -1, -1, 0), (0, 1, 1, 0))[step % 2]]
     cfg['sim'].update(max_steps=repr(steps), output_step_interval='1')
-    cfg['control'].update(fixed_dt=repr(dt), has_PT='false')
+    # This test uses time-varying boundary periods, which require global clocks.
+    cfg['control'].update(fixed_dt=repr(dt), has_PT='false', has_local_time_stepping='false')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(initial))
     cfg['bc'].update(hbc_x0='3', hbc_val_x0='1.7', num_hbc_period_x0=repr(len(times)),
                      hbc_period_x0_time_in_yr=repr(times), hbc_period_x0_ratio=repr(ratios))

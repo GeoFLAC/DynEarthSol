@@ -2636,7 +2636,7 @@ struct HydraulicStep::Substep {
 #endif
 };
 
-void HydraulicStep::advance_hydraulic_time(Subcycle &run, const Substep &pass)
+void HydraulicStep::advance_hydraulic_time(Subcycle &run, const Substep &pass, double interval)
 {
     if (run.stabilized) {
         if (pass.integration_stage_number == run.integration_stages_per_cycle) {
@@ -2649,7 +2649,8 @@ void HydraulicStep::advance_hydraulic_time(Subcycle &run, const Substep &pass)
     if (run.lts_sync_interval > 0 && pass.sync) ++run.windows;
     run.time_since_lts_sync = pass.sync ? 0 : run.time_since_lts_sync+pass.dt;
     if (pass.sync) run.lts_sync_interval = 0;
-    run.elapsed += pass.dt;
+    // The last substep can round short; make the completed interval exact.
+    run.elapsed = pass.next_fraction == 1 ? interval : run.elapsed+pass.dt;
     if (++run.hydraulic_substeps > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
         die(EXIT_RUNTIME_RESOURCE,"Finite-density transport needs too many explicit substeps.");
 }
@@ -2694,7 +2695,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         }
         if (!run.stabilized) commit_euler(param,var,run,pass);
         synchronize_transport(param,var,run,pass);
-        advance_hydraulic_time(run,pass);
+        advance_hydraulic_time(run,pass,interval);
     }
     update_fluid_state(param,var,run);
     #pragma acc exit data delete(param,var,step[0:1]) if(des_acc_offload_enabled() && (var.nelem >= 256 || var.nnode >= 256))

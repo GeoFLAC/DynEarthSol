@@ -867,7 +867,7 @@ private:
     void set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const;
     void restore_initial_fluid_state(Variables &var, Subcycle &run);
     void commit_euler(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
-    static void advance_hydraulic_time(Subcycle &run, const Substep &pass);
+    static void advance_hydraulic_time(Subcycle &run, const Substep &pass, double interval);
     void synchronize_transport(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
     void relax_pores(const Param &param, Variables &var, Subcycle &run);
     void update_pore_saturation(Variables &var);
