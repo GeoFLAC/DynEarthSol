@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <numeric>
+#include <optional>
 #ifdef USEMPI
 #include <exception>
 #include <new>
@@ -411,8 +413,9 @@ static const char *no_rate_state_friction(const Param &param)
 // What the frames of the earlier restart revisions from 1 on lack: the last revision without the
 // record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
 // records it does not need. Others need utils/convert_checkpoint.py. Not listed: the mixture version of
-// revision 3, without which restart() recovers the pore state itself, and GoSPL's coupling, on which
-// read_gospl_coupling() decides.
+// revision 3, without which restart() recovers the pore state itself, GoSPL's coupling, on which
+// read_gospl_coupling() decides, and the texts of /provenance, which get_input_parameters() reads
+// from RECORDS_RESTART_REVISION on.
 struct MissingRecord {
     int last_revision;
     const char *(*refusal)(const Param &param);
@@ -1656,27 +1659,32 @@ int main(int argc, const char* argv[])
     mpi_select_device();
 #endif
     Param param;
+    RunRecords records;
 #ifdef USEMPI
     // Every rank reads the input before MPI_Init; only the first reports
     // warnings. Errors stop every rank with the same message from rank 0.
+    // An inheriting restart starts MPI first: rank 0 alone reads the frame
+    // and sends the merged cfg to the others.
+    std::optional<MpiSimulation> mpi;
+    if (input_inherits_frame_cfg(argv[1])) mpi.emplace(param);
+    const bool reads_frames = mpi ? mpi->is_root() : mpi_launcher_rank() == 0;
     std::streambuf* cout_buffer = std::cout.rdbuf();
     std::streambuf* cerr_buffer = std::cerr.rdbuf();
-    if (mpi_launcher_rank() != 0) {
+    if (!reads_frames) {
         std::cout.rdbuf(nullptr);
         std::cerr.rdbuf(nullptr);
     }
-#endif
-    get_input_parameters(argv[1], param);
-#ifdef USEMPI
+    get_input_parameters(argv[1], param, records, reads_frames,
+                         mpi ? [&](const std::string& text) { return mpi->share_text(text); }
+                             : std::function<std::string(const std::string&)>());
     std::cout.rdbuf(cout_buffer);
     std::cout.clear();
     std::cerr.rdbuf(cerr_buffer);
     std::cerr.clear();
-#endif
-
-#ifdef USEMPI
-    MpiSimulation mpi(param);
-    if (!mpi.is_root()) return mpi.worker_loop();
+    if (!mpi) mpi.emplace(param);
+    if (!mpi->is_root()) return mpi->worker_loop();
+#else
+    get_input_parameters(argv[1], param, records);
 #endif
     try {
 
@@ -1685,7 +1693,7 @@ int main(int argc, const char* argv[])
     // Selects the offload device, so it must precede any compute.
     const DeviceInfo dev = init_offload_device();
 #ifdef USEMPI
-    const Manifest manifest = compose_manifest(param, build, cpu, dev, &mpi.runtime_fields());
+    const Manifest manifest = compose_manifest(param, build, cpu, dev, &mpi->runtime_fields());
 #else
     const Manifest manifest = compose_manifest(param, build, cpu, dev);
 #endif
@@ -1712,14 +1720,15 @@ int main(int argc, const char* argv[])
     static Variables var; // declared as static to silence valgrind's memory leak detection
 #endif
 #ifdef USEMPI
-    var.mpi = &mpi;
+    var.mpi = &*mpi;
 #endif
     init_var(param, var);
 
-    var.output = new Output(param, build, cpu, dev, manifest, var.func_time.start_time,
+    var.output = new Output(param, records, build, cpu, dev, manifest, var.func_time.start_time,
                   (param.sim.is_restarting) ? param.sim.restarting_from_frame : 0);
 
     MonitorCheckpoint monitor_checkpoint_state;  // filled by restart()
+    std::cout << '\n';   // the start report above, "Initializing mesh and field data..." below
     if (! param.sim.is_restarting) {
         init(param, var);
         var.info_display_next_step = param.sim.info_display_step_interval;
@@ -1831,7 +1840,7 @@ int main(int argc, const char* argv[])
 #endif
 
 #ifdef USEMPI
-    mpi.attach(var);
+    mpi->attach(var);
 #endif
     // Publish and monitor the accepted initial state, not the pre-equilibrium
     // candidate. The first checkpoint therefore records initialization as done.
@@ -2188,7 +2197,7 @@ int main(int argc, const char* argv[])
     write_manifest_end(param, manifest, var, var.steps - first_step,
                        duration_ns, init_time, computation_time, peak_rss_gib);
 #ifdef USEMPI
-    mpi.report();
+    mpi->report();
 #endif
     return 0;
     } catch (const std::bad_alloc&) {

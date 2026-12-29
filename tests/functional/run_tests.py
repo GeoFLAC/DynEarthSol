@@ -89,6 +89,8 @@ TESTS = [
         --jobs 1 --restarts-only --set sim.has_output_during_remeshing=yes'''),
     ('2', 'frame layout, the virtual columns in DES and 2vtk.py and the array groups',
      'python3 frame_layout.py {exe} 2d-ep-irregular.cfg {out}'),
+    # The cfg, the defaults and the build block that each frame stores.
+    ('23', 'records of each frame: cfg, defaults and build', 'python3 check_frame_cfg.py {exe} {out}'),
     ('2', 'frames at the end of a run and after a restart between mesh checks',
      'python3 run_end_frames.py {exe} 2d-ep-irregular.cfg {out}'),
     ('2', 'explicit and GVS restart continuation', 'python3 check_remesh_restart.py {exe} {out}'),

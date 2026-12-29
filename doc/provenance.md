@@ -134,6 +134,134 @@ h5dump -A -g /provenance <model>.save.000000.vtkhdf
 estimate. The static host inventory (physical, performance and efficiency cores, free memory at
 start) is in the `.manifest` only.
 
+### The cfg, the defaults and the build
+
+Three text datasets of `/provenance` hold what made the frame:
+
+| Dataset | What it holds |
+|---|---|
+| `cfg` | the input file of the run, byte for byte, comments included; for a restart leg, the merged cfg (below) |
+| `defaults` | the default of every key of the executable, one `section.key = value` line each, sorted; a key without a default is its name alone |
+| `build` | the executable's `build.snapshot` block |
+
+Read one without a DES tool:
+
+```bash
+h5dump -d /provenance/cfg -b -o run.cfg <model>.save.000000.vtkhdf
+```
+
+* Numbers in `defaults` have the fewest digits (6 to 17) that read back to the value; a bool is `0`
+  or `1`.
+* A record is in the frame only, not in a marker file (`sim.has_separate_marker_file`).
+
+A restart prints one block after the cfg check and before the `[build]` report. It names the
+frame and both build revisions, then each key whose value differs from the parent's cfg, then each
+default that differs between the frame's executable and this one:
+
+```
+Warning: control.key_a takes this build's default 1e-10; result:12 ran with 1e-12. Set it in the cfg to keep 1e-12.
+[restart][frame] result:12, written by v2.0.2-960-g<hash>; this executable is v2.0.2-971-g<hash>
+[restart][cfg] sim.max_time_in_yr = 4e6  (was 2e6)
+[restart][cfg] mesh.min_quality = 0.5  (was the default 0.4)
+[restart][cfg] control.damping_factor = the default 0.8  (was 0.3)
+[restart][cfg] sim.key_e: retired in this build  (was 7)
+[restart][defaults] changed, in effect: control.key_a  1e-12 -> 1e-10
+[restart][defaults] changed, set in cfg: mesh.key_b  0.01 -> 0.05
+[restart][defaults] changed, set in the parent's cfg: control.key_f  0.7 -> 0.8
+[restart][defaults] new: sim.key_d = 0
+[restart][defaults] retired: mat.key_c  (was 3)
+```
+
+* `[restart][cfg]`, with and without `is_inheriting_frame_cfg`: a changed value; a key that the
+  parent's cfg did not set, with the default that the parent used; a key that a full cfg drops, with
+  the default that the run now takes; a key of the parent's cfg that this build retired.
+* "Set in cfg": the input file of the restart sets the key. "In effect": neither the input file
+  nor the parent's cfg sets it, so the run takes another value than the parent did. This kind
+  changes the run, so it comes first, and each such key also gets a `Warning:` line on stderr,
+  with the warnings of the cfg check. "Set in the parent's cfg": the parent did not use its
+  default; the `[restart][cfg]` line gives the value now.
+* Equal lists print no `[restart][defaults]` line. A frame of restart revision 5.4 or earlier holds
+  no records, and one that `utils/convert_checkpoint.py` converted holds empty ones: the restart
+  prints no block.
+* `defaults` holds the declared defaults only. A default that DES resolves from other keys at
+  start (`mat.porosity`, `mat.biot_coeff`, ...) is not compared.
+
+### A restart from the stored cfg
+
+With `sim.is_inheriting_frame_cfg = yes` the stored cfg is the base of the restart, and a key of the
+input file replaces the stored one:
+
+```ini
+[sim]
+is_restarting = yes
+is_inheriting_frame_cfg = yes
+restarting_from_modelname = result
+restarting_from_frame = 12
+max_time_in_yr = 4e6   # 4 Myr
+```
+
+The block above lists each key that the file replaced, as `[restart][cfg]` lines. A frame of restart
+revision 5.4 or earlier, or a converted one, holds no cfg: restart with a full cfg.
+
+The frames of a restart leg store the merged cfg, with and without `is_inheriting_frame_cfg`, so
+that the cfg shows the history of the run:
+
+```ini
+# The description of the first run.
+# ---- restart from result:12 ----
+# The description of the restart.
+[sim]
+# max_time_in_yr was 2e6 in result:12 # 2 Myr
+max_time_in_yr = 4e6   # 4 Myr
+```
+
+* The comment block at the top of each leg's cfg stays, below a line that names the parent frame.
+* A key that the leg changes keeps the parent's line above it as a note, `# <key> was <value> in
+  <model>:<frame>`, with the parent's comment. A key that the parent did not set has its default
+  as the old value. Values compare as values: `4e6` and `4000000` give no note.
+* A key that a full cfg drops: `# <key> = <value> in <model>:<frame>, now the default <default>`;
+  a key that this build retired: `..., retired in this build`.
+* The notes of earlier legs stay. `is_restarting` and `restarting_from_*` get no note, and
+  `is_inheriting_frame_cfg` is not stored.
+* Without `is_inheriting_frame_cfg`, the input file is the base and its layout and comments stay;
+  with it, the stored cfg is the base.
+
+### Restore the cfg of a frame
+
+```bash
+python utils/recreate_cfg.py <model>.save.000012.vtkhdf -o run.cfg    # without -o: to the screen
+```
+
+The tool (h5py) writes the stored cfg below a header:
+
+```ini
+# ==== restored by utils/recreate_cfg.py from result.save.000012.vtkhdf (written 2026-12-28T10:02:11-06:00 CST) ====
+# Restart: no
+#
+# Executable: DynEarthSol v2.0.2-1330-g<hash>, clean, branch master
+#   git clone https://github.com/GeoFLAC/DynEarthSol.git && cd DynEarthSol
+#   git checkout <hash>
+#   make ndims=2 opt=2 openmp=1
+# Toolchain:  compiler=Apple LLVM 21.0.0 (clang-2100.5.3.3) target=arm64-darwin
+# Libraries:  hdf5=2.1.0(brew) openmp=202011(brew) libcxx=220106(toolchain) cli11=2.7.2(vendored)
+# Compile:    -O2 -std=c++17 -g -Xpreprocessor -fopenmp   Defines: -DGPP1X -DSOA
+# Ran on:     macos-26.6, Apple M3 Max, omp_threads=6, CPU kernel
+# Input files that this cfg sets (not stored): rifting-2d.poly
+# ==== end of the recreate_cfg.py header ====
+```
+
+* A build from a changed tree gets a warning line with the `code_dirty` counts: the revision alone
+  does not rebuild it.
+* The list of input files holds the files that the cfg sets: a file that the run reads through a
+  default (`mesh.poly_filename = mesh.poly`) is not listed.
+* The cfg of a restart leg is a restart cfg: `Restart:` names the frame that its rerun needs.
+* A header that an earlier restore wrote, and that a rerun stored, is replaced: a cfg restored twice
+  has one header.
+* The tool does not read `defaults`. A fresh rerun on another revision takes that revision's
+  defaults without a word: compare the frame's `defaults` with the executable's first
+  (`h5dump -d /provenance/defaults -b -o defaults.txt` on a frame of each).
+* Not promised: the same bits on another machine, compiler or thread count. The header names them.
+
 ### Health over the run
 
 Each frame also samples the run and the machine at its write, so a run's frames form a time

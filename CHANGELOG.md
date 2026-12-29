@@ -461,6 +461,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A `git worktree`, or a clone of a local path, takes the submodules from
   there, so `make` needs no network. If GitHub does not answer, `make` stops
   after 30 seconds ([#272]).
+- Every frame holds the cfg of its run (for a restart, merged with the
+  parent's, with a note for each changed key), the default of every key and
+  the build block. A restart prints each key that differs from the parent's
+  cfg and each default that differs between the two builds, with a warning
+  for a changed default that the run now takes. `utils/recreate_cfg.py`
+  restores the cfg of a frame; `doc/provenance.md` describes the records
+  ([#273]).
+- Optional `sim.is_inheriting_frame_cfg` (default no): a restart cfg of a few
+  lines takes the cfg stored in the frame and changes only the keys it sets
+  ([#273]).
 
 ### Changed
 
@@ -500,6 +510,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - **Breaking.** Frames of runs with rate-and-state friction hold the earthquake
   in progress, and the revision of all frames is now 5.4. Earlier frames of such
   runs restart only after `utils/convert_checkpoint.py` ([#259]).
+- **Breaking.** Frames hold the cfg, defaults and build records, and their
+  revision is 5.5. Frames of 5.4 or earlier restart as before, without the
+  comparison of defaults and without `sim.is_inheriting_frame_cfg` ([#273]).
 - **Breaking.** A restart with GoSPL stops with exit 22 after its first
   coupling, and after step 0 from a frame that does not record the coupling (of
   an earlier revision, or of a run without GoSPL).
