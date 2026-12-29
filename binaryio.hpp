@@ -18,12 +18,17 @@
 #define FILE_REVISION 5
 // Revision of the data that a restart reads, within one FILE_REVISION: each file's
 // "restart_revision" attribute, which only a restart checks. Bump it when a restart reads a
-// new record, or another meaning from one; a new FILE_REVISION sets it back to 0.
+// new record, or another meaning from one, but not for a record that only an optional feature
+// writes and whose absence means that it was off; a new FILE_REVISION sets it back to 0.
 // 1: max_surf_vel; a top element's volume_old carries the growth by the surface move.
 // 2: side wall support reference.
 // 3: mixture version and the mixed-frame pore coordinate.
 // 4: the earthquake tracker of a run with rate-and-state friction; the coupling of one with GoSPL.
-#define RESTART_REVISION 4
+// 5: the cfg, defaults and build texts of /provenance.
+#define RESTART_REVISION 5
+// The first restart revision whose frames hold the cfg, defaults and build texts of /provenance:
+// a restart reads them (get_input_parameters()) from a frame of this revision on.
+#define RECORDS_RESTART_REVISION 5
 // A file of an earlier restart revision opens too: restart() reads it or refuses it
 // (missing_records in dynearthsol.cxx).
 // utils/convert_checkpoint.py holds both for the Python tools and tests; a bump goes there too,
@@ -40,6 +45,7 @@ class HDF5Output
 {
 private:
     hid_t file_id = -1;
+    const std::string file_name;
     const int compression_level;
     long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
@@ -59,6 +65,8 @@ private:
     std::string dataset_path(Group group, hsize_t len, const std::string& name) const;
     std::string root_name(const char *name) const;
 
+    void write_and_close(hid_t dset_id, hid_t type, const void *data, const std::string& path);
+    void write_compressed(const std::string& path, hid_t space_id, hid_t type, const void *data);
     template <typename T>
     void write_dataset(const std::vector<T>& A, const char *name, hsize_t len, Group group);
     template <typename T, int N>
@@ -70,6 +78,7 @@ public:
     HDF5Output(const char *filename, const int hdf5_compression_level,
                const bool rename_if_exists=false);
     ~HDF5Output();
+    void close();   // ends the run if the file is not completely on disk
 
     // While one lives, the arrays written go to the file's /Checkpoint group, outside /VTKHDF,
     // so ParaView does not list the restart state; each keeps its root name for the readers. A
@@ -137,6 +146,9 @@ public:
                               const DeviceInfo& dev, const std::string& restart_from,
                               double& peak_rss_gib);
 
+    // A text as one fixed-length string dataset, for h5dump -b to return byte for byte.
+    void write_text(const std::string& path, const std::string& text);
+
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& src_space_id, hid_t& dtype_id);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len);
     void create_virtual_dataset(const std::string& src_name, const std::string& dest_name, hid_t& space_id, hid_t& dtype_id, hsize_t len, int N);
@@ -166,6 +178,8 @@ public:
     int restart_revision() const { return restart_revision_; }
 
     bool has_array(const char *name) const;
+    // The text of a string dataset that HDF5Output::write_text() wrote, without the NULs that pad it.
+    std::string read_text(const char *name);
     // Adds the names at the root of the file, which has one for every array and scalar.
     void add_names(std::set<std::string>& names) const;
     // Whether read_scalar() or read_array() read name; has_array() alone does not count.

@@ -26,16 +26,17 @@
 
 namespace {
 
-// Merge duplicate facets (same node set) into one entry, OR-ing their refs. MMG emits each facet
-// of a REQUIRED element as an extra ref=0 copy; fed back, MMG keeps one copy at random, and when
-// the ref=0 copy wins, nodes inserted on that facet get bcflag 0 and flatten_* never restores them
-// (sagging bottom). Refs are BOUND* bitmasks and distinct facets never share a node set, so the
-// OR-merge keeps the exact constraint set with a deterministic ref.
-void dedup_facets(int &nseg, std::vector<int> &seg, std::vector<int> &segflag)
+// Keep the boundary facets (ref != 0, a BOUND* bitmask), each once with the OR of the refs of its
+// copies. A ref=0 facet is interior: MMG2D returns an edge of a REQUIRED triangle once per
+// adjoining triangle, and an initial mesh can have internal segments. MMG needs none as a
+// constraint, and var.segment must hold none
+// (collapse_short_boundary_segments_2d, check_mesh_tangle, mmg_adapt's 2D req_edges).
+void keep_boundary_facets(int &nseg, std::vector<int> &seg, std::vector<int> &segflag)
 {
     std::map<std::array<int, NODES_PER_FACET>, int> first_at;   // facet key -> surviving index
     int ns = 0;
     for (int s = 0; s < nseg; ++s) {
+        if (segflag[s] == 0) continue;
         std::array<int, NODES_PER_FACET> key;
         for (int k = 0; k < NODES_PER_FACET; ++k) key[k] = seg[(std::size_t)s*NODES_PER_FACET + k];
         std::sort(key.begin(), key.end());
@@ -45,26 +46,6 @@ void dedup_facets(int &nseg, std::vector<int> &seg, std::vector<int> &segflag)
             continue;
         }
         first_at[key] = ns;
-        for (int k = 0; k < NODES_PER_FACET; ++k)
-            seg[(std::size_t)ns*NODES_PER_FACET + k] = seg[(std::size_t)s*NODES_PER_FACET + k];
-        segflag[ns] = segflag[s];
-        ++ns;
-    }
-    nseg = ns;
-    seg.resize((std::size_t)ns * NODES_PER_FACET);
-    segflag.resize(ns);
-}
-
-// Drop ref=0 facets. After dedup_facets every boundary facet carries a BOUND* ref, so a ref=0 facet
-// is interior: a required element's echo, an edge between two references, or an internal segment
-// of the initial mesh. MMG needs none as a constraint (elem_ref gives it the edges between two
-// references), so this never changes what MMG builds. It keeps var.segment boundary-only, as
-// collapse_short_boundary_segments_2d, check_mesh_tangle and mmg_adapt's 2D req_edges need.
-void drop_unflagged_facets(int &nseg, std::vector<int> &seg, std::vector<int> &segflag)
-{
-    int ns = 0;
-    for (int s = 0; s < nseg; ++s) {
-        if (segflag[s] == 0) continue;
         for (int k = 0; k < NODES_PER_FACET; ++k)
             seg[(std::size_t)ns*NODES_PER_FACET + k] = seg[(std::size_t)s*NODES_PER_FACET + k];
         segflag[ns] = segflag[s];
@@ -158,8 +139,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     // side sets can arrive twice with different refs (a collapse before MMG keeps only the first:
     // rebuild_collapsed_segments); Triangle/TetGen never repeat a facet.
     int nseg_in = in.nseg;
-    dedup_facets(nseg_in, seg1, segref);
-    drop_unflagged_facets(nseg_in, seg1, segref);   // initial-mesh internal segments
+    keep_boundary_facets(nseg_in, seg1, segref);
     for (int &v : seg1) ++v;
 
     // The metric handed to MMG: the caller's, adjusted by apply_required_edge_size.
@@ -245,9 +225,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
         MMG_OK(MMG3D_Get_triangle(mmgMesh, &s[0], &s[1], &s[2], &out.segflag[i], nullptr));
         for (int j = 0; j < NODES_PER_FACET; ++j) s[j] -= 1;
     }
-    // MMG's ref=0 echoes of required-element facets (dedup_facets, drop_unflagged_facets)
-    dedup_facets(out.nseg, out.seg, out.segflag);
-    drop_unflagged_facets(out.nseg, out.seg, out.segflag);
+    keep_boundary_facets(out.nseg, out.seg, out.segflag);
 
     MMG3D_Free_all(MMG5_ARG_start, MMG5_ARG_ppMesh, &mmgMesh,
                    MMG5_ARG_ppMet, &mmgSol, MMG5_ARG_end);
@@ -351,9 +329,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
         out.seg.resize((std::size_t)out.nseg * NODES_PER_FACET);
         out.segflag.resize(out.nseg);
     }
-    // MMG's ref=0 echoes and reference edges (dedup_facets, drop_unflagged_facets)
-    dedup_facets(out.nseg, out.seg, out.segflag);
-    drop_unflagged_facets(out.nseg, out.seg, out.segflag);
+    keep_boundary_facets(out.nseg, out.seg, out.segflag);
 
     MMG2D_Free_all(MMG5_ARG_start, MMG5_ARG_ppMesh, &mmgMesh,
                    MMG5_ARG_ppMet, &mmgSol, MMG5_ARG_end);
