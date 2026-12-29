@@ -30,7 +30,6 @@ on:
       - 'nanoflann'
       - 'knn-bvh'
       - '3x3-C/Makefile'
-      - 'utils/gen_*'
       - 'make/**'
       - '.github/workflows/compile.yml'
       - '.github/workflows/scripts/install-debian-deps.sh'

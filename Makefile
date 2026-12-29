@@ -914,8 +914,8 @@ $(foreach f,$(FEATURES),$(eval $(call FEATURE_STAMP_RULE,$(f))))
 ## plausible binary, so nothing here may risk it.
 FEATURE_DEPS = .feature-deps.$(ndims)d$(suffix).mk
 
-$(FEATURE_DEPS): $(SRCS) $(INCS) utils/gen_feature_deps.py
-	@python3 utils/gen_feature_deps.py \
+$(FEATURE_DEPS): $(SRCS) $(INCS) make/gen_feature_deps.py
+	@python3 make/gen_feature_deps.py \
 		--obj-suffix .$(ndims)d$(suffix).o \
 		--stamp-prefix .build-flags- --stamp-suffix .$(ndims)d$(suffix) \
 		--sources $(SRCS) --headers $(INCS) -- $(FEATURES) > $@.tmp \
@@ -1190,7 +1190,7 @@ else
 endif
 
 ## The build identity: make derives the flag lists and exports them as DES_REV_*, and
-## utils/gen_build_revision.sh adds git, host and providers. Never list it in INCS.
+## make/gen_build_revision.sh adds git, host and providers. Never list it in INCS.
 comma := ,
 ## Flags as recorded: path- and define-free, ordered opt/codegen/language/debug/misc;
 ## -Xpreprocessor -fopenmp is glued with @ so the ranking keeps the pair (undone below).
@@ -1239,7 +1239,7 @@ export DES_REV_PREFIX_OPENMP = $(strip $(OPENMP_LIB_DIR))
 ## Exit 10: the header changed, so this variant's object compiled from it goes; another
 ## variant's is rebuilt by that variant's own build, which regenerates the header.
 build_revision.hpp: FORCE
-	@sh utils/gen_build_revision.sh $@; \
+	@sh make/gen_build_revision.sh $@; \
 	case $$? in \
 	    0) ;; \
 	    10) rm -f runtime_info.$(ndims)d$(suffix).o ;; \

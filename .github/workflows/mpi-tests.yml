@@ -27,7 +27,6 @@ on:
       - 'nanoflann'
       - 'knn-bvh'
       - '3x3-C/Makefile'
-      - 'utils/gen_*'
       - 'make/**'
       - 'tests/functional/mpi/**'
       - 'tests/functional/check_field_table.py'
