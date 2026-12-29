@@ -836,6 +836,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A remesh takes less time, most of all in 3D: with 197k elements 0.6 instead
   of 5.7 s on an RTX A5000, and 8 instead of 19 s on 8 CPU threads
   ([#268]).
+- OpenACC builds fill sedimentary basins (`control.surface_process_option =
+  102`) and change the phases of subduction (`mat.phase_change_option = 3`) on
+  the GPU, which shortens a step of a rift basin with 96k elements to a third.
+  With option 102 the log no longer prints a `dt_next` line each time a basin
+  fills to the top, and the sedimentation report names only the first basin
+  that each source fills ([#265]).
 
 ### Fixed
 
@@ -1651,10 +1657,35 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
 [#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
+[#243]: https://github.com/GeoFLAC/DynEarthSol/pull/243
+[#244]: https://github.com/GeoFLAC/DynEarthSol/pull/244
+[#245]: https://github.com/GeoFLAC/DynEarthSol/pull/245
+[#246]: https://github.com/GeoFLAC/DynEarthSol/pull/246
+[#247]: https://github.com/GeoFLAC/DynEarthSol/pull/247
+[#248]: https://github.com/GeoFLAC/DynEarthSol/pull/248
+[#249]: https://github.com/GeoFLAC/DynEarthSol/pull/249
+[#250]: https://github.com/GeoFLAC/DynEarthSol/pull/250
+[#251]: https://github.com/GeoFLAC/DynEarthSol/pull/251
+[#252]: https://github.com/GeoFLAC/DynEarthSol/pull/252
+[#253]: https://github.com/GeoFLAC/DynEarthSol/pull/253
+[#254]: https://github.com/GeoFLAC/DynEarthSol/pull/254
+[#255]: https://github.com/GeoFLAC/DynEarthSol/pull/255
+[#256]: https://github.com/GeoFLAC/DynEarthSol/pull/256
+[#257]: https://github.com/GeoFLAC/DynEarthSol/pull/257
 [#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
 [#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
+[#260]: https://github.com/GeoFLAC/DynEarthSol/pull/260
+[#261]: https://github.com/GeoFLAC/DynEarthSol/pull/261
+[#262]: https://github.com/GeoFLAC/DynEarthSol/pull/262
+[#263]: https://github.com/GeoFLAC/DynEarthSol/pull/263
 [#264]: https://github.com/GeoFLAC/DynEarthSol/pull/264
+[#265]: https://github.com/GeoFLAC/DynEarthSol/pull/265
+[#266]: https://github.com/GeoFLAC/DynEarthSol/pull/266
+[#267]: https://github.com/GeoFLAC/DynEarthSol/pull/267
 [#268]: https://github.com/GeoFLAC/DynEarthSol/pull/268
+[#269]: https://github.com/GeoFLAC/DynEarthSol/pull/269
+[#270]: https://github.com/GeoFLAC/DynEarthSol/pull/270
+[#271]: https://github.com/GeoFLAC/DynEarthSol/pull/271
 [#272]: https://github.com/GeoFLAC/DynEarthSol/pull/272
 <!-- #273 to #350 are here in advance: pull requests that each add a line here conflict.
      GitHub sends a /pull/ link to the issue if the number is one. -->

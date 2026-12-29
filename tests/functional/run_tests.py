@@ -100,6 +100,7 @@ TESTS = [
     ('23', 'conservative temperature remapping', 'python3 check_temperature_remap.py {exe} {exe} {out} --ndims {nd}'),
     ('23', 'deposition', 'python3 check_material_surface.py {exe} {out} --ndims {nd}'),
     ('23', 'phase change', 'python3 check_material_phase_change.py {exe} {out} --ndims {nd}'),
+    ('2', 'serpentinite above wet crust', 'python3 check_serpentinization.py {exe} {out}'),
     ('23', 'conservative scalar remapping', 'python3 check_plastic_strain_remap.py {exe} {exe} {out} --ndims {nd}'),
     *(('23', f'stress remapping: {case}', 'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case ' + case)
       for case in ('yield-affine', 'fully-prescribed')),
@@ -141,6 +142,8 @@ TESTS = [
      'python3 surface_volume/check_surface_volume.py {exe}'),
     ('2', 'markers after a restart with another mesh check interval',
      'python3 surface_volume/check_restart_markers.py {exe} {out}'),
+    ('2', 'sediment in the basins of random surfaces',
+     'python3 surface_volume/check_basin_filling.py {exe} {out}'),
     ('23', "markers under a surface process of the user's own", 'python3 surface_volume/check_own_process.py --ndims {nd}'),
     ('23', 'exact flow through a restored Winkler bottom',
      'python3 bottom_restore/check_bottom_restore.py {exe} {out} --ndims {nd}'),

@@ -906,32 +906,6 @@ void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, double 
 }
 
 
-void MarkerSet::get_ZPT(const Param& param, const Variables& var, int m, const SurfaceTopo& topo,
-                        double &Z, double &P, double &T, double (&xzeff)[NDIMS]) const {
-        T = 0;
-        double p[NDIMS] = {0};
-        ConstShapefnAccessor eta = (*_eta)[m];
-        ConstConnAccessor conn = (*var.connectivity)[(*_elem)[m]];
-        for (int i=0; i<NODES_PER_ELEM; ++i) {
-            for (int d=0; d<NDIMS; ++d)
-                p[d] += (*var.coord)[conn[i]][d] * eta[i];
-            T += (*var.temperature)[conn[i]] * eta[i];
-        }
-        Z = topo.zeff(p);
-        if (param.mat.phase_change_pressure_option == 1)
-            // At the depth the rules read, max(0, -Z): a marker above the surface reads no rock. The
-            // water above the local surface weighs in full, as that depth is columnar.
-            P = ref_pressure(param, std::min(0.0, Z)) + loading_water_pressure(param, topo.elev(p));
-        else
-            // The element's mean stress, compression positive.
-            P = -mean_normal_stress((*var.stress)[(*_elem)[m]],
-                                    param.mat.is_plane_strain ? &(*var.stressyy)[(*_elem)[m]]
-                                                              : nullptr);
-        for (int d=0; d<NDIMS-1; ++d) xzeff[d] = p[d];
-        xzeff[NDIMS-1] = Z;
-}
-
-
 void MarkerSet::calculate_marker_coord(const Variables &var, array_t &points) const {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
 

@@ -358,6 +358,8 @@ constexpr int slow_updates_interval = 10;
  F(surfinfo.diff_ratio_marine,  derived("create_surface_info", INIT, KEPT),                                ALWAYS,                                "") \
  F(surfinfo.total_dx,           scratch(STEP, RESET),                                                      ALWAYS,                                "") \
  F(surfinfo.total_slope,        scratch(STEP, RESET),                                                      ALWAYS,                                "") \
+ F(surfinfo.basin_work,         scratch(SURFACE, RESET),                                                   ALWAYS,                                "") \
+ F(surfinfo.basin_report,       scratch(SURFACE, RESET),                                                   ALWAYS,                                "") \
  /* scratch */ \
  F(old_temperature,             scratch(STEP, RESET),                                                      var.old_temperature,                   "") \
  F(ntmp,                        scratch(STEP, RESET),                                                      ALWAYS,                                "") \
