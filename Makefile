@@ -305,7 +305,7 @@ endif
 ## (Usually you won't need to modify anything below)
 ########################################################################
 
-## MMG, built from the mmg submodule by `prepare`.
+## MMG, built from the mmg submodule by make/build_mmg.sh.
 # path to MMG3D header files
 MMG_INCLUDE = ./mmg/build/include
 
@@ -1106,42 +1106,7 @@ ifeq ($(openacc), 1)
 	@sh make/get_submodule.sh $(KNN_BVH_DIR)/lbvh lbvh/bvh.cuh openacc=1
 endif
 	@sh make/get_submodule.sh mmg CMakeLists.txt DES
-
-	@# An mmg/build configured at another path (a mounted or copied tree) holds
-	@# another host's objects: rebuild it. -ef compares directories, not strings,
-	@# so a path reached through a symlink (macOS /tmp) still matches.
-	@if [ -f mmg/build/CMakeCache.txt ]; then \
-		cached=$$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' mmg/build/CMakeCache.txt); \
-		if [ ! "$$cached" -ef mmg/build ]; then \
-			echo "   MMG was configured in $$cached, not here; rebuilding it..."; \
-			rm -rf mmg/build; \
-		fi; \
-	fi
-	@mkdir -p mmg/build
-	@# MMG is C, so CFLAGS is what reaches its objects -- and cmake caches CMAKE_C_FLAGS
-	@# from the environment on the FIRST configure, so an exported one is baked in.
-	@# MMG's optional SCOTCH, Elas and VTK stay off: cmake would take whichever the
-	@# environment offers (the gospl env's VTK stops the configure), and DES links
-	@# none of them. A cache without a Makefile is another generator's (CMAKE_GENERATOR)
-	@# or a failed configure's, and cmake will not change a cached generator: it goes.
-	@if [ ! -f "mmg/build/Makefile" ]; then \
-		command -v cmake >/dev/null || { \
-			echo "Missing: cmake, which configures the mmg submodule."; \
-			echo "         Install: brew install cmake (macOS), apt install cmake (Debian/Ubuntu)"; \
-			exit 1; }; \
-		echo "   Configuring MMG..."; \
-		cd mmg/build && rm -f CMakeCache.txt && CFLAGS="" CXXFLAGS="" LDFLAGS="" \
-		  cmake -G "Unix Makefiles" -DCMAKE_C_COMPILER="$(MMG_CC)" -DCMAKE_CXX_COMPILER="$(MMG_CXX)" \
-		        -DUSE_SCOTCH=OFF -DUSE_ELAS=OFF -DUSE_VTK=OFF ..; \
-	fi
-	@# The revision IN the archive, stamped only when it is built: the archive is reused
-	@# while the checkout drifts, and one built without a stamp claims no revision. It builds
-	@# only the two archives DES links, together, so that the one stamp names both.
-	@if [ ! -f "$(MMG_LIB)" ]; then \
-		rm -f mmg/build/.mmg-rev; \
-		$(MAKE) -C mmg/build libmmg2d_a libmmg3d_a && { git -C mmg describe --always --dirty \
-		  > mmg/build/.mmg-rev 2>/dev/null || rm -f mmg/build/.mmg-rev; }; \
-	fi
+	@MMG_LIB="$(MMG_LIB)" MMG_CC="$(MMG_CC)" MMG_CXX="$(MMG_CXX)" MAKE="$(MAKE)" sh make/build_mmg.sh
 
 build: $(EXE) tetgen/tetgen triangle/triangle take-snapshot
 
