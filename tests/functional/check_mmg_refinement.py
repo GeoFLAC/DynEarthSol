@@ -106,7 +106,7 @@ def check_output_volume_margin(exe, out, ndims):
     cfg = anomaly(ndims)
     mesh = cfg['mesh']
     mesh.update(mmg_refinement_criteria='[temperature-difference]',
-                mmg_repair_output='yes', mmg_recover_altitude='yes',
+                repair_after_mmg='yes', mmg_recover_altitude='yes',
                 smallest_size='.35' if ndims == 2 else '.02',
                 mmg_remesh_defensive_tiny_ratio='1.5')
     cfg['control']['has_thermal_diffusion'] = 'yes'
@@ -135,7 +135,7 @@ def check_altitude_recovery(exe, out, ndims):
     cfg = anomaly(ndims)
     cfg['sim']['max_steps'] = '2'
     cfg['mesh'].update(mmg_refinement_criteria='[temperature-difference]',
-                       mmg_repair_output='yes', smallest_size='.01')
+                       repair_after_mmg='yes', smallest_size='.01')
     cfg['control']['has_thermal_diffusion'] = 'yes'
     cfg['mat'].update(therm_cond='[0]', heat_capacity='[1000]')
 

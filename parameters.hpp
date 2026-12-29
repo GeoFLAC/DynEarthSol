@@ -215,7 +215,7 @@ struct Mesh {
     bool conservative_temperature_remap;
     bool conservative_mass_remap;
     bool mmg_local_repair;
-    bool mmg_repair_output;
+    bool repair_after_mmg;
     bool mmg_recover_altitude;
     bool force_balanced_stress_remap;
     int remesh_bottom_material;
