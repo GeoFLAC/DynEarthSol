@@ -21,6 +21,9 @@ def check_case(parent, candidate, folder, dim, case):
     saturated = case == 'saturated'
     if case == 'discontinuous' or saturated:
         cfg['mesh']['resolution'] = '.33'
+    elif case == 'uniform':
+        # Some points of the new elements then lie in none of the 4 old elements nearest to them.
+        cfg['mesh']['resolution'] = '.1' if dim == 2 else '.5'
     cfg['control'].update(gravity='0', fixed_dt='.001', has_PT='false',
                           has_hydraulic_diffusion='false', has_thermal_diffusion='false')
     cfg['ic'].update(weakzone_option='0', has_body_force_adjustment='false')
@@ -130,6 +133,8 @@ def check_case(parent, candidate, folder, dim, case):
             measures.append(float(volumes.sum()))
             counts.append(len(cells))
             snapshots.extend((x, cells))
+        if case == 'uniform':
+            np.testing.assert_allclose(values, strain[0], rtol=0, atol=1e-12)
         assert not np.array_equal(snapshots[0], snapshots[2])
         meshes.append(snapshots)
         np.testing.assert_allclose(measures, [1., 1. + volume_change], rtol=0, atol=1e-10)

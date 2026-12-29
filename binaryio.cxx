@@ -3,6 +3,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
+
+#include <zlib.h>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -88,7 +91,7 @@ void rename_to_old_backup(const char *filename) {
 
 HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
                        const bool rename_if_exists)
-    : compression_level(hdf5_compression_level)
+    : file_name(filename), compression_level(hdf5_compression_level)
 {
     if (rename_if_exists) rename_to_old_backup(filename);
 
@@ -110,14 +113,39 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
     write_header();
 }
 
+// End the run after a failed write of a file or of one array in it, as on a full disk.
+[[noreturn]] static void die_writing(const std::string& file, const std::string& array = "")
+{
+    // The exit handler of HDF5 1.10 closes the failed file again and crashes. This one runs before it.
+    std::atexit([] {
+        std::cout.flush();
+        std::fflush(nullptr);
+        std::_Exit(EXIT_IO_RW);
+    });
+    die_error(EXIT_IO_RW, "Writing ", array.empty() ? "" : "'" + array + "' in ", "'", file, "' failed.");
+}
+
 HDF5Output::~HDF5Output()
+{
+    close();
+}
+
+void HDF5Output::close()
 {
     PROFILE_RANGE(__FUNCTION__);
     if (file_id >= 0) {
-        H5Fflush(file_id, H5F_SCOPE_GLOBAL);
-        H5Fclose(file_id);
+        // HDF5 holds data and metadata back until here, so a full disk can show only now.
+        const bool flushed = H5Fflush(file_id, H5F_SCOPE_GLOBAL) >= 0;
+        if (H5Fclose(file_id) < 0 || !flushed) die_writing(file_name);
         file_id = -1;
     }
+}
+
+// Write data to the new dataset at path and close it: HDF5 can hold data back until the close.
+void HDF5Output::write_and_close(hid_t dset_id, hid_t type, const void *data, const std::string& path)
+{
+    if (dset_id < 0 || H5Dwrite(dset_id, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, data) < 0 || H5Dclose(dset_id) < 0)
+        die_writing(file_name, path);
 }
 
 // Create a group with link creation order tracking (required by VTKHDF Assembly trees)
@@ -194,6 +222,24 @@ void HDF5Output::write_run_provenance(const BuildInfo& build, const CpuInfo& cpu
     AttrSink sink = {*this, g};
     provenance_fields(sink, build, cpu, dev, restart_from, peak_rss_gib);
     H5Gclose(g);
+}
+
+
+// NUL padded. In the object header (compact) while it fits: the limit is 64 KiB less the header,
+// 65 531 bytes measured with HDF5 2.0.0; the margin to 64 000 is for other versions (untuned).
+void HDF5Output::write_text(const std::string& path, const std::string& text)
+{
+    const hid_t type = H5Tcopy(H5T_C_S1);
+    H5Tset_size(type, text.size());
+    H5Tset_strpad(type, H5T_STR_NULLPAD);
+    const hid_t space = H5Screate(H5S_SCALAR);
+    const hid_t dcpl = H5Pcreate(H5P_DATASET_CREATE);
+    H5Pset_layout(dcpl, text.size() < 64000 ? H5D_COMPACT : H5D_CONTIGUOUS);
+    const hid_t dset = H5Dcreate2(file_id, path.c_str(), type, space, H5P_DEFAULT, dcpl, H5P_DEFAULT);
+    H5Pclose(dcpl);
+    write_and_close(dset, type, text.data(), path);
+    H5Sclose(space);
+    H5Tclose(type);
 }
 
 
@@ -303,11 +349,10 @@ void HDF5Output::write_fieldData(const T& A, const std::string& name)
     hid_t space_id = H5Screate_simple(1, &one, nullptr);
     hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, &A);
+    write_and_close(dset_id, dtype_id, &A, full_name);
 
     create_virtual_dataset(full_name, name, space_id, dtype_id);
 
-    H5Dclose(dset_id);
     H5Sclose(space_id);
 }
 
@@ -384,7 +429,7 @@ void HDF5Output::write_scalar(const T &A, const std::string& name)
     hid_t space_id = H5Screate_simple(1, &one, nullptr);
     hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
 
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, &A);
+    write_and_close(dset_id, dtype_id, &A, full_name);
 
     if (name != "NumberOfConnectivityIds") {
         std::string vis_name = name;
@@ -416,7 +461,6 @@ void HDF5Output::write_scalar(const T &A, const std::string& name)
             create_virtual_dataset(full_name, field_name, space_id, dtype_id); // Create in FieldData for ParaView
         }
     }
-    H5Dclose(dset_id);
     H5Sclose(space_id);
 }
 
@@ -469,6 +513,54 @@ std::string HDF5Output::group_path(Group group, hsize_t len)
     return group == Group::point ? "PointData/" : "CellData/";
 }
 
+// Creates the dataset path of the shape space_id, compressed by HDF5's shuffle and deflate filters,
+// and writes data to it. HDF5 runs the filters on one thread, so this does their work on all
+// threads, chunk by chunk, and gives HDF5 the finished chunks.
+void HDF5Output::write_compressed(const std::string& path, hid_t space_id, hid_t type, const void *data)
+{
+    hsize_t dims[2] = {0, 1};
+    const int rank = H5Sget_simple_extent_dims(space_id, dims, nullptr);
+    const hsize_t len = dims[0];
+    // Larger chunks compress little better, and an array then has too few of them for the threads.
+    const hsize_t chunk[2] = {std::min<hsize_t>(len, 2048), dims[1]};
+    const hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
+    if (len > 0) {   // an empty dataset cannot be chunked
+        H5Pset_chunk(dcpl_id, rank, chunk);
+        H5Pset_shuffle(dcpl_id);
+        H5Pset_deflate(dcpl_id, compression_level);
+    }
+    const hid_t dset_id = H5Dcreate2(file_id, path.c_str(), type, space_id, H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
+    if (dset_id < 0) die_writing(file_name, path);
+    H5Pclose(dcpl_id);
+    if (len > 0) {
+        const std::size_t value_size = H5Tget_size(type), values = chunk[0] * chunk[1], chunk_size = values * value_size;
+        const int nchunks = (len + chunk[0] - 1) / chunk[0], level = compression_level;
+        const std::size_t capacity = compressBound(chunk_size);
+        std::unique_ptr<Bytef[]> packed(new Bytef[nchunks * capacity]);   // not const: gcc 8 refuses that in shared()
+        std::vector<uLongf> packed_size(nchunks, capacity);
+        const Bytef *source = static_cast<const Bytef*>(data), *end = source + len * dims[1] * value_size;
+        int failed = 0;
+        #pragma omp parallel for default(none) schedule(dynamic) reduction(|:failed) \
+            shared(packed, packed_size, source, end) firstprivate(value_size, values, chunk_size, nchunks, level, capacity)
+        for (int c = 0; c < nchunks; ++c) {
+            std::vector<Bytef> shuffled(chunk_size);   // zero past the last row
+            const Bytef *from = source + c * chunk_size;
+            const std::size_t held = std::min<std::size_t>(values, (end - from) / value_size);
+            for (std::size_t b = 0; b < value_size; ++b)
+                for (std::size_t v = 0; v < held; ++v)
+                    shuffled[b * values + v] = from[v * value_size + b];
+            failed |= compress2(&packed[c * capacity], &packed_size[c], shuffled.data(), chunk_size, level) != Z_OK;
+        }
+        if (failed) die_error(EXIT_IO_RW, "Compressing '", path, "' for '", file_name, "' failed.");
+        for (int c = 0; c < nchunks; ++c) {
+            const hsize_t offset[2] = {c * chunk[0], 0};
+            if (H5Dwrite_chunk(dset_id, H5P_DEFAULT, 0, offset, packed_size[c], &packed[c * capacity]) < 0)
+                die_writing(file_name, path);
+        }
+    }
+    if (H5Dclose(dset_id) < 0) die_writing(file_name, path);
+}
+
 // 1D array
 template<typename T>
 void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_t len, Group group)
@@ -479,17 +571,7 @@ void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_
 
     hid_t dtype_id = H5Native<T>::id();
 
-    hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
-    if (len > 0) {   // an empty dataset cannot be chunked
-        hsize_t chunk_dim = (len < 1024 ? len : 1024);
-        H5Pset_chunk(dcpl_id, 1, &chunk_dim);
-        H5Pset_shuffle(dcpl_id);
-        H5Pset_deflate(dcpl_id, compression_level);
-    }
-
-    hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id,
-                        H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, A.data());
+    write_compressed(full_name, space_id, dtype_id, A.data());
 
     bool skip_virtual = (std::string(name) == "Offsets" || std::string(name) == "Types");
     if (kind == "marker" && std::string(name) == "Connectivity") skip_virtual = true;
@@ -502,8 +584,6 @@ void HDF5Output::write_dataset(const std::vector<T> &A, const char *name, hsize_
             create_virtual_dataset(full_name, name, space_id, dtype_id, len);
         }
     }
-    H5Dclose(dset_id);
-    H5Pclose(dcpl_id);
     H5Sclose(space_id);
 }
 
@@ -578,28 +658,12 @@ void HDF5Output::write_dataset(const Array2D<T, N>& A, const char *name, hsize_t
 
     hid_t dtype_id = H5Native<T>::id();
 
-    hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
-    if (len > 0) {   // an empty dataset cannot be chunked
-        hsize_t chunk_dims[2];
-        chunk_dims[0] = (len < 128 ? len : 128);
-        chunk_dims[1] = N;
-        H5Pset_chunk(dcpl_id, 2, chunk_dims);
-        H5Pset_shuffle(dcpl_id);
-        H5Pset_deflate(dcpl_id, compression_level);
-    }
-
-    hid_t dset_id = H5Dcreate2(file_id, full_name.c_str(), dtype_id, space_id,
-                        H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-
     static std::vector<T> buffer;
     A.pack_to(buffer, len);
-
-    H5Dwrite(dset_id, dtype_id, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data());
+    write_compressed(full_name, space_id, dtype_id, buffer.data());
 
     create_virtual_dataset(full_name, root_name(name), space_id, dtype_id, len, N);
 
-    H5Dclose(dset_id);
-    H5Pclose(dcpl_id);
     H5Sclose(space_id);
 }
 
@@ -642,22 +706,9 @@ void HDF5Output::write_vec3_dataset(const Array2D<double,NDIMS>& A, const char *
 
     hsize_t dims[2] = {len, NDIMS};
     hid_t space_id = H5Screate_simple(2, dims, nullptr);
-    hid_t dcpl_id = H5Pcreate(H5P_DATASET_CREATE);
-    if (len > 0) {   // an empty dataset cannot be chunked
-        hsize_t chunk_dims[2] = {len < 128 ? len : 128, NDIMS};
-        H5Pset_chunk(dcpl_id, 2, chunk_dims);
-        H5Pset_shuffle(dcpl_id);
-        H5Pset_deflate(dcpl_id, compression_level);
-    }
-    hid_t dset_id = H5Dcreate2(file_id, root.c_str(), H5T_NATIVE_DOUBLE, space_id,
-                               H5P_DEFAULT, dcpl_id, H5P_DEFAULT);
-    if (dset_id < 0) die_error(EXIT_IO_RW, "H5Dcreate2 failed for '", root, "'");
     std::vector<double> buffer;
     A.pack_to(buffer, len);
-    if (H5Dwrite(dset_id, H5T_NATIVE_DOUBLE, H5S_ALL, H5S_ALL, H5P_DEFAULT, buffer.data()) < 0)
-        die_error(EXIT_IO_RW, "H5Dwrite failed for '", root, "'");
-    H5Dclose(dset_id);
-    H5Pclose(dcpl_id);
+    write_compressed(root, space_id, H5T_NATIVE_DOUBLE, buffer.data());
 
     hsize_t vds_dims[2] = {len, VTK_VECTOR_SIZE};
     hid_t vds_space = H5Screate_simple(2, vds_dims, nullptr);
@@ -807,6 +858,23 @@ HDF5Input::~HDF5Input()
 bool HDF5Input::has_array(const char *name) const
 {
     return H5Lexists(file_id, name, H5P_DEFAULT) > 0;
+}
+
+std::string HDF5Input::read_text(const char *name)
+{
+    mark_read(name);
+    const hid_t dset = H5Dopen2(file_id, name, H5P_DEFAULT);
+    if (dset < 0) die_error(EXIT_IO_RESTART, "cannot open dataset: ", name);
+    const hid_t type = H5Dget_type(dset);
+    if (H5Tget_class(type) != H5T_STRING || H5Tis_variable_str(type) > 0)
+        die_error(EXIT_IO_RESTART, name, " is not a fixed-length string");
+    std::string text(H5Tget_size(type), '\0');
+    if (H5Dread(dset, type, H5S_ALL, H5S_ALL, H5P_DEFAULT, &text[0]) < 0)
+        die_error(EXIT_IO_RW, "failed to read dataset: ", name);
+    H5Tclose(type);
+    H5Dclose(dset);
+    text.erase(text.find_last_not_of('\0') + 1);
+    return text;
 }
 
 void HDF5Input::add_names(std::set<std::string>& names) const
