@@ -69,6 +69,31 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     return cfg
 
 
+def configure_local_linear_pressure(ndims):
+    """Build the small layered Darcy case used to exercise rank-local fine lists."""
+    cfg = read_config(ROOT / "tests/functional/pt_hydrostatic_equilibrium.cfg")
+    cfg["sim"].update(modelname="result", max_steps="1", max_time_in_yr="1e20",
+                      output_step_interval="1", output_time_interval_in_yr="1e20")
+    cfg["mesh"].update(resolution="0.15", smallest_size="0.15", largest_size="0.15",
+                       remeshing_option="0")
+    cfg["control"].update(has_PT="false", gravity="0", fixed_dt="0.02",
+                          has_thermal_diffusion="false", has_darcy_heat_advection="false",
+                          has_thermal_pressurization="false", has_moving_mesh="false",
+                          fluid_mass_option="0", has_poroelastic_pressure_feedback="false",
+                          local_time_stepping="true", hydraulic_dt_multiplier="1")
+    cfg["ic"].update(has_body_force_adjustment="false", weakzone_option="0",
+                     pore_pressure_option="2", pore_pressure_value="0", mattype_option="1",
+                     num_mattype_layers="2", layer_mattypes="[0, 1]",
+                     mattype_layer_depths="[0.5]", porosity_by_mattype="[0.25, 0.25]")
+    cfg["mat"].update(is_plane_strain=str(ndims == 2).lower(), num_materials="2",
+                      biot_coeff="[1]", hydraulic_perm="[1e-10, 1e-12]",
+                      fluid_bulk_modulus="1e7", fluid_visc="1e-3")
+    reset_boundaries(cfg["bc"], vbc="1", vbc_val="0", stress_bc="0", hbc="0")
+    cfg["bc"].update(hbc_x0="3", hbc_val_x0="-1e-7")
+    cfg["debug"] = {"dt": "true"}
+    return cfg
+
+
 def configure_duvaut_lions(ndims, steps, output_interval):
     """Lower cohesion so the remeshed example yields during a short run."""
     cfg = configure(ndims, True, 1000, steps=steps, output_interval=output_interval)
@@ -232,6 +257,20 @@ def compare_physical_hdf5(reference, current, frame, prefix="result", finite=Tru
         report = dict(frame=frame, bit_exact=not rounded, datasets=sorted(left), rounded=rounded)
         (current / f"full-compare-{frame}.json").write_text(json.dumps(report, indent=2) + "\n")
         return not rounded
+
+
+def compare_local_pressure_state(reference, current, frame):
+    """Compare checkpoint state and nodal pressure without mesh-quality diagnostics."""
+    import h5py
+    import numpy as np
+
+    # A tolerated node-sum rounding difference is recorded and returns False;
+    # an out-of-tolerance difference raises and fails this check.
+    compare_physical_hdf5(reference, current, frame, groups=("Checkpoint",), source_rate=1e-7)
+    name = f"result.save.{frame:06d}.vtkhdf"
+    with h5py.File(reference / name) as old, h5py.File(current / name) as new:
+        pressure = "VTKHDF/grid/PointData/pore pressure"
+        return np.array_equal(old[pressure][()], new[pressure][()])
 
 
 def compare(reference, current, frame, env, source_rate=0.0):
@@ -699,6 +738,37 @@ def main():
             results["checks"].append(dict(case=label,ranks=ranks,bit_exact=exact,timing=timing))
             print(f"{label}: ranks={ranks}: "
                   f"{'bit-exact' if exact else 'within rounding of the node sums'}",flush=True)
+
+    # A rank can own no fast element even when another rank does. Every rank
+    # must still enter the two halo exchanges used to refresh the fast fluxes.
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        label = f"local-linear-pressure-{ndims}d"
+        cfg = configure_local_linear_pressure(ndims)
+        if ndims == 2:
+            reference, _ = run(label + "-parent", cfg, executables["serial"])
+        else:
+            # The generated 3D mesh can differ by partition count. Compare two
+            # MPI runs so this check isolates the pressure update and halo path.
+            reference, _ = run(label + "-mpi1", cfg, executables["mpi3d"], 1)
+        current, timing = run(label + "-mpi2", cfg,
+                              executables["mpi" if ndims == 2 else "mpi3d"], 2)
+        log = (current / "run.log").read_text()
+        match = re.search(r"Local Darcy pairs at step 1: (\d+), fine elements (\d+)/(\d+)", log)
+        if not match or int(match[1]) < 1 or not 0 < int(match[2]) < int(match[3]):
+            raise RuntimeError(f"{label}: the paired Darcy update did not run: {log[-2000:]}")
+        if ndims == 2:
+            global_match = re.search(r"Local Darcy pairs at step 1: (\d+), fine elements (\d+)/(\d+)",
+                                     (reference / "run.log").read_text())
+            if not global_match or int(match[2]) != int(global_match[2]):
+                raise RuntimeError(f"{label}: the fast elements must belong to one rank")
+        frames = sorted(int(p.name.split(".")[-2])
+                        for p in reference.glob("result.save.*.vtkhdf"))
+        matches = all(compare_local_pressure_state(reference, current, frame) for frame in frames)
+        if not matches:
+            raise RuntimeError(f"{label}: MPI pressure or checkpoint state differs from serial")
+        results["checks"].append(dict(case=label, ranks=2, frames=frames,
+                                      state_matches=True, timing=timing))
+        print(f"{label}: ranks=2: checkpoint state and pore pressure match", flush=True)
 
     # Use the same cells as the water-budget tests. Exercise both histories,
     # including newly wetted corners carried through a change of partition.

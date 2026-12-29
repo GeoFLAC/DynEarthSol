@@ -15,16 +15,17 @@ from Dynearthsol import scan_frames
 from check_content import analyze as fluid_balance
 from check_explicit import saturated_block
 from consolidation import make_config, reference_from_config
-from des_case import run_model, write_json
-from des_test_utils import simplex_volumes
+from des_case import expect_exit, run_model, write_json
+from des_test_utils import reset_boundaries, simplex_volumes
 
 
-def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1):
+def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1,
+        local_time_stepping=True):
     cfg = deepcopy(cfg)
     cfg['sim'].update(max_steps=str(steps), output_step_interval=str(output_interval),
                       output_time_interval_in_yr='1')
     cfg['control']['fixed_dt'] = repr(dt)
-    cfg['control']['local_time_stepping'] = 'true'
+    cfg['control']['local_time_stepping'] = 'true' if local_time_stepping else 'false'
     if ratio is not None:
         cfg['control']['hydraulic_dt_multiplier'] = str(ratio)
     cfg['debug'] = {'dt': 'true'}
@@ -136,6 +137,166 @@ def wave_limited(exe, folder, dim):
                 bit_exact=balance_error == 0, max_balance_difference=balance_error)
 
 
+def prescribed_flux(exe, folder, dim):
+    """Integrate constant Neumann water flux through an LTS/RKL pressure update."""
+    cfg = saturated_block(dim)
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    # Keep the 2D case large enough to exercise the parallel pressure-node
+    # update on GPU builds; the 3D mesh already exceeds that size at .06.
+    resolution = '.04' if dim == 2 else '.06'
+    cfg['mesh'].update(resolution=resolution, smallest_size=resolution, largest_size=resolution)
+    cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='1',
+                          has_poroelastic_pressure_feedback='true', fixed_dt='.01',
+                          has_PT='false', local_time_stepping='true')
+    cfg['ic'].update(porosity_by_mattype='[.25]', pore_pressure_option='2', pore_pressure_value='0')
+    cfg['mat'].update(hydraulic_perm='[1e-7]', fluid_bulk_modulus='1e8',
+                      fluid_rho0='1000', fluid_visc='1e-3')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['bc'].update(hbc_z1='3', hbc_val_z1='-1e-7')
+    cfg['debug'] = {'dt': 'true'}
+
+    model = run_model(exe, folder, cfg, 'case')
+    assert model.ndims == dim
+    assert len(model.read_field(1, 'coordinate')) >= 256, 'prescribed flux must reach the GPU node-update path'
+    log = (folder/'case.log').read_text()
+    assert re.search(r'Hydraulic (?:RKL2 stages|exponential stages) at step 1:', log), log[-2000:]
+
+    balance = model.read_field(1, 'fluid mass balance')
+    expected_inflow = 1000.*1e-7*.01
+    np.testing.assert_allclose(balance[3], expected_inflow, rtol=2e-5, atol=1e-15)
+    assert abs(balance[-1]) < 1e-13, balance
+    assert np.all(model.read_field(1, 'fluid mass') >= 0)
+    return dict(dimensions=dim, boundary_mass=balance[3], mass_residual=balance[-1])
+
+
+def linear_flux(exe, folder, dim):
+    """Compare two-clock linear Darcy flow to Euler at the same physical time."""
+    cfg = saturated_block(dim)
+    cfg['mesh'].update(resolution='.15', smallest_size='.15', largest_size='.15')
+    cfg['control'].update(fluid_mass_option='0', has_poroelastic_pressure_feedback='false',
+                          hydraulic_dt_multiplier='1')
+    cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0, 1]',
+                     mattype_layer_depths='[.5]', porosity_by_mattype='[.25, .25]')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10, 1e-12]', biot_coeff='[1]',
+                      fluid_bulk_modulus='1e7', fluid_visc='1e-3')
+    cfg['bc'].update(hbc_x0='3', hbc_val_x0='-1e-7')
+    duration = .02
+
+    def solve(name, steps, local):
+        model, rows = run(exe, folder/name, cfg, steps, dt=duration/steps,
+                          output_interval=1, local_time_stepping=local)
+        np.testing.assert_allclose(rows[-1]['time'], duration, rtol=1e-12)
+        budget = sum(model.read_field(r['frame'], 'fluid balance') for r in rows[1:])
+        np.testing.assert_allclose(budget[[0, 3]], duration*1e-7, rtol=1e-10)
+        assert abs(budget[-1]) < 1e-18, budget
+        return model.read_field(rows[-1]['frame'], 'pore pressure')
+
+    coarse = solve('paired', 1, True)
+    log = (folder/'paired'/'case.log').read_text()
+    match = re.search(r'Local Darcy pairs at step 1: (\d+), fine elements (\d+)/(\d+)', log)
+    assert match, log[-1200:]
+    pairs, fine, total = map(int, match.groups())
+    # A rank's local partition can place every element in the fine set.
+    assert pairs > 0 and 0 < fine <= total, match.groups()
+    # At the same physical time the refined solution must approach the
+    # global Euler reference, even when there is only one tick per step.
+    reference = solve('reference', 64, False)
+    refined = solve('refined', 32, True)
+    scale = np.linalg.norm(reference)
+    error = np.linalg.norm(coarse-reference)/scale
+    refined_error = np.linalg.norm(refined-reference)/scale
+    assert refined_error < error < .05, (error, refined_error)
+    return dict(pairs=pairs, fine=fine, total=total, pressure_error=error, refined_error=refined_error)
+
+
+def fixed_pressure(exe, folder, dim):
+    """Keep the fluid budget conservative while paired steps enforce pressure boundaries."""
+    cfg = saturated_block(dim)
+    cfg['mesh'].update(resolution='.15', smallest_size='.15', largest_size='.15')
+    cfg['control'].update(fluid_mass_option='0', has_poroelastic_pressure_feedback='false',
+                          hydraulic_dt_multiplier='1')
+    cfg['mat'].update(hydraulic_perm='[1e-10]', fluid_bulk_modulus='1e7', fluid_visc='1e-3')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['bc'].update(hbc_x0='2', hbc_val_x0='0', hbc_x1='2', hbc_val_x1='1000')
+
+    model, rows = run(exe, folder, cfg, 1, dt=.02, local_time_stepping=True)
+    assert model.ndims == dim
+    log = (folder/'case.log').read_text()
+    match = re.search(r'Local Darcy pairs at step 1: (\d+), fine elements (\d+)/(\d+)', log)
+    assert match, log[-1200:]
+    pairs, fine, total = map(int, match.groups())
+    # A rank's local partition can place every element in the fine set.
+    assert pairs > 0 and 0 < fine <= total, match.groups()
+    balance = model.read_field(rows[-1]['frame'], 'fluid balance')
+    scale = float(np.max(np.abs(balance[:4])))
+    assert scale > 0, balance
+    assert abs(balance[-1]) <= 1e-12*scale, (balance, 1e-12*scale)
+    return dict(pairs=pairs, fine=fine, total=total, boundary_volume=balance[3],
+                balance_residual=balance[-1], relative_balance_error=abs(balance[-1])/scale)
+
+
+def thermal_flux(exe, folder, dim):
+    """A prescribed inflow at the local temperature must carry its sensible heat."""
+    from check_mass import configuration
+    cfg = configuration()
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    cfg['mesh'].update(resolution='.1', smallest_size='.1', largest_size='.1')
+    cfg['control'].update(has_PT='false', gravity='0', fixed_dt='.002',
+                          has_thermal_diffusion='true', has_darcy_heat_advection='true',
+                          has_thermal_pressurization='true', local_time_stepping='true')
+    cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0, 1]',
+                     mattype_layer_depths='[.5]', porosity_by_mattype='[.25, .25]',
+                     pore_pressure_option='2', pore_pressure_value='0')
+    cfg['mat'].update(num_materials='2', hydraulic_perm='[3e-11, 1e-13]', fluid_visc='1e-3',
+                      fluid_rho0='1000', therm_cond='[4]')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0', tbc='0')
+    cfg['bc'].update(hbc_x0='3', hbc_val_x0='-1e-6')
+    cfg['debug'] = {'dt': 'true'}
+    model = run_model(exe, folder, cfg, 'case')
+    water = model.read_field(1, 'fluid mass balance')
+    heat = model.read_field(1, 'sensible energy balance')
+    log = (folder/'case.log').read_text()
+    assert ('Hydraulic local intervals' in log or 'Finite-density transport:' in log), log[-2000:]
+    np.testing.assert_allclose(water[3], 2.e-6, rtol=2.e-5)
+    np.testing.assert_allclose(heat[3], 4180*273*water[3], rtol=2.e-7)
+    assert abs(water[-1]) < 1.e-12 and abs(heat[-1]) < 1.e-5
+    return dict(boundary_mass=water[3], boundary_heat=heat[3],
+                mass_residual=water[-1], heat_residual=heat[-1])
+
+
+def unsupported_local_inputs(exe, folder, dim):
+    """Refuse inputs that cannot use hydraulic local clocks in this version."""
+    folder.mkdir(parents=True)
+    base = make_config(dim)
+    base['control'].update(local_time_stepping='true', has_PT='false', fluid_mass_option='1',
+                           has_thermal_diffusion='false',
+                           has_darcy_heat_advection='false', hydraulic_dt_multiplier='1')
+    cases = []
+
+    source = deepcopy(base)
+    source['fluid_source'] = dict(num_wells='1', well_x='[0.5]', well_screen_top='[-0.25]',
+                                  well_screen_bottom='[-0.75]', well_rate='[0]')
+    if dim == 3:
+        source['fluid_source']['well_y'] = '[0.5]'
+    cases.append(('well', source, 'does not support fluid sources'))
+
+    periodic = deepcopy(base)
+    periodic['bc'].update(hbc_z0='2', num_hbc_period_z0='2',
+                          hbc_period_z0_time_in_yr='[0,1]', hbc_period_z0_ratio='[1,0]')
+    cases.append(('periodic-boundary', periodic, 'does not support a time-varying bc.hbc_z0'))
+
+    linear_auto = deepcopy(base)
+    linear_auto['control'].update(has_PT='false', fluid_mass_option='0', fixed_dt='0',
+                                  hydraulic_dt_multiplier='0')
+    cases.append(('explicit-zero-multiplier', linear_auto,
+                  'control.hydraulic_dt_multiplier must be at least 1'))
+
+    for name, cfg, message in cases:
+        expect_exit(exe, folder, name, cfg, 11, message=message)
+    return dict(rejected_inputs=[name for name, _, _ in cases])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('executable', type=Path)
@@ -145,9 +306,11 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True)
     report = {}
-    for case in (fast_flow, wave_limited):
+    for case in (linear_flux, fixed_pressure, thermal_flux, fast_flow, wave_limited, prescribed_flux):
         report[case.__name__] = case(args.executable.resolve(), output/case.__name__, args.ndims)
         print(case.__name__, report[case.__name__], flush=True)
+    report['unsupported_local_inputs'] = unsupported_local_inputs(
+        args.executable.resolve(), output/'unsupported-local-inputs', args.ndims)
     write_json(output/'summary.json', report)
 
 

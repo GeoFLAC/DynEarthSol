@@ -1226,11 +1226,111 @@ static double add_prescribed_flux(const Param &param, const Variables &var, elem
     return prescribed_flux;
 }
 
+// Use the same absolute row sum as pressure_step_limit. A simplex may
+// keep its flux for two ticks if its own lumped storage covers both.
+#pragma acc routine seq
+static bool needs_fine_pressure_step(const Param &param, const Variables &var, int e,
+                                     const PressureElement &coef, double interval)
+{
+    const double storage = hydraulic_storage(param, *var.mat, e) * (*var.volume)[e] / NODES_PER_ELEM;
+    const auto shape = var.mat->permeability_shape_at(e);
+    for (int i = 0; i < NODES_PER_ELEM; ++i)
+        if (interval * coef.mobility_volume * shape.row_sum(coef.grad, i) > storage)
+            return true;
+    return false;
+}
+
+struct PressureSubsteps {
+    std::unique_ptr<PressureElement[]> coefficients;
+    std::vector<FluxFacet> flux_facets;
+    std::unique_ptr<int[]> fine_elements;
+    int fine_count = 0;
+};
+
+static void prepare_pressure_substeps(const Param &param, const Variables &var,
+                                      const tensor_t &stress, const double_vec &old_stress,
+                                      elem_cache &work, double dt, int steps, PressureSubsteps &plan)
+{
+    const int nelem = mpi_element_end(var);
+    plan.coefficients.reset(new PressureElement[nelem]);
+    PressureElement *prepared = plan.coefficients.get();
+    // Retention and dual-porosity exchange evolve within a tick. Keep their
+    // global quadrature until both can share the same local content update.
+    if (param.control.local_time_stepping && !var.mat->active_retention && !var.matrix_pressure)
+        plan.fine_elements.reset(new int[std::size_t(nelem) + 1]);
+    int *fine = plan.fine_elements.get();
+    // Count into the tail of the optional work list. The global path needs
+    // neither a device counter nor a host barrier after coefficient setup.
+    int *count = fine ? fine + nelem : nullptr;
+    if (count) *count = 0;
+    const bool mean_stress = hydraulic_mean_stress_source(param);
+    const bool fixed_stress_strain = fixed_stress_strain_source(param);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param,var,stress,old_stress,work) \
+        firstprivate(prepared,nelem,mean_stress,fixed_stress_strain,fine,count,dt)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared,fine,count) \
+        firstprivate(nelem,mean_stress,fixed_stress_strain,dt) async
+    for (int e = 0; e < nelem; ++e) {
+        if (!hydraulic_element(*var.mat, e)) continue;
+        pressure_element(param, var, e, stress, old_stress, work[e],
+                         mean_stress, fixed_stress_strain, prepared[e]);
+        if (fine && needs_fine_pressure_step(param, var, e, prepared[e], 2*dt)) {
+            int index;
+#ifdef ACC
+            #pragma acc atomic capture
+#else
+            #pragma omp atomic capture
+#endif
+            index = (*count)++;
+            fine[index] = e;
+        }
+    }
+    flux_facets(param.bc, var, [&](int side_id, int e, int f, const int *, double area) {
+        plan.flux_facets.push_back({side_id,e,f,area});
+    });
+    if (!fine) return;
+    #pragma acc wait
+    plan.fine_count = *count;
+    if (param.debug.dt && mpi_reports(var))
+        std::printf("  Local Darcy pairs at step %d: %d, fine elements %d/%d on reporting rank\n",
+                    var.steps, steps/2, plan.fine_count, nelem);
+}
+
+// Only the pressure gradient changes between the two ticks. Updating the
+// whole simplex row retains equal and opposite transfers, including across
+// MPI boundaries. Gravity, strain and prescribed flux stay in the first row.
+static void refresh_fine_pressure_fluxes(const Variables &var, const PressureSubsteps &plan,
+                                         double_vec &change,
+                                         elem_cache &rows)
+{
+    mpi_sync(var, change, MpiEntity::Node);
+    const auto *prepared = plan.coefficients.get();
+    const int *fine = plan.fine_elements.get();
+    const int count = plan.fine_count;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, change, rows) firstprivate(fine, count, prepared)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(fine, prepared) firstprivate(count)
+    for (int j = 0; j < count; ++j) {
+        const int e = fine[j];
+        const PressureElement &coef = prepared[e];
+        double drive[NDIMS], flux[NDIMS] = {};
+        hydraulic_drive(var, change, e, coef.grad, HydraulicHead{}, drive);
+        var.mat->permeability_shape_at(e).apply(drive, coef.mobility_volume, flux);
+        for (int i = 0; i < NODES_PER_ELEM; ++i)
+            for (int d = 0; d < NDIMS; ++d)
+                rows[e][i] += coef.grad[d][i] * flux[d];
+    }
+    mpi_sync(var, rows, MpiEntity::Element, NODES_PER_ELEM);
+}
+
 static void advance_pressure_nodes(const Param &param, const Variables &var, double_vec &ppressure,
                                    double_vec &pending_pressure_drop, double_vec &tdot, elem_cache &tmp_result,
                                    double dt, double well_ratio, const HydraulicBoundaryValues &boundary_value,
                                    PressureFaces faces, const uint *porous_tags,
-                                   double *wave_storage, double &stored_volume, double &well_volume, double &boundary_volume)
+                                   double *wave_storage, double &stored_volume, double &well_volume, double &boundary_volume,
+                                   bool save_pressure_change = false)
 {
     // Preserve the element exchange and the imposed boundary flux in the nodal sums.
     double stored = stored_volume, wells = well_volume, boundary = boundary_volume;
@@ -1242,12 +1342,12 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, tdot, ppressure, pending_pressure_drop, tmp_result) \
-        firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, has_partial_saturation, mpi_ne, porous_tags, faces, wave_storage) \
+        firstprivate(save_pressure_change, has_wells, has_points, well_ratio, boundary_value, dt, has_partial_saturation, mpi_ne, porous_tags, faces, wave_storage) \
         reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value) \
         reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage) \
-        firstprivate(has_points, mpi_ne, faces) deviceptr(porous_tags,wave_storage)
+        firstprivate(save_pressure_change, has_points, mpi_ne, faces) deviceptr(porous_tags,wave_storage)
     for (int n = 0; n < mpi_ne; n++) {
         tdot[n] = 0.0;
         {
@@ -1261,18 +1361,19 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
         if (has_wells) tdot[n] -= well_rate;
         const double point_rate = has_points ? (*var.fluid_point_source)[n] : 0;
         if (has_points) tdot[n] -= point_rate;
+        const double content_rate = tdot[n];
 
         const double p0 = ppressure[n], mass = (*var.nodal_pressure_storage)[n];
         bad_source_storage |= (point_rate != 0 || well_rate != 0) && !(mass > 0 && std::isfinite(mass));
         if (wave_storage) wave_storage[n] = 0.;
         if (mass == 0) {
-            ppressure[n] = pending_pressure_drop[n] = 0;
+            ppressure[n] = pending_pressure_drop[n] = tdot[n] = 0;
             continue;
         }
         const int side = pressure_boundary(n, var, faces, porous_tags);
         double increment = 0, pressure = p0;
         if (side < 0 && mass > 0) {
-            increment = tdot[n] * dt / mass;
+            increment = content_rate * dt / mass;
             pressure -= increment;
         } else if (prescribed_pressure(faces, side, boundary_value, (*var.coord)[n][NDIMS-1], pressure)) {
             invalid |= !std::isfinite(pressure);
@@ -1289,7 +1390,7 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
             const double p_sat = patch_p_sat(pore);
             if (std::min(p0, pressure) < p_sat) {
                 if (side < 0 && mass > 0) {
-                    pressure = advance_content(pore, mass, p0, -(tdot[n] * dt), invalid, p_sat);
+                    pressure = advance_content(pore, mass, p0, -(content_rate * dt), invalid, p_sat);
                     increment = p0 - pressure;
                 }
                 change = content_change(pore, mass, p0, pressure);
@@ -1304,7 +1405,10 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
         stored += change;
         if (has_wells) wells -= well_rate * dt;
         if (has_points) wells -= point_rate*dt;
-        if (side >= 0) boundary += change + tdot[n]*dt;
+        if (side >= 0) boundary += change + content_rate*dt;
+        // Reuse the rate scratch for the pressure increment consumed by the
+        // following fine-element flux refresh.
+        if (save_pressure_change) tdot[n] = pressure - p0;
 
     }
 
@@ -1322,8 +1426,8 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
                           double_vec &pending_pressure_drop, double_vec &tdot, elem_cache &tmp_result,
                           const tensor_t &stress, const double_vec &old_mean_stress,
                           double dt, double start, double stop, PressureFaces faces,
-                          const PressureElement *prepared, const uint *porous_tags,
-                          const std::vector<FluxFacet> &facets, double *law_table)
+                          const PressureSubsteps &plan, const uint *porous_tags, double *law_table,
+                          bool pair, bool refresh_fine)
 {
     PROFILE_RANGE(__FUNCTION__);
 
@@ -1351,15 +1455,24 @@ static void pressure_step(const Param &param, const Variables &var, double_vec &
         }
     }
 
+    const auto *prepared = plan.coefficients.get();
     auto sources = assemble_pressure_sources(param, var, ppressure, tmp_result, stress, old_mean_stress,
                                              dt, start, stop, prepared, kr_table, se_table);
-    const double prescribed_flux = add_prescribed_flux(param, var, tmp_result, sources.boundary, dt, prepared, facets);
+    const double prescribed_flux = add_prescribed_flux(param, var, tmp_result, sources.boundary, dt, prepared, plan.flux_facets);
     double stored = sources.matrix_exchange, wells = 0, boundary = -prescribed_flux;
     // The pressure update still owns the boundary tags and retention weights.
     double *wave_storage = stop == 0 && var.local_step.needs_pressure_tangent()
         ? var.local_step.linear_pressure_storage.data() : nullptr;
     advance_pressure_nodes(param, var, ppressure, pending_pressure_drop, tdot, tmp_result, dt, sources.well_ratio,
-                           sources.boundary, faces, porous_tags, wave_storage, stored, wells, boundary);
+                           sources.boundary, faces, porous_tags, pair ? nullptr : wave_storage,
+                           stored, wells, boundary, pair);
+    if (pair) {
+        if (refresh_fine) refresh_fine_pressure_fluxes(var, plan, tdot, tmp_result);
+        boundary -= prescribed_flux;
+        sources.element_source *= 2;
+        advance_pressure_nodes(param, var, ppressure, pending_pressure_drop, tdot, tmp_result, dt, sources.well_ratio,
+                               sources.boundary, faces, porous_tags, wave_storage, stored, wells, boundary);
+    }
 
     const bool has_points = param.fluid_point_sources.enabled;
     double source = sources.element_source;
@@ -1454,42 +1567,28 @@ void update_pore_pressure(const Param &param, const Variables &var,
     const auto faces = pressure_faces(param.bc);
     const auto tags = porous_pressure_tags(var, faces.prescribed | faces.hold_initial);
     const uint *porous_tags = tags.empty() ? nullptr : tags.data();
-    std::unique_ptr<PressureElement[]> coefficients;
-    std::vector<FluxFacet> flux;
+    PressureSubsteps plan;
     // Per-node table of pressure_step(): kr, then Se with pressure feedback.
     std::unique_ptr<double[]> law_table;
     if (var.mat->active_retention)
         law_table.reset(new double[std::size_t(var.nnode) * var.mat->nmat *
                                    (param.control.has_poroelastic_pressure_feedback ? 2 : 1)]);
-    if (steps > 1) {
-        const int nelem = mpi_element_end(var);
-        coefficients.reset(new PressureElement[nelem]);
-        PressureElement *prepared = coefficients.get();
-        const bool mean_stress = hydraulic_mean_stress_source(param);
-        const bool fixed_stress_strain = fixed_stress_strain_source(param);
-#ifndef ACC
-        #pragma omp parallel for default(none) shared(param,var,stress,old_stress,work) \
-            firstprivate(prepared,nelem,mean_stress,fixed_stress_strain)
-#endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared) \
-            firstprivate(nelem,mean_stress,fixed_stress_strain) async
-        for (int e = 0; e < nelem; ++e)
-            if (hydraulic_element(*var.mat, e))
-                pressure_element(param, var, e, stress, old_stress, work[e],
-                             mean_stress, fixed_stress_strain, prepared[e]);
-        flux_facets(param.bc, var, [&](int side_id, int e, int f, const int *, double area) {
-            flux.push_back({side_id,e,f,area});
-        });
-    }
+    if (steps > 1)
+        prepare_pressure_substeps(param, var, stress, old_stress, work, dt, steps, plan);
+    // Fine elements are rank-local. Make the refresh branch common before
+    // entering its two MPI halo exchanges.
+    const bool refresh_fine = plan.fine_elements && mpi_any(var, plan.fine_count > 0);
     if (var.fluid_balance) std::fill(var.fluid_balance->begin(), var.fluid_balance->end(), 0.0);
     // Offsets from the accepted end time retain the substep width at late times.
     double start = -var.dt;
-    for (int i = 0; i < steps; ++i) {
+    for (int i = 0; i < steps; ) {
+        const bool pair = plan.fine_elements && i+1 < steps;
         // Each substep reads its neighbours' ghost pressures; the dispatcher exchanges the last.
         if (i > 0) mpi_sync(var, p, MpiEntity::Node);
-        const double stop = -(steps - i - 1)*dt;
+        i += pair ? 2 : 1;
+        const double stop = -(steps - i)*dt;
         pressure_step(param, var, p, dp, rate, work, stress, old_stress, dt, start, stop, faces,
-                      coefficients.get(), porous_tags, flux, law_table.get());
+                      plan, porous_tags, law_table.get(), pair, refresh_fine);
         start = stop;
     }
     if (!var.pore_strain || hydraulic_strain_form(param)) commit_plastic_pore_content(var);
@@ -2498,7 +2597,7 @@ inline int transport_node(const int *list, int i, int count, int fine, int owned
 inline double transport_change(double rate, double source, double boundary, double dt, bool frozen,
                                double base, double duration)
 {
-    return frozen ? dt*(rate-base)+duration*base : dt*(rate+source+boundary);
+    return frozen ? dt*(rate-base)+duration*(base+boundary) : dt*(rate+source+boundary);
 }
 
 // The slow Euler clock must fit twice in the physical step to amortize
@@ -2775,7 +2874,6 @@ void HydraulicStep::initialize_subcycling(const Param &param, const Variables &v
         run.has_flux |= param.bc.hbc_type[side] == hbc_outward_flux;
         if (param.bc.hbc_period_time[side].size() > 1) run.multirate = false;
     }
-    if (run.has_flux) run.multirate = false;
     // Source quadrature and local clocks are mutually exclusive.
     source_rate.resize(run.has_source || run.multirate ? var.nnode : 0);
     run.fine_elements = var.nelem;
@@ -2867,6 +2965,25 @@ void HydraulicStep::compute_transport_geometry(const Param &param, const Variabl
             }
         }
     }
+}
+
+// Integrate water and its sensible heat on the same boundary facets.
+// Local clocks use constant boundary data. Global steps use the interval mean.
+static void assemble_boundary_flow(const BC &bc, const Variables &var, const HydraulicBoundaryValues &values,
+                                   double fluid_heat_capacity, double_vec &mass_rate, double_vec &heat_rate)
+{
+    std::fill(mass_rate.begin(), mass_rate.end(), 0.);
+    if (fluid_heat_capacity > 0) std::fill(heat_rate.begin(), heat_rate.end(), 0.);
+    flux_facets(bc, var, [&](int side, int, int, const int *nodes, double area) {
+        const double q = values.value[side]*area/NODES_PER_FACET;
+        for (int j = 0; j < NODES_PER_FACET; ++j) {
+            const int n = nodes[j];
+            const double flow = -q*nodal_fluid_density(var,n);
+            mass_rate[n] += flow;
+            if (fluid_heat_capacity > 0)
+                heat_rate[n] += fluid_heat_capacity*(*var.temperature)[n]*flow;
+        }
+    });
 }
 
 // Keep the element scatter and nodal gather in one OpenMP team. The
@@ -3213,6 +3330,9 @@ inline HydraulicStep::HydraulicNodeLimits::Row HydraulicStep::HydraulicNodeLimit
             sum.heat_row += step->aux_transport[patch[k]][NODES_PER_ELEM+local[k]];
         }
     }
+    // A prescribed volume flux changes mass through the fluid density.
+    // Include its pressure sensitivity in the same local storage bound.
+    sum.bound += var.mat->beta_fluid()*std::fabs(step->boundary_rate[n]);
     sum.source = (wells ? nodal_fluid_density(var,n)*
         (std::fabs((*var.fluid_source)[n])*well_peak) : 0) + (points ? step->source_rate[n] : 0);
     sum.outgoing += sum.source;
@@ -3254,9 +3374,11 @@ inline void HydraulicStep::HydraulicNodeLimits::accumulate(
     // same starting inventory, including across the ownership boundary.
     if (stabilized && var.mat->has_opening_material) step->candidate_mass[n] = step->mass[n];
     const auto sum = sum_flux_rates(step,var,n,element_geometry,motion_limit);
-    const double rate = sum.rate, outgoing = sum.outgoing;
-    step->rate[n] = rate;
-    step->outgoing[n] = outgoing;
+    const double boundary_rate = step->boundary_rate[n];
+    const double rate = sum.rate+boundary_rate;
+    const double outgoing = sum.outgoing+std::max(0.,-boundary_rate);
+    step->rate[n] = sum.rate;
+    step->outgoing[n] = sum.outgoing;
     const double mass = step->mass[n], lag = step->fixed_stress_mass_per_pressure[n], slope = step->storage_slope[n];
     const int *patch = var.support.patch(n);
     const double row = sum.bound, source = sum.source, drift = sum.drift;
@@ -3588,6 +3710,9 @@ void HydraulicStep::Substep::reduce_bounds(const Subcycle &run, bool opening)
 void HydraulicStep::compute_fluxes_and_dt(const Param &param, Variables &var, Subcycle &run, Substep &pass)
 {
     const double time = run.elapsed-interval;
+    if (param.control.local_time_stepping && run.has_flux)
+        assemble_boundary_flow(param.bc, var, hydraulic_boundary_values(param,var,time,time),
+                               run.fluid_specific_heat, boundary_rate, boundary_heat);
     if (run.points) {
         std::fill(source_rate.begin(),source_rate.end(),0.0);
         std::fill(source_heat.begin(),source_heat.end(),0.0);
@@ -3940,8 +4065,8 @@ void HydraulicStep::defer_pore_fluxes(const Variables &var, Subcycle &run)
 HydraulicStep::FluxAssembly HydraulicStep::select_quasi_steady_pores(
     const Param &param, const Variables &var, Subcycle &run, const Substep &pass)
 {
-    if (run.thermal || run.elapsed != 0 || run.checked_fast_pores || !run.multirate || param.control.has_PT ||
-        !var.mat->has_opening_material || var.mat->active_retention)
+    if (run.thermal || run.elapsed != 0 || run.checked_fast_pores || !run.multirate || run.has_source ||
+        run.has_flux || param.control.has_PT || !var.mat->has_opening_material || var.mat->active_retention)
         return FluxAssembly::keep;
     // The global minimum only skips the patch search. It must admit
     // the same row times as the local storage/conductance test.
@@ -5737,20 +5862,8 @@ void HydraulicStep::compute_integration_stage_sources(const Param &param, const 
         assemble_point_sources(param.heat_point_sources,var.heat_points,var,var.time,time,stop,heat_source);
         for (int n = 0; n < owned_nodes; ++n) heat_source[n] += internal_heat[n];
     }
-    if (run.has_flux) {
-        std::fill(boundary_rate.begin(),boundary_rate.end(),0.0);
-        std::fill(boundary_heat.begin(),boundary_heat.end(),0.0);
-        flux_facets(param.bc,var,[&](int side, int, int, const int *nodes, double area) {
-            const double q = trial.boundary_value.value[side]*area/NODES_PER_FACET;
-            for (int j = 0; j < NODES_PER_FACET; ++j) {
-                const int n = nodes[j];
-                const double t = (*var.temperature)[n];
-                const double flow = -q*nodal_fluid_density(var,n);
-                boundary_rate[n] += flow;
-                if (thermal) boundary_heat[n] += cf*t*flow;
-            }
-        });
-    }
+    if (run.has_flux && !param.control.local_time_stepping)
+        assemble_boundary_flow(param.bc, var, trial.boundary_value, cf, boundary_rate, boundary_heat);
 }
 
 namespace {
@@ -5949,6 +6062,10 @@ int HydraulicStep::advance_nodes(const Param &param, Variables &var, const Subcy
         // Accumulate a slow row once at the common time. A donor
         // correction still contributes on both ends of each stage.
         const bool frozen = window > 0 && !(step->fine_node[n] & 1);
+        if (stabilized) {
+            const double boundary_duration = frozen ? (sync ? window : 0.) : trial.dt;
+            boundary += boundary_duration*step->boundary_rate[n];
+        }
         const double change = transport_change(step->rate[n],injection,step->boundary_rate[n],trial.dt,frozen,
             frozen ? step->local_limit[n] : 0.,sync ? (stabilized ? window : age+trial.dt) : 0.);
         const int side = pressure_boundary(n, var, trial.faces, porous_tags);
@@ -6075,7 +6192,9 @@ void HydraulicStep::commit_euler(const Param &param, Variables &var, Subcycle &r
         inventory.add(change);
         step->target[n] = inventory.sum;
         step->target_roundoff[n] = inventory.correction;
-        boundary += dt*step->boundary_rate[n];
+        // A frozen node receives its prescribed flow once, at synchronization.
+        const double boundary_dt = frozen ? (sync ? age+dt : 0.) : dt;
+        boundary += boundary_dt*step->boundary_rate[n];
         extraction -= dt*injection;
         const bool fixed_p = pressure_boundary(n,var,faces,porous_tags) >= 0;
         if (!sync && !(step->fine_node[n] & 1)) {
@@ -6088,7 +6207,8 @@ void HydraulicStep::commit_euler(const Param &param, Variables &var, Subcycle &r
         if (thermal) {
             double accepted_energy = step->candidate_energy[n];
             const double heat_dt = frozen ? age+dt : dt;
-            const double transported = heat_dt*(step->energy_rate[n]+(has_source ? step->source_heat[n] : 0)+step->boundary_heat[n]+step->heat_source[n]);
+            const double transported = heat_dt*(step->energy_rate[n]+(has_source ? step->source_heat[n] : 0)+step->heat_source[n])
+                                     + boundary_dt*step->boundary_heat[n];
             const double reaction_heat = cf*step->candidate_temperature[n]*reaction;
             supplied_heat += heat_dt*step->heat_source[n];
             if (has_source) well_heat += dt*step->source_heat[n];
@@ -6387,8 +6507,11 @@ void HydraulicStep::check_fluid_mass_balance(Variables &var, Subcycle &run, doub
     const double residual = stored+buffer+run.extraction-run.boundary-reset;
     const double tolerance = 512*std::numeric_limits<double>::epsilon()*scale+
         1e-10*(std::fabs(stored)+std::fabs(buffer)+std::fabs(run.extraction)+std::fabs(run.boundary)+std::fabs(reset));
-    if (!std::isfinite(residual) || std::fabs(residual) > tolerance)
+    if (!std::isfinite(residual) || std::fabs(residual) > tolerance) {
+        std::fprintf(stderr,"Fluid mass: stored %.17g, buffer %.17g, extraction %.17g, boundary %.17g, reset %.17g, residual %.17g, tolerance %.17g\n",
+                     stored,buffer,run.extraction,run.boundary,reset,residual,tolerance);
         die(EXIT_INTERNAL_ASSERT,"Finite-density transport fails its mass constraint.");
+    }
     *var.fluid_balance = {stored,buffer,run.extraction,run.boundary,reset,residual};
 }
 

@@ -133,6 +133,13 @@ change on comparable time scales. In Terzaghi's instantaneous loading problem,
 resolve the load and initial transient with small common steps before
 increasing the multiplier during consolidation.
 
+With local stepping, saturated single-network linear Biot flow reuses slow
+element fluxes across pairs of explicit steps. The [time-step description](../../doc/time-step.md)
+gives the row test and stability argument. The `linear_flux` case in
+`check_hydraulic_multirate.py` compares pressure against a refined global
+Euler calculation and checks the integrated boundary volume. The `thermal_flux`
+case checks the water and heat carried by a prescribed inflow.
+
 For finite-density water with explicit pressure coupling, automatic steps
 at $m=0$ or $m>1$ can shorten near first wetting. Let $h$ be the
 proposed mechanics interval after all limits and `dt_fraction`. For
@@ -236,10 +243,13 @@ may have been lost to rounding. In that case the solver checks the
 signed pairs before dropping either limit. Empty, isolated nodes
 need no pair scan.
 
-DES can group up to eight initial hydraulic step lengths when the mechanics
-interval spans at least sixteen such steps. This applies to isothermal
-transport with constant pressure or sealed boundaries, without wells or
-point sources. Other cases use a common hydraulic step.
+For finite-density water, DES can group up to eight initial hydraulic step
+lengths when the mechanics interval spans at least sixteen such steps.
+Sealed faces, constant pressure and constant prescribed flux are supported.
+Hydraulic local stepping excludes wells, fluid point sources and time-varying
+hydraulic boundaries. With heat transport, a slow node integrates the water
+and its sensible heat over the same interval. Independent heat sources or a
+moving wetting front require synchronized transport.
 
 Elements touching a node with a shorter local limit recompute their Darcy
 flux on each fine step. All corners of these elements update pressure on
@@ -262,10 +272,10 @@ synchronize before surface exchange, remeshing or output. As with other first-or
 [flux partitions](https://arxiv.org/abs/1310.7168), check transient accuracy
 by reducing the physical step.
 
-For explicit mechanics, a step spanning at least 64 initial hydraulic
-limits can use [RKL2](https://arxiv.org/abs/1702.05487), an
+For isothermal flow with explicit mechanics, a step spanning at least
+64 initial hydraulic limits can use [RKL2](https://arxiv.org/abs/1702.05487), an
 explicit stabilized Runge–Kutta–Legendre scheme. It uses the same
-isothermal boundary and source conditions as the local integrator.
+boundary and source conditions as the local integrator.
 For a cycle of duration $t$ and current row limit $d$, DES uses the
 smallest odd $s\ge 3$ satisfying $t/d \le (s-1)(s+2)/4$. This is a
 stability requirement for the frozen diffusion operator. It does not

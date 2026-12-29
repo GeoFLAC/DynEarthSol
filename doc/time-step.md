@@ -53,8 +53,8 @@ check (surface marker correction, remeshing and the end of an averaging window).
 
 The global-step path remains the default. `control.local_time_stepping` defaults to
 `false`; enabling it adds local clocks or substeps only to eligible stages. Local
-updates synchronize at the outer interval, and unsupported source or boundary paths
-keep their existing integration. This option does not select a different solver for
+updates synchronize at the outer interval. Local hydraulic integration requires constant
+boundary data and excludes wells and point sources. This option does not select a different solver for
 every process.
 
 | Layer | Input | Role |
@@ -66,10 +66,9 @@ every process.
 | Hydraulic timing | `control.hydraulic_dt_multiplier` | 1 keeps the global limit; values above 1 scale it. Omission can select automatic timing (below). |
 | RSF accuracy | `control.rsf_dtheta_max` (default 0) | Optionally limits aging-law state change per outer interval; it does not enable local stepping. |
 
-Omitting `hydraulic_dt_multiplier` selects automatic coupling only when local
-stepping is enabled, finite-density hydraulic coupling is explicit and
-`fixed_dt = 0`; otherwise omission retains the global hydraulic diffusion
-limit. An entered value of 0 is invalid. The pressure solver still applies its
+Omitting `hydraulic_dt_multiplier` selects automatic timing only with local
+stepping, explicit finite-density coupling and `fixed_dt = 0`; otherwise it
+keeps the global diffusion limit. The pressure solver still applies its
 assembled stability limit. Detailed formulas and eligibility conditions are
 given below.
 
@@ -244,8 +243,7 @@ and one from the density floor in (5). As porosity and $\alpha$ go to zero,
 $B_e$ vanishes and $r$ approaches one, recovering the dry wave limit.
 
 **Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$) controls how
-diffusion limits $H$. Its effective default is 1, except that omission selects
-automatic coupling under the conditions above. The pressure solver still checks
+diffusion limits $H$. Its default is 1. The pressure solver still checks
 its own stability limit.
 With hydraulic diffusivity bound $D_e$ in element $e$,
 
@@ -550,6 +548,30 @@ from the mean-stress change for a purely elastic run without mixed stress, and o
 strain with the fixed-stress correction above. Without feedback there is no coupling term. For linear storage,
 `update_pore_pressure()` takes explicit substeps using the assembled stability limit.
 
+**Linear Darcy substeps.** When local stepping is enabled, saturated
+single-network flow can reuse a slow element's flux over two Euler ticks of
+length $h$. The assembled row bound still determines $h$. An element stays
+slow only if every local row satisfies
+$$
+  2h \sum_j |K^e_{ij}| \le C_i^e ,
+$$
+where $K^e$ is the Darcy stiffness and $C_i^e$ is the lumped storage
+contribution. Both use the current element volume. After the first tick only
+the fast elements add $K^e(p^1-p^0)$ to their residuals. Every node uses
+the same updated element rows, including across ranks. Internal transfers
+sum to zero. Each tick integrates the constant imposed flux once.
+
+For fixed coefficients and fixed pressure data, restrict to free nodes and
+scale by the square root of the diagonal storage $C$. Write
+$A=C^{-1/2}KC^{-1/2}$ and $F$ for its fast-element part. The two-tick
+homogeneous update is $I-h(2I-hF)A$. The assembled bound gives
+$0\preceq hF\preceq hA\preceq I$. Thus in the Darcy energy norm the
+symmetric correction $h A^{1/2}(2I-hF)A^{1/2}$ has spectrum in $[0,2]$.
+This first-order update leaves the constant null mode unchanged.
+An unpaired tick, retention and dual-porosity exchange use synchronized
+Euler updates. The finite-density automatic interval is independent of
+this choice.
+
 With `control.fluid_mass_option = 1` the finite-density form conserves water mass,
 with partly saturated pores, evolving
 pore volume and local recovery of pressure after remeshing. `HydraulicStep::advance()`
@@ -581,9 +603,10 @@ hydraulic time scales differ.
   with a local exponential update of the linearized response. The remaining modes
   still obey their step limits.
 
-Local stepping requires constant pressure or sealed boundaries and no wells
-or point sources. Thermal transport can share these intervals when
-`control.local_time_stepping` is enabled. RKL2 and exponential integration
+Local stepping accepts sealed faces, constant pressure and constant prescribed
+flux. It excludes wells, point sources and time-varying hydraulic boundaries.
+Thermal transport can share these intervals when `control.local_time_stepping`
+is enabled. RKL2 and exponential integration
 require isothermal flow and explicit mechanics. A failed stage can trigger a shorter hydraulic
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.

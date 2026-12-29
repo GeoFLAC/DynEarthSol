@@ -742,10 +742,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.local_time_stepping", opt::value<bool>(&p.control.local_time_stepping)->default_value(false),
          "Enable optional local explicit stepping where supported (off by default); otherwise use the existing "
          "global-step path. Eligible mechanics can use local wave steps where the wave limit varies across the "
-         "mesh; on a fixed mesh, rate-and-state friction can follow those steps. Darcy flow and heat can use "
-         "local clocks where supported. Coupled waves use two steps within pressure and material limits. Darcy "
-         "flow can use stabilized stages and exponential pressure updates when cheaper. See "
-         "control.hydraulic_dt_multiplier for the conditions that govern the global hydraulic limit.")
+         "mesh. On fixed meshes, rate-and-state friction can follow these steps. Slow saturated linear Biot "
+         "elements can reuse flux over two pressure substeps. Finite-density flow can also use stabilized "
+         "stages and exponential updates. Hydraulic boundaries must be constant, with no wells or point sources. "
+         "See control.hydraulic_dt_multiplier for the outer limit.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -2619,6 +2619,17 @@ static void read_wells(const opt::Registry &vm, Param &p)
                    "Well coordinates, rates and period table entries must be finite.");
 }
 
+static void check_local_hydraulic_timing(const Param &p)
+{
+    if (!p.control.local_time_stepping || !p.control.has_hydraulic_diffusion) return;
+    if (p.bc.num_wells > 0 || p.fluid_point_sources.enabled)
+        die(EXIT_CONFIG_VALUE, "control.local_time_stepping with hydraulic diffusion does not support fluid sources.");
+    for (int side = 0; side < nbdrytypes_hydro; ++side)
+        if (p.bc.hbc_period_time[side].size() > 1)
+            die_error(EXIT_CONFIG_VALUE, "control.local_time_stepping with hydraulic diffusion does not support a time-varying bc.hbc_",
+                      side_name[side], " period table.");
+}
+
 static bool read_reference_porosity(const opt::Registry &vm, Param &p, const char *nmat_key)
 {
     const bool legacy_porosity = !vm.defaulted("mat.porosity");
@@ -3926,6 +3937,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         read_pressure_boundaries(vm, p);
         read_wells(vm, p);
+        check_local_hydraulic_timing(p);
 
         if (p.ic.nhlayer < 0) {
             die(EXIT_CONFIG_VALUE, "ic.num_radiogenic_heat_layer must be >= 0.");
