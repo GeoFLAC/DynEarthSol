@@ -439,6 +439,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   order, a field changes in another step or call than those of its row, or a
   derived field is out of date. Every build warns if a restart meets a known gap
   ([#242]).
+- A `git worktree`, or a clone of a local path, takes the submodules from
+  there, so `make` needs no network. If GitHub does not answer, `make` stops
+  after 30 seconds ([#272]).
 
 ### Changed
 
@@ -781,6 +784,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   request from a fork always runs on `macos-latest` ([#181]).
 - The *macOS build* workflow checks a short 3D run with remeshing for memory
   leaks with Apple's `leaks` tool ([#181]).
+- **Breaking.** `make` now uses exported `MMG_INCLUDE` and `MMG_LIB_DIR`, which
+  it ignored before. With both set, it leaves the `mmg` submodule alone; with
+  one set, it stops, and it warns if that MMG is older than 5.8 ([#272]).
 
 ### Fixed
 
@@ -1599,3 +1605,84 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
 [#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
 [#264]: https://github.com/GeoFLAC/DynEarthSol/pull/264
+[#272]: https://github.com/GeoFLAC/DynEarthSol/pull/272
+<!-- #273 to #350 are here in advance: pull requests that each add a line here conflict.
+     GitHub sends a /pull/ link to the issue if the number is one. -->
+[#273]: https://github.com/GeoFLAC/DynEarthSol/pull/273
+[#274]: https://github.com/GeoFLAC/DynEarthSol/pull/274
+[#275]: https://github.com/GeoFLAC/DynEarthSol/pull/275
+[#276]: https://github.com/GeoFLAC/DynEarthSol/pull/276
+[#277]: https://github.com/GeoFLAC/DynEarthSol/pull/277
+[#278]: https://github.com/GeoFLAC/DynEarthSol/pull/278
+[#279]: https://github.com/GeoFLAC/DynEarthSol/pull/279
+[#280]: https://github.com/GeoFLAC/DynEarthSol/pull/280
+[#281]: https://github.com/GeoFLAC/DynEarthSol/pull/281
+[#282]: https://github.com/GeoFLAC/DynEarthSol/pull/282
+[#283]: https://github.com/GeoFLAC/DynEarthSol/pull/283
+[#284]: https://github.com/GeoFLAC/DynEarthSol/pull/284
+[#285]: https://github.com/GeoFLAC/DynEarthSol/pull/285
+[#286]: https://github.com/GeoFLAC/DynEarthSol/pull/286
+[#287]: https://github.com/GeoFLAC/DynEarthSol/pull/287
+[#288]: https://github.com/GeoFLAC/DynEarthSol/pull/288
+[#289]: https://github.com/GeoFLAC/DynEarthSol/pull/289
+[#290]: https://github.com/GeoFLAC/DynEarthSol/pull/290
+[#291]: https://github.com/GeoFLAC/DynEarthSol/pull/291
+[#292]: https://github.com/GeoFLAC/DynEarthSol/pull/292
+[#293]: https://github.com/GeoFLAC/DynEarthSol/pull/293
+[#294]: https://github.com/GeoFLAC/DynEarthSol/pull/294
+[#295]: https://github.com/GeoFLAC/DynEarthSol/pull/295
+[#296]: https://github.com/GeoFLAC/DynEarthSol/pull/296
+[#297]: https://github.com/GeoFLAC/DynEarthSol/pull/297
+[#298]: https://github.com/GeoFLAC/DynEarthSol/pull/298
+[#299]: https://github.com/GeoFLAC/DynEarthSol/pull/299
+[#300]: https://github.com/GeoFLAC/DynEarthSol/pull/300
+[#301]: https://github.com/GeoFLAC/DynEarthSol/pull/301
+[#302]: https://github.com/GeoFLAC/DynEarthSol/pull/302
+[#303]: https://github.com/GeoFLAC/DynEarthSol/pull/303
+[#304]: https://github.com/GeoFLAC/DynEarthSol/pull/304
+[#305]: https://github.com/GeoFLAC/DynEarthSol/pull/305
+[#306]: https://github.com/GeoFLAC/DynEarthSol/pull/306
+[#307]: https://github.com/GeoFLAC/DynEarthSol/pull/307
+[#308]: https://github.com/GeoFLAC/DynEarthSol/pull/308
+[#309]: https://github.com/GeoFLAC/DynEarthSol/pull/309
+[#310]: https://github.com/GeoFLAC/DynEarthSol/pull/310
+[#311]: https://github.com/GeoFLAC/DynEarthSol/pull/311
+[#312]: https://github.com/GeoFLAC/DynEarthSol/pull/312
+[#313]: https://github.com/GeoFLAC/DynEarthSol/pull/313
+[#314]: https://github.com/GeoFLAC/DynEarthSol/pull/314
+[#315]: https://github.com/GeoFLAC/DynEarthSol/pull/315
+[#316]: https://github.com/GeoFLAC/DynEarthSol/pull/316
+[#317]: https://github.com/GeoFLAC/DynEarthSol/pull/317
+[#318]: https://github.com/GeoFLAC/DynEarthSol/pull/318
+[#319]: https://github.com/GeoFLAC/DynEarthSol/pull/319
+[#320]: https://github.com/GeoFLAC/DynEarthSol/pull/320
+[#321]: https://github.com/GeoFLAC/DynEarthSol/pull/321
+[#322]: https://github.com/GeoFLAC/DynEarthSol/pull/322
+[#323]: https://github.com/GeoFLAC/DynEarthSol/pull/323
+[#324]: https://github.com/GeoFLAC/DynEarthSol/pull/324
+[#325]: https://github.com/GeoFLAC/DynEarthSol/pull/325
+[#326]: https://github.com/GeoFLAC/DynEarthSol/pull/326
+[#327]: https://github.com/GeoFLAC/DynEarthSol/pull/327
+[#328]: https://github.com/GeoFLAC/DynEarthSol/pull/328
+[#329]: https://github.com/GeoFLAC/DynEarthSol/pull/329
+[#330]: https://github.com/GeoFLAC/DynEarthSol/pull/330
+[#331]: https://github.com/GeoFLAC/DynEarthSol/pull/331
+[#332]: https://github.com/GeoFLAC/DynEarthSol/pull/332
+[#333]: https://github.com/GeoFLAC/DynEarthSol/pull/333
+[#334]: https://github.com/GeoFLAC/DynEarthSol/pull/334
+[#335]: https://github.com/GeoFLAC/DynEarthSol/pull/335
+[#336]: https://github.com/GeoFLAC/DynEarthSol/pull/336
+[#337]: https://github.com/GeoFLAC/DynEarthSol/pull/337
+[#338]: https://github.com/GeoFLAC/DynEarthSol/pull/338
+[#339]: https://github.com/GeoFLAC/DynEarthSol/pull/339
+[#340]: https://github.com/GeoFLAC/DynEarthSol/pull/340
+[#341]: https://github.com/GeoFLAC/DynEarthSol/pull/341
+[#342]: https://github.com/GeoFLAC/DynEarthSol/pull/342
+[#343]: https://github.com/GeoFLAC/DynEarthSol/pull/343
+[#344]: https://github.com/GeoFLAC/DynEarthSol/pull/344
+[#345]: https://github.com/GeoFLAC/DynEarthSol/pull/345
+[#346]: https://github.com/GeoFLAC/DynEarthSol/pull/346
+[#347]: https://github.com/GeoFLAC/DynEarthSol/pull/347
+[#348]: https://github.com/GeoFLAC/DynEarthSol/pull/348
+[#349]: https://github.com/GeoFLAC/DynEarthSol/pull/349
+[#350]: https://github.com/GeoFLAC/DynEarthSol/pull/350
