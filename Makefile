@@ -1096,34 +1096,16 @@ install-gospl-wrapper:
 	@chmod +x dynearthsol-gospl
 endif
 
-## $(call ensure_submodule,<path>,<a file the build needs in it>,<who needs it>): update a
-## submodule git reports as missing or on another commit; restore the deleted files of one whose
-## file is gone although git reports its checkout (its .git link kept), edited files as they are.
-define ensure_submodule
-@if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
-		if git submodule status $(1) | grep -q '^[-+]'; then \
-			echo "   Status mismatch. Updating submodule $(1)..."; \
-			git submodule update --init --recursive --progress --depth 1 $(1); \
-		elif [ ! -f "$(1)/$(2)" ]; then \
-			echo "   $(1)/$(2) is missing. Restoring the deleted files of submodule $(1)..."; \
-			git -C $(1) ls-files -z --deleted | xargs -0 git -C $(1) checkout --; \
-		fi; \
-	elif [ ! -f "$(1)/$(2)" ]; then \
-		echo "Error: $(3) requires the $(1) submodule, but git is unavailable or this source tree is not a git checkout."; \
-		echo "       Please provide $(1), e.g. with 'git submodule update --init --recursive $(1)'."; \
-		exit 1; \
-	fi
-endef
-
 ## check-deps first, as a prerequisite rather than another line in this recipe,
 ## so that the ordering holds under `make -j` and `make check-deps` still works
 ## on its own.
 prepare: check-deps $(FLAG_STAMPS)
-	$(call ensure_submodule,$(ANN_DIR),include/nanoflann.hpp,DES)
+	@sh make/get_submodule.sh $(ANN_DIR) include/nanoflann.hpp DES
 ifeq ($(openacc), 1)
-	$(call ensure_submodule,$(KNN_BVH_DIR),Makefile,openacc=1)
+	@sh make/get_submodule.sh $(KNN_BVH_DIR) Makefile openacc=1
+	@sh make/get_submodule.sh $(KNN_BVH_DIR)/lbvh lbvh/bvh.cuh openacc=1
 endif
-	$(call ensure_submodule,mmg,CMakeLists.txt,DES)
+	@sh make/get_submodule.sh mmg CMakeLists.txt DES
 
 	@# An mmg/build configured at another path (a mounted or copied tree) holds
 	@# another host's objects: rebuild it. -ef compares directories, not strings,

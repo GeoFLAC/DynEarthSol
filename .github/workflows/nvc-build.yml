@@ -26,6 +26,7 @@ on:
       - 'knn-bvh'
       - '3x3-C/Makefile'
       - 'utils/gen_*'
+      - 'make/**'
       - 'local-symbols.map'
       - '.github/workflows/nvc-build.yml'
       - '.github/workflows/scripts/nvhpc-hostptr-scan.sh'
