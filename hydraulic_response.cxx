@@ -419,7 +419,7 @@ double remaining_pressure_bound(const PressureStencil &a, const PressureModes &m
         const auto &last = mode.projections.back();
         for (auto j = last.begin; j < last.end; ++j) {
             const int n = mode.support[j];
-            total += std::fabs(c[n])*scale[n];
+            total += static_cast<long double>(std::fabs(c[n]))*scale[n];
         }
         double upper = 0;
         for (std::size_t i = 0; i < a.nodes.size(); ++i) {
@@ -429,7 +429,7 @@ double remaining_pressure_bound(const PressureStencil &a, const PressureModes &m
             for (auto j = a.row[n]; j < a.row[n+1]; ++j) {
                 const int m = a.column[j];
                 sum += std::fabs(a.weight[j]-c[n]*c[m])*scale[m];
-                outside -= std::fabs(c[m])*scale[m];
+                outside -= static_cast<long double>(std::fabs(c[m]))*scale[m];
             }
             next[n] = a.scale[i]*(sum+std::fabs(c[n])*std::max(0.L,outside));
             if (!std::isfinite(next[n])) return std::numeric_limits<double>::infinity();

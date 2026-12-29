@@ -6,7 +6,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <functional>
 #include <numeric>
+#include <optional>
 #ifdef USEMPI
 #include <exception>
 #include <new>
@@ -176,6 +178,7 @@ void init(const Param& param, Variables& var)
     allocate_variables(param, var);
 
     create_top_elems(var);
+    create_boundary_elems(param, var);
     create_surface_info(param,var,var.surfinfo);
     check_allocated(param, var);
 
@@ -194,11 +197,12 @@ void init(const Param& param, Variables& var)
     apply_vbcs(param, var, *var.vel); // Global-velocity scaling needs boundary conditions before compute_mass.
     // temperature should be init'd before stress and strain
     initial_temperature(param, var, *var.temperature, *var.radiogenic_source, var.bottom_temperature, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem);
-    validate_temperature_bcs(param, var, var.temperature);
-    if (var.old_temperature) *var.old_temperature = *var.temperature;
-    // Use the final initial material classification to seed the pore fraction.
+    // initial_temperature() can turn deep markers into the asthenosphere. The pore fraction
+    // and the boundary temperatures follow the final materials.
     if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
     if (refresh_materials(var)) initialize_porosity(param, var);
+    validate_temperature_bcs(param, var, var.temperature);
+    if (var.old_temperature) *var.old_temperature = *var.temperature;
     if (var.structural_porosity)
         for (int e = 0; e < var.nelem; ++e) (*var.structural_porosity)[e] = var.mat->phi0(e);
     validate_hydraulic_boundaries(param, var);
@@ -409,8 +413,9 @@ static const char *no_rate_state_friction(const Param &param)
 // What the frames of the earlier restart revisions from 1 on lack: the last revision without the
 // record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
 // records it does not need. Others need utils/convert_checkpoint.py. Not listed: the mixture version of
-// revision 3, without which restart() recovers the pore state itself, and GoSPL's coupling, on which
-// read_gospl_coupling() decides.
+// revision 3, without which restart() recovers the pore state itself, GoSPL's coupling, on which
+// read_gospl_coupling() decides, and the texts of /provenance, which get_input_parameters() reads
+// from RECORDS_RESTART_REVISION on.
 struct MissingRecord {
     int last_revision;
     const char *(*refusal)(const Param &param);
@@ -803,6 +808,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.refined_elem_size_n->resize(var.nnode);
 
     create_top_elems(var);
+    create_boundary_elems(param, var);
     create_surface_info(param,var,var.surfinfo);
     check_allocated(param, var);
 
@@ -1085,6 +1091,16 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
         // for surface marker correction after surface processes
         bin.read_array(*var.surfinfo.dhacc, "dhacc");
+        double_vec inflow(var.nnode, 0.);   // the frame of a run without the restored bottom holds none
+        const bool has_inflow = bin.has_array("bottom inflow");
+        if (has_inflow) bin.read_array(inflow, "bottom inflow");
+        if (!has_inflow || !var.bottom_inflow)
+            for (int n : *var.bnodes[iboundz0])
+                if (inflow[n] != 0. || ((*var.surfinfo.dhacc)[n] != 0. && !((*var.bcflag)[n] & BOUNDZ1)))
+                    die_error(EXIT_IO_RESTART, "The markers have not followed the restored bottom of this frame yet. ",
+                              has_inflow ? "Restart with mesh.is_restoring_bottom_every_step = yes, or from"
+                                         : "It lacks \"bottom inflow\", so restart from", " a frame at a mesh check.");
+        if (var.bottom_inflow) *var.bottom_inflow = inflow;
         bin.read_array(*var.init_elem_size_n, "init_elem_size_n");
         bin.read_array(*var.refined_elem_size_n, "refined_elem_size_n");
         {   // the last surface-process dh, stored per node (Output::write_checkpoint_arrays)
@@ -1537,7 +1553,7 @@ void isostasy_adjustment(const Param &param, Variables &var)
 static bool use_local_steps(const Param &param)
 {
     const Control &control = param.control;
-    if (!control.local_time_stepping || control.fixed_dt != 0 || control.has_hydraulic_diffusion)
+    if (!control.has_local_time_stepping || control.fixed_dt != 0 || control.has_hydraulic_diffusion)
         return false;
     if ((param.mat.nmat > 1 && param.mat.phase_change_option) || param.source.slip_option) return false;
 
@@ -1676,27 +1692,32 @@ int main(int argc, const char* argv[])
     mpi_select_device();
 #endif
     Param param;
+    RunRecords records;
 #ifdef USEMPI
     // Every rank reads the input before MPI_Init; only the first reports
     // warnings. Errors stop every rank with the same message from rank 0.
+    // An inheriting restart starts MPI first: rank 0 alone reads the frame
+    // and sends the merged cfg to the others.
+    std::optional<MpiSimulation> mpi;
+    if (input_inherits_frame_cfg(argv[1])) mpi.emplace(param);
+    const bool reads_frames = mpi ? mpi->is_root() : mpi_launcher_rank() == 0;
     std::streambuf* cout_buffer = std::cout.rdbuf();
     std::streambuf* cerr_buffer = std::cerr.rdbuf();
-    if (mpi_launcher_rank() != 0) {
+    if (!reads_frames) {
         std::cout.rdbuf(nullptr);
         std::cerr.rdbuf(nullptr);
     }
-#endif
-    get_input_parameters(argv[1], param);
-#ifdef USEMPI
+    get_input_parameters(argv[1], param, records, reads_frames,
+                         mpi ? [&](const std::string& text) { return mpi->share_text(text); }
+                             : std::function<std::string(const std::string&)>());
     std::cout.rdbuf(cout_buffer);
     std::cout.clear();
     std::cerr.rdbuf(cerr_buffer);
     std::cerr.clear();
-#endif
-
-#ifdef USEMPI
-    MpiSimulation mpi(param);
-    if (!mpi.is_root()) return mpi.worker_loop();
+    if (!mpi) mpi.emplace(param);
+    if (!mpi->is_root()) return mpi->worker_loop();
+#else
+    get_input_parameters(argv[1], param, records);
 #endif
     try {
 
@@ -1705,7 +1726,7 @@ int main(int argc, const char* argv[])
     // Selects the offload device, so it must precede any compute.
     const DeviceInfo dev = init_offload_device();
 #ifdef USEMPI
-    const Manifest manifest = compose_manifest(param, build, cpu, dev, &mpi.runtime_fields());
+    const Manifest manifest = compose_manifest(param, build, cpu, dev, &mpi->runtime_fields());
 #else
     const Manifest manifest = compose_manifest(param, build, cpu, dev);
 #endif
@@ -1732,14 +1753,15 @@ int main(int argc, const char* argv[])
     static Variables var; // declared as static to silence valgrind's memory leak detection
 #endif
 #ifdef USEMPI
-    var.mpi = &mpi;
+    var.mpi = &*mpi;
 #endif
     init_var(param, var);
 
-    var.output = new Output(param, build, cpu, dev, manifest, var.func_time.start_time,
+    var.output = new Output(param, records, build, cpu, dev, manifest, var.func_time.start_time,
                   (param.sim.is_restarting) ? param.sim.restarting_from_frame : 0);
 
     MonitorCheckpoint monitor_checkpoint_state;  // filled by restart()
+    std::cout << '\n';   // the start report above, "Initializing mesh and field data..." below
     if (! param.sim.is_restarting) {
         init(param, var);
         var.info_display_next_step = param.sim.info_display_step_interval;
@@ -1857,7 +1879,7 @@ int main(int argc, const char* argv[])
         apply_platen_velocity(param, var, *var.vel);
     }
 #ifdef USEMPI
-    mpi.attach(var);
+    mpi->attach(var);
 #endif
     if (param.ic.has_body_force_adjustment && !var.initial_equilibrium_done) {
         if (param.control.has_PT) {
@@ -2212,7 +2234,7 @@ int main(int argc, const char* argv[])
     write_manifest_end(param, manifest, var, steps_taken,
                        duration_ns, init_time, computation_time, peak_rss_gib);
 #ifdef USEMPI
-    mpi.report();
+    mpi->report();
 #endif
     return 0;
     } catch (const std::bad_alloc&) {

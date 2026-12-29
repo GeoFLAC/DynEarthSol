@@ -7,6 +7,7 @@
 #include "field_table.hpp"
 #include "mpi_simulation.hpp"
 #include "markerset.hpp"
+#include "matprops.hpp"   // ref_pressure()
 #include "utils.hpp"
 #include "mesh.hpp"
 #include "geometry.hpp"   // SurfaceTopo: surface-relative depth for the serpentinization grid
@@ -98,11 +99,11 @@ namespace {
     //
     // Arguments passed to every predicate:
     //   depth   metres below the CURRENT local free surface (positive down):
-    //           get_ZPT() is called with a SurfaceTopo, so depth = z_surf(x) - z
+    //           marker_state() reads a SurfaceTopo, so depth = z_surf(x) - z
     //           and a rigid vertical motion of the whole mesh (e.g. the initial
     //           isostatic rise) does not change it. Reduces to depth below z = 0
     //           when there is no relief / no top boundary.
-    //   press   pressure (Pa) from get_ZPT(), compression positive:
+    //   press   pressure (Pa) from marker_state(), compression positive:
     //           mat.phase_change_pressure_option 0 = the marker's element mean
     //           stress (in plane strain with syy), which carries
     //           the model's tectonic over- and underpressure; 1 = ref_pressure()
@@ -304,7 +305,7 @@ namespace {
     // column-quantization false positive). cell0 itself is skipped -- a mantle marker sitting inside
     // the wet-crust body must not self-trigger; only wet crust strictly below it
     // does. With the margin off, pass 2 reads the whole-column answer from
-    // VirtualTopology::cells_with_dominant_below() instead.
+    // VirtualTopology::has_dominant_below() instead.
     #pragma acc routine seq
     bool wet_crust_dominant_cell_below(const VirtualTopology& vt, int cell0,
                                        const double* p, int nsteps,
@@ -317,6 +318,50 @@ namespace {
             cell = vt.neighbor_cell(cell, NDIMS-1, -1);
         }
         return false;
+    }
+
+    // What the depth, pressure and temperature of a marker need from its element.
+    struct ElemState {
+        double x[NODES_PER_ELEM][NDIMS];
+        double T[NODES_PER_ELEM];
+        double press;   // the mean stress, compression positive
+    };
+
+    #pragma acc routine seq
+    void read_elem_state(const Param& param, const Variables& var, int e, ElemState& s)
+    {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            for (int d=0; d<NDIMS; ++d)
+                s.x[i][d] = (*var.coord)[conn[i]][d];
+            s.T[i] = (*var.temperature)[conn[i]];
+        }
+        s.press = -mean_normal_stress((*var.stress)[e],
+                                      param.mat.is_plane_strain ? &(*var.stressyy)[e] : nullptr);
+    }
+
+    // The predicates' arguments (see above) for marker m of the element that s holds, and
+    // the marker's position p.
+    #pragma acc routine seq
+    void marker_state(const Param& param, const MarkerSet& ms, const SurfaceTopo& topo,
+                      const ElemState& s, int m, double& depth, double& press, double& T,
+                      double* p)
+    {
+        T = 0;
+        for (int d=0; d<NDIMS; ++d) p[d] = 0;
+        ConstShapefnAccessor eta = ms.get_eta(m);
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            for (int d=0; d<NDIMS; ++d)
+                p[d] += s.x[i][d] * eta[i];
+            T += s.T[i] * eta[i];
+        }
+        const double Z = topo.zeff(p);
+        // A marker above the surface is at depth 0, and reads no rock. The water above
+        // the local surface weighs in full, as that depth is columnar.
+        depth = std::max(0.0, -Z);
+        press = param.mat.phase_change_pressure_option == 1
+              ? ref_pressure(param, std::min(0.0, Z)) + loading_water_pressure(param, topo.elev(p))
+              : s.press;
     }
 
     // phase_change_option 3 driver: geometric mantle serpentinization plus the
@@ -332,16 +377,15 @@ namespace {
     // Two passes, not one, because pass 2 reads the grid's dominant-cell
     // flags. Pass 1 can turn a wet-crust marker into a material the grid does not
     // count (eclogite, metasediment), so its cell may no longer be
-    // wet-crust-dominant: pass 1 flags the cell, and the host step between the
-    // passes drops each flagged cell from the dominant set. A dropped cell is
-    // not recounted; it stays non-dominant until the next rebuild. Pass 1's
-    // end (the OpenMP join, or the acc wait) makes its flags visible to the
-    // host step, and pass 2 starts after that step.
+    // wet-crust-dominant: pass 1 flags the cell, and drop_lost_cells() between
+    // the passes drops each flagged cell from the dominant set. A dropped cell is
+    // not recounted; it stays non-dominant until the next rebuild.
     //
-    // The host step then turns the dominant set into a per-cell flag:
+    // update_below() then turns the dominant set into a per-cell flag:
     // wet-crust-dominant cell within serpentinization_thickness below. With the
     // margin off, pass 2 reads one flag per mantle marker; with it on, the
-    // flag prefilters wet_crust_dominant_cell_below(). The dominant set is
+    // flag prefilters wet_crust_dominant_cell_below(). Both steps do nothing in
+    // a call that leaves the dominant set as it was. The dominant set is
     // computed at each build_serpentinization_grid() and, apart from those
     // drops, stays valid across the phase_changes() calls until the next
     // rebuild, at the next quality check or remesh.
@@ -363,7 +407,7 @@ namespace {
         // Geometric input for serpentinization: var.vtopo's general marker-cell
         // index (see mesh.hpp), built eagerly after init(), at each quality
         // check and at the end of remeshing, and frozen in between except for
-        // invalidate_dominant_cell() (between the passes below). It is rebuilt
+        // drop_lost_cells() (between the passes below). It is rebuilt
         // here, before the next quality check, only when a restart did not
         // bring a usable one: absent (the checkpoint was written without it,
         // or restart() dropped it for another cell size), or without
@@ -383,53 +427,60 @@ namespace {
         if (serpentinize && (vt->num_labels() != n || vt->built_last_id() != ms.get_last_id()))
             die(EXIT_INTERNAL_ASSERT, "phase_change_option 3: a marker was added or removed since the serpentinization grid was built");
 
-        // Surface-relative depth for BOTH the rules' depth argument (get_ZPT) and the
-        // grid query coordinate. Built from the current mesh, so it matches the
+        // Pass 2 resolves the mantle, so pass 1 has no rule for it.
+        if (serpentinize) rule_kind[param.mat.mattype_mantle] = -1;
+
+        // Surface-relative depth for BOTH the rules' depth argument (marker_state()) and
+        // the grid query coordinate. Built from the current mesh, so it matches the
         // zeff axis build_serpentinization_grid() binned into (identical under a
         // rigid vertical rise). Built for every phase_change_option-3 marker, not
         // just serpentinizing ones, so eclogite/sediment depths are surface-relative
         // too. Inactive (bit-exact fixed-datum) when there are no top nodes.
         SurfaceTopo topo;
+#ifdef THREED
         topo.build(param, var, /*elev_only=*/true);
+#else
+        topo.build_elev(param, var);
+#endif
 
-        // Pass 2's look-down distance in cells, its per-cell answer (filled
-        // between the passes), and pass 1's per-cell flags.
-        int nsteps = serpentinize ? wet_crust_walk_steps(*vt, param.mat.serpentinization_thickness) : 0;
-        std::vector<char> wet_crust_below;
-        // 1: a wet-crust marker there turned into a material that is not wet crust
-        int_vec wet_crust_lost(serpentinize ? vt->num_cells() : 0, 0);
-        int* lost = wet_crust_lost.data();   // an atomic write needs a plain scalar target
+        const int nmat = param.mat.nmat;
+        int* lost = serpentinize ? var.vtopo->lost_cells() : nullptr;
+        int nlost = 0;   // wet-crust markers that turned into a material that is not wet crust
 
         // Pass 1: every transition EXCEPT mantle -> serpentinite (that one
         // reads the dominant set, which must first drop the cells whose wet crust
         // this pass converts; see the function doc above).
 #ifndef ACC
         #pragma omp parallel for default(none) \
-            shared(param, var, ms, rule_kind, rule_to, serpentinize, vt, topo, lost) firstprivate(mpi_eb,mpi_ee)
+            shared(param, var, ms, rule_kind, rule_to, vt, topo) \
+            firstprivate(mpi_eb, mpi_ee, nmat, serpentinize, lost) reduction(+:nlost)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(mpi_eb, mpi_ee, nmat, serpentinize) reduction(+:nlost)
         for (int e=mpi_eb; e<mpi_ee; e++) {
-            int nmarkers = (*var.markers_in_elem)[e].size();
+            int candidates = 0;   // markers whose material has a rule
+            #pragma acc loop seq
+            for (int mt=0; mt<nmat; ++mt)
+                if (rule_kind[mt] >= 0) candidates += (*var.elemmarkers)[e][mt];
+            if (candidates == 0) continue;
+
+            ElemState s;
+            read_elem_state(param, var, e, s);
+            const int nmarkers = (*var.markers_in_elem)[e].size();
             #pragma acc loop seq
             for (int i=0; i<nmarkers; i++) {
-                int m = (*var.markers_in_elem)[e][i];
+                const int m = (*var.markers_in_elem)[e][i];
                 const int mt = ms.get_mattype(m);
-                if (serpentinize && mt == param.mat.mattype_mantle)
-                    continue;   // resolved in pass 2
-
-                // The marker's rule first: a material without one needs no
-                // P-T evaluation at all.
                 const int kind = rule_kind[mt];
                 if (kind < 0)
                     continue;
 
-                double Z, press, T, xz[NDIMS];
-                ms.get_ZPT(param, var, m, topo, Z, press, T, xz);  // Z below the current surface
-                const double depth = std::max(0.0, -Z);   // m below the local free surface
+                double depth, press, T, p[NDIMS];
+                marker_state(param, ms, topo, s, m, depth, press, T, p);
                 if (!transition_rule_applies(kind, depth, press, T))
                     continue;
 
-                const int to = rule_to[mt];   // never mt: build_phase_transition_rules() drops from == to
+                const int to = rule_to[mt];   // never mt: check_phase_transition_rules() refuses from == to
                 ms.set_mattype(m, to);
                 --(*var.elemmarkers)[e][mt];
                 ++(*var.elemmarkers)[e][to];
@@ -449,36 +500,47 @@ namespace {
 #endif
                         #pragma acc atomic write
                         lost[cell] = 1;
+                        ++nlost;
                     }
                 }
             }
         }
-        #pragma acc wait
+        #pragma acc wait   // the host reads nlost
 
         if (!serpentinize) return;
 
 #ifdef USEMPI
-        if (var.mpi && var.mpi->in_kernel()) var.mpi->maximum(wet_crust_lost.data(),wet_crust_lost.size());
+        if (var.mpi && var.mpi->in_kernel()) {
+            nlost = var.mpi->sum(nlost);
+            if (nlost > 0) var.mpi->maximum(lost, vt->num_cells());
+        }
 #endif
-        // Between the passes, on the host: drop the flagged cells, then build
-        // the wet-crust-below map pass 2 reads.
-        for (int cell = 0; cell < vt->num_cells(); ++cell)
-            if (wet_crust_lost[cell])
-                var.vtopo->invalidate_dominant_cell(cell);
-        vt->cells_with_dominant_below(nsteps, wet_crust_below);
+        if (nlost > 0) var.vtopo->drop_lost_cells();
+        // Pass 2's look-down distance in cells
+        const int nsteps = wet_crust_walk_steps(*vt, param.mat.serpentinization_thickness);
+        var.vtopo->update_below(nsteps);
 
         // Pass 2: mantle -> serpentinite.
+        const int mantle = param.mat.mattype_mantle;
+        const int serpentinite = param.mat.mattype_serpentinite;
+        const double max_depth = param.mat.serpentinization_max_depth;
+        const double margin = param.mat.serpentinization_wet_crust_margin;
 #ifndef ACC
-        #pragma omp parallel for default(none) \
-            shared(param, var, ms, vt, topo, nsteps, wet_crust_below) firstprivate(mpi_eb,mpi_ee)
+        #pragma omp parallel for default(none) shared(param, var, ms, vt, topo) \
+            firstprivate(mpi_eb, mpi_ee, nsteps, mantle, serpentinite, max_depth, margin)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(mpi_eb, mpi_ee, nsteps, mantle, serpentinite, max_depth, margin)
         for (int e=mpi_eb; e<mpi_ee; e++) {
-            int nmarkers = (*var.markers_in_elem)[e].size();
+            if ((*var.elemmarkers)[e][mantle] == 0) continue;
+
+            ElemState s;
+            bool have_state = false;   // read only when a marker passes the cheap tests
+            const int nmarkers = (*var.markers_in_elem)[e].size();
             #pragma acc loop seq
             for (int i=0; i<nmarkers; i++) {
-                int m = (*var.markers_in_elem)[e][i];
-                if (ms.get_mattype(m) != param.mat.mattype_mantle)
+                const int m = (*var.markers_in_elem)[e][i];
+                if (ms.get_mattype(m) != mantle)
                     continue;
 
                 // The wet-crust-below test reads the marker's BUILD-time cell (its
@@ -494,22 +556,23 @@ namespace {
                 // no wet crust below skips the P-T evaluation. The tests are
                 // pure, so their order cannot change the result.
                 const int cell0 = vt->label_cell(m);
-                if (cell0 < 0 || !wet_crust_below[cell0])
+                if (cell0 < 0 || !vt->has_dominant_below(cell0))
                     continue;
 
-                double Z, press, T, p[NDIMS];
-                ms.get_ZPT(param, var, m, topo, Z, press, T, p);  // below current surface
-                const double depth = std::max(0.0, -Z);
-                if (depth > param.mat.serpentinization_max_depth || !antigorite_stable(press, T))
+                if (!have_state) {
+                    read_elem_state(param, var, e, s);
+                    have_state = true;
+                }
+                double depth, press, T, p[NDIMS];
+                marker_state(param, ms, topo, s, m, depth, press, T, p);
+                if (depth > max_depth || !antigorite_stable(press, T))
                     continue;
 
-                if (param.mat.serpentinization_wet_crust_margin >= 0 &&
-                        !wet_crust_dominant_cell_below(*vt, cell0, p, nsteps,
-                            param.mat.serpentinization_wet_crust_margin))
+                if (margin >= 0 && !wet_crust_dominant_cell_below(*vt, cell0, p, nsteps, margin))
                     continue;
-                ms.set_mattype(m, param.mat.mattype_serpentinite);
-                --(*var.elemmarkers)[e][param.mat.mattype_mantle];
-                ++(*var.elemmarkers)[e][param.mat.mattype_serpentinite];
+                ms.set_mattype(m, serpentinite);
+                --(*var.elemmarkers)[e][mantle];
+                ++(*var.elemmarkers)[e][serpentinite];
             }
         }
         #pragma acc wait
