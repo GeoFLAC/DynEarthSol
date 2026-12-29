@@ -305,12 +305,16 @@ endif
 ## (Usually you won't need to modify anything below)
 ########################################################################
 
-## MMG, built from the mmg submodule by make/build_mmg.sh.
-# path to MMG3D header files
-MMG_INCLUDE = ./mmg/build/include
-
-# path of MMG3D library files, if not in standard system location
-MMG_LIB_DIR = ./mmg/build/lib
+## MMG, built from the mmg submodule by make/build_mmg.sh. Set both dirs to use another build,
+## with its headers in MMG_INCLUDE/mmg and libmmg2d.a or libmmg3d.a in MMG_LIB_DIR: `prepare`
+## then leaves the submodule alone.
+MMG_INCLUDE ?=
+MMG_LIB_DIR ?=
+ifeq ($(strip $(MMG_INCLUDE))$(strip $(MMG_LIB_DIR)),)
+	MMG_SUBMODULE = 1
+	MMG_INCLUDE := ./mmg/build/include
+	MMG_LIB_DIR := ./mmg/build/lib
+endif
 
 MMG_CXXFLAGS = -I$(MMG_INCLUDE)
 ifeq ($(ndims), 3)
@@ -973,6 +977,14 @@ endef
 EXO_LIBHDF5 = ldd "$(EXO_LIB_DIR)/libexodus.so" 2>/dev/null \
 	| awk '$$1 ~ /^libhdf5/ && $$1 !~ /_hl/ && $$3 ~ /^\// {print $$3; exit}'
 
+## $(call header_meets,<header>,<condition>): shell test that the build's flags find <header>
+## and that the preprocessor <condition> holds in it; 1 asks for the header only. Another
+## library needs one more call in check-deps, for example with zlib.h,ZLIB_VERNUM >= 0x1280.
+## README.md, "The requirements in detail", lists the minimum versions: change both together.
+## \043 is the hash sign, which make would read as a comment.
+header_meets = printf '\043include <%s>\n\043if !(%s)\n\043error\n\043endif\n' '$(1)' '$(2)' \
+	| $(CXX) $(CXXFLAGS) -E -x c++ - > /dev/null 2>&1
+
 check-deps:
 	@test -n "$(CXX_SUPPORTED)" || { \
 		echo "Unsupported compiler '$(CXX)': no flags would be set. Use clang++,"; \
@@ -996,6 +1008,23 @@ check-deps:
 		echo "         Set both dirs (with one set, detection fills neither):"; \
 		echo "         make HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib"; \
 		exit 1; }
+ifneq ($(MMG_SUBMODULE), 1)
+	@test -n "$(strip $(MMG_INCLUDE))" && test -n "$(strip $(MMG_LIB_DIR))" || { \
+		echo "Error: set both MMG_INCLUDE and MMG_LIB_DIR, or neither to build the mmg submodule."; \
+		echo "       Now MMG_INCLUDE='$(MMG_INCLUDE)' and MMG_LIB_DIR='$(MMG_LIB_DIR)'."; \
+		exit 1; }
+	@test -f "$(strip $(MMG_INCLUDE))/mmg/mmg$(ndims)d/libmmg$(ndims)d.h" || { \
+		echo "Missing: mmg/mmg$(ndims)d/libmmg$(ndims)d.h in MMG_INCLUDE='$(MMG_INCLUDE)'."; \
+		exit 1; }
+	@test -f "$(MMG_LIB)" || { \
+		echo "Missing: libmmg$(ndims)d.a in MMG_LIB_DIR='$(MMG_LIB_DIR)'."; \
+		echo "         cmake --install puts it in lib64 on some systems, in lib on others."; \
+		exit 1; }
+	@# A warning only. MMG 5.7.1 to 5.7.3 call themselves 5.7.0.
+	@$(call header_meets,mmg/common/mmgversion.h,MMG_VERSION_GE(5,8)) || { \
+		echo "Warning: DES is tested with MMG 5.8.0 or newer. Found in $(MMG_INCLUDE):"; \
+		grep -h 'define MMG_VERSION_RELEASE' "$(strip $(MMG_INCLUDE))"/mmg/common/mmgversion.h || true; }
+endif
 ifneq ($(OSNAME), Darwin)
 ifeq ($(useexo), 1)
 	@f=$$($(EXO_LIBHDF5)); d=$${f%/*}; \
@@ -1062,7 +1091,8 @@ endif
 	@echo "loader lib dirs    $(if $(strip $(LOADER_LIB_DIRS)),$(strip $(LOADER_LIB_DIRS)),unknown: every library directory gets an rpath)"
 	@echo "hdf5 include       $(if $(strip $(HDF5_INCLUDE_DIR)),$(HDF5_INCLUDE_DIR),** NOT FOUND **)"
 	@echo "hdf5 library       $(if $(strip $(HDF5_LIB)),$(HDF5_LIB),** NOT FOUND **)"
-	@echo "mmg archive        $(MMG_LIB)"
+	@echo "mmg include        $(MMG_INCLUDE)"
+	@echo "mmg archive        $(MMG_LIB)   ($(if $(MMG_SUBMODULE),built from the mmg submodule,set by MMG_INCLUDE and MMG_LIB_DIR))"
 	@echo "useexo             $(strip $(useexo))"
 	@echo "usegospl           $(strip $(usegospl))"
 	@echo "usegwb             $(strip $(usegwb))"
@@ -1105,8 +1135,10 @@ ifeq ($(openacc), 1)
 	@sh make/get_submodule.sh $(KNN_BVH_DIR) Makefile openacc=1
 	@sh make/get_submodule.sh $(KNN_BVH_DIR)/lbvh lbvh/bvh.cuh openacc=1
 endif
+ifeq ($(MMG_SUBMODULE), 1)
 	@sh make/get_submodule.sh mmg CMakeLists.txt DES
 	@MMG_LIB="$(MMG_LIB)" MMG_CC="$(MMG_CC)" MMG_CXX="$(MMG_CXX)" MAKE="$(MAKE)" sh make/build_mmg.sh
+endif
 
 build: $(EXE) tetgen/tetgen triangle/triangle take-snapshot
 
