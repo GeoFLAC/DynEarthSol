@@ -214,8 +214,8 @@ static void declare_parameters(opt::Registry &cfg,
          "all elements, is accumulated during earthquake mode and written with Mw at its end.\n"
          "In 2D V is the element area and M0 is per unit length out of the plane, without Mw.")
         ("sim.hdf5_compression_level", opt::value<int>(&p.sim.hdf5_compression_level)->default_value(4),
-            "HDF5 compression level (0-9). 0: no compression; 9: max. compression. \n"
-            "A higher compression level could slow down the output speed.")
+            "Compression level of the output files (0-9). 0: stored in the same gzip format,\n"
+            "but not made smaller; 9: smallest files. A higher level can slow down the output.")
         ;
 
     cfg.add_options()
@@ -3420,6 +3420,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                   << p.sim.info_display_step_interval
                   << " (must be a multiple of quality_check_step_interval="
                   << q << ")\n";
+    }
+    if (p.sim.hdf5_compression_level < 0 || p.sim.hdf5_compression_level > 9) {
+        die(EXIT_CONFIG_VALUE, "sim.hdf5_compression_level must be between 0 and 9.");
     }
     if (p.sim.earthquake_output_step_interval < 1) {
         die(EXIT_CONFIG_VALUE, "sim.earthquake_output_step_interval must be >= 1.");

@@ -1,6 +1,5 @@
 #include "algorithm"
 #include "iostream"
-#include "unordered_set"
 #include <memory>
 #include <numeric>
 #include <limits>
@@ -94,13 +93,16 @@ void interpolate_field(const brc_t &brc, const int_vec &el, const conn_t &connec
 // The old element that encloses new node i at q, with q's barycentric coordinates in r: one
 // around q's nearest old node nn (at squared distance dd), then a capped search outward, else
 // the element of nn with nn's own coordinates and notify outside_node.
+// visited and visited_by are the calling thread's scratch, kept from node to node because each host
+// allocation is slow in a GPU build. visited_by[e] is the last new node whose search reached e.
 template<class OutsideNode>
 int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool interior,
                           const Barycentric_transformation &bary,
                           const array_t &old_coord, const conn_t &old_connectivity,
                           const Support &old_support,
                           const std::vector<char> *affected_old_node,
-                          const OutsideNode &outside_node, double r[NDIMS])
+                          const OutsideNode &outside_node, int_vec &visited, int_vec &visited_by,
+                          double r[NDIMS])
 {
     int e;
     // elements surrounding nn
@@ -151,18 +153,20 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
         * the capped search does not find q, it may be outside the old domain and
         * will fall through to the nearest-node fallback below.
         */
-        std::unordered_set<int> visited(nn_elem, nn_elem + nn_nelem);
-        int_vec frontier(nn_elem, nn_elem + nn_nelem);
+        visited.assign(nn_elem, nn_elem + nn_nelem);
+        if (visited_by.empty()) visited_by.assign(old_connectivity.size(), -1);
+        for (int ee : visited) visited_by[ee] = i;
         // Track the element where q is least outside (highest min bary coord).
         // Used post-BFS to distinguish boundary-face vs. clearly-outside vs. bug.
         int    best_e_bfs    = (nn_nelem == 0) ? 0 : nn_elem[0];
         double best_min_bary = -1e30;
 
         const int MAX_LAYERS = 3;
-        for (int layer = 0; layer < MAX_LAYERS && !frontier.empty(); layer++) {
-            int_vec next_frontier;
-            for (int ee : frontier) {
-                ConstConnAccessor conn = old_connectivity[ee];
+        std::size_t begin = 0;
+        for (int layer = 0; layer < MAX_LAYERS && begin < visited.size(); layer++) {
+            const std::size_t end = visited.size();
+            for (std::size_t k = begin; k < end; k++) {   // the elements found by the last layer
+                ConstConnAccessor conn = old_connectivity[visited[k]];
                 for (int m=0; m<NODES_PER_ELEM; m++) {
                     // np is a node close to q
                     int np = conn[m];
@@ -170,7 +174,9 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
                     const int* np_elem = old_support.patch(np);
                     for (int jj=0; jj<np_nelem; jj++) {
                         int candidate = np_elem[jj];
-                        if (!visited.insert(candidate).second) continue;
+                        if (visited_by[candidate] == i) continue;
+                        visited_by[candidate] = i;
+                        visited.push_back(candidate);
                         bary.transform(q, candidate, r);
                         // min bary coord = how far inside (negative means outside)
                         double min_bary = r[0];
@@ -187,11 +193,10 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
                             e = candidate;
                             return e;
                         }
-                        next_frontier.push_back(candidate);
                     }
                 }
             }
-            frontier = std::move(next_frontier);
+            begin = end;
         }
         // BFS exhausted without finding q.
         // best_min_bary > -1e-10: q is numerically on a face (FP tolerance
@@ -272,6 +277,7 @@ void prepare_interpolation(const Variables &var,
     }
 
     array_t block_queries;
+    int_vec visited, visited_by;
 
     // bary's coeff_ is filled by an async ACC kernel; it is read on the host below
     #pragma acc wait
@@ -297,7 +303,7 @@ void prepare_interpolation(const Variables &var,
 
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   affected_old_node, outside_node)
+                   affected_old_node, outside_node) firstprivate(visited, visited_by)
         for (int i = start; i < end; i++) {
             
             int local_i = i - start;
@@ -316,7 +322,7 @@ void prepare_interpolation(const Variables &var,
             double r[NDIMS];
             const int e = enclosing_old_element(i, q, nn, dd, (*var.bcflag)[i] == 0, bary, old_coord,
                                                 old_connectivity, old_support, affected_old_node,
-                                                outside_node, r);
+                                                outside_node, visited, visited_by, r);
             el[i] = e;
             double sum = 0;
             for (int d=0; d<NDIMS; d++) {

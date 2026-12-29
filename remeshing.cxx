@@ -2733,7 +2733,7 @@ int collapse_short_boundary_segments_2d(int nnode, int nelem, int nseg,
         if (segflag[s] == 0)
             die(EXIT_INTERNAL_ASSERT, "collapse_short_boundary_segments_2d: a segment has no "
                 "boundary flag; var.segment must hold boundary facets only (see "
-                "drop_unflagged_facets)");
+                "keep_boundary_facets)");
         for (int k = 0; k < NODES_PER_FACET; ++k) {
             const int n = segment[s*NODES_PER_FACET + k];
             if (nadj_of[n] < 2) adj[2*n + nadj_of[n]] = s;
