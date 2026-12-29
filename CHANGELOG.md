@@ -17,7 +17,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
-- `mesh.mmg_repair_output` checks shape and size after MMG on eligible dry, single-material, nonplastic meshes with an isotropic metric.
+- `mesh.repair_after_mmg` checks shape and size after MMG on eligible dry, single-material, nonplastic meshes with an isotropic metric.
   Repair and optional minimum-altitude recovery (`mesh.mmg_recover_altitude`) use the same volume margin as the MMG retry check.
 
 - `mesh.mmg_local_repair` can repair isolated defects before MMG while preserving connectivity and material boundaries.
