@@ -27,12 +27,13 @@ on:
       - 'nanoflann'
       - 'knn-bvh'
       - '3x3-C/Makefile'
-      - 'utils/gen_*'
+      - 'make/**'
       - 'tests/functional/mpi/**'
       - 'tests/functional/check_field_table.py'
       # What run_mpi.py and run_pt_mpi.py import, run and read
       - 'tests/functional/pt_*'
       - 'tests/functional/des_test_utils.py'
+      - 'tests/functional/check_frame_cfg.py'
       - 'tests/functional/hydromechanics/**'
       - 'tests/functional/bc/cut-corner-*.poly'
       - 'examples/*.cfg'
@@ -113,6 +114,11 @@ jobs:
               --launcher 'mpiexec --oversubscribe --bind-to none' \
               --workdir "$RUNNER_TEMP/des-halo-$cpp_std"
           done
+
+      - name: restart from the cfg of a frame
+        run: |
+          /usr/bin/python3 tests/functional/check_frame_cfg.py ./dynearthsol2d "$RUNNER_TEMP/des-frame-cfg" \
+            --mpi ./dynearthsol2d.mpi --launcher 'mpiexec --oversubscribe --bind-to none'
 
       - name: compare PT mechanics with the serial solver
         run: |

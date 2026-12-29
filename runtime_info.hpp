@@ -58,6 +58,16 @@ struct DeviceInfo {
     double mem_free_gib;   // free at selection, after acc_init took this run's own context
 };
 
+// The texts of the input that each frame stores in /provenance, beside build_snapshot_block(), so
+// that the frame tells which cfg and which build made it.
+struct RunRecords {
+    std::string cfg;        // the input file, byte for byte; for a restart, the merged cfg
+    std::string defaults;   // the default of every key, opt::Registry::defaults_text()
+};
+
+// The embedded build.snapshot block, one "build.snapshot.<topic> : ..." line per topic.
+const char* build_snapshot_block();
+
 BuildInfo probe_build_info();
 // wait_policy_from_des: main() set OMP_WAIT_POLICY itself, which only main() can know.
 CpuInfo probe_cpu_info(bool wait_policy_from_des);

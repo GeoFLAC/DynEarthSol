@@ -4,7 +4,6 @@
 #include <string>
 #include "barycentric-fn.hpp"
 
-struct SurfaceTopo;   // geometry.hpp -- surface-relative reference depth for get_ZPT()
 
 class MarkerSet
 {
@@ -37,6 +36,14 @@ public:
                                  int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
     void set_surface_marker(const Param& param, const Variables& var, const double_vec& volume,
                             int mattype, double_vec& edvacc, int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    // Markers for the rock that entered through the restored bottom since the last mesh check
+    // (var.bottom_inflow). Goes after correct_boundary_marker(), which deletes the others there.
+    void add_inflow_markers(const Variables& var, const double_vec& volume,
+                            int_vec2D& elemmarkers, int_vec2D& markers_in_elem);
+    // Refills those of the elements FIRST to LAST-1 of ELEMS that hold fewer than
+    // markers.min_num_markers_in_element. EMI: the deleted sediment markers of each top element.
+    void replenish_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
+                                    int first, int last, const EMI_vec& emi = EMI_vec());
     void remap_marker(const Variables &var, const double *m_coord, const int e, int &new_elem, double *new_eta, int &inc);
     void append_random_marker_in_elem( int el, int mt, int genesis, int seed);
     template <typename T>
@@ -101,13 +108,6 @@ public:
 
     #pragma acc routine seq
     void get_ZPT(const Param& param, const Variables& var, int m, double &Z, double &P, double &T) const;
-    // phase_change_option 3: Z = topo.zeff(x), below the CURRENT free surface, so a rigid
-    // vertical motion of the whole mesh does not change it, and P is the pressure that
-    // mat.phase_change_pressure_option selects. xzeff is the marker's coordinate with its last
-    // axis replaced by Z: its position in the serpentinization grid's (x, zeff) space.
-    #pragma acc routine seq
-    void get_ZPT(const Param& param, const Variables& var, int m, const SurfaceTopo& topo,
-                 double &Z, double &P, double &T, double (&xzeff)[NDIMS]) const;
 
 private:
     const std::string _name;
@@ -139,9 +139,9 @@ private:
     double_vec *_slope;
     // origin of markers:
     // 0: IC,
-    // 1: remeshing replenishment,
+    // 1: remeshing replenishment, or inflow through a restored bottom,
     // 2: depositon,
-    // 3: erosional replenishment with nn,
+    // 3: replenishment with nn after erosion, or after outflow through a restored bottom,
     // 4: erosional replenishment with interpolation
     int_vec *_genesis;
     // temporary storage

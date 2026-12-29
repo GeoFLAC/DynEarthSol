@@ -679,6 +679,8 @@ def field_name(key):
 
 
 def same_fields(a, b, name, ignored=()):
+    # The /provenance records name the run and its cfg; a reference of an older build has none.
+    a, b = ({k: v for k, v in x.items() if k.lstrip('@').split('/')[0] != 'provenance'} for x in (a, b))
     added = {k for k in b.keys() - a.keys() if field_name(k) in ADDED_FIELDS}
     if a.keys() != b.keys() - added:
         raise RuntimeError('{}: field sets differ: {}'.format(name, sorted(a.keys() ^ (b.keys() - added))))
