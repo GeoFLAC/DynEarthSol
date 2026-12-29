@@ -10,7 +10,7 @@ workflow in this folder.
 | Functional tests | Are the results right? | g++ 13, `fieldcheck=1`, 2D and 3D, `opt=2`; 3D also `opt=-1` | any file but documentation |
 | MPI tests | Does MPI give the serial results? | `fieldcheck=1`, 2D and 3D, serial and `usempi=1`; the MPI code parsed as C++20 | sources and its tests |
 | Backward compatibility | Does earlier output still read? | the output of the last five merges, read by the current code without `fieldcheck=1`, as users build it | any file but documentation |
-| nvc build | Does the GPU build pass? | nvc++ 25.7 and 26.5, 2D and 3D: `openacc=1`, `openacc=1 nprof=1`, `nprof=1 opt=0` | sources and its image |
+| nvc build | Does the GPU build pass? | nvc++ 25.7 and 26.5, 2D and 3D: `openacc=1`, `openacc=1 nprof=1`, `nprof=1 opt=0`; the submodules of a new worktree and of a local clone without a network | sources and its image |
 | macOS build | Does the README's macOS path work? | Apple clang, 2D and 3D, `opt=0 openmp=0` and `opt=2`; a leak check | sources |
 | Docker | Do the user images build and run? | g++ 11 with GoSPL on amd64, clang 14 without on arm64; on master and weekly all eight images; GoSPL also in a build with `fieldcheck=1` | the files the images use |
 

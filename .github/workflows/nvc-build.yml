@@ -25,7 +25,7 @@ on:
       - 'nanoflann'
       - 'knn-bvh'
       - '3x3-C/Makefile'
-      - 'utils/gen_*'
+      - 'make/**'
       - 'local-symbols.map'
       - '.github/workflows/nvc-build.yml'
       - '.github/workflows/scripts/nvhpc-hostptr-scan.sh'
@@ -117,6 +117,18 @@ jobs:
 
     - name: make ndims=${{ matrix.ndims }} nprof=1 opt=0
       run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0 -j
+
+    # A new worktree takes its submodules, and lbvh inside knn-bvh, from the main
+    # clone, and a clone of a local path from that path. The clone uses the MMG
+    # built here. Nothing listens at the proxy, so a download fails.
+    - name: prepare a new worktree and a local clone without a network
+      if: matrix.ndims == 2 && matrix.nvhpc == '25.7'
+      run: |
+        git worktree add --detach "$RUNNER_TEMP/offline" HEAD
+        https_proxy=http://127.0.0.1:9 $BASE_MAKE -C "$RUNNER_TEMP/offline" ndims=2 openacc=1 GPU_CC=80 -j prepare
+        git clone -q "$PWD" "$RUNNER_TEMP/clone"
+        https_proxy=http://127.0.0.1:9 $BASE_MAKE -C "$RUNNER_TEMP/clone" ndims=2 openacc=1 GPU_CC=80 -j prepare \
+          MMG_INCLUDE="$PWD/mmg/build/include" MMG_LIB_DIR="$PWD/mmg/build/lib"
 
   nvc-build-26:
     needs: ci-image-26

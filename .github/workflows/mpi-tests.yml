@@ -27,7 +27,7 @@ on:
       - 'nanoflann'
       - 'knn-bvh'
       - '3x3-C/Makefile'
-      - 'utils/gen_*'
+      - 'make/**'
       - 'tests/functional/mpi/**'
       - 'tests/functional/check_field_table.py'
       # What run_mpi.py and run_pt_mpi.py import, run and read
