@@ -2929,7 +2929,7 @@ void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &
 {
     if (in.required_node != req_node.data() || in.required_elem != req_elem.data())
         die(EXIT_INTERNAL_ASSERT, "mmg_adapt_quality_gated: in must point into req_*");
-    const bool repair = param.mesh.mmg_repair_output && mmg_output_allows_repair(param,in,req_node);
+    const bool repair = param.mesh.repair_after_mmg && mmg_output_allows_repair(param,in,req_node);
     for (int attempt = 0; ; ++attempt) {
         mmg_adapt(param.mesh, in, out);
         const auto bad = repair ? repair_adapted_mesh(param.mesh, out)
