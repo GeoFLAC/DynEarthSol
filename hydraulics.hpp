@@ -810,6 +810,7 @@ private:
     void prepare_transport(const Param &param, Variables &var, Subcycle &run);
     void resize_flux_history(int nelem);
     void compute_transport_geometry(const Param &param, const Variables &var);
+    void compute_prescribed_flux_rates(const Param &param, const Variables &var, const Subcycle &run);
 
     struct StageFluxAssembler;
     struct HydraulicNodeLimits;

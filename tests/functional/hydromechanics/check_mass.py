@@ -2556,8 +2556,6 @@ def check_filling_limit(exe, folder, timeout):
     # A dry first step makes the inflow start at a known, open surface.
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=seed.modelname,
                       restarting_from_frame='1', max_steps='2')
-    # This test prescribes outward flux, which has no local-clock stage quadrature.
-    cfg['control']['has_local_time_stepping'] = 'false'
     volume = lumped_volumes(x, conn)*math.expm1(2*strain)
     share = area/volume
     # Integrate the spherical frame independently at the end of the

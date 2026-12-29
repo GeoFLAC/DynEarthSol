@@ -15,7 +15,7 @@ from Dynearthsol import scan_frames
 from check_content import analyze as fluid_balance
 from check_explicit import saturated_block
 from consolidation import make_config, reference_from_config
-from des_case import expect_exit, run_model, write_json
+from des_case import expect_exit, reset_boundaries, run_model, write_json
 from des_test_utils import simplex_volumes
 
 
@@ -136,6 +136,35 @@ def wave_limited(exe, folder, dim):
                 bit_exact=balance_error == 0, max_balance_difference=balance_error)
 
 
+def prescribed_flux(exe, folder, dim):
+    """Integrate constant Neumann water flux through an LTS/RKL pressure update."""
+    cfg = saturated_block(dim)
+    cfg['sim'].update(max_steps='1', output_step_interval='1')
+    cfg['mesh'].update(resolution='.06', smallest_size='.06', largest_size='.06')
+    cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='1',
+                          has_poroelastic_pressure_feedback='true', fixed_dt='.01',
+                          has_PT='false', has_local_time_stepping='true')
+    cfg['ic'].update(porosity_by_mattype='[.25]', pore_pressure_option='2', pore_pressure_value='0')
+    cfg['mat'].update(hydraulic_perm='[1e-7]', fluid_bulk_modulus='1e8',
+                      fluid_rho0='1000', fluid_visc='1e-3')
+    reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', stress_bc='0', hbc='0')
+    cfg['bc'].update(hbc_z1='3', hbc_val_z1='-1e-7')
+    cfg['debug'] = {'dt': 'true'}
+
+    model = run_model(exe, folder, cfg, 'case')
+    assert model.ndims == dim
+    assert len(model.read_field(1, 'coordinate')) >= 128
+    log = (folder/'case.log').read_text()
+    assert re.search(r'Hydraulic (?:RKL2 stages|exponential stages) at step 1:', log), log[-2000:]
+
+    balance = model.read_field(1, 'fluid mass balance')
+    expected_inflow = 1000.*1e-7*.01
+    np.testing.assert_allclose(balance[3], expected_inflow, rtol=2e-5, atol=1e-15)
+    assert abs(balance[-1]) < 1e-13, balance
+    assert np.all(model.read_field(1, 'fluid mass') >= 0)
+    return dict(dimensions=dim, boundary_mass=balance[3], mass_residual=balance[-1])
+
+
 def unsupported_local_inputs(exe, folder, dim):
     """Refuse inputs that cannot use hydraulic local clocks in this version."""
     folder.mkdir(parents=True)
@@ -154,10 +183,6 @@ def unsupported_local_inputs(exe, folder, dim):
     if dim == 3:
         source['fluid_source']['well_y'] = '[0.5]'
     cases.append(('well', source, 'does not support fluid sources'))
-
-    outward = deepcopy(base)
-    outward['bc'].update(hbc_z0='3', hbc_val_z0='0')
-    cases.append(('outward-flux', outward, 'does not support bc.hbc_z0 = 3'))
 
     periodic = deepcopy(base)
     periodic['bc'].update(hbc_z0='2', num_hbc_period_z0='2',
@@ -184,7 +209,7 @@ def main():
     output = args.output.resolve()
     output.mkdir(parents=True)
     report = {}
-    for case in (fast_flow, wave_limited):
+    for case in (fast_flow, wave_limited, prescribed_flux):
         report[case.__name__] = case(args.executable.resolve(), output/case.__name__, args.ndims)
         print(case.__name__, report[case.__name__], flush=True)
     report['unsupported_local_inputs'] = unsupported_local_inputs(

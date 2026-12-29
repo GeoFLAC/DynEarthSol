@@ -717,8 +717,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.has_local_time_stepping", opt::value<bool>(&p.control.has_local_time_stepping)->default_value(false),
          "Enable local explicit stepping in supported solvers (off by default). Hydraulic local "
-         "clocks require isothermal flow without fluid sources, prescribed outward flux, or time-varying hydraulic "
-         "boundaries. See control.hydraulic_dt_multiplier for hydraulic timing.")
+         "clocks require isothermal flow without fluid sources or time-varying hydraulic boundaries. "
+         "Constant prescribed flux boundaries are supported. See control.hydraulic_dt_multiplier for hydraulic timing.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -2831,7 +2831,7 @@ static bool automatic_hydraulic_timing_supported(const Param &p)
 static void check_local_time_stepping(const Param &p)
 {
     // Local hydraulic clocks cannot integrate independent heat or source
-    // quadrature, outward flux, or time-dependent hydraulic boundary data.
+    // quadrature, or time-dependent hydraulic boundary data.
     if (!p.control.has_local_time_stepping) return;
     if (!p.control.has_hydraulic_diffusion)
         die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping requires hydraulic diffusion.");
@@ -2840,9 +2840,6 @@ static void check_local_time_stepping(const Param &p)
     if (p.bc.num_wells > 0 || p.fluid_point_sources.enabled)
         die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support fluid sources.");
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
-        if (p.bc.hbc_type[side] == hbc_outward_flux)
-            die_error(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support bc.hbc_",
-                      side_name[side], " = 3 (prescribed outward flux).");
         if (p.bc.hbc_period_time[side].size() > 1)
             die_error(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support a time-varying bc.hbc_",
                       side_name[side], " period table.");

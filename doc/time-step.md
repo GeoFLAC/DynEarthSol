@@ -48,10 +48,11 @@ averaging window).
 **Time-step hierarchy.** The existing global-step path is the default:
 `control.has_local_time_stepping` defaults to `false`. When enabled, eligible stages
 use local clocks or substeps inside a synchronized outer interval. This switch does not
-replace the solver used by every process. In hydraulic runs, heat transport, fluid
-sources, prescribed outward flux and time-varying hydraulic boundaries are rejected
-with local stepping because their stage quadrature is not supported. Linear storage
-still uses local hydraulic substeps, but automatic multiplier 0 is limited to
+replace the solver used by every process. Hydraulic local stepping requires isothermal
+flow without fluid sources or time-varying hydraulic boundaries. Constant prescribed
+flux boundaries are integrated on each node's active clock and accumulated over a
+slow node's synchronization interval. Linear storage still uses local hydraulic
+substeps, but automatic multiplier 0 is limited to
 finite-density explicit coupling. `control.fixed_dt` prescribes the outer
 interval. `control.hydraulic_dt_multiplier` defaults to 1 whether it is omitted
 or written explicitly. Set it to 0 to request automatic hydraulic timing; this
