@@ -149,6 +149,10 @@ struct SurfaceTopo {
     double zeff(ConstArrayAccessor p) const;
     double heff_at(ConstArrayAccessor p, double d) const;
 #ifndef THREED
+    // The profile of build(param, var, true), read where the mesh is and without a sort
+    // while surfinfo.top_nodes is in order of x; else it calls build(). For the main loop
+    // only: during remeshing surfinfo is not up to date.
+    void build_elev(const Param& param, const Variables& var);
     // Mean z_surf over [xa, xb], exact for the piecewise-linear profile. build()
     // resamples with this instead of elev() when the DCT grid is coarser than the
     // surface nodes, so unresolved relief is averaged rather than aliased.
