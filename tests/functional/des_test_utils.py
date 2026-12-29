@@ -105,8 +105,9 @@ def record_name(key):
 
 
 def runtime_key(key):
-    """True for runtime metadata, which differ between fresh and restarted runs."""
-    return record_name(key) in RUNTIME_RECORDS or '/provenance/' in key
+    """True for runtime metadata, which differ between fresh and restarted runs: the cfg record of
+    /provenance differs too."""
+    return record_name(key) in RUNTIME_RECORDS or key.lstrip('@').split('/')[0] == 'provenance'
 
 
 def physical_differences(a, b, rtol=None):

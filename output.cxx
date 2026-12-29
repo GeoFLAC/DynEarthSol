@@ -63,11 +63,12 @@ void write_material_points(HDF5Output &bin, const std::string &prefix, const int
 
 }
 
-Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
+Output::Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
                const DeviceInfo& dev, const Manifest& manifest, int64_t start_time,
                int start_frame) :
     modelname(param.sim.modelname),
     param_(param),
+    records_(records),
     restart_from(param.sim.is_restarting
                  ? param.sim.restarting_from_modelname + ":"
                    + std::to_string(param.sim.restarting_from_frame)
@@ -1081,6 +1082,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     bin.write_block_metadata(var, "grid");
     write_frame_metadata(bin);
+    bin.write_text("/provenance/cfg", records_.cfg);
+    bin.write_text("/provenance/defaults", records_.defaults);
+    bin.write_text("/provenance/build", build_snapshot_block());
 
     bin.write_point_vec_array(*var.vel, "velocity");
     if (use_held) {

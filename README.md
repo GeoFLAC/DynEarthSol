@@ -488,8 +488,13 @@ small examples and expected results for CPU MPI and multiple GPUs.
   (NumPy and h5py) writes a `.vtkhdf` checkpoint frame to `DIR` and prints the
   `restarting_from_modelname` and `restarting_from_frame` to set. A frame of revision 5.2 or 5.3
   restarts directly, without it, if the rheology has no rate-and-state friction. So does one of
-  revision 5.1, if also no side wall has a free normal or the run has no gravity. With GoSPL, see
+  revision 5.1, if also no side wall has a free normal or the run has no gravity. A frame of 5.4
+  restarts directly; it holds no cfg or defaults, so the restart compares no defaults. With GoSPL, see
   [its Known Limitations](gospl_driver/README.md#known-limitations).
+* **Restart from the cfg that a frame stores**: `sim.is_inheriting_frame_cfg = yes` with four keys
+  restarts a run, and `python utils/recreate_cfg.py FRAME -o run.cfg` restores the cfg of any frame,
+  below a header that says how to rebuild its executable
+  ([doc/provenance.md](doc/provenance.md#a-restart-from-the-stored-cfg)).
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use
   the generated wrapper; in the Docker image the environment is already active.
   ```bash

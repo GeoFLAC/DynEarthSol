@@ -6,12 +6,16 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
+#include <optional>
+#include <set>
 #include <sstream>
 
 #include "options.hpp"
 #include "parameters.hpp"
 #include "fields.hpp"
 #include "matprops.hpp"
+#include "binaryio.hpp"
 #include "output.hpp"
 #include "prescribed_slip.hpp"
 #include "phasechanges.hpp"
@@ -130,6 +134,13 @@ static void declare_parameters(opt::Registry &cfg,
          "Which frame to restart from? Every frame holds the checkpoint data a restart needs.")
         ("sim.is_restarting", opt::value<bool>(&p.sim.is_restarting)->default_value(false),
          "Restart from a frame?")
+        ("sim.is_inheriting_frame_cfg", opt::value<bool>(&p.sim.is_inheriting_frame_cfg)->default_value(false),
+         "Restart with the cfg that the frame stores as the base: a key of this file replaces\n"
+         "the stored one, so the file needs only is_restarting, is_inheriting_frame_cfg,\n"
+         "restarting_from_modelname and restarting_from_frame, which it must set itself.\n"
+         "An inherited max_time_in_yr or max_steps that the frame has reached ends the run at\n"
+         "once: set a new one. An inherited modelname restarts under the same name.\n"
+         "The frames of the restart store the merged cfg; utils/recreate_cfg.py restores it.")
 
         ("sim.has_marker_output", opt::value<bool>(&p.sim.has_marker_output)->default_value(true),
          "Output the markers in every frame? With no, no frame holds them, so the run cannot "
@@ -1838,21 +1849,366 @@ static void declare_parameters(opt::Registry &cfg,
         ;
 }
 
+namespace {
 
-static void read_parameters_from_file(const char* filename, opt::Registry &cfg)
+// key -> its default; a key without one maps to nothing.
+std::map<std::string, std::optional<std::string>> parse_defaults(const std::string& text)
+{
+    std::map<std::string, std::optional<std::string>> result;
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        const std::size_t eq = line.find(" = ");
+        if (eq == std::string::npos) result[line];
+        else result[line.substr(0, eq)] = line.substr(eq + 3);
+    }
+    return result;
+}
+
+
+// The records of the frame that a restart reads; empty texts for a frame without them.
+struct ParentRecords {
+    std::string path, frame;            // the file, and "<model>:<frame>"
+    bool exists = false;
+    std::string cfg, defaults, build;
+};
+
+ParentRecords read_parent_records(const std::map<std::string, std::string>& raw)
+{
+    ParentRecords parent;
+    const auto model = raw.find("sim.restarting_from_modelname");
+    const auto frame = raw.find("sim.restarting_from_frame");
+    if (model == raw.end() || frame == raw.end()) return parent;   // validate_parameters() stops the run
+    parent.frame = model->second + ":" + frame->second;
+    parent.path = frame_filename(model->second, "save", std::atoi(frame->second.c_str()));
+    std::FILE *exists = std::fopen(parent.path.c_str(), "r");
+    if (!exists) return parent;
+    std::fclose(exists);
+    parent.exists = true;
+    HDF5Input bin(parent.path.c_str());
+    if (bin.restart_revision() >= RECORDS_RESTART_REVISION) {
+        parent.cfg = bin.read_text("provenance/cfg");
+        parent.defaults = bin.read_text("provenance/defaults");
+        parent.build = bin.read_text("provenance/build");
+    }
+    return parent;
+}
+
+
+// One line of a cfg. A key line holds its "section.key", its name as written, its value and its
+// comment ("" or the text from the "#" on), in the grammar of opt::Registry::scan_lines().
+struct CfgLine {
+    std::string text, key, name, value, comment;
+};
+
+struct CfgText {
+    std::vector<std::string> top;       // the comment block before the first section or key
+    std::vector<CfgLine> body;
+};
+
+CfgText split_cfg(const std::string& text)
+{
+    CfgText cfg;
+    std::istringstream lines(text);
+    std::string line, section;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();   // a CRLF file merges as LF
+        const std::string t = opt::detail::trim(line);
+        if (cfg.body.empty() && (t.empty() || t[0] == '#')) {
+            cfg.top.push_back(line);
+            continue;
+        }
+        CfgLine l{line, "", "", "", ""};
+        if (!t.empty() && t[0] == '[')
+            section = opt::detail::trim(t.substr(1, t.find(']') - 1));
+        else if (!t.empty() && t[0] != '#') {
+            const std::size_t eq = t.find('='), hash = t.find('#');
+            l.name = opt::detail::trim(t.substr(0, eq));
+            l.value = opt::detail::trim(t.substr(eq + 1, hash == std::string::npos ? hash : hash - eq - 1));
+            l.comment = hash == std::string::npos ? "" : t.substr(hash);
+            l.key = section.empty() ? l.name : section + "." + l.name;
+        }
+        cfg.body.push_back(l);
+    }
+    return cfg;
+}
+
+bool same_item(const std::string& a, const std::string& b)
+{
+    if (a == b) return true;
+    std::string x = a, y = b;
+    if (opt::detail::normalize_bool(x).empty() && opt::detail::normalize_bool(y).empty()) return x == y;
+    char *end_a, *end_b;
+    const double u = std::strtod(a.c_str(), &end_a), v = std::strtod(b.c_str(), &end_b);
+    return !a.empty() && !b.empty() && *end_a == '\0' && *end_b == '\0' && u == v;
+}
+
+// Values compared as values: numbers as numbers, bools as bools, lists item by item.
+bool same_value(const std::string& a, const std::string& b)
+{
+    if (a.empty() || b.empty() || a[0] != '[' || b[0] != '[') return same_item(a, b);
+    const auto x = opt::detail::split_tokens(a), y = opt::detail::split_tokens(b);
+    if (x.size() != y.size()) return false;
+    for (std::size_t i = 0; i < x.size(); ++i)
+        if (!same_item(x[i], y[i])) return false;
+    return true;
+}
+
+std::string shown(const std::optional<std::string>& value)
+{
+    return value ? *value : "(no default)";
+}
+
+// Keys whose change needs no note: the next leg names its parent frame at its top.
+bool is_restart_key(const std::string& key)
+{
+    return key == "sim.is_restarting" || key == "sim.restarting_from_modelname"
+        || key == "sim.restarting_from_frame";
+}
+
+std::string section_of(const std::string& key) { return key.substr(0, key.find('.')); }
+
+struct MergedCfg {
+    std::string text;
+    std::vector<std::string> replaced;  // one report line per key that the leg changed, dropped or set
+};
+
+// The cfg of a restart leg: the parent's text (inheriting) or the input's text as the base. A key
+// that the leg changes keeps the parent's line above it as a note, "# <name> was <value> in
+// <model>:<frame> <comment>"; the notes of earlier legs stay. The top comment blocks of all legs
+// stay too, each leg's below a "# ---- restart from <model>:<frame> ----" line.
+// sim.is_inheriting_frame_cfg is not kept: the text is complete.
+MergedCfg merge_cfg(const ParentRecords& parent, const std::string& input_text, bool inheriting,
+                    const opt::Registry& registry)
+{
+    const CfgText p = split_cfg(parent.cfg), in = split_cfg(input_text);
+    const auto defaults = parse_defaults(parent.defaults);
+    const std::string at = " in " + parent.frame;
+    MergedCfg merged;
+    std::vector<std::string> out = p.top;
+    out.push_back("# ---- restart from " + parent.frame + " ----");
+    // A copy of the parent's file starts with the parent's block, which out already holds.
+    std::size_t own = p.top.size();
+    while (own > 0 && opt::detail::trim(p.top[own-1]).empty()) --own;
+    const bool copied = own > 0 && in.top.size() >= own
+        && std::equal(p.top.begin(), p.top.begin() + own, in.top.begin());
+    out.insert(out.end(), in.top.begin() + (copied ? own : 0), in.top.end());
+
+    // Each key's line, and the notes of earlier legs above it.
+    using Lines = std::map<std::string, const CfgLine*>;
+    using Notes = std::map<std::string, std::vector<std::string>>;
+    const auto index = [](const CfgText& cfg, Lines& lines, Notes& notes) {
+        for (std::size_t i = 0; i < cfg.body.size(); ++i) {
+            const CfgLine& l = cfg.body[i];
+            if (l.key.empty()) continue;
+            lines[l.key] = &l;
+            for (std::size_t j = i; j > 0 && cfg.body[j-1].key.empty(); --j) {
+                const std::string t = opt::detail::trim(cfg.body[j-1].text);
+                if (t.rfind("# " + l.name + " was ", 0) != 0 && t.rfind("# " + l.name + " = ", 0) != 0) break;
+                notes[l.key].insert(notes[l.key].begin(), cfg.body[j-1].text);
+            }
+        }
+    };
+    Lines p_line, in_line;
+    Notes p_notes, in_notes;
+    index(p, p_line, p_notes);
+    index(in, in_line, in_notes);
+
+    const auto note_changed = [&](const CfgLine& old) {
+        return "# " + old.name + " was " + old.value + at + (old.comment.empty() ? "" : " " + old.comment);
+    };
+    // A key that the parent cfg did not set had the parent's default.
+    const auto note_default = [&](const CfgLine& l) -> std::string {
+        const auto d = defaults.find(l.key);
+        if (d == defaults.end() || !d->second || same_value(*d->second, l.value)) return "";
+        return "# " + l.name + " was " + *d->second + at + ", the default";
+    };
+    // The same, as a line of the restart report.
+    const auto replaced_default = [&](const CfgLine& l) {
+        const auto d = defaults.find(l.key);
+        if (d == defaults.end() || !d->second)
+            merged.replaced.push_back(l.key + " = " + l.value + "  (was not set)");
+        else if (!same_value(*d->second, l.value))
+            merged.replaced.push_back(l.key + " = " + l.value + "  (was the default " + *d->second + ")");
+    };
+    const auto written_in = [](const std::string& section, const CfgLine& l) {
+        const std::string name = section.empty() ? l.key : l.key.substr(l.key.find('.') + 1);
+        return name + " = " + l.value + (l.comment.empty() ? "" : " " + l.comment);
+    };
+
+    const CfgText& base = inheriting ? p : in;
+    const auto& other = inheriting ? in_line : p_line;
+    std::set<std::string> done, sections_seen;
+    std::string section;
+    // The keys of the other text in this section that the base has not, before the blank lines
+    // that end the section.
+    const auto flush = [&](const std::string& sec) {
+        if (!done.insert(sec).second) return;   // a repeated [section] header
+        std::vector<std::string> add;
+        if (inheriting) {
+            for (const CfgLine& l : in.body)
+                if (!l.key.empty() && section_of(l.key) == sec && !p_line.count(l.key)
+                    && l.key != "sim.is_inheriting_frame_cfg") {
+                    const std::string note = is_restart_key(l.key) ? "" : note_default(l);
+                    if (!note.empty()) add.push_back(note);
+                    add.push_back(written_in(sec, l));
+                    if (!is_restart_key(l.key)) replaced_default(l);
+                }
+        }
+        else {
+            for (const CfgLine& l : p.body)
+                if (!l.key.empty() && section_of(l.key) == sec && !in_line.count(l.key)
+                    && !is_restart_key(l.key) && l.key != "sim.is_inheriting_frame_cfg") {
+                    const auto& notes = p_notes[l.key];
+                    add.insert(add.end(), notes.begin(), notes.end());
+                    const auto now = registry.default_of(l.key);
+                    if (!registry.knows(l.key)) {
+                        add.push_back("# " + l.name + " = " + l.value + at + ", retired in this build");
+                        merged.replaced.push_back(l.key + ": retired in this build  (was " + l.value + ")");
+                    }
+                    else {
+                        const std::string d = shown(now);
+                        add.push_back("# " + l.name + " = " + l.value + at + ", now the default " + d);
+                        if (!now || !same_value(*now, l.value))
+                            merged.replaced.push_back(l.key + " = the default " + d + "  (was " + l.value + ")");
+                    }
+                }
+        }
+        auto end = out.end();
+        while (end != out.begin() && opt::detail::trim(*(end - 1)).empty()) --end;
+        out.insert(end, add.begin(), add.end());
+    };
+    for (const CfgLine& l : base.body) {
+        const std::string t = opt::detail::trim(l.text);
+        if (!t.empty() && t[0] == '[') {
+            flush(section);
+            section = opt::detail::trim(t.substr(1, t.find(']') - 1));
+            sections_seen.insert(section);
+            out.push_back(l.text);
+            continue;
+        }
+        if (l.key.empty() || l.key == "sim.is_inheriting_frame_cfg") {
+            if (l.key.empty()) out.push_back(l.text);
+            continue;
+        }
+        const auto it = other.find(l.key);
+        const CfgLine& now = inheriting && it != other.end() ? *it->second : l;   // the leg's line
+        const CfgLine* old = inheriting ? &l : (it != other.end() ? it->second : nullptr);
+        if (!inheriting) {
+            // A cfg restored from a frame holds the parent's notes already.
+            const auto& have = in_notes[l.key];
+            for (const std::string& note : p_notes[l.key])
+                if (std::find(have.begin(), have.end(), note) == have.end()) out.push_back(note);
+        }
+        if (old && &now != old && !is_restart_key(l.key) && !same_value(old->value, now.value)) {
+            out.push_back(note_changed(*old));
+            merged.replaced.push_back(l.key + " = " + now.value + "  (was " + old->value + ")");
+        }
+        else if (!old && !is_restart_key(l.key)) {
+            const std::string note = note_default(now);
+            if (!note.empty()) out.push_back(note);
+            replaced_default(now);
+        }
+        // The leg's line as written, unless it is written for another section layout.
+        const bool fits = &now == &l || (now.name == now.key) == section.empty();
+        out.push_back(fits ? now.text : written_in(section, now));
+    }
+    flush(section);
+    // Sections that the base has not.
+    const CfgText& rest = inheriting ? in : p;
+    for (const CfgLine& l : rest.body) {
+        if (l.key.empty() || sections_seen.count(section_of(l.key))) continue;
+        const std::string sec = section_of(l.key);
+        sections_seen.insert(sec);
+        out.push_back("[" + sec + "]");
+        flush(sec);
+    }
+    for (const std::string& line : out) merged.text += line + "\n";
+    return merged;
+}
+
+// The rev= of the code line of a build.snapshot block.
+std::string build_revision(const std::string& block)
+{
+    const std::size_t at = block.find("rev=");
+    if (at == std::string::npos) return "unknown";
+    return block.substr(at + 4, block.find_first_of(" \n", at) - at - 4);
+}
+
+// How the run that wrote the parent frame differs from this one.
+struct RestartReport {
+    std::string warnings;   // one "Warning: ..." line per changed default in effect
+    std::string block;      // the [restart] lines
+};
+
+// block: the frame and both build revisions, each key that the input file replaced (replaced:
+// MergedCfg::replaced), then each default that differs, the defaults in effect first. input_keys:
+// the keys that the input file sets. "In effect": neither it nor the parent's cfg sets the key, so
+// the run takes another value than the parent did. Both empty for a frame without records.
+RestartReport restart_report(const ParentRecords& parent, const std::vector<std::string>& replaced,
+                             const RunRecords& own, const std::set<std::string>& input_keys)
+{
+    if (parent.defaults.empty()) return {};   // a frame of an earlier revision, or a converted one
+    std::ostringstream out, warn;
+    out << "[restart][frame] " << parent.frame << ", written by " << build_revision(parent.build)
+        << "; this executable is " << build_revision(build_snapshot_block()) << "\n";
+    for (const std::string& line : replaced) out << "[restart][cfg] " << line << "\n";
+
+    const auto old_list = parse_defaults(parent.defaults), new_list = parse_defaults(own.defaults);
+    std::set<std::string> parent_keys;
+    for (const CfgLine& l : split_cfg(parent.cfg).body)
+        if (!l.key.empty()) parent_keys.insert(l.key);
+    std::vector<std::string> in_effect, set_in_cfg, set_in_parent, added, retired;
+    for (const auto& [key, old_value] : old_list) {
+        const auto it = new_list.find(key);
+        if (it == new_list.end())
+            retired.push_back("retired: " + key + "  (was " + shown(old_value) + ")");
+        else if (it->second && old_value ? same_value(*it->second, *old_value) : it->second == old_value)
+            continue;   // compared as values, as merge_cfg() does
+        else if (input_keys.count(key))
+            set_in_cfg.push_back("changed, set in cfg: " + key + "  " + shown(old_value) + " -> "
+                                 + shown(it->second));
+        else if (parent_keys.count(key))
+            set_in_parent.push_back("changed, set in the parent's cfg: " + key + "  " + shown(old_value)
+                                    + " -> " + shown(it->second));
+        else {
+            in_effect.push_back("changed, in effect: " + key + "  " + shown(old_value) + " -> "
+                                + shown(it->second));
+            warn << "Warning: " << key << " takes this build's default " << shown(it->second) << "; "
+                 << parent.frame << " ran with " << shown(old_value) << "."
+                 << (old_value ? " Set it in the cfg to keep " + *old_value + "." : "") << "\n";
+        }
+    }
+    for (const auto& [key, value] : new_list)
+        if (!old_list.count(key))
+            added.push_back("new: " + key + (value ? " = " + *value : " (no default)"));
+    const char *tag = "[restart][defaults] ";
+    for (const auto *kind : {&in_effect, &set_in_cfg, &set_in_parent, &added, &retired})
+        for (const std::string& line : *kind) out << tag << line << "\n";
+    return {warn.str(), out.str()};
+}
+
+} // anonymous namespace
+
+
+// Runs step, a read of the cfg that source names, and stops the run on its error. hint: a line
+// printed after the error, or "".
+template<class F>
+static auto read_config(const std::string& source, const std::string& hint, F step) -> decltype(step())
 {
     try {
-        cfg.read_file(filename);
+        return step();
     }
     catch (const opt::ConfigError& e) {
-        std::cerr << "Error reading config_file '" << filename << "'\n";
+        std::cerr << "Error reading config_file '" << source << "'\n";
         std::cerr << e.what() << "\n";
+        if (!hint.empty()) std::cerr << hint << "\n";
         die(e.bad_value ? EXIT_CONFIG_VALUE : EXIT_CONFIG);
     }
     catch (const std::exception& e) {
         // Anything the parser did not foresee is still a problem with the file, not
         // a crash of the run.
-        std::cerr << "Error reading config_file '" << filename << "'\n";
+        std::cerr << "Error reading config_file '" << source << "'\n";
         std::cerr << e.what() << "\n";
         die(EXIT_CONFIG);
     }
@@ -4098,7 +4454,32 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 }
 
 
-void get_input_parameters(const char* filename, Param& p)
+// Whether the raw value of a bool key in a scan of a cfg is yes; false if the cfg does not set it.
+static bool cfg_flag(const std::map<std::string, std::string>& raw, const char *key)
+{
+    const auto it = raw.find(key);
+    std::string value = it == raw.end() ? "0" : it->second;
+    return opt::detail::normalize_bool(value).empty() && value == "1";
+}
+
+
+bool input_inherits_frame_cfg(const char* filename)
+{
+    opt::Registry cfg;
+    Param p;
+    declare_parameters(cfg, p);
+    try {
+        std::istringstream lines(opt::Registry::load_file(filename));
+        return cfg_flag(cfg.scan_lines(lines), "sim.is_inheriting_frame_cfg");
+    }
+    catch (const std::exception&) {
+        return false;
+    }
+}
+
+
+void get_input_parameters(const char* filename, Param& p, RunRecords& records, bool reads_frames,
+                          const std::function<std::string(const std::string&)>& share)
 {
     opt::Registry cfg;
 
@@ -4140,6 +4521,68 @@ void get_input_parameters(const char* filename, Param& p)
         print_field_table(std::cout);
         std::exit(EXIT_OK);
     }
-    read_parameters_from_file(filename, cfg);
+    records.defaults = cfg.defaults_text();
+    const std::string input = read_config(filename, "", [&] { return opt::Registry::load_file(filename); });
+    const auto raw = read_config(filename, "", [&] {
+        std::istringstream lines(input);
+        return cfg.scan_lines(lines);
+    });
+    const auto flag = [&](const char *key) { return cfg_flag(raw, key); };
+    const bool inheriting = flag("sim.is_inheriting_frame_cfg");
+    // main() chose the start order of MPI from input_inherits_frame_cfg(), the same scan.
+    if (inheriting && !reads_frames && !share)
+        die(EXIT_INTERNAL_ASSERT, "an inheriting restart reached a process that reads no frame and gets no cfg.");
+    if (inheriting && !flag("sim.is_restarting"))
+        die_together(EXIT_CONFIG, "sim.is_inheriting_frame_cfg = yes needs sim.is_restarting = yes.");
+    // The stored cfg of a restart leg holds the restarting_from_* keys of the leg before it.
+    if (inheriting && !(raw.count("sim.restarting_from_modelname") && raw.count("sim.restarting_from_frame")))
+        die_together(EXIT_CONFIG, "With sim.is_inheriting_frame_cfg = yes, the input file must set "
+                     "sim.restarting_from_modelname and sim.restarting_from_frame itself.");
+
+    const ParentRecords parent = reads_frames && flag("sim.is_restarting") ? read_parent_records(raw)
+                                                                            : ParentRecords{};
+    std::vector<std::string> replaced;   // MergedCfg::replaced, for restart_report()
+    if (inheriting) {
+        std::string merged;
+        if (reads_frames) {
+            if (!parent.exists)
+                die_error(EXIT_IO_OPEN, "cannot open the frame ", parent.path, " to inherit its cfg.");
+            if (parent.cfg.empty())
+                die_error(EXIT_IO_RESTART, parent.path, " holds no cfg (a frame of revision ", FILE_REVISION,
+                          ".", RECORDS_RESTART_REVISION - 1, " or earlier, or a converted one), so the run "
+                          "cannot inherit it. Restart with a full cfg.");
+            const MergedCfg m = merge_cfg(parent, input, true, cfg);
+            replaced = m.replaced;
+            merged = m.text;
+        }
+        else
+            merged = share("");   // rank 0 sends it once it parsed and validated it, below
+        read_config("the cfg of " + raw.at("sim.restarting_from_modelname") + ":"
+                    + raw.at("sim.restarting_from_frame") + " merged with " + std::string(filename),
+                    "Restore the stored cfg with utils/recreate_cfg.py, edit it, and restart with it.",
+                    [&] { cfg.read_text(merged); });
+        records.cfg = merged;
+    }
+    else {
+        read_config(filename, "", [&] { cfg.read_text(input); });
+        if (parent.cfg.empty())
+            records.cfg = input;
+        else {
+            const MergedCfg m = merge_cfg(parent, input, false, cfg);
+            replaced = m.replaced;
+            records.cfg = m.text;
+        }
+    }
     validate_parameters(cfg, p);
+    std::set<std::string> input_keys;
+    for (const auto& kv : raw) input_keys.insert(kv.first);
+    const RestartReport report = restart_report(parent, replaced, records, input_keys);
+    // The warnings join those of the cfg check on stderr; the flushes keep the order in a log
+    // that takes both streams of one process (mpirun forwards the two streams apart).
+    std::cout << std::flush;
+    std::cerr << report.warnings << std::flush;
+    std::cout << report.block;
+    // After the check on rank 0: an error stops the run there, with its message, while the other
+    // ranks wait; they parse the same text, so they meet no error of their own.
+    if (inheriting && reads_frames && share) share(records.cfg);
 }

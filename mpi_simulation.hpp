@@ -33,6 +33,8 @@ public:
     explicit MpiSimulation(Param&);
     ~MpiSimulation();
     bool is_root() const;
+    // Root's text, on every rank.
+    std::string share_text(const std::string& text) const;
     // Root has attached its management mesh to the compact backend.
     bool distributed() const;
     bool in_kernel() const;
