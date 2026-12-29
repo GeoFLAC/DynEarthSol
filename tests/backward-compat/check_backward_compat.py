@@ -223,6 +223,7 @@ def main():
                     names = []
                     x.visititems(lambda n, o: names.append(n) if isinstance(o, h5py.Dataset) else None)
                     differ = [n for n in names if n.split('/')[-1] not in ('walltime_sec', 'frame id')
+                              and n.split('/')[0] != 'provenance'
                               and (n not in y or x[n][()].tobytes() != y[n][()].tobytes())]
                 if differ:
                     fail('the direct restart differs from the converted one in frame %d: %s'

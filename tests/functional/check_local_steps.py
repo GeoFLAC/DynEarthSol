@@ -67,7 +67,7 @@ def pulse(exe, out, thermal):
         # diagnostic bypasses the automatic step limit on the graded mesh.
         fixed = name == 'double_dt'
         dt_fraction = fraction if fixed else fraction*(1 if local else 2)/ratio
-        cfg['control'].update(dt_fraction=str(dt_fraction), local_time_stepping=str(local),
+        cfg['control'].update(dt_fraction=str(dt_fraction), has_local_time_stepping=str(local),
                               fixed_dt=str(target/steps) if fixed else '0')
         m = run_model(exe, out, cfg, name)
         log = (out/f'{name}.log').read_text()
@@ -105,7 +105,7 @@ def pulse(exe, out, thermal):
     np.testing.assert_array_equal(restart.read_field(restart.frames[-1],field), final['refined'])
 
     # The same checkpoint must also be safe with local steps disabled.
-    cfg['control']['local_time_stepping'] = 'false'
+    cfg['control']['has_local_time_stepping'] = 'false'
     cfg['sim'].update(max_steps=str(steps+1), output_step_interval='1')
     single = run_model(exe, out, cfg, 'single')
     np.testing.assert_allclose(single.time[-1]-single.time[0], .5*outer_dt, rtol=1.e-12)
@@ -152,7 +152,7 @@ def wave_polynomial(exe, out):
     wave_limit = .5*heights.min()/p_wave_speed
     for p in (2,3,4):
         name = f'wave{p}'
-        cfg['control'].update(local_time_stepping='true', local_wave_max_substeps=str(p))
+        cfg['control'].update(has_local_time_stepping='true', local_wave_max_substeps=str(p))
         m = run_model(exe, out, cfg, name)
         assert f'wave_steps={p}' in (out/f'{name}.log').read_text()
         dt = m.time[-1]
@@ -195,7 +195,7 @@ def moving_mesh_fallback(exe, out):
     edit_checkpoint(out/'seed.save.000000', replace={'velocity':v})
     cfg['sim'].update(max_steps='6', output_step_interval='6')
     ref = run_model(exe, out, cfg, 'reference')
-    cfg['control']['local_time_stepping'] = 'true'
+    cfg['control']['has_local_time_stepping'] = 'true'
     m = run_model(exe, out, cfg, 'local')
     assert 'Local steps' not in (out/'local.log').read_text()
     assert m.time[-1] == ref.time[-1]
@@ -206,7 +206,7 @@ def moving_mesh_fallback(exe, out):
 
 def remesh_restart(exe, out):
     cfg = graded_mesh()
-    cfg['control'].update(has_moving_mesh='true', local_time_stepping='true')
+    cfg['control'].update(has_moving_mesh='true', has_local_time_stepping='true')
     _, x, _ = initial_mesh(exe, out, cfg)
     v = np.zeros_like(x)
     v[:,0] = .01*np.sin(np.pi*x[:,0])*np.cos(np.pi*x[:,-1])
@@ -237,7 +237,7 @@ def remesh_restart(exe, out):
 def fallback(exe, out):
     cfg = graded_mesh()
     cfg['sim'].update(max_steps='10', output_step_interval='10')
-    cfg['control'].update(local_time_stepping='true', has_PT='true')
+    cfg['control'].update(has_local_time_stepping='true', has_PT='true')
     expect_exit(exe, out, 'pt', cfg, 11, message='requires explicit mechanics')
     # Under PT mechanics Darcy flow keeps local time stepping, and the mechanics takes common steps.
     wet = configuration()
@@ -253,7 +253,7 @@ def fallback(exe, out):
     cfg['mat'].update(num_materials='2', phase_change_option='101')
     m = run_model(exe, out, cfg, 'phase')
     assert 'Local steps' not in (out/'phase.log').read_text()
-    cfg['control']['local_time_stepping'] = 'false'
+    cfg['control']['has_local_time_stepping'] = 'false'
     ref = run_model(exe, out, cfg, 'reference')
     assert m.time[-1] == ref.time[-1]
     print('PT and phase-change guards OK')

@@ -122,11 +122,12 @@ mark_carried(var, {FIELD(max_strain)});
 An optional field that new material enters with zero, such as another strain history, needs less: add it
 to the loop over `history` in the same function, and to the `mark_carried()` before that loop.
 
-Three other places change what an element has gone through, such as its plastic strain. No check finds a
+Four other places change what an element has gone through, such as its plastic strain. No check finds a
 field that one of them misses:
 
 - `correct_boundary_elements()` (`bc.cxx`) dilutes it when sediment makes the element grow. The field's row
   then also names `surface_processes`;
+- `correct_bottom_rock()` (`bc.cxx`) does the same when rock enters through a restored bottom;
 - `restore_inflow_profiles()` (`remeshing.cxx`) sets it to zero in the material that enters at a side wall;
 - `correct_surface()` (`mpi_simulation.cxx`) sends the diluted value to the other ranks.
 
@@ -181,7 +182,7 @@ The comments beside the enums in `field_table.hpp` define every value.
 | `STEP` | any step |
 | `SLOW` | every step number that `slow_updates_interval` (10) divides |
 | `CHECK` | the steps with a mesh check, every `mesh.quality_check_step_interval` steps |
-| `SURFACE` | any step, but only in a run with a surface process |
+| `SURFACE` | any step, but only in a run with a surface process or with `mesh.is_restoring_bottom_every_step` |
 | `NEW_DT` | the steps that choose a new time step, see `can_choose_dt()` in `geometry.cxx` |
 | `WRITE` | the steps that write a frame |
 | `INIT` | the start of the run: no step changes it |

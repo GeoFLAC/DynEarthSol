@@ -709,12 +709,15 @@ def check_fixed_temperature_profile(exe, folder, dim, corner=False):
     cfg['bc']['surface_temperature'] = '1000'
     cfg['ic'].update(temperature_option='3', radiogenic_heat_dome_width='1')
     cfg['mat']['therm_cond'] = '[3]'
-    run_des(exe,folder,'initial-adiabat',cfg)
-    initial = Dynearthsol(str(folder/'initial-adiabat'))
-    z = initial.read_field(0,'coordinate')[:,-1]
-    expected = 300.*np.exp(-(3e-4*10./1000.)*(z+.75))
-    initial_temperature = initial.read_field(0,'temperature').ravel()
-    np.testing.assert_allclose(initial_temperature,expected,rtol=0,atol=1e-12)
+    # Every marker becomes the asthenosphere, from mixed elements and from ones of material 0 only.
+    for depth in ('.5', '1'):
+        cfg['ic']['mattype_layer_depths'] = f'[{depth}]'
+        run_des(exe,folder,'initial-adiabat',cfg)
+        initial = Dynearthsol(str(folder/'initial-adiabat'))
+        z = initial.read_field(0,'coordinate')[:,-1]
+        expected = 300.*np.exp(-(3e-4*10./1000.)*(z+.75))
+        initial_temperature = initial.read_field(0,'temperature').ravel()
+        np.testing.assert_allclose(initial_temperature,expected,rtol=0,atol=1e-12)
     cfg['sim']['modelname'] = 'continental-adiabat'
     cfg['bc'].update(tbc_z0='0', tbc_adiabatic_z0='false')
     del cfg['bc']['tbc_reference_depth_z0']
