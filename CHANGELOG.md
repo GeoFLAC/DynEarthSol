@@ -60,7 +60,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   limit. Set it to 0 to request automatic hydraulic timing with local stepping,
   finite-density explicit hydraulic coupling and `control.fixed_dt = 0`.
   Constant prescribed hydraulic flux is accumulated on local clocks;
-  unsupported local combinations now fail during input validation.
+  unsupported local combinations now fail during input validation. Local
+  hydraulic stepping requires finite-density storage (`control.fluid_mass_option = 1`);
+  linear storage keeps its globally synchronized pressure update and is rejected with this option.
   Mechanics still chooses the outer interval from the coupled wave limit
   and the other active limits. The finite-density solver can
   use stabilized RKL2 stages and local clocks. Local clocks can

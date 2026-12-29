@@ -728,7 +728,8 @@ static void declare_parameters(opt::Registry &cfg,
 
         ("control.has_local_time_stepping", opt::value<bool>(&p.control.has_local_time_stepping)->default_value(false),
          "Enable local explicit stepping in supported solvers (off by default). Hydraulic local "
-         "clocks require isothermal flow without fluid sources or time-varying hydraulic boundaries. "
+         "clocks require finite-density storage (control.fluid_mass_option=1), isothermal flow "
+         "without fluid sources or time-varying hydraulic boundaries. "
          "Constant prescribed flux boundaries are supported. See control.hydraulic_dt_multiplier for hydraulic timing.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
@@ -3186,11 +3187,15 @@ static bool automatic_hydraulic_timing_supported(const Param &p)
 
 static void check_local_time_stepping(const Param &p)
 {
-    // Local hydraulic clocks cannot integrate independent heat or source
-    // quadrature, or time-dependent hydraulic boundary data.
+    // Local hydraulic clocks require finite-density storage and cannot
+    // integrate independent heat/source quadrature or time-dependent boundaries.
     if (!p.control.has_local_time_stepping) return;
     if (!p.control.has_hydraulic_diffusion)
         die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping requires hydraulic diffusion.");
+    if (p.control.fluid_mass_option != 1)
+        die(EXIT_CONFIG_VALUE,
+            "control.has_local_time_stepping with hydraulic diffusion requires finite-density storage "
+            "(control.fluid_mass_option=1).");
     if (has_temperature_transport(p))
         die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support heat transport.");
     if (p.bc.num_wells > 0 || p.fluid_point_sources.enabled)

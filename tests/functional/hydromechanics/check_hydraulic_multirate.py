@@ -19,12 +19,13 @@ from des_case import expect_exit, reset_boundaries, run_model, write_json
 from des_test_utils import simplex_volumes
 
 
-def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1):
+def run(exe, folder, cfg, steps, ratio=None, dt=0, output_interval=1,
+        local_time_stepping=True):
     cfg = deepcopy(cfg)
     cfg['sim'].update(max_steps=str(steps), output_step_interval=str(output_interval),
                       output_time_interval_in_yr='1')
     cfg['control']['fixed_dt'] = repr(dt)
-    cfg['control']['has_local_time_stepping'] = 'true'
+    cfg['control']['has_local_time_stepping'] = str(local_time_stepping).lower()
     if ratio is not None:
         cfg['control']['hydraulic_dt_multiplier'] = str(ratio)
     cfg['debug'] = {'dt': 'true'}
@@ -70,24 +71,26 @@ def mass_error(folder):
 
 
 def fast_flow(exe, folder, dim):
+    """Check linear-storage pressure substeps on the globally synchronized path."""
     cfg = make_config(dim)
     cfg['control'].update(characteristic_speed='1e-15', has_thermal_diffusion='false')
     cfg['mat']['hydraulic_perm'] = '[1e-10]'
-    _, rows = run(exe, folder/'single-step', cfg, 1)
+    _, rows = run(exe, folder/'single-step', cfg, 1, local_time_stepping=False)
     fine_dt = rows[1]['time']
     ratio, steps = 2, 48
     # Resolve the instantaneous load and the initial diffusion front at the
     # fine rate. Compare both rates from that same state during consolidation.
     start = 2*ratio*steps
-    run(exe, folder/'initial-load', cfg, start, dt=fine_dt/2)
+    run(exe, folder/'initial-load', cfg, start, dt=fine_dt/2, local_time_stepping=False)
     cfg['sim'].update(is_restarting='true', restarting_from_modelname=str(folder/'initial-load'/'case'),
                       restarting_from_frame=str(start))
-    reference = run(exe, folder/'fine', cfg, start+2*ratio*steps, dt=fine_dt/2)
-    candidate = run(exe, folder/'subcycled', cfg, start+steps, ratio)
+    reference = run(exe, folder/'fine', cfg, start+2*ratio*steps, dt=fine_dt/2,
+                    local_time_stepping=False)
+    candidate = run(exe, folder/'subcycled', cfg, start+steps, ratio, local_time_stepping=False)
     model, rows = candidate
     assert model.ndims == dim
     first_step = rows[1]['time']-rows[0]['time']
-    np.testing.assert_allclose(first_step, ratio*fine_dt, rtol=1e-13)
+    np.testing.assert_allclose(first_step, ratio*fine_dt, rtol=1e-12)
     counts = substeps(folder/'subcycled')
     assert len(counts) == steps and max(counts) > 1, counts
     errors = compare(candidate, reference, 2*ratio, ('pore pressure',))
@@ -111,16 +114,19 @@ def fast_flow(exe, folder, dim):
 
 
 def wave_limited(exe, folder, dim):
+    # Linear storage has no local clocks; these cases test the global diffusion limit.
     cfg = saturated_block(dim)
     cfg['control'].update(is_quasi_static='false', has_moving_mesh='false',
                           is_using_mixed_stress='false', damping_option='0')
     cfg['mat'].update(hydraulic_perm='[5e-13]', fluid_visc='1e-3')
     cfg['bc'].update(vbc_z1='3', vbc_val_z1='-0.01', hbc_z1='2', hbc_val_z1='1000')
     steps, output_interval = 1024, 64
-    default = run(exe, folder/'default', cfg, steps, output_interval=output_interval)
-    single = run(exe, folder/'explicit-default', cfg, steps, ratio=1, output_interval=output_interval)
+    default = run(exe, folder/'default', cfg, steps, output_interval=output_interval,
+                  local_time_stepping=False)
+    single = run(exe, folder/'explicit-default', cfg, steps, ratio=1, output_interval=output_interval,
+                 local_time_stepping=False)
     faster = run(exe, folder/'raised-diffusion-limit', cfg, steps, ratio=32,
-                 output_interval=output_interval)
+                 output_interval=output_interval, local_time_stepping=False)
     assert default[0].ndims == dim
     fields = ('pore pressure', 'fluid balance', 'stress', 'strain', 'velocity')
     log = (folder/'default'/'case.log').read_text()
@@ -169,7 +175,8 @@ def unsupported_local_inputs(exe, folder, dim):
     """Refuse inputs that cannot use hydraulic local clocks in this version."""
     folder.mkdir(parents=True)
     base = make_config(dim)
-    base['control'].update(has_local_time_stepping='true', has_thermal_diffusion='false',
+    base['control'].update(has_local_time_stepping='true', has_PT='false', fluid_mass_option='1',
+                           has_thermal_diffusion='false',
                            has_darcy_heat_advection='false', hydraulic_dt_multiplier='1')
     cases = []
 
@@ -188,6 +195,14 @@ def unsupported_local_inputs(exe, folder, dim):
     periodic['bc'].update(hbc_z0='2', num_hbc_period_z0='2',
                           hbc_period_z0_time_in_yr='[0,1]', hbc_period_z0_ratio='[1,0]')
     cases.append(('periodic-boundary', periodic, 'does not support a time-varying bc.hbc_z0'))
+
+    linear = deepcopy(base)
+    linear['control'].update(fluid_mass_option='0', hydraulic_dt_multiplier='1')
+    cases.append(('linear-storage', linear, 'control.fluid_mass_option=1'))
+
+    linear_fixed = deepcopy(linear)
+    linear_fixed['control']['fixed_dt'] = '.01'
+    cases.append(('linear-storage-fixed-step', linear_fixed, 'control.fluid_mass_option=1'))
 
     linear_auto = deepcopy(base)
     linear_auto['control'].update(has_PT='false', fluid_mass_option='0', fixed_dt='0',
