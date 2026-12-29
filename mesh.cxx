@@ -3270,6 +3270,27 @@ void create_top_elems(Variables& var)
 
 }
 
+void create_boundary_elems(const Param& param, Variables& var)
+{
+    MARK_CALL(var);
+    if (!param.mesh.is_restoring_bottom_every_step) return;
+    std::set<int> bottom;
+    for (int n : *var.bnodes[iboundz0])
+        bottom.insert(var.support.patch(n), var.support.patch(n) + var.support.size(n));
+    renew(var.boundary_elems, *var.top_elems);
+    for (int e : bottom) {
+        // The volume of such an element gives one growth for two moves.
+        if (std::binary_search(var.top_elems->begin(), var.top_elems->end(), e))
+            die_error(EXIT_MESH_QUALITY, "mesh.is_restoring_bottom_every_step needs at least two layers of "
+                      "elements: element ", e, " touches the top and the bottom.");
+        var.boundary_elems->push_back(e);
+    }
+    renew(var.bottom_strain_jump, bottom.size(), 0.);
+    renew(var.bottom_inflow, var.nnode, 0.);
+    var.nboundary_elems = var.boundary_elems->size();
+    var.nbottom_nodes = var.bnodes[iboundz0]->size();
+}
+
 // Inverse of elem_and_nodes, which the caller must have filled. Same two passes
 // as create_support(); lidx is left empty because only facet ids are read.
 static void create_support_surf(SurfaceInfo& surfinfo, int ntop, size_t etop)
@@ -3430,6 +3451,8 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.elem_and_nodes = new segment_t(etop);
 
     surfinfo.src_locs = new double_vec(2,0.);
+    surfinfo.basin_work = new double_vec;
+    surfinfo.basin_report = new int_vec(6);
 
     index_surface(var, surfinfo);
 
@@ -4020,12 +4043,14 @@ void VirtualTopology::clear_dominant()
     dominant_.assign(dominant_.size(), 0);
     xext_.clear();
     xext_built_ = false;
+    below_steps_ = -1;
 }
 
 
 void VirtualTopology::set_dominant(int cell)
 {
     dominant_[cell] = 1;
+    below_steps_ = -1;
 }
 
 
@@ -4062,23 +4087,57 @@ bool VirtualTopology::dominant_xext_ok(int cell, const double* p, double margin)
 }
 
 
-void VirtualTopology::cells_with_dominant_below(int nsteps, std::vector<char>& below) const
+int* VirtualTopology::lost_cells()
 {
-    below.assign(num_cells(), 0);
-    for (int dom = 0; dom < num_cells(); ++dom) {
-        if (!dominant_[dom]) continue;
-        int c = neighbor_cell(dom, NDIMS-1, +1);
-        for (int k = 0; c >= 0 && k < nsteps; ++k) {
-            below[c] = 1;
-            c = neighbor_cell(c, NDIMS-1, +1);
-        }
-    }
+    if (static_cast<int>(lost_.size()) != num_cells())
+        lost_.assign(num_cells(), 0);
+    return lost_.data();
 }
 
 
-void VirtualTopology::invalidate_dominant_cell(int cell)
+void VirtualTopology::drop_lost_cells()
 {
-    dominant_[cell] = 0;
+    // Locals: nvc++ ignores default(none) where a class member appears.
+    const int ncells = num_cells();
+    char* dominant = dominant_.data();
+    int* lost = lost_.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) firstprivate(ncells, dominant, lost)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ncells)
+    for (int c=0; c<ncells; ++c) {
+        if (lost[c]) {
+            dominant[c] = 0;
+            lost[c] = 0;
+        }
+    }
+    below_steps_ = -1;
+}
+
+
+void VirtualTopology::update_below(int nsteps)
+{
+    if (below_steps_ == nsteps) return;
+    if (static_cast<int>(below_.size()) != num_cells())
+        below_.resize(num_cells());   // once per grid, before any kernel reads it
+    const int ncol = ncol_, nz = nz_;
+    const char* dominant = dominant_.data();
+    char* below = below_.data();
+#ifndef ACC
+    #pragma omp parallel for default(none) firstprivate(ncol, nz, nsteps, dominant, below)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+        firstprivate(ncol, nz, nsteps)
+    for (int col=0; col<ncol; ++col) {
+        int left = 0;                    // cells still in reach of the last dominant cell
+        #pragma acc loop seq
+        for (int k=0; k<nz; ++k) {       // upwards
+            const int c = col*nz + k;    // as in cell_of()
+            below[c] = left > 0;
+            left = dominant[c] ? nsteps : std::max(left-1, 0);
+        }
+    }
+    below_steps_ = nsteps;
 }
 
 

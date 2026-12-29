@@ -165,6 +165,7 @@ struct Sim {
     bool is_outputting_averaged_fields;
     bool is_waiting_for_full_window;
     bool is_restarting;
+    bool is_inheriting_frame_cfg;
     bool has_output_during_remeshing;
     bool has_marker_output;
     bool has_separate_marker_file;
@@ -201,6 +202,7 @@ struct Mesh {
     double min_tet_angle, max_ratio; // for 3D only
     double min_quality;
     double max_boundary_distortion;
+    bool is_restoring_bottom_every_step;
 
     double_pair refined_zonex, refined_zoney, refined_zonez;
     std::string poly_filename;
@@ -248,7 +250,7 @@ struct Mesh {
 };
 
 struct Control {
-    bool local_time_stepping;
+    bool has_local_time_stepping;
     double gravity;
     double characteristic_speed;
     double inertial_scaling;
@@ -959,8 +961,8 @@ struct SideProfile {
     double wall_shift = 0.;
 
     // Net rise of the wall's top point by surface processes since recording (EVOLVING; update_mesh
-    // adds the change of side_wall_top_z across each surface_processes call, which moves only the
-    // top nodes). Between the column top and the top point lies deposit (in_deposit). 3D: the top
+    // adds the change of side_wall_top_z across each surface_processes call, which above the
+    // bottom moves only the top nodes). Between the column top and the top point lies deposit (in_deposit). 3D: the top
     // point is the top edge's highest node; the column top is exact while the edge moves as one,
     // and deposit where the edge was lower than the top point when recorded is filled from the
     // profile. Temperatures stay the recorded column's, not re-conducted under the moved surface:
@@ -1081,6 +1083,12 @@ struct SurfaceInfo {
 
     double_vec top_elev;
     double_vec bot_elev;
+
+    // Scratch of terrigenous_deposition(), which sizes it, and hemipelagic_deposition(): four
+    // values per surface node, and what the basin report prints. Kept between steps, so that a
+    // GPU build allocates no memory in each.
+    double_vec *basin_work;
+    int_vec *basin_report;
 
 };
 
@@ -1215,6 +1223,16 @@ struct Variables {
 
     int_vec *top_elems = nullptr;   // create_top_elems fills it
     int ntop_elems;
+    // With mesh.is_restoring_bottom_every_step, else null and 0; create_boundary_elems sets the five.
+    // The counts are here because a host read of a vector's size takes its page off the GPU, and the
+    // next kernel waits for it.
+    int_vec *boundary_elems = nullptr;  // top_elems, then the elements that touch the bottom
+    tensor_t *bottom_strain_jump = nullptr;  // of the latter, by this step's restore of the bottom
+    // Per node: thickness (m) of the rock at the bottom that entered since the last mesh check
+    // (restore_bottom_nodes), for which the markers are still to come.
+    double_vec *bottom_inflow = nullptr;
+    int nboundary_elems = 0;
+    int nbottom_nodes = 0;
     int_vec2D *markers_in_elem = nullptr;
 
     Support support;  // node-support graph; rebuilt by create_support()

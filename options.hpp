@@ -27,9 +27,12 @@
 
 #include <any>
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -66,6 +69,7 @@ struct Entry {
     const std::vector<std::string> *tokens = nullptr;  // list options only
     bool scalar_too = false;                           // a list that also takes one bare item
     std::string *text = nullptr;                       // string options only
+    std::string default_text;                          // the default, as default_text() writes it
 };
 
 class SpecBase {
@@ -74,6 +78,27 @@ public:
     virtual void attach(CLI::App *section, const std::string &key,
                         const std::string &help, Entry &e) = 0;
 };
+
+// A default as text that reads back to the same value: a number with the fewest digits (6 to 17)
+// that do so, a bool as 0 or 1, a string as it is.
+template<class T>
+std::string default_text(const T &v)
+{
+    if constexpr (std::is_same<T, std::string>::value)
+        return v;
+    else if constexpr (std::is_same<T, bool>::value)
+        return v ? "1" : "0";
+    else if constexpr (std::is_floating_point<T>::value) {
+        char buf[32];
+        for (int digits = 6; digits <= 17; ++digits) {
+            std::snprintf(buf, sizeof buf, "%.*g", digits, double(v));
+            if (std::strtod(buf, nullptr) == double(v)) break;
+        }
+        return buf;
+    }
+    else
+        return std::to_string(v);
+}
 
 // Validators that give the strictness lexical_cast had. CLI11 alone reads
 // "010" as octal 8 and accepts "0x10" for integers and floats, and any of
@@ -216,7 +241,7 @@ public:
         CLI::Option *o = section->add_option("--" + key, *ref_, help);
         if constexpr (std::is_same<T, std::string>::value) {
             // CLI11 splits a value on whitespace and commas and strips quotes.
-            // Take it from the raw text instead (see Registry::read_file); this
+            // Take it from the raw text instead (see Registry::read_text); this
             // only keeps CLI11 from rejecting the line.
             o->multi_option_policy(CLI::MultiOptionPolicy::Join)->delimiter(' ');
             e.text = ref_;
@@ -227,7 +252,10 @@ public:
             o->transform(CLI::Validator(detail::normalize_integer, "INT"));
         else if constexpr (std::is_floating_point<T>::value)
             o->transform(CLI::Validator(detail::check_float, "FLOAT"));
-        if (has_def_) o->capture_default_str();
+        if (has_def_) {
+            o->capture_default_str();
+            e.default_text = detail::default_text(def_);
+        }
         e.opt = o;
         e.has_default = has_def_;
         e.required = req_;
@@ -263,7 +291,10 @@ public:
     {
         CLI::Option *o = section->add_option("--" + key, tokens_, help);
         o->expected(0, -1);  // allow "[]"
-        if (has_def_) o->default_str(def_);
+        if (has_def_) {
+            o->default_str(def_);
+            e.default_text = def_;
+        }
         e.opt = o;
         e.has_default = has_def_;
         e.required = req_;
@@ -306,19 +337,28 @@ public:
 
     Adder add_options() { return Adder(*this); }
 
-    // Read the INI file and fill every bound variable. Throws ConfigError.
-    void read_file(const char *filename)
+    // The text of the INI file. Throws ConfigError.
+    static std::string load_file(const char *filename)
     {
         // stat(), not std::filesystem: g++ 8 needs -lstdc++fs for the latter.
         struct stat st;
-        std::ifstream in(filename);
+        std::ifstream in(filename, std::ios::binary);
         if (! in.good() || stat(filename, &st) != 0 || ! S_ISREG(st.st_mode))
             throw ConfigError(std::string("cannot open file '") + filename + "'", false);
-        const std::map<std::string, std::string> raw = scan_lines(in);
+        std::ostringstream text;
+        text << in.rdbuf();
+        return text.str();
+    }
 
-        app_.set_config("--des-config-file", filename, "", true);
+    // Read INI text and fill every bound variable. Throws ConfigError.
+    void read_text(const std::string &text)
+    {
+        std::istringstream lines(text);
+        const std::map<std::string, std::string> raw = scan_lines(lines);
+
+        std::istringstream in(text);
         try {
-            app_.parse(std::vector<std::string>{});
+            app_.parse_from_stream(in);
         }
         catch (const CLI::ConfigError &e) {
             throw ConfigError(std::string(e.what()) + " (a misspelled or retired key)", true);
@@ -459,6 +499,30 @@ public:
         const detail::Entry *e = find(name);
         if (! e) throw std::out_of_range("unknown option " + name);
         return *std::any_cast<T*>(e->ref);
+    }
+
+    // True if name is a registered key.
+    bool knows(const std::string &name) const { return find(name) != nullptr; }
+
+    // The default of a key as defaults_text() writes it; nothing for a key without one.
+    std::optional<std::string> default_of(const std::string &name) const
+    {
+        const detail::Entry *e = find(name);
+        if (! e || ! e->has_default) return std::nullopt;
+        return e->default_text;
+    }
+
+    // The default of every key, one "section.key = default" line each, sorted by name; a key
+    // without a default is its name alone.
+    std::string defaults_text() const
+    {
+        std::string s;
+        for (const auto &kv : entries_) {
+            s += kv.first;
+            if (kv.second.has_default) s += " = " + kv.second.default_text;
+            s += '\n';
+        }
+        return s;
     }
 
     // One block per parameter, in declaration order:

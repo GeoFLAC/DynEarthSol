@@ -44,6 +44,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
+- Optional `mesh.is_restoring_bottom_every_step` (default no) puts a Winkler
+  bottom back on z = -`mesh.zlength` in every step: rock crosses the bottom,
+  which no longer drifts or causes a remesh. It needs `mesh.remeshing_option` 1
+  or 13 and is not available with hydraulic diffusion, the viscous rheology or
+  MPI ([#258]).
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs. The damping rate is derived from the model unless set; the averaging
@@ -56,12 +61,16 @@ For a release, the full auto-generated list of merged pull requests is in its
   at local pressure and temperature with its initial porosity. With several
   materials, DES turns on `mesh.conservative_material_remap` and refuses an
   explicit `false`.
-- `control.local_time_stepping = yes` lets each region take its own
+- `control.has_local_time_stepping = yes` lets each region take its own
   explicit steps. The default `no` keeps the existing step limits and
-  explicit Euler pressure update. For explicit finite-density hydraulic
-  coupling with local stepping enabled and `control.fixed_dt = 0`, omitting
-  `control.hydraulic_dt_multiplier` lets the pressure solver choose its
-  hydraulic steps. Setting it to 1 keeps the global diffusion limit.
+  explicit Euler pressure update. `control.hydraulic_dt_multiplier` now
+  defaults to 1 whether omitted or written: this keeps the global diffusion
+  limit. Set it to 0 to request automatic hydraulic timing with local stepping,
+  finite-density explicit hydraulic coupling and `control.fixed_dt = 0`.
+  Constant prescribed hydraulic flux is accumulated on local clocks;
+  unsupported local combinations now fail during input validation. Local
+  hydraulic stepping requires finite-density storage (`control.fluid_mass_option = 1`);
+  linear storage keeps its globally synchronized pressure update and is rejected with this option.
   Mechanics still chooses the outer interval from the coupled wave limit
   and the other active limits. The finite-density solver can
   use stabilized RKL2 stages and local clocks. Local clocks can
@@ -462,6 +471,19 @@ For a release, the full auto-generated list of merged pull requests is in its
   order, a field changes in another step or call than those of its row, or a
   derived field is out of date. Every build warns if a restart meets a known gap
   ([#242]).
+- A `git worktree`, or a clone of a local path, takes the submodules from
+  there, so `make` needs no network. If GitHub does not answer, `make` stops
+  after 30 seconds ([#272]).
+- Every frame holds the cfg of its run (for a restart, merged with the
+  parent's, with a note for each changed key), the default of every key and
+  the build block. A restart prints each key that differs from the parent's
+  cfg and each default that differs between the two builds, with a warning
+  for a changed default that the run now takes. `utils/recreate_cfg.py`
+  restores the cfg of a frame; `doc/provenance.md` describes the records
+  ([#273]).
+- Optional `sim.is_inheriting_frame_cfg` (default no): a restart cfg of a few
+  lines takes the cfg stored in the frame and changes only the keys it sets
+  ([#273]).
 
 ### Changed
 
@@ -504,6 +526,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 - **Breaking.** Frames of runs with rate-and-state friction hold the earthquake
   in progress, and the revision of all frames is now 5.4. Earlier frames of such
   runs restart only after `utils/convert_checkpoint.py` ([#259]).
+- **Breaking.** Frames hold the cfg, defaults and build records, and their
+  revision is 5.5. Frames of 5.4 or earlier restart as before, without the
+  comparison of defaults and without `sim.is_inheriting_frame_cfg` ([#273]).
 - **Breaking.** A restart with GoSPL stops with exit 22 after its first
   coupling, and after step 0 from a frame that does not record the coupling (of
   an earlier revision, or of a run without GoSPL).
@@ -812,6 +837,25 @@ For a release, the full auto-generated list of merged pull requests is in its
   request from a fork always runs on `macos-latest` ([#181]).
 - The *macOS build* workflow checks a short 3D run with remeshing for memory
   leaks with Apple's `leaks` tool ([#181]).
+- **Breaking.** `make` now uses exported `MMG_INCLUDE` and `MMG_LIB_DIR`, which
+  it ignored before. With both set, it leaves the `mmg` submodule alone; with
+  one set, it stops, and it warns if that MMG is older than 5.8 ([#272]).
+- **Breaking.** New build requirements: the zlib headers (`zlib1g-dev`,
+  `zlib-devel`), which the HDF5 packages of Ubuntu and Red Hat and the macOS
+  SDK bring, and HDF5 1.10.3 or newer ([#268]).
+- **Breaking.** A `sim.hdf5_compression_level` outside 0 to 9 stops the run
+  with exit 11 ([#268]).
+- DES compresses a frame on all threads, about 4 times faster with 8 threads,
+  and the files are 7 % smaller ([#268]).
+- A remesh takes less time, most of all in 3D: with 197k elements 0.6 instead
+  of 5.7 s on an RTX A5000, and 8 instead of 19 s on 8 CPU threads
+  ([#268]).
+- OpenACC builds fill sedimentary basins (`control.surface_process_option =
+  102`) and change the phases of subduction (`mat.phase_change_option = 3`) on
+  the GPU, which shortens a step of a rift basin with 96k elements to a third.
+  With option 102 the log no longer prints a `dt_next` line each time a basin
+  fills to the top, and the sedimentation report names only the first basin
+  that each source fills ([#265]).
 
 ### Fixed
 
@@ -822,6 +866,24 @@ For a release, the full auto-generated list of merged pull requests is in its
 - After remeshing, DES checks unresolved markers and interior nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 
+- With `ic.temperature_option = 3`, a fixed adiabatic boundary
+  (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
+  where the initial geotherm placed it. The start temperature changes at a
+  few boundary nodes ([#264]).
+- Finite-density flow no longer loses a part of the pore strain in steps whose
+  substeps add up to just below the step. The pressure changes in such
+  steps ([#264]).
+- **Breaking.** A run that cannot write a complete frame or `.info` row, as on
+  a full disk, stops with exit 21 instead of going on. `.info` lists only
+  complete frames ([#264]).
+- The motion of a rigid top plate (`bc.vbc_z1 = 8`) no longer depends on the
+  number of threads ([#264]).
+- GoSPL-coupled runs whose coupling interval changes, as in
+  `gospl_coupling_mode = steps`, now diffuse hillslopes over each interval;
+  before, every coupling diffused for the length of the first. The Docker
+  image takes gospl_extensions with the fix, and a source build needs a
+  gospl_extensions checkout from Dec 28, 2026 or later. Results of such runs
+  change ([#235]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
@@ -1265,7 +1327,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A 2D MMG remesh that folds the mesh above a bottom node snapped back to the
   bottom (exit 42) now lifts the interior nodes there and remeshes again; a
   remesh that does not fold is unchanged. This repair is temporary: the full
-  fix, `bc.has_winkler_bottom_restore`, comes in a later release ([#110]).
+  fix, `mesh.is_restoring_bottom_every_step`, comes in a later release
+  ([#110]).
 - `remeshing_option = 12` works with MMG remeshing in 2D; its first remesh used
   to scatter the mesh. With Triangle it deletes only the nodes cut off under
   the slanted x0 wall; it used to delete interior nodes too, coarsening the
@@ -1618,8 +1681,118 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
+[#235]: https://github.com/GeoFLAC/DynEarthSol/issues/235
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
 [#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
+[#243]: https://github.com/GeoFLAC/DynEarthSol/pull/243
+[#244]: https://github.com/GeoFLAC/DynEarthSol/pull/244
+[#245]: https://github.com/GeoFLAC/DynEarthSol/pull/245
+[#246]: https://github.com/GeoFLAC/DynEarthSol/pull/246
+[#247]: https://github.com/GeoFLAC/DynEarthSol/pull/247
+[#248]: https://github.com/GeoFLAC/DynEarthSol/pull/248
+[#249]: https://github.com/GeoFLAC/DynEarthSol/pull/249
+[#250]: https://github.com/GeoFLAC/DynEarthSol/pull/250
+[#251]: https://github.com/GeoFLAC/DynEarthSol/pull/251
+[#252]: https://github.com/GeoFLAC/DynEarthSol/pull/252
+[#253]: https://github.com/GeoFLAC/DynEarthSol/pull/253
+[#254]: https://github.com/GeoFLAC/DynEarthSol/pull/254
+[#255]: https://github.com/GeoFLAC/DynEarthSol/pull/255
+[#256]: https://github.com/GeoFLAC/DynEarthSol/pull/256
+[#257]: https://github.com/GeoFLAC/DynEarthSol/pull/257
+[#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
 [#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
+[#260]: https://github.com/GeoFLAC/DynEarthSol/pull/260
+[#261]: https://github.com/GeoFLAC/DynEarthSol/pull/261
+[#262]: https://github.com/GeoFLAC/DynEarthSol/pull/262
+[#263]: https://github.com/GeoFLAC/DynEarthSol/pull/263
+[#264]: https://github.com/GeoFLAC/DynEarthSol/pull/264
+[#265]: https://github.com/GeoFLAC/DynEarthSol/pull/265
+[#266]: https://github.com/GeoFLAC/DynEarthSol/pull/266
+[#267]: https://github.com/GeoFLAC/DynEarthSol/pull/267
+[#268]: https://github.com/GeoFLAC/DynEarthSol/pull/268
+[#269]: https://github.com/GeoFLAC/DynEarthSol/pull/269
+[#270]: https://github.com/GeoFLAC/DynEarthSol/pull/270
+[#271]: https://github.com/GeoFLAC/DynEarthSol/pull/271
+[#272]: https://github.com/GeoFLAC/DynEarthSol/pull/272
+<!-- #273 to #350 are here in advance: pull requests that each add a line here conflict.
+     GitHub sends a /pull/ link to the issue if the number is one. -->
+[#273]: https://github.com/GeoFLAC/DynEarthSol/pull/273
+[#274]: https://github.com/GeoFLAC/DynEarthSol/pull/274
+[#275]: https://github.com/GeoFLAC/DynEarthSol/pull/275
+[#276]: https://github.com/GeoFLAC/DynEarthSol/pull/276
+[#277]: https://github.com/GeoFLAC/DynEarthSol/pull/277
+[#278]: https://github.com/GeoFLAC/DynEarthSol/pull/278
+[#279]: https://github.com/GeoFLAC/DynEarthSol/pull/279
+[#280]: https://github.com/GeoFLAC/DynEarthSol/pull/280
+[#281]: https://github.com/GeoFLAC/DynEarthSol/pull/281
+[#282]: https://github.com/GeoFLAC/DynEarthSol/pull/282
+[#283]: https://github.com/GeoFLAC/DynEarthSol/pull/283
+[#284]: https://github.com/GeoFLAC/DynEarthSol/pull/284
+[#285]: https://github.com/GeoFLAC/DynEarthSol/pull/285
+[#286]: https://github.com/GeoFLAC/DynEarthSol/pull/286
+[#287]: https://github.com/GeoFLAC/DynEarthSol/pull/287
+[#288]: https://github.com/GeoFLAC/DynEarthSol/pull/288
+[#289]: https://github.com/GeoFLAC/DynEarthSol/pull/289
+[#290]: https://github.com/GeoFLAC/DynEarthSol/pull/290
+[#291]: https://github.com/GeoFLAC/DynEarthSol/pull/291
+[#292]: https://github.com/GeoFLAC/DynEarthSol/pull/292
+[#293]: https://github.com/GeoFLAC/DynEarthSol/pull/293
+[#294]: https://github.com/GeoFLAC/DynEarthSol/pull/294
+[#295]: https://github.com/GeoFLAC/DynEarthSol/pull/295
+[#296]: https://github.com/GeoFLAC/DynEarthSol/pull/296
+[#297]: https://github.com/GeoFLAC/DynEarthSol/pull/297
+[#298]: https://github.com/GeoFLAC/DynEarthSol/pull/298
+[#299]: https://github.com/GeoFLAC/DynEarthSol/pull/299
+[#300]: https://github.com/GeoFLAC/DynEarthSol/pull/300
+[#301]: https://github.com/GeoFLAC/DynEarthSol/pull/301
+[#302]: https://github.com/GeoFLAC/DynEarthSol/pull/302
+[#303]: https://github.com/GeoFLAC/DynEarthSol/pull/303
+[#304]: https://github.com/GeoFLAC/DynEarthSol/pull/304
+[#305]: https://github.com/GeoFLAC/DynEarthSol/pull/305
+[#306]: https://github.com/GeoFLAC/DynEarthSol/pull/306
+[#307]: https://github.com/GeoFLAC/DynEarthSol/pull/307
+[#308]: https://github.com/GeoFLAC/DynEarthSol/pull/308
+[#309]: https://github.com/GeoFLAC/DynEarthSol/pull/309
+[#310]: https://github.com/GeoFLAC/DynEarthSol/pull/310
+[#311]: https://github.com/GeoFLAC/DynEarthSol/pull/311
+[#312]: https://github.com/GeoFLAC/DynEarthSol/pull/312
+[#313]: https://github.com/GeoFLAC/DynEarthSol/pull/313
+[#314]: https://github.com/GeoFLAC/DynEarthSol/pull/314
+[#315]: https://github.com/GeoFLAC/DynEarthSol/pull/315
+[#316]: https://github.com/GeoFLAC/DynEarthSol/pull/316
+[#317]: https://github.com/GeoFLAC/DynEarthSol/pull/317
+[#318]: https://github.com/GeoFLAC/DynEarthSol/pull/318
+[#319]: https://github.com/GeoFLAC/DynEarthSol/pull/319
+[#320]: https://github.com/GeoFLAC/DynEarthSol/pull/320
+[#321]: https://github.com/GeoFLAC/DynEarthSol/pull/321
+[#322]: https://github.com/GeoFLAC/DynEarthSol/pull/322
+[#323]: https://github.com/GeoFLAC/DynEarthSol/pull/323
+[#324]: https://github.com/GeoFLAC/DynEarthSol/pull/324
+[#325]: https://github.com/GeoFLAC/DynEarthSol/pull/325
+[#326]: https://github.com/GeoFLAC/DynEarthSol/pull/326
+[#327]: https://github.com/GeoFLAC/DynEarthSol/pull/327
+[#328]: https://github.com/GeoFLAC/DynEarthSol/pull/328
+[#329]: https://github.com/GeoFLAC/DynEarthSol/pull/329
+[#330]: https://github.com/GeoFLAC/DynEarthSol/pull/330
+[#331]: https://github.com/GeoFLAC/DynEarthSol/pull/331
+[#332]: https://github.com/GeoFLAC/DynEarthSol/pull/332
+[#333]: https://github.com/GeoFLAC/DynEarthSol/pull/333
+[#334]: https://github.com/GeoFLAC/DynEarthSol/pull/334
+[#335]: https://github.com/GeoFLAC/DynEarthSol/pull/335
+[#336]: https://github.com/GeoFLAC/DynEarthSol/pull/336
+[#337]: https://github.com/GeoFLAC/DynEarthSol/pull/337
+[#338]: https://github.com/GeoFLAC/DynEarthSol/pull/338
+[#339]: https://github.com/GeoFLAC/DynEarthSol/pull/339
+[#340]: https://github.com/GeoFLAC/DynEarthSol/pull/340
+[#341]: https://github.com/GeoFLAC/DynEarthSol/pull/341
+[#342]: https://github.com/GeoFLAC/DynEarthSol/pull/342
+[#343]: https://github.com/GeoFLAC/DynEarthSol/pull/343
+[#344]: https://github.com/GeoFLAC/DynEarthSol/pull/344
+[#345]: https://github.com/GeoFLAC/DynEarthSol/pull/345
+[#346]: https://github.com/GeoFLAC/DynEarthSol/pull/346
+[#347]: https://github.com/GeoFLAC/DynEarthSol/pull/347
+[#348]: https://github.com/GeoFLAC/DynEarthSol/pull/348
+[#349]: https://github.com/GeoFLAC/DynEarthSol/pull/349
+[#350]: https://github.com/GeoFLAC/DynEarthSol/pull/350

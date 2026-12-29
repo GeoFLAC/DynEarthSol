@@ -2496,7 +2496,7 @@ inline int transport_node(const int *list, int i, int count, int fine, int owned
 inline double transport_change(double rate, double source, double boundary, double dt, bool frozen,
                                double base, double duration)
 {
-    return frozen ? dt*(rate-base)+duration*base : dt*(rate+source+boundary);
+    return frozen ? dt*(rate-base)+duration*(base+boundary) : dt*(rate+source+boundary);
 }
 
 // The slow Euler clock must fit twice in the physical step to amortize
@@ -2636,7 +2636,7 @@ struct HydraulicStep::Substep {
 #endif
 };
 
-void HydraulicStep::advance_hydraulic_time(Subcycle &run, const Substep &pass)
+void HydraulicStep::advance_hydraulic_time(Subcycle &run, const Substep &pass, double interval)
 {
     if (run.stabilized) {
         if (pass.integration_stage_number == run.integration_stages_per_cycle) {
@@ -2649,7 +2649,8 @@ void HydraulicStep::advance_hydraulic_time(Subcycle &run, const Substep &pass)
     if (run.lts_sync_interval > 0 && pass.sync) ++run.windows;
     run.time_since_lts_sync = pass.sync ? 0 : run.time_since_lts_sync+pass.dt;
     if (pass.sync) run.lts_sync_interval = 0;
-    run.elapsed += pass.dt;
+    // The last substep can round short; make the completed interval exact.
+    run.elapsed = pass.next_fraction == 1 ? interval : run.elapsed+pass.dt;
     if (++run.hydraulic_substeps > static_cast<std::uint64_t>(std::numeric_limits<int>::max()))
         die(EXIT_RUNTIME_RESOURCE,"Finite-density transport needs too many explicit substeps.");
 }
@@ -2694,7 +2695,7 @@ void HydraulicStep::advance(const Param &param, Variables &var)
         }
         if (!run.stabilized) commit_euler(param,var,run,pass);
         synchronize_transport(param,var,run,pass);
-        advance_hydraulic_time(run,pass);
+        advance_hydraulic_time(run,pass,interval);
     }
     update_fluid_state(param,var,run);
     #pragma acc exit data delete(param,var,step[0:1]) if(des_acc_offload_enabled() && (var.nelem >= 256 || var.nnode >= 256))
@@ -2759,15 +2760,14 @@ void HydraulicStep::prepare_transport_heat(const Param &param, const Variables &
 
 void HydraulicStep::initialize_subcycling(const Param &param, const Variables &var, Subcycle &run)
 {
+    // Heat, independent sources and time-varying boundaries need their own
+    // quadrature. Constant prescribed fluxes use the hydraulic local clocks.
     // Both endpoints share one slow transfer until synchronization
-    // (Hundsdorfer et al., 2015). Timed sources and heat
-    // require their own quadrature.
-    run.multirate = param.control.local_time_stepping && !run.thermal && !run.has_source;
+    // (Hundsdorfer et al., 2015).
+    run.multirate = param.control.has_local_time_stepping;
     for (int side = 0; side < nbdrytypes_hydro; ++side) {
         run.has_flux |= param.bc.hbc_type[side] == hbc_outward_flux;
-        if (param.bc.hbc_period_time[side].size() > 1) run.multirate = false;
     }
-    if (run.has_flux) run.multirate = false;
     // Source quadrature and local clocks are mutually exclusive.
     source_rate.resize(run.has_source || run.multirate ? var.nnode : 0);
     run.fine_elements = var.nelem;
@@ -2859,6 +2859,17 @@ void HydraulicStep::compute_transport_geometry(const Param &param, const Variabl
             }
         }
     }
+}
+
+void HydraulicStep::compute_prescribed_flux_rates(const Param &param, const Variables &var, const Subcycle &run)
+{
+    std::fill(boundary_rate.begin(),boundary_rate.end(),0.0);
+    const auto boundary_value = hydraulic_boundary_values(param,var,run.elapsed-interval,run.elapsed-interval);
+    flux_facets(param.bc,var,[&](int side, int, int, const int *nodes, double area) {
+        const double q = boundary_value.value[side]*area/NODES_PER_FACET;
+        for (int j = 0; j < NODES_PER_FACET; ++j)
+            boundary_rate[nodes[j]] -= q*nodal_fluid_density(var,nodes[j]);
+    });
 }
 
 // Keep the element scatter and nodal gather in one OpenMP team. The
@@ -3205,6 +3216,10 @@ inline HydraulicStep::HydraulicNodeLimits::Row HydraulicStep::HydraulicNodeLimit
             sum.heat_row += step->aux_transport[patch[k]][NODES_PER_ELEM+local[k]];
         }
     }
+    // A constant volume flux changes mass through the fluid density. Include
+    // that pressure sensitivity in the same local storage bound as Darcy flow.
+    const double boundary = step->boundary_rate[n];
+    sum.bound += var.mat->beta_fluid()*std::fabs(boundary);
     sum.source = (wells ? nodal_fluid_density(var,n)*
         (std::fabs((*var.fluid_source)[n])*well_peak) : 0) + (points ? step->source_rate[n] : 0);
     sum.outgoing += sum.source;
@@ -3246,9 +3261,11 @@ inline void HydraulicStep::HydraulicNodeLimits::accumulate(
     // same starting inventory, including across the ownership boundary.
     if (stabilized && var.mat->has_opening_material) step->candidate_mass[n] = step->mass[n];
     const auto sum = sum_flux_rates(step,var,n,element_geometry,motion_limit);
-    const double rate = sum.rate, outgoing = sum.outgoing;
-    step->rate[n] = rate;
-    step->outgoing[n] = outgoing;
+    const double boundary_rate = step->boundary_rate[n];
+    const double rate = sum.rate+boundary_rate;
+    const double outgoing = sum.outgoing+std::max(0.,-boundary_rate);
+    step->rate[n] = sum.rate;
+    step->outgoing[n] = sum.outgoing;
     const double mass = step->mass[n], lag = step->fixed_stress_mass_per_pressure[n], slope = step->storage_slope[n];
     const int *patch = var.support.patch(n);
     const double row = sum.bound, source = sum.source, drift = sum.drift;
@@ -3396,7 +3413,7 @@ HydraulicStep::HydraulicNodeLimits HydraulicStep::prepare_node_limits(
     limits.well_peak = run.wells ? period_peak(param.bc.well_period_time,param.bc.well_period_ratio,
                                               var.time,run.elapsed-interval,0) : 0;
     limits.internal_flow_only = !run.has_flux && !run.has_source && !run.thermal;
-    limits.local_steps = param.control.local_time_stepping;
+    limits.local_steps = param.control.has_local_time_stepping;
 
     limits.elapsed = run.elapsed;
     limits.span = run.span;
@@ -3576,6 +3593,8 @@ void HydraulicStep::Substep::reduce_bounds(const Subcycle &run, bool opening)
 void HydraulicStep::compute_fluxes_and_dt(const Param &param, Variables &var, Subcycle &run, Substep &pass)
 {
     const double time = run.elapsed-interval;
+    if (param.control.has_local_time_stepping && run.has_flux)
+        compute_prescribed_flux_rates(param,var,run);
     if (run.points) {
         std::fill(source_rate.begin(),source_rate.end(),0.0);
         std::fill(source_heat.begin(),source_heat.end(),0.0);
@@ -3928,8 +3947,10 @@ void HydraulicStep::defer_pore_fluxes(const Variables &var, Subcycle &run)
 HydraulicStep::FluxAssembly HydraulicStep::select_quasi_steady_pores(
     const Param &param, const Variables &var, Subcycle &run, const Substep &pass)
 {
-    if (run.elapsed != 0 || run.checked_fast_pores || !run.multirate || param.control.has_PT ||
-        !var.mat->has_opening_material || var.mat->active_retention)
+    // The patch solve eliminates internal Darcy relaxation only. Keep rows
+    // explicit when an external source or boundary flux drives the patch.
+    if (run.elapsed != 0 || run.checked_fast_pores || !run.multirate || run.has_source || run.has_flux ||
+        param.control.has_PT || !var.mat->has_opening_material || var.mat->active_retention)
         return FluxAssembly::keep;
     // The global minimum only skips the patch search. It must admit
     // the same row times as the local storage/conductance test.
@@ -5723,7 +5744,7 @@ void HydraulicStep::compute_integration_stage_sources(const Param &param, const 
         assemble_point_sources(param.heat_point_sources,var.heat_points,var,var.time,time,stop,heat_source);
         for (int n = 0; n < owned_nodes; ++n) heat_source[n] += internal_heat[n];
     }
-    if (run.has_flux) {
+    if (run.has_flux && !param.control.has_local_time_stepping) {
         std::fill(boundary_rate.begin(),boundary_rate.end(),0.0);
         std::fill(boundary_heat.begin(),boundary_heat.end(),0.0);
         flux_facets(param.bc,var,[&](int side, int, int, const int *nodes, double area) {
@@ -5935,6 +5956,10 @@ int HydraulicStep::advance_nodes(const Param &param, Variables &var, const Subcy
         // Accumulate a slow row once at the common time. A donor
         // correction still contributes on both ends of each stage.
         const bool frozen = window > 0 && !(step->fine_node[n] & 1);
+        if (stabilized) {
+            const double boundary_duration = frozen ? (sync ? window : 0.) : trial.dt;
+            boundary += boundary_duration*step->boundary_rate[n];
+        }
         const double change = transport_change(step->rate[n],injection,step->boundary_rate[n],trial.dt,frozen,
             frozen ? step->local_limit[n] : 0.,sync ? (stabilized ? window : age+trial.dt) : 0.);
         const int side = pressure_boundary(n, var, trial.faces, porous_tags);

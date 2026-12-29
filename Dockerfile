@@ -52,12 +52,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     n=0 && until apt-get update; do \
       n=$((n+1)); [ $n -lt 5 ] || exit 1; sleep 30; \
     done \
-    && apt-get install -y libhdf5-dev pkg-config \
+    && apt-get install -y libhdf5-dev pkg-config zlib1g-dev \
     && pip install numpy scipy h5py
 
 # GoSPL image: Miniforge, the gospl env (Python 3.11, the Makefile default)
 # and gospl_extensions, in /opt, writable by the `conda` group.
-# - HDF5 comes from the env, not apt: GoSPL already loads the env's libhdf5
+# - HDF5 and zlib come from the env, not apt: GoSPL already loads the env's libhdf5
 #   into the DES process.
 # - Versions are pinned to a set tested together; override them with
 #   --build-arg.
@@ -68,12 +68,12 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 FROM base AS env-1
 ARG MINIFORGE_VERSION=26.9.4-1
 ARG GOSPL_VERSION=2026.7.14
-ARG GOSPL_EXT_COMMIT=ea0c01de3e9eb80bbf224ea644d21c72d073a390
+ARG GOSPL_EXT_COMMIT=b61bccb40b5f80555964afc90d0af6f975cef9c8
 RUN curl -fsSL --retry 5 --retry-all-errors \
       "https://github.com/conda-forge/miniforge/releases/download/$MINIFORGE_VERSION/Miniforge3-$MINIFORGE_VERSION-Linux-$(uname -m).sh" -o /tmp/miniforge.sh \
     && bash /tmp/miniforge.sh -b -p /opt/miniforge3 && rm /tmp/miniforge.sh \
     && if [ "$(uname -m)" = x86_64 ]; then export CONDA_OVERRIDE_ARCHSPEC=x86_64; fi \
-    && /opt/miniforge3/bin/mamba create -y -n gospl -c geodels -c conda-forge gospl=$GOSPL_VERSION python=3.11 \
+    && /opt/miniforge3/bin/mamba create -y -n gospl -c geodels -c conda-forge gospl=$GOSPL_VERSION python=3.11 zlib \
     && /opt/miniforge3/bin/conda clean -afy \
     && git init -q /opt/gospl_extensions \
     && cd /opt/gospl_extensions \

@@ -75,7 +75,7 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       build-essential make cmake pkg-config git \
-      libhdf5-dev libnetcdf-dev \
+      libhdf5-dev libnetcdf-dev zlib1g-dev \
       python3 python3-dev python-is-python3 \
       python3-numpy python3-scipy python3-h5py \
       clang libomp-dev \

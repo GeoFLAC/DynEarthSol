@@ -350,7 +350,7 @@ inline bool hydraulic_dilation_predictor(const Param &param, const Variables &va
 #pragma acc routine seq
 inline bool hydraulic_adaptive_step(const Param &param, const Variables &var)
 {
-    return param.control.local_time_stepping && param.control.hydraulic_dt_multiplier != 1 &&
+    return param.control.has_local_time_stepping && param.control.hydraulic_dt_multiplier != 1 &&
            !param.control.fixed_dt &&
            var.fixed_stress_buffer && hydraulic_explicit_coupling(param);
 }
@@ -820,6 +820,7 @@ private:
     void prepare_transport(const Param &param, Variables &var, Subcycle &run);
     void resize_flux_history(int nelem);
     void compute_transport_geometry(const Param &param, const Variables &var);
+    void compute_prescribed_flux_rates(const Param &param, const Variables &var, const Subcycle &run);
 
     struct StageFluxAssembler;
     struct HydraulicNodeLimits;
@@ -876,7 +877,7 @@ private:
     void set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const;
     void restore_initial_fluid_state(Variables &var, Subcycle &run);
     void commit_euler(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
-    static void advance_hydraulic_time(Subcycle &run, const Substep &pass);
+    static void advance_hydraulic_time(Subcycle &run, const Substep &pass, double interval);
     void synchronize_transport(const Param &param, Variables &var, Subcycle &run, const Substep &pass);
     void relax_pores(const Param &param, Variables &var, Subcycle &run);
     void update_pore_saturation(Variables &var);
