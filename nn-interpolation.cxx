@@ -18,6 +18,40 @@
 
 namespace {
 
+    // The first of the k elements nearest to each query that holds it, or -1. Returns how many
+    // queries have none.
+    int find_in_nearest(KNN &kdtree, const Barycentric_transformation &bary,
+                        const array_t &queries, int nquery, int k, Array2D<int,1> &elem)
+    {
+        neighbor *neighbors = kdtree.search(queries, nquery, k, false);
+
+        int nmissing = 0;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(bary, queries, nquery, k, elem, neighbors) \
+            reduction(+:nmissing)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors) \
+            reduction(+:nmissing)
+        for (int i=0; i<nquery; i++) {
+            int found = -1;
+            for (int j=0; j<k; j++) {
+                const int e = neighbors[(std::size_t)i*k + j].idx;
+                if (e < 0) break; // occurs when cuda knn cannot find enough neighbors
+
+                double r[NDIMS];
+                bary.transform(queries[i], e, r);
+                if (bary.is_inside(r)) {
+                    found = e;
+                    break;
+                }
+            }
+            elem[i][0] = found;
+            if (found < 0) ++nmissing;
+        }
+        return nmissing;
+    }
+
+
     void find_nearest_neighbor(const Variables &var, KNN &kdtree,
                                int_vec &idx, int_vec &is_changed,
                                int_vec &idx_changed, int_vec &changed,
@@ -169,6 +203,7 @@ namespace {
         }
 
         array_t queries(elems_per_block*nsample);
+        Array2D<int,1> sample_elem(elems_per_block*nsample); // the old element of each query
 
         conn_t *ptr_conn;
         int nnode_cell;
@@ -186,8 +221,6 @@ namespace {
             if (start >= end) continue;
 
             if (nblocks > 1) {printf(" %d", b+1); fflush(stdout);}
-
-            queries.resize((end - start) * nsample);
 
 #ifndef ACC
             #pragma omp parallel for default(none) shared(var, ptr_conn, nnode_cell, start, end, \
@@ -209,15 +242,13 @@ namespace {
                 }
             }
 
-            // find the nearest point nn in old_center
-            neighbor* neighbors = kdtree.search(queries, (end-start)*nsample, max_el, false);
+            find_enclosing_elements(kdtree, bary, queries, (end-start)*nsample, max_el, sample_elem);
 
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(var, bary, is_changed, \
-                elems_vec, ratios_vec, empty_vec, sample_eta, \
-                nsample, nchanged, changed, queries, neighbors, start, end) firstprivate(max_el)
+            #pragma omp parallel for default(none) shared(is_changed, elems_vec, ratios_vec, \
+                empty_vec, nsample, changed, sample_elem, start, end)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i=start; i<end; i++) {
                 int query_start = (i - start) * nsample;
                 int e = changed[i];
@@ -234,37 +265,23 @@ namespace {
                 *      volume weighting for the mapping.
                 */
                 for (int j=0; j<nsample; j++) {
-                    // find the old element that is enclosing x
-                    double r[NDIMS];
-                    int old_e;
-                    for (int jj=0; jj<max_el; jj++) {
-                        old_e = neighbors[(query_start + j) * max_el + jj].idx;
+                    const int old_e = sample_elem[query_start + j][0];
+                    if (old_e < 0) continue; // outside the old mesh
 
-                        if (old_e < 0) break; // occurs when cuda knn cannot find enough neighbors
-
-                        bary.transform(queries[query_start + j], old_e, r);
-                        if (bary.is_inside(r)) {
-                            ++ninside;
-                            bool found = false;
-                            for (int ei = 0; ei < elem_size; ++ei) {
-                                if (elem_keys[ei] == old_e) {
-                                    elem_count_buf[ei]++;
-                                    found = true;
-                                    break;
-                                }
-                            }
-                            if (!found && elem_size < 32) {
-                                elem_keys[elem_size] = old_e;
-                                elem_count_buf[elem_size] = 1;
-                                elem_size++;
-                            }
+                    ++ninside;
+                    bool found = false;
+                    for (int ei = 0; ei < elem_size; ++ei) {
+                        if (elem_keys[ei] == old_e) {
+                            elem_count_buf[ei]++;
+                            found = true;
                             break;
                         }
                     }
-
-                    /* not found, do nothing */
-                    // std::cout << " not found\n";
-                    continue;
+                    if (!found && elem_size < 32) {
+                        elem_keys[elem_size] = old_e;
+                        elem_count_buf[elem_size] = 1;
+                        elem_size++;
+                    }
                 }
 
                 // Count
@@ -669,6 +686,51 @@ namespace {
     }
 
 } // anonymous namespace
+
+
+void find_enclosing_elements(KNN &kdtree, const Barycentric_transformation &bary,
+                             const array_t &queries, int nquery, int max_el,
+                             Array2D<int,1> &elem)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+
+    // One of the 4 nearest elements holds almost every query: in the models measured, all but 1 %
+    // in 2D and 4 % in 3D. A wider search returns the same 4 first, so only the others need it.
+    const int first_el = std::min(4, max_el);
+    int nmissing = find_in_nearest(kdtree, bary, queries, nquery, first_el, elem);
+    if (nmissing == 0 || first_el == max_el) return;
+
+    array_t missing_queries(nmissing);
+    Array2D<int,1> missing(nmissing), missing_elem(nmissing);
+    int count = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(queries, nquery, elem, missing_queries, missing, count)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(count)
+    for (int i=0; i<nquery; i++) {
+        if (elem[i][0] >= 0) continue;
+
+        int m;
+#ifndef ACC
+        #pragma omp atomic capture
+#endif
+        #pragma acc atomic capture
+        m = count++;
+
+        missing[m][0] = i;
+        for (int d=0; d<NDIMS; d++)
+            missing_queries[m][d] = queries[i][d];
+    }
+
+    find_in_nearest(kdtree, bary, missing_queries, nmissing, max_el, missing_elem);
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(nmissing, elem, missing, missing_elem)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+    for (int m=0; m<nmissing; m++)
+        elem[missing[m][0]][0] = missing_elem[m][0];
+}
 
 
 void nearest_neighbor_interpolation(Variables &var,

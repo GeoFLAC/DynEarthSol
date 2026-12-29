@@ -20,6 +20,7 @@
 #include "gwb.hpp"
 #include "knn.hpp"
 #include "matprops.hpp"
+#include "nn-interpolation.hpp"
 #include "remeshing.hpp"
 #include "mpi_simulation.hpp"
 
@@ -986,14 +987,13 @@ namespace {
         }
 
         array_t queries(markers_per_block);
+        Array2D<int,1> marker_elem(markers_per_block); // the new element of each query
 
         for (int b=0; b<nblocks; ++b) {
             int start = b * markers_per_block;
             int end = std::min(start + markers_per_block, nmarkers);
 
             if (nblocks > 1) {printf(" %d", b+1); fflush(stdout);}
-
-            queries.resize(end - start);
 
 #ifndef ACC
             #pragma omp parallel for default(none) shared(ms, queries, old_coord, \
@@ -1013,44 +1013,21 @@ namespace {
                 }
             }
 
-            neighbor* neighbors = kdtree.search(queries, (end - start), k_neig, false);
+            // 2. Look for the new element that holds it.
+            find_enclosing_elements(kdtree, bary, queries, end - start, k_neig, marker_elem);
 
-            // Loop over all the old markers and identify a containing element in the new mesh.
 #ifndef ACC
-            #pragma omp parallel for default(none) shared(param, ms, bary, old_coord, old_connectivity, \
-                nmarkers, queries, neighbors, start, end) firstprivate(k_neig)
+            #pragma omp parallel for default(none) shared(ms, bary, queries, marker_elem, start, end)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i = start; i < end; i++) {
-                int idx_q = i - start;
-                bool found = false;
+                const int e = marker_elem[i - start][0];
+                ms.set_elem(i, e); // -1, no element holds it: marks this marker for removal
+                if (e < 0) continue;
 
-                // 2. look for nearby elements.
-                neighbor* nn_idx = neighbors + idx_q * k_neig;
-
-                for( int j = 0; j < k_neig; j++ ) {
-                    int e = nn_idx[j].idx;
-
-                    if (e < 0) break; // no more neighbors
-
-                    double r[NDIMS];
-
-                    bary.transform(queries[idx_q], e, r);
-
-                    // change this if-condition to (i == N) to debug the N-th marker
-                    if (bary.is_inside(r)) {
-                        ms.set_eta(i, r);
-                        ms.set_elem(i, e);            
-                        found = true;
-                        break;
-                    }
-                }
-
-                if( found ) continue;
-
-                /* not found */
-                // Since no containing element has been found, delete this marker.
-                ms.set_elem(i, -1.); // mark this marker for removal
+                double r[NDIMS];
+                bary.transform(queries[i - start], e, r);
+                ms.set_eta(i, r);
             }
         }
 

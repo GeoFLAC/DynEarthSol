@@ -36,6 +36,7 @@ The output directory keeps the configs, logs and frames.
 """
 import argparse
 from pathlib import Path
+import re
 import resource
 import shutil
 import signal
@@ -109,9 +110,10 @@ def check_failed_writes(executable, source, output, timeout):
     if result.returncode:
         sys.exit(f'FAIL: without a limit the run ends with exit {result.returncode}')
     (output / 'cut.info').unlink()
-    for limit, error in (size // 2, "Error: Writing '/"), (size - 1, "Error: Writing 'cut.save.000000.vtkhdf'"):
+    frame = r"'cut\.save\.000000\.vtkhdf' failed"
+    for limit, error in (size // 2, "Error: Writing '/[^']+' in " + frame), (size - 1, "Error: Writing " + frame):
         result = run_cut(limit)
-        if result.returncode != 21 or error not in result.stdout:
+        if result.returncode != 21 or not re.search(error, result.stdout):
             sys.exit(f'FAIL: a frame of {size} bytes cut at {limit} must give exit 21 and "{error}", not '
                      f'exit {result.returncode} and:\n{result.stdout[-2000:]}')
         if (output / 'cut.info').exists():

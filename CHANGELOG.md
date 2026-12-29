@@ -800,6 +800,16 @@ For a release, the full auto-generated list of merged pull requests is in its
 - **Breaking.** `make` now uses exported `MMG_INCLUDE` and `MMG_LIB_DIR`, which
   it ignored before. With both set, it leaves the `mmg` submodule alone; with
   one set, it stops, and it warns if that MMG is older than 5.8 ([#272]).
+- **Breaking.** New build requirements: the zlib headers (`zlib1g-dev`,
+  `zlib-devel`), which the HDF5 packages of Ubuntu and Red Hat and the macOS
+  SDK bring, and HDF5 1.10.3 or newer ([#268]).
+- **Breaking.** A `sim.hdf5_compression_level` outside 0 to 9 stops the run
+  with exit 11 ([#268]).
+- DES compresses a frame on all threads, about 4 times faster with 8 threads,
+  and the files are 7 % smaller ([#268]).
+- A remesh takes less time, most of all in 3D: with 197k elements 0.6 instead
+  of 5.7 s on an RTX A5000, and 8 instead of 19 s on 8 CPU threads
+  ([#268]).
 
 ### Fixed
 
@@ -1618,6 +1628,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
 [#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
 [#264]: https://github.com/GeoFLAC/DynEarthSol/pull/264
+[#268]: https://github.com/GeoFLAC/DynEarthSol/pull/268
 [#272]: https://github.com/GeoFLAC/DynEarthSol/pull/272
 <!-- #273 to #350 are here in advance: pull requests that each add a line here conflict.
      GitHub sends a /pull/ link to the issue if the number is one. -->

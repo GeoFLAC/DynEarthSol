@@ -91,6 +91,8 @@ The requirements in detail:
 * [HDF5](https://www.hdfgroup.org/solutions/hdf5/): DES writes its results in
   the HDF5-based [vtkhdf](https://docs.vtk.org/en/latest/vtk_file_formats/vtkhdf_file_format)
   format, which is compressed (up to 50 % smaller) and opens directly in ParaView.
+  * HDF5 must be version 1.10.3 or newer, which `make check-deps` checks, and have
+    its deflate filter, as it has by default.
   * The build locates it via `pkg-config` and then the usual install layouts,
     picking the prefix that matches the host architecture: on a Mac that has
     used both Homebrew prefixes, `h5cc` and `pkg-config` on `PATH` are often the
@@ -109,7 +111,10 @@ The requirements in detail:
     Set both: with one set, detection fills neither, so a partial override
     cannot pair the headers of one install with the library of another.
   * A directory with only a static `libhdf5.a` links when the archive needs no
-    other library: the build adds none (Homebrew's needs `-lz -lsz -laec`).
+    library but zlib: the build adds only `-lz` (Homebrew's also needs
+    `-lsz -laec`).
+* [zlib](https://zlib.net), with its headers, which compresses the results. The
+  HDF5 packages above bring it; in a conda env, install `zlib`.
 * The config-file parser, [CLI11](https://github.com/CLIUtils/CLI11) 2.7.2, is
   vendored as a single header in `third_party/CLI11/`; there is nothing to
   install for it.
@@ -215,7 +220,7 @@ defaults are not what you want.
     [gospl_extensions](https://github.com/GeoFLAC/gospl_extensions) C++
     interface library, built in it:
     ```bash
-    conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11
+    conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11 zlib
     conda activate gospl
     git clone https://github.com/GeoFLAC/gospl_extensions.git ~/opt/gospl_extensions
     cd ~/opt/gospl_extensions/cpp_interface

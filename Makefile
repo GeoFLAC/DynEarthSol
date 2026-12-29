@@ -617,6 +617,9 @@ CXXFLAGS += -I$(HDF5_INCLUDE_DIR)
 ## Its directory is an rpath: a conda or hand-built libhdf5 lies off the loader's path, and a
 ## conda one names itself @rpath/... on macOS. Apple ld takes this spelling, not -rpath=.
 LDFLAGS += $(HDF5_LIB)
+## zlib, for HDF5's deflate filter: DES compresses the chunks of a frame itself.
+## A conda env has it beside its HDF5, where the linker does not look by itself.
+LDFLAGS += $(firstword $(call firstfile,libz.$(HDF5_SHLIB_EXT),$(HDF5_LIB_DIR)) -lz)
 HDF5_RPATH := $(call needs_rpath,$(abspath $(HDF5_LIB_DIR)))
 ifneq ($(HDF5_RPATH),)
 LDFLAGS += -Wl,-rpath,$(HDF5_RPATH)
@@ -1007,6 +1010,16 @@ check-deps:
 		echo "         $(if $(strip $(HDF5_LIB_DIR)),No libhdf5.$(HDF5_SHLIB_EXT) or libhdf5.a in '$(HDF5_LIB_DIR)'.,HDF5_LIB_DIR is not set.)"; \
 		echo "         Set both dirs (with one set, detection fills neither):"; \
 		echo "         make HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib"; \
+		exit 1; }
+	@$(call header_meets,H5public.h,H5_VERSION_GE(1,10,3)) || { \
+		echo "Too old: DES needs HDF5 1.10.3 or newer. Found in $(HDF5_INCLUDE_DIR):"; \
+		grep -h 'define H5_VERS_INFO' "$(strip $(HDF5_INCLUDE_DIR))"/H5public*.h; \
+		exit 1; }
+	@# No test -f: the header can come from an SDK or from CPATH.
+	@$(call header_meets,zlib.h,1) || { \
+		echo "Missing: the zlib headers."; \
+		echo "         Install: apt install zlib1g-dev (Debian/Ubuntu), dnf install zlib-devel"; \
+		echo "                  (Fedora/RHEL), conda install zlib (a conda env)"; \
 		exit 1; }
 ifneq ($(MMG_SUBMODULE), 1)
 	@test -n "$(strip $(MMG_INCLUDE))" && test -n "$(strip $(MMG_LIB_DIR))" || { \
