@@ -17,7 +17,8 @@ Earth's lithosphere and problems alike.
 ## Getting the Source Code
 This repository uses Git submodules for three libraries: `nanoflann` and `mmg`
 (always) and `knn-bvh` (with `openacc=1`). `make` initializes the ones a build
-needs, fetching them over the internet before compiling.
+needs. It downloads a submodule only if no local copy has the pinned commit (see
+[Building without a network](#building-without-a-network)).
 
 For environments without internet access (such as certain HPC compute nodes), pre-downloading all dependencies is highly recommended. To ensure all necessary source files are downloaded upfront, clone the repository with its submodules using the `--recurse-submodules` flag:
 
@@ -30,6 +31,35 @@ If you have already cloned the repository without the submodules, you can initia
 ```bash
 git submodule update --init --recursive
 ```
+
+### Building without a network
+`make` needs no network if a DES on the same machine, or on a shared disk, has
+the submodules. It takes them from there in
+
+* a `git worktree`, from its main clone, and
+* a clone of a local path, such as `git clone ~/DynEarthSol test`, from that
+  path.
+
+To use the MMG that is built there too, instead of compiling it again, add its
+two directories:
+
+```bash
+make MMG_INCLUDE=$HOME/DynEarthSol/mmg/build/include MMG_LIB_DIR=$HOME/DynEarthSol/mmg/build/lib
+```
+
+Git can also take a submodule from your own copy instead of GitHub, for example on
+a server that you reach over ssh. Make the copy once with `git clone --bare`, set
+`uploadpack.allowReachableSHA1InWant` to `true` in it, and redirect the URL on each
+machine:
+
+```bash
+git config --global url."ssh://server/path/mmg.git".insteadOf https://github.com/MmgTools/mmg.git
+```
+
+Do the same for `nanoflann` and, with `openacc=1`, for `knn-bvh` and its own
+submodule [lbvh](https://github.com/ToruNiina/lbvh). For a copy on a local path, git
+also needs `protocol.file.allow` set to `always`. Update the copies when DES moves a
+submodule.
 
 ## Requirements
 
@@ -61,6 +91,8 @@ The requirements in detail:
 * [HDF5](https://www.hdfgroup.org/solutions/hdf5/): DES writes its results in
   the HDF5-based [vtkhdf](https://docs.vtk.org/en/latest/vtk_file_formats/vtkhdf_file_format)
   format, which is compressed (up to 50 % smaller) and opens directly in ParaView.
+  * HDF5 must be version 1.10.3 or newer, which `make check-deps` checks, and have
+    its deflate filter, as it has by default.
   * The build locates it via `pkg-config` and then the usual install layouts,
     picking the prefix that matches the host architecture: on a Mac that has
     used both Homebrew prefixes, `h5cc` and `pkg-config` on `PATH` are often the
@@ -79,7 +111,10 @@ The requirements in detail:
     Set both: with one set, detection fills neither, so a partial override
     cannot pair the headers of one install with the library of another.
   * A directory with only a static `libhdf5.a` links when the archive needs no
-    other library: the build adds none (Homebrew's needs `-lz -lsz -laec`).
+    library but zlib: the build adds only `-lz` (Homebrew's also needs
+    `-lsz -laec`).
+* [zlib](https://zlib.net), with its headers, which compresses the results. The
+  HDF5 packages above bring it; in a conda env, install `zlib`.
 * The config-file parser, [CLI11](https://github.com/CLIUtils/CLI11) 2.7.2, is
   vendored as a single header in `third_party/CLI11/`; there is nothing to
   install for it.
@@ -142,7 +177,11 @@ defaults are not what you want.
   earlier keeps its cached flags and compilers until `mmg/build` is removed. A
   `mmg/build` configured at another path (the tree mounted into a container,
   say) is removed and rebuilt automatically.
-  `MMG_INCLUDE` and `MMG_LIB_DIR` point at a different build.
+  To use another build of MMG, set or export both `MMG_INCLUDE` (it holds
+  `mmg/mmg2d/libmmg2d.h`) and `MMG_LIB_DIR` (it holds `libmmg2d.a`; in 3D, the
+  `3d` files). `cmake --install` puts the library in `lib64` on some systems,
+  such as RHEL, and in `lib` on others. `make` then neither fetches nor builds the
+  submodule. It warns if that MMG is older than 5.8.
 * [knn-bvh](https://github.com/GeoFLAC/knn-bvh): K-nearest-neighbour searches
   on Bounding Volume Hierarchies, the GPU counterpart of nanoflann. Required with
   `openacc=1`.
@@ -181,7 +220,7 @@ defaults are not what you want.
     [gospl_extensions](https://github.com/GeoFLAC/gospl_extensions) C++
     interface library, built in it:
     ```bash
-    conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11
+    conda create -n gospl -c geodels -c conda-forge "gospl>=2026.6.30" python=3.11 zlib
     conda activate gospl
     git clone https://github.com/GeoFLAC/gospl_extensions.git ~/opt/gospl_extensions
     cd ~/opt/gospl_extensions/cpp_interface
@@ -454,8 +493,13 @@ small examples and expected results for CPU MPI and multiple GPUs.
   (NumPy and h5py) writes a `.vtkhdf` checkpoint frame to `DIR` and prints the
   `restarting_from_modelname` and `restarting_from_frame` to set. A frame of revision 5.2 or 5.3
   restarts directly, without it, if the rheology has no rate-and-state friction. So does one of
-  revision 5.1, if also no side wall has a free normal or the run has no gravity. With GoSPL, see
+  revision 5.1, if also no side wall has a free normal or the run has no gravity. A frame of 5.4
+  restarts directly; it holds no cfg or defaults, so the restart compares no defaults. With GoSPL, see
   [its Known Limitations](gospl_driver/README.md#known-limitations).
+* **Restart from the cfg that a frame stores**: `sim.is_inheriting_frame_cfg = yes` with four keys
+  restarts a run, and `python utils/recreate_cfg.py FRAME -o run.cfg` restores the cfg of any frame,
+  below a header that says how to rebuild its executable
+  ([doc/provenance.md](doc/provenance.md#a-restart-from-the-stored-cfg)).
 * **Running with GoSPL**: set `surface_process_option = 11` in the cfg and use
   the generated wrapper; in the Docker image the environment is already active.
   ```bash

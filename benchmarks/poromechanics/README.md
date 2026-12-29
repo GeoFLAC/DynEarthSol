@@ -55,7 +55,7 @@ python3 benchmarks/poromechanics/consolidation.py --output benchmarks/poromechan
 
 ### Mechanical wave limit with pore pressure
 
-With `control.local_time_stepping`, an intact solid takes the same mechanical
+With `control.has_local_time_stepping`, an intact solid takes the same mechanical
 step with hydraulics on or off. Without it, DES keeps a fifth of the undrained
 crossing time described in `doc/time-step.md`.
 For a porous solid, start with the existing dry elastic step $t_d$ before
@@ -99,14 +99,16 @@ bypasses the automatic wave estimate.
 ### Separate mechanics and Darcy time steps
 
 With explicit finite-density flow and an automatic mechanics step, local
-time stepping separates the two clocks. Leave `hydraulic_dt_multiplier` unset.
+time stepping separates the two clocks. Set `hydraulic_dt_multiplier = 0`
+to request automatic hydraulic timing; omitting it keeps the global limit.
 
 ```ini
 [control]
 has_hydraulic_diffusion = yes
 fluid_mass_option = 1
 fixed_dt = 0
-local_time_stepping = yes
+has_local_time_stepping = yes
+hydraulic_dt_multiplier = 0
 ```
 
 DES then takes the minimum of the coupled wave CFL and all other applicable
@@ -781,8 +783,8 @@ does not ensure that mechanical loading or a wetting transient is resolved.
 
 The regression compares a high-permeability Terzaghi column with a finer
 common step. A wave-limited case with physical inertia and zero damping
-compares three settings with local time stepping: omitting the multiplier,
-setting it to 1, and setting it above 1.
+compares the omitted multiplier with explicit 1 (both the global diffusion
+limit), then checks a value above 1.
 
 ```sh
 python3 tests/functional/hydromechanics/check_hydraulic_multirate.py ./dynearthsol2d benchmarks/poromechanics/results/multirate-2d 2

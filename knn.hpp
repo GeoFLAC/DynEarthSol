@@ -15,7 +15,7 @@ public:
     int max_batch_size(int k_neig) const;
 
     // Print the head of a remesh log line, without a newline:
-    //   <stage>knn: <points> pts for <nquery> q w/ <k> k[, <MB of one batch on the GPU>]
+    //   <stage>knn: <points> pts for <nquery> q w/ <k> k[, <MB of one batch on the GPU, at most>]
     // The search structure is fixed at build time; the [runtime][device] line names it.
     void print_search(const char* stage, long nquery, int k_neig, int batch_queries) const;
 private:

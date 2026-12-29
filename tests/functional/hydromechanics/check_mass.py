@@ -44,7 +44,7 @@ def configuration():
     cfg = cell_tests.configuration('pt',0,elastic=True)
     cfg['sim'].update(max_time_in_yr='1e9',has_marker_output='false')
     cfg['mesh'].update(xlength='1',ylength='1',zlength='1',resolution='1',smallest_size='1',largest_size='1')
-    cfg['control'].update(fluid_mass_option='1',has_thermal_diffusion='false',local_time_stepping='true',
+    cfg['control'].update(fluid_mass_option='1',has_thermal_diffusion='false',has_local_time_stepping='true',
                           has_darcy_heat_advection='false',is_using_mixed_stress='false',inertial_scaling='1e5')
     cfg['bc'].update(vbc_val_z1='0',surface_temperature='273',mantle_temperature='273')
     reset_boundaries(cfg['bc'], tbc='0')
@@ -221,14 +221,14 @@ def layered_timestep(exe, out, timeout):
     actual = scan_frames(model.modelname)[1]['time']
     np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=0)
 
-    # With no prescribed multiplier, the same rock and mesh should reach
+    # With the default multiplier, the same rock and mesh should reach
     # the undrained wave limit even when diffusion would stop much sooner.
     stiffness = 4*2e7 + .25*(model.ndims+1)**2*.98**2/storage
     speed = 1.e-6
     wave = h.min()*math.sqrt(2e7/stiffness)/(1e5*speed)
     assert wave > expected
     cfg['control']['characteristic_speed'] = repr(speed)
-    del cfg['control']['hydraulic_dt_multiplier']
+    cfg['control']['hydraulic_dt_multiplier'] = '0'
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
     free = run_model(exe, out, cfg, 'wave', timeout=timeout)
     np.testing.assert_allclose(free.time[1], wave, rtol=1.e-11, atol=0)
@@ -244,7 +244,7 @@ def coupled_timestep(exe, out, timeout):
     cfg = configuration()
     cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5')
     cfg['control'].update(has_PT='false', characteristic_speed='.001', damping_option='0',
-                          fixed_dt='0', dt_fraction='1')
+                          fixed_dt='0', dt_fraction='1', hydraulic_dt_multiplier='0')
     cfg['bc'].update(vbc_z1='0', stress_bc_z1='3', stress_val_z1='-10000',
                      hbc_z1='2', hbc_val_z1='0')
     cfg['mat']['hydraulic_perm'] = '[1e-8]'
@@ -279,7 +279,7 @@ def coupled_timestep(exe, out, timeout):
     reports = {}
     for count in (72, 288):
         cfg['sim'].update(max_steps=str(count), output_step_interval=str(count))
-        cfg['control']['fixed_dt'] = repr(float(model.time[-1]/count))
+        cfg['control'].update(fixed_dt=repr(float(model.time[-1]/count)), hydraulic_dt_multiplier='1')
         refined = run_model(exe, out, cfg, f'fixed-{count}', timeout=timeout)
         np.testing.assert_allclose(refined.time[-1], model.time[-1], rtol=1.e-12)
         reports[count] = refined
@@ -299,7 +299,8 @@ def layered_transport(exe, out, name, dt, timeout, jump=30000, gravity=0.):
     steps = 2 if name in ('smooth','settled','stiff') else 1
     cfg['sim'].update(max_steps=str(steps), output_step_interval='1')
     cfg['mesh'].update(resolution='.25', smallest_size='.25', largest_size='.25')
-    cfg['control'].update(fixed_dt=dt, has_PT='false')
+    cfg['control'].update(fixed_dt=dt, has_PT='false',
+                          hydraulic_dt_multiplier='0' if dt == '0' else '1')
     if dt == '0':
         cfg['control']['dt_fraction'] = '.6'
     cfg['debug'] = {'dt':'true'}
@@ -380,7 +381,7 @@ def long_substeps_check(exe, out, timeout=600):
     cfg = configuration()
     cfg['sim'].update(max_steps='2', output_step_interval='1')
     cfg['mesh'].update(xlength='.1', ylength='.1', resolution='.05', smallest_size='.05', largest_size='.05')
-    cfg['control']['fixed_dt'] = '.5'
+    cfg['control'].update(fixed_dt='.5', has_local_time_stepping='false')
     reset_boundaries(cfg['bc'], hbc='0')
     cfg['bc'].update(hbc_z0='2', hbc_z1='3', hbc_val_z1='-1e-6')
     cfg['mat'].update(hydraulic_perm='[1e-12]', fluid_bulk_modulus='2.17e9',
@@ -1144,7 +1145,8 @@ def check_draining_retry(exe, folder, timeout):
     """Compare a rejected thermal step to two explicit half steps on a fixed mesh."""
     folder.mkdir()
     cfg = corner_configuration()
-    cfg['control'].update(has_moving_mesh='false', gravity='10', has_thermal_diffusion='true',
+    cfg['control'].update(has_moving_mesh='false', gravity='10', has_local_time_stepping='false',
+                          has_thermal_diffusion='true',
                           has_darcy_heat_advection='true', has_thermal_pressurization='true')
     cfg['mat'].update(fluid_bulk_modulus='1e6', hydraulic_perm='[1e-8]',
                       fluid_heat_capacity='4180', heat_capacity='[1000]', therm_cond='[3e7]')
@@ -1561,7 +1563,8 @@ def pore_cycle_checks(exe, out, timeout=600):
         # Nearly repeated principal stresses must not stall PT as the
         # tetrahedra deform. Keep the strict cell tolerances through restart.
         warm = copy.deepcopy(cfg)
-        warm['control'].update(has_PT='true', PT_max_iter='5000', has_thermal_diffusion='true',
+        warm['control'].update(has_PT='true', PT_max_iter='5000', has_local_time_stepping='false',
+                               has_thermal_diffusion='true',
                                has_darcy_heat_advection='true', has_thermal_pressurization='true')
         warm['mat'].update(alpha='[3e-5]', fluid_alpha='.0002', heat_capacity='[1000]',
                            therm_cond='[2]', fluid_heat_capacity='4180')
@@ -1970,7 +1973,8 @@ def transport_checks(exe, out, timeout=600):
         cfg = configuration()
         cfg['sim'].update(max_steps='1',output_step_interval='1')
         cfg['mesh'].update(resolution='.5',smallest_size='.5',largest_size='.5')
-        cfg['control'].update(fixed_dt=repr(dt),has_thermal_diffusion='true',
+        cfg['control'].update(fixed_dt=repr(dt),has_local_time_stepping='false',
+                              has_thermal_diffusion='true',
                               has_darcy_heat_advection='true',has_thermal_pressurization='true')
         cfg['bc'].update(hbc_x0='2',hbc_val_x0='20000',hbc_x1='2',hbc_val_x1='80000')
         cfg['ic'].update(pore_pressure_option='2',pore_pressure_value='50000',temperature_background='298',
@@ -2090,7 +2094,7 @@ def check_periodic_face_flux(exe, out, timeout, dt, density):
     folder.mkdir()
     cfg = configuration()
     cfg['sim'].update(max_steps='2', output_step_interval='1')
-    cfg['control'].update(fixed_dt=repr(dt), has_PT='false')
+    cfg['control'].update(fixed_dt=repr(dt), has_PT='false', has_local_time_stepping='false')
     cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
     cfg['mat'].update(fluid_rho0=repr(density), fluid_bulk_modulus='1e20')
     shut_in = .5*dt
@@ -2110,6 +2114,34 @@ def check_periodic_face_flux(exe, out, timeout, dt, density):
     return supplied
 
 
+def check_last_substep(exe, out, timeout):
+    # A short flux pulse bounds the first substep to about a third of the step; the second covers the
+    # rest. With this fixed_dt their sum rounds to just below the step in about a quarter of the steps.
+    # The nodes of this cell do not move, so the pore strain is the pressure change over the bulk
+    # modulus of the solid. A third substep would lose the change of its step.
+    folder = out/'last-substep'
+    folder.mkdir()
+    cfg = configuration()
+    steps, dt, initial = 20, .0613, 1e5
+    times = [(step + offset)*dt/YEAR2SEC for step in range(steps) for offset in (1e-4, 1e-4, .01, .01)]
+    ratios = [ratio for step in range(steps) for ratio in ((0, -1, -1, 0), (0, 1, 1, 0))[step % 2]]
+    cfg['sim'].update(max_steps=repr(steps), output_step_interval='1')
+    # This test uses time-varying boundary periods, which require global clocks.
+    cfg['control'].update(fixed_dt=repr(dt), has_PT='false', has_local_time_stepping='false')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(initial))
+    cfg['bc'].update(hbc_x0='3', hbc_val_x0='1.7', num_hbc_period_x0=repr(len(times)),
+                     hbc_period_x0_time_in_yr=repr(times), hbc_period_x0_ratio=repr(ratios))
+    model = run_model(exe, folder, cfg, 'column', timeout=timeout)
+    assert len(model.frames) == steps + 1
+    bulk_modulus_s = float(cfg['mat']['bulk_modulus_s'].strip('[]'))
+    connectivity = model.read_field(model.frames[0], 'connectivity')
+    for frame in model.frames[1:]:
+        change = model.read_field(frame, 'pore pressure').ravel()[connectivity].mean(axis=1) - initial
+        strain = model.read_field(frame, 'pore strain').ravel()
+        np.testing.assert_allclose(strain*bulk_modulus_s, change, rtol=0, atol=1e-6)
+    print('PASS last-substep', flush=True)
+
+
 def check_well_balance(exe, out, timeout, dt, density):
     well_checks = []
     for name, rate in (('well-injection', 1e-5), ('well-extraction', -1e-5)):
@@ -2117,7 +2149,7 @@ def check_well_balance(exe, out, timeout, dt, density):
         folder.mkdir()
         cfg = configuration()
         cfg['sim'].update(max_steps='1', output_step_interval='1')
-        cfg['control']['fixed_dt'] = repr(dt)
+        cfg['control'].update(fixed_dt=repr(dt), has_local_time_stepping='false')
         cfg['ic'].update(pore_pressure_option='2', pore_pressure_value='0')
         cfg['mat']['fluid_rho0'] = repr(density)
         cfg['fluid_source'] = dict(num_wells='1', well_x='[.5]', well_y='[.5]',
@@ -2146,6 +2178,7 @@ def mass_checks(exe, out, timeout=600):
     dt, density = .01, 1000.
     well_checks = check_well_balance(exe, out, timeout, dt, density)
     supplied = check_periodic_face_flux(exe, out, timeout, dt, density)
+    check_last_substep(exe, out, timeout)
     return write_summary(out,dict(passed=True,cases=reports,wells=well_checks,
                                   face_period_mass_kg=supplied.tolist()))
 
@@ -2457,7 +2490,7 @@ def large_remap_check(exe, out, timeout=600):
     cfg['mesh'].update(meshing_elem_shape='1', resolution='.05', largest_size='.05', smallest_size='.05',
                        remeshing_option='1', quality_check_step_interval='1', min_quality='.95')
     cfg['control'].update(has_PT='false', gravity='0', fixed_dt='.001', has_moving_mesh='true',
-                          has_thermal_diffusion='true', has_darcy_heat_advection='true',
+                          has_local_time_stepping='false', has_thermal_diffusion='true', has_darcy_heat_advection='true',
                           has_thermal_pressurization='true', use_global_velocity_scaling='false')
     reset_boundaries(cfg['bc'], vbc='1', vbc_val='0', hbc='0', stress_bc='0', tbc='0')
     model = run_model(exe, out, cfg, 'cube', timeout=timeout)
@@ -2490,7 +2523,7 @@ def corner_configuration():
     cfg['sim'].update(max_steps='1', output_step_interval='1')
     # The opening corners exercise the local pressure clocks and stages.
     cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2', gravity='0',
-                          has_thermal_diffusion='false', fixed_dt='.001', local_time_stepping='true')
+                          has_thermal_diffusion='false', fixed_dt='.001', has_local_time_stepping='true')
     reset_boundaries(cfg['bc'], tbc='0', hbc='0')
     cfg['bc'].update(vbc_val_z1='0', surface_temperature='273', mantle_temperature='273')
     cfg['ic'].update(porosity_by_mattype='[0]', pore_pressure_option='2', pore_pressure_value='0',
@@ -2617,6 +2650,7 @@ def check_corner_limit(exe, folder, timeout):
     fill = np.ones_like(pressure)
     fill[0] = 0
     cfg['control']['fixed_dt'] = '0'
+    cfg['control']['hydraulic_dt_multiplier'] = '0'
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='0')
     dt = []
     for name, tip in [('closed', 0.), ('thin', 1e-12)]:
@@ -2862,7 +2896,7 @@ def check_closure_strength(exe, folder, timeout):
     """Uniaxial strain in an initially intact cell, at rest before loading."""
     folder.mkdir()
     cfg = corner_configuration()
-    cfg['control'].update(has_moving_mesh='false', has_shear_heating='true',
+    cfg['control'].update(has_moving_mesh='false', has_local_time_stepping='false', has_shear_heating='true',
                           has_thermal_diffusion='true', has_thermal_pressurization='true',
                           has_darcy_heat_advection='true')
     cfg['mat'].update(rheology_type='elasto-plastic', hydraulic_perm='[0]')
@@ -2931,7 +2965,7 @@ def check_mixed_work(exe, folder, timeout):
     """A tensile return in a mixture of saturated rock and vented openings."""
     folder.mkdir()
     cfg = corner_configuration()
-    cfg['control'].update(has_moving_mesh='false', has_shear_heating='true',
+    cfg['control'].update(has_moving_mesh='false', has_local_time_stepping='false', has_shear_heating='true',
                           has_thermal_diffusion='true', has_thermal_pressurization='true',
                           has_darcy_heat_advection='true')
     cfg['mat'].update(rheology_type='elasto-plastic', hydraulic_perm='[0]', num_materials='2',
@@ -3213,7 +3247,7 @@ def check_opening_clock(exe, folder, cfg, c, tip, contact, timeout):
         assert abs(auto.read_field(wet, 'fluid mass balance')[-1]) < 1.e-10
     # Automatic coupling chooses its own outer interval. Check its contact
     # forecast independently; it need not match the explicitly capped run.
-    del cfg['control']['hydraulic_dt_multiplier']
+    cfg['control']['hydraulic_dt_multiplier'] = '0'
     cfg['sim']['max_steps'] = '12'
     uncapped = run_model(exe, folder, cfg, 'uncapped', timeout=timeout)
     wet = next(i for i in range(1,len(uncapped.time))

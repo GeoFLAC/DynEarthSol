@@ -68,7 +68,7 @@ def pulse(exe, out, thermal):
         # diagnostic bypasses the automatic step limit on the graded mesh.
         fixed = name == 'double_dt'
         dt_fraction = fraction if fixed else fraction*(1 if local else 2)/ratio
-        cfg['control'].update(dt_fraction=str(dt_fraction), local_time_stepping=str(local),
+        cfg['control'].update(dt_fraction=str(dt_fraction), has_local_time_stepping=str(local),
                               fixed_dt=str(target/steps) if fixed else '0')
         m = run_model(exe, out, cfg, name)
         log = (out/f'{name}.log').read_text()
@@ -106,7 +106,7 @@ def pulse(exe, out, thermal):
     np.testing.assert_array_equal(restart.read_field(restart.frames[-1],field), final['refined'])
 
     # The same checkpoint must also be safe with local steps disabled.
-    cfg['control']['local_time_stepping'] = 'false'
+    cfg['control']['has_local_time_stepping'] = 'false'
     cfg['sim'].update(max_steps=str(steps+1), output_step_interval='1')
     single = run_model(exe, out, cfg, 'single')
     np.testing.assert_allclose(single.time[-1]-single.time[0], .5*outer_dt, rtol=1.e-12)
@@ -153,7 +153,7 @@ def wave_polynomial(exe, out):
     wave_limit = .5*heights.min()/p_wave_speed
     for p in (2,3,4):
         name = f'wave{p}'
-        cfg['control'].update(local_time_stepping='true', local_wave_max_substeps=str(p))
+        cfg['control'].update(has_local_time_stepping='true', local_wave_max_substeps=str(p))
         m = run_model(exe, out, cfg, name)
         assert f'wave_steps={p}' in (out/f'{name}.log').read_text()
         dt = m.time[-1]
@@ -186,7 +186,7 @@ def wave_polynomial(exe, out):
 
 def moving_plastic_waves(exe, out):
     cfg = graded_mesh()
-    cfg['control'].update(has_moving_mesh='true', local_time_stepping='true')
+    cfg['control'].update(has_moving_mesh='true', has_local_time_stepping='true')
     cfg['mat']['rheology_type'] = 'elasto-plastic'
     _, x, _ = initial_mesh(exe, out, cfg)
     v = np.zeros_like(x)
@@ -209,7 +209,7 @@ def moving_plastic_waves(exe, out):
 
 def remesh_restart(exe, out):
     cfg = graded_mesh()
-    cfg['control'].update(has_moving_mesh='true', local_time_stepping='true')
+    cfg['control'].update(has_moving_mesh='true', has_local_time_stepping='true')
     _, x, _ = initial_mesh(exe, out, cfg)
     v = np.zeros_like(x)
     v[:,0] = .01*np.sin(np.pi*x[:,0])*np.cos(np.pi*x[:,-1])
@@ -245,7 +245,7 @@ def aging(exe, out, yielding=False):
                       cohesion1='[1e6]', friction_angle0='[30]', friction_angle1='[30]',
                       dilation_angle0='[0]', dilation_angle1='[0]')
     cfg['control'].update(rsf_slip_rate_projection_option='1', rsf_dtheta_max='.2',
-                          local_time_stepping='true')
+                          has_local_time_stepping='true')
     if yielding:
         cfg['control']['has_shear_heating'] = 'true'
         cfg['mat'].update(rheology_type='elasto-visco-plastic-rsf', cohesion0='[.001]',
@@ -279,7 +279,7 @@ def aging(exe, out, yielding=False):
 def surface(exe, out):
     cfg = graded_mesh()
     cfg['control'].update(has_moving_mesh='true', surface_process_option='1',
-                          surface_diffusivity='1.e5', local_time_stepping='true')
+                          surface_diffusivity='1.e5', has_local_time_stepping='true')
     _, x, cells = initial_mesh(exe, out, cfg)
     top = abs(x[:,-1]) < 1.e-9
     x[top,-1] += .001*np.sin(np.pi*x[top,0])
@@ -307,7 +307,7 @@ def coupled(exe, out):
     cfg['mat'].update(num_materials='2', hydraulic_perm='[1e-10,1e-12]', fluid_visc='.001', therm_cond='[4]')
     cfg['bc'].update(hbc_x0='2', hbc_val_x0='20000', hbc_x1='2', hbc_val_x1='80000')
     ref = run_model(exe, out, cfg, 'reference')
-    cfg['control']['local_time_stepping'] = 'true'
+    cfg['control']['has_local_time_stepping'] = 'true'
     m = run_model(exe, out, cfg, 'local')
     assert re.search(r'Hydraulic local intervals at step 1: [1-9]', (out/'local.log').read_text())
     for i in range(1,7):
@@ -322,7 +322,7 @@ def wet_wave_config(dim):
     cfg = configuration()
     cfg['control'].update(gravity='0', fixed_dt='0', has_PT='false', dt_fraction='.5', is_quasi_static='true',
                           characteristic_speed='5e-4', damping_option='0', has_moving_mesh='false',
-                          local_time_stepping='true')
+                          has_local_time_stepping='true')
     cfg['mesh'].update(resolution='.09', meshing_option='2', meshing_elem_shape='0', largest_size=str(4**dim),
                        refined_zonex='[.4,.6]', refined_zoney='[.4,.6]', refined_zonez='[.4,.6]')
     cfg['debug'] = {'dt': 'true'}
@@ -389,7 +389,7 @@ def undrained_wave(exe, out, dim, retention=None, linear=False, mixed=False):
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='seed', restarting_from_frame='1')
     local = run_model(exe, out, cfg, 'local')
     h = local.time[-1]-local.time[0]
-    cfg['control'].update(fixed_dt=repr(float(h)), local_time_stepping='false', hydraulic_dt_multiplier='1')
+    cfg['control'].update(fixed_dt=repr(float(h)), has_local_time_stepping='false', hydraulic_dt_multiplier='1')
     full = run_model(exe, out, cfg, 'global')
     np.testing.assert_allclose(local.time[-1],full.time[-1],rtol=1.e-12)
     impulse = full.read_field(2,'velocity')-v
@@ -448,7 +448,8 @@ def layered_aquifers(dim):
                        refined_zonex='[.45, .55]', refined_zoney='[.45, .55]', refined_zonez='[.72, .82]')
     cfg['control'].update(fixed_dt='0', has_PT='false', dt_fraction='.35', is_quasi_static='true', characteristic_speed='5e-4',
                           damping_option='0', has_thermal_diffusion='true', has_darcy_heat_advection='true',
-                          has_thermal_pressurization='true', local_time_stepping='true')
+                          has_thermal_pressurization='true', has_local_time_stepping='true',
+                          hydraulic_dt_multiplier='0')
     cfg['debug'] = {'dt': 'true'}
     cfg['ic'].update(mattype_option='1', num_mattype_layers='3', layer_mattypes='[0, 1, 2]',
                      mattype_layer_depths='[.17, .38]', porosity_by_mattype='[.25, .25, 0]',
@@ -510,7 +511,7 @@ def compare_sync_interval(exe, out, cfg, first, model, keys):
     cfg['sim'].update(is_restarting='true', restarting_from_modelname='joint',
                       restarting_from_frame=str(first-1))
     duration = model.time[first]-model.time[first-1]
-    cfg['control'].update(local_time_stepping='false', hydraulic_dt_multiplier='1')
+    cfg['control'].update(has_local_time_stepping='false', hydraulic_dt_multiplier='1')
     solutions = []
     for steps in (1, 4, 8, 16):
         cfg['control']['fixed_dt'] = repr(float(duration/steps))
@@ -535,7 +536,7 @@ def compare_sync_interval(exe, out, cfg, first, model, keys):
 def wave_controls(exe, out):
     cfg = graded_mesh()
     cfg['sim'].update(max_steps='10', output_step_interval='10')
-    cfg['control'].update(local_time_stepping='true', has_PT='true')
+    cfg['control'].update(has_local_time_stepping='true', has_PT='true')
     expect_exit(exe, out, 'pt', cfg, 11, message='requires explicit mechanics')
     # Under PT mechanics Darcy flow keeps local time stepping, and the mechanics takes common steps.
     wet = configuration()
@@ -551,7 +552,7 @@ def wave_controls(exe, out):
     cfg['mat'].update(num_materials='2', phase_change_option='101')
     m = run_model(exe, out, cfg, 'phase')
     assert 'Local wave substeps' in (out/'phase.log').read_text()
-    cfg['control']['local_time_stepping'] = 'false'
+    cfg['control']['has_local_time_stepping'] = 'false'
     ref = run_model(exe, out, cfg, 'reference')
     assert ref.time[-1] < m.time[-1] <= 4*ref.time[-1]
     assert np.isfinite(m.read_field(1, 'stress')).all()

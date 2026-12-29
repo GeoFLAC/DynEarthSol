@@ -63,11 +63,12 @@ void write_material_points(HDF5Output &bin, const std::string &prefix, const int
 
 }
 
-Output::Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
+Output::Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
                const DeviceInfo& dev, const Manifest& manifest, int64_t start_time,
                int start_frame) :
     modelname(param.sim.modelname),
     param_(param),
+    records_(records),
     restart_from(param.sim.is_restarting
                  ? param.sim.restarting_from_modelname + ":"
                    + std::to_string(param.sim.restarting_from_frame)
@@ -137,7 +138,8 @@ void Output::write_info(const Variables& var, double dt)
         if (std::FILE *w = std::fopen(filename.c_str(), "w")) {
             for (const auto& line : kept_lines)
                 std::fputs(line.c_str(), w);
-            std::fclose(w);
+            const bool failed = std::ferror(w) != 0;
+            if (std::fclose(w) != 0 || failed) die_error(EXIT_IO_RW, "Writing '", filename, "' failed.");
         }
     }
 
@@ -158,7 +160,8 @@ void Output::write_info(const Variables& var, double dt)
         die(EXIT_IO_RW);
     }
 
-    std::fclose(f);
+    // The row is smaller than the buffer, so a full disk shows only here.
+    if (std::fclose(f) != 0) die_error(EXIT_IO_RW, "Writing '", filename, "' failed.");
 }
 
 
@@ -520,7 +523,8 @@ static bool is_step_of(unsigned cadence, const Param& param, const Variables& va
     return (cadence & STEP) ||
         ((cadence & SLOW) && step % slow_updates_interval == 0) ||
         ((cadence & CHECK) && step % param.mesh.quality_check_step_interval == 0) ||
-        ((cadence & SURFACE) && param.control.surface_process_option != 0 && param.control.has_moving_mesh) ||
+        ((cadence & SURFACE) && param.control.has_moving_mesh &&
+         (param.control.surface_process_option != 0 || param.mesh.is_restoring_bottom_every_step)) ||
         ((cadence & NEW_DT) && can_choose_dt(param, var, step)) ||
         ((cadence & WRITE) && var.output->last_frame_step() == step);
 }
@@ -900,7 +904,8 @@ void print_field_table(std::ostream& out)
            "  for the user, scratch holds nothing between its uses, and no code reads an unused field.\n"
            "- can change at: step, any step; slow, every " << slow_updates_interval << " steps; check, each step with a mesh\n"
            "  check; frame, each step that writes one; new dt, each step that chooses a new dt; surface, each\n"
-           "  step of a run with a surface process. init and remesh are not steps.\n"
+           "  step of a run with a surface process or a bottom that each step restores. init and remesh are not\n"
+           "  steps.\n"
            "- changed by: the calls of a step that change the field, in their order. main is the time loop\n"
            "  itself. A derived field without them changes only in the functions of the column restart.\n"
            "- saved in: the frame, its /Checkpoint group or the marker file; - for none.\n"
@@ -1077,6 +1082,9 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
 
     bin.write_block_metadata(var, "grid");
     write_frame_metadata(bin);
+    bin.write_text("/provenance/cfg", records_.cfg);
+    bin.write_text("/provenance/defaults", records_.defaults);
+    bin.write_text("/provenance/build", build_snapshot_block());
 
     bin.write_point_vec_array(*var.vel, "velocity");
     if (use_held) {
@@ -1215,6 +1223,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         check_frame(var, names, checkpoint_names);
     }
 
+    bin.close();   // .info lists only frames that are written completely
     write_info(var, dt);
 
     if(dt / YEAR2SEC > 0.001)
@@ -1347,7 +1356,30 @@ void Output::average_fields(Variables& var)
 #ifdef USEMPI
     if (var.mpi && var.mpi->dispatch(MpiOp::Average, var)) return;
 #endif
+    // The restore of the bottom is no flow: its moves and strain jumps go to the window's start.
+    // The step that opens the window has them there already. The size is read before the kernels
+    // below start: they use coord0, and a host read then takes its page off the GPU.
+    const bool correct_start = param_.mesh.is_restoring_bottom_every_step && coord0.size() > 0 &&
+                               var.steps % average_interval != 1;
     average_fields(var, average_interval, time0, coord0, strain0, stress_avg, delta_plstrain_avg);
+    if (correct_start) {
+        const int nbot = var.nbottom_nodes, ntop = var.ntop_elems, nelem = var.nboundary_elems;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(nbot) if(nbot >= min_threaded_loop)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(nbot)
+        for (int i=0; i<nbot; ++i) {
+            const int n = (*var.bnodes[iboundz0])[i];
+            coord0[n][NDIMS-1] -= (*var.vel)[n][NDIMS-1] * var.motion_dt;
+        }
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(ntop, nelem) if(nelem - ntop >= min_threaded_loop)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ntop, nelem)
+        for (int i=ntop; i<nelem; ++i)
+            for (int j=0; j<NSTR; ++j)
+                strain0[(*var.boundary_elems)[i]][j] += (*var.bottom_strain_jump)[i-ntop][j];
+    }
     // The writers and ~Output (via end()) read these buffers on the host.
     #pragma acc wait
 }
@@ -1577,6 +1609,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_aux_array(ids, "dv surface acc facets");
     }
     bin.write_point_array(*var.surfinfo.dhacc, "dhacc");
+    if (var.bottom_inflow) bin.write_point_array(*var.bottom_inflow, "bottom inflow");
 
     bin.write_cell_array(*var.volume_old, "volume_old");
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");

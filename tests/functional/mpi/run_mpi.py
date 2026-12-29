@@ -80,7 +80,7 @@ def configure_local_linear_pressure(ndims):
                           has_thermal_diffusion="false", has_darcy_heat_advection="false",
                           has_thermal_pressurization="false", has_moving_mesh="false",
                           fluid_mass_option="0", has_poroelastic_pressure_feedback="false",
-                          local_time_stepping="true", hydraulic_dt_multiplier="1")
+                          has_local_time_stepping="true", hydraulic_dt_multiplier="1")
     cfg["ic"].update(has_body_force_adjustment="false", weakzone_option="0",
                      pore_pressure_option="2", pore_pressure_value="0", mattype_option="1",
                      num_mattype_layers="2", layer_mattypes="[0, 1]",
@@ -223,7 +223,9 @@ def compare_physical_hdf5(reference, current, frame, prefix="result", finite=Tru
         def datasets(file):
             found = {}
             def visit(path, obj):
-                if isinstance(obj, h5py.Dataset) and path.split("/")[-1] not in ("walltime_sec", "frame id"):
+                # /provenance names the run, its cfg and its build, which differ between the two.
+                if (isinstance(obj, h5py.Dataset) and path.split("/")[-1] not in ("walltime_sec", "frame id")
+                        and not obj.name.startswith("/provenance/")):
                     found[obj.name] = obj
             for group in groups:
                 if group in file:
@@ -590,6 +592,33 @@ def check_surface_water(executables, work, env, results, run):
               flush=True)
 
 
+def check_pore_weight(args, executables, work, env, results, run):
+    sys.path.insert(0, str(ROOT / "tests/functional/hydromechanics"))
+    import check_mass
+
+    for ndims in ((2, 3) if args.serial3d else (2,)):
+        suffix = "" if ndims == 2 else "3d"
+        cfg = check_mass.configuration()
+        cfg["sim"]["has_marker_output"] = "true"
+        size = ".035" if ndims == 2 else ".25"
+        cfg["mesh"].update(resolution=size, largest_size=size, smallest_size=size)
+        cfg["control"].update(has_PT="false", is_quasi_static="true", has_moving_mesh="true",
+                              gravity="10", fixed_dt=".01")
+        cfg["bc"]["vbc_val_z1"] = "-.001"
+        cfg["sim"].update(modelname="result", max_steps="40", output_step_interval="10")
+        label = f"pore-weight-{ndims}d"
+        reference, _ = run(label + "-parent", cfg, executables["serial" + suffix])
+        current, timing = run(label + "-mpi2", cfg, executables["mpi" + suffix], 2)
+        required = {"PoreStart", "FluidStep"}
+        if not required.issubset(timing["kernels"]):
+            raise RuntimeError(f"{label}: missing distributed pore updates")
+        frames = sorted(int(p.name.split(".")[-2]) for p in reference.glob("result.save.*.vtkhdf"))
+        exact = all([compare(reference, current, frame, env) for frame in frames])
+        results["checks"].append(dict(case=label, ranks=2, frames=frames, bit_exact=exact, timing=timing))
+        print(f"{label}: {'bit-exact' if exact else 'within rounding of the node sums'} "
+              f"({len(frames)} frames)", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", type=Path, required=True)
@@ -774,6 +803,7 @@ def main():
     # including newly wetted corners carried through a change of partition.
     check_pore_histories(args, executables, work, env, results, run)
 
+    check_pore_weight(args, executables, work, env, results, run)
     check_surface_water(executables, work, env, results, run)
 
     # A well on a mesh pushed from one side, which moves some ranks' nodes and not others:

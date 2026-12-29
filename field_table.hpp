@@ -55,7 +55,7 @@ enum Cadence {
     STEP = 32,      // any step
     WRITE = 64,     // each step that writes a frame
     NEW_DT = 256,   // each step that chooses a new dt, see can_choose_dt()
-    SURFACE = 512,  // each step of a run with a surface process
+    SURFACE = 512,  // each step of a run with a surface process or mesh.is_restoring_bottom_every_step
     // Only for functions:
     EVENT = 4,      // when another function makes it due, or needs it
     ISOSTASY = 128  // each step of isostasy_adjustment()
@@ -183,7 +183,7 @@ constexpr int slow_updates_interval = 10;
                                           "HydraulicStep::surface_exchange, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
  F(ymass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
- F(temperature,                    state(STEP, "update_temperature, HydraulicStep::advance", FRAME, LINEAR), \
+ F(temperature,                    state(STEP, "update_temperature, surface_processes, HydraulicStep::advance", FRAME, LINEAR), \
                                                                                            ALWAYS,                                "temperature") \
  F(water_saturation_in_new_pores,  state(STEP, "HydraulicStep::advance", FRAME, INTEGRAL), var.new_porosity_at_vertex,            "created pore saturation") \
  F(ppressure,                      state(STEP, "update_pore_pressure, HydraulicStep::advance", FRAME, RECOVERED), \
@@ -208,7 +208,8 @@ constexpr int slow_updates_interval = 10;
  /* field          kind                               held when  datasets */ \
  F(coord,          state(STEP, "update_coordinate, surface_processes", FRAME, MESHED), \
                                                       ALWAYS,    "coordinate") \
- F(coord0,         state(INIT|REMESH, FRAME, LINEAR), ALWAYS,    "coord0") \
+ F(coord0,         state(INIT|REMESH|SURFACE, "surface_processes", FRAME, LINEAR), \
+                                                      ALWAYS,    "coord0") \
  F(vel,            state(STEP, "run_physical_step_pt, update_velocity, apply_vbcs, HydraulicStep::advance", FRAME, LINEAR), \
                                                       ALWAYS,    "velocity") \
  F(force,          output(STEP, "run_physical_step_pt, update_force, integrate_local_waves", FRAME, REBUILT), \
@@ -227,7 +228,7 @@ constexpr int slow_updates_interval = 10;
  F(plstrain,                         state(STEP, "run_physical_step_pt, update_stress, surface_processes", FRAME, NEAREST), \
                                                                                                                      ALWAYS,                                     "plastic strain") \
  F(delta_plstrain,                   output(STEP, "run_physical_step_pt, update_stress", CHKPT, NEAREST),            ALWAYS,                                     "plastic strain increment") \
- F(plstrain_remesh,                  state(INIT|REMESH, CHKPT, REBUILT),                                             ALWAYS,                                     "plstrain_remesh") \
+ F(plstrain_remesh,                  state(INIT|REMESH|SURFACE, "surface_processes", CHKPT, REBUILT),                ALWAYS,                                     "plstrain_remesh") \
  F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
@@ -287,7 +288,7 @@ constexpr int slow_updates_interval = 10;
  F(steps,                       state(STEP, "main", FRAME, KEPT),                                          ALWAYS,                                "steps") \
  F(time,                        state(STEP, "main", FRAME, KEPT),                                          ALWAYS,                                "time_sec") \
  F(dt,                          state(NEW_DT, "main", CHKPT, REBUILT).holds(LAG),                          ALWAYS,                                "dt") \
- F(local_step,                  scratch(STEP, RESET),                                                      param.control.local_time_stepping,     "") \
+ F(local_step,                  scratch(STEP, RESET),                                                      param.control.has_local_time_stepping,     "") \
  F(opening_rate,                scratch(STEP, RESET),                                                      var.fixed_stress_buffer,               "") \
  F(max_relative_water_mass_rate, scratch(STEP, RESET),                                                     var.fixed_stress_buffer,               "") \
  F(hydro_step_limit,            derived("compute_mass", STEP, "update_pore_pressure, compute_mass", RESET), param.control.has_hydraulic_diffusion, "") \
@@ -357,6 +358,8 @@ constexpr int slow_updates_interval = 10;
  F(surfinfo.surf_diff,          derived("create_surface_info", INIT, KEPT),                                ALWAYS,                                "") \
  F(surfinfo.diff_ratio_terrig,  derived("create_surface_info", INIT, KEPT),                                ALWAYS,                                "") \
  F(surfinfo.diff_ratio_marine,  derived("create_surface_info", INIT, KEPT),                                ALWAYS,                                "") \
+ F(surfinfo.basin_work,         scratch(SURFACE, RESET),                                                   ALWAYS,                                "") \
+ F(surfinfo.basin_report,       scratch(SURFACE, RESET),                                                   ALWAYS,                                "") \
  /* scratch */ \
  F(old_temperature,             scratch(STEP, RESET),                                                      var.old_temperature,                   "") \
  F(ntmp,                        scratch(STEP, RESET),                                                      ALWAYS,                                "") \
@@ -365,7 +368,7 @@ constexpr int slow_updates_interval = 10;
  F(tmp_result,                  scratch(STEP, RESET),                                                      ALWAYS,                                "")
 
 // Rank zero alone: mesh management, markers, surface processes, output and the run's record.
-// An MPI build refuses high-pass damping and NPROF.
+// An MPI build refuses high-pass damping, mesh.is_restoring_bottom_every_step and NPROF.
 #define RANK_ZERO_FIELDS(F) \
  /* field                        kind                                                                 held when                         datasets */ \
  /* mesh */ \
@@ -397,6 +400,17 @@ constexpr int slow_updates_interval = 10;
  F(highpass_rate,                state(INIT, CHKPT, KEPT),                                            var.vel_highpass_mean,            "high-pass damping rate") \
  F(highpass_averaging_time,      state(INIT, CHKPT, KEPT),                                            var.vel_highpass_mean,            "high-pass averaging time") \
  F(vel_highpass_mean_from_chkpt, scratch(INIT, KEPT),                                                 ALWAYS,                           "") \
+ /* bottom that each step restores */ \
+ F(boundary_elems,               derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.mesh.is_restoring_bottom_every_step, \
+                                                                                                                                        "") \
+ F(nboundary_elems,              derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.mesh.is_restoring_bottom_every_step, \
+                                                                                                                                        "") \
+ F(nbottom_nodes,                derived("create_boundary_elems", INIT|REMESH, REBUILT),              param.mesh.is_restoring_bottom_every_step, \
+                                                                                                                                        "") \
+ F(bottom_strain_jump,           scratch(STEP, RESET),                                                param.mesh.is_restoring_bottom_every_step, \
+                                                                                                                                        "") \
+ F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.mesh.is_restoring_bottom_every_step, \
+                                                                                                                                        "bottom inflow") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
@@ -490,6 +504,7 @@ constexpr int slow_updates_interval = 10;
  /* the file */ \
  F("frame record",                                    computed(FRAME|MARKER),                    ALWAYS,                                        "frame id, time_yr, dt_sec, walltime_sec") \
  F("groups",                                          computed(FRAME|MARKER),                    ALWAYS,                                        "VTKHDF, Checkpoint, provenance") \
+ F("provenance records cfg, defaults and build",      computed(FRAME),                           ALWAYS,                                        "") \
  F("attributes ndims, revision and restart_revision", output(WRITE, NONE, KEPT),                 ALWAYS,                                        "") \
  F("names that a restart reads in older frames",      output(NEVER, NONE, KEPT),                 ALWAYS,                                        "PT output start time, storage porosity, " \
                                                                                                                                                 "velocity boundary controls") \

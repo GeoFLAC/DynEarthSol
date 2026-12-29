@@ -105,7 +105,7 @@ def physical_wave_limit(exe, folder, dim, feedback, source=None, permeability=0.
     cfg['mesh'].update(resolution='1', largest_size='1', smallest_size='1')
     cfg['control'].update(is_quasi_static='false', fixed_dt='0', dt_fraction='.5',
                           has_poroelastic_pressure_feedback=str(feedback).lower(),
-                          local_time_stepping='true')
+                          has_local_time_stepping='true')
     speed, rho_s, rho_f = .01, 2650., 1000.
     cfg['bc'].update(vbc_z1='3', vbc_val_z1=repr(-speed))
     cfg['mat'].update(rheology_type=rheology, bulk_modulus='[1e7]', shear_modulus='[6e6]', alpha='[0]',
@@ -169,7 +169,7 @@ def dry_wave_limit(exe, folder, dim):
                               is_quasi_static=str(mode != 'physical').lower(),
                               use_global_velocity_scaling=str(mode.startswith('gvs')).lower(),
                               characteristic_speed='1e-5', inertial_scaling='1e5',
-                              local_time_stepping='true')
+                              has_local_time_stepping='true')
         # Cross the shear-speed ceiling, where the mass and dry step
         # use the same speed but the dry Courant factor becomes 1/5.
         if mode == 'gvs-floor':
@@ -297,7 +297,7 @@ def main():
                                   has_thermal_diffusion='false', gravity='0',
                                   has_moving_mesh='false', fixed_dt='0', dt_fraction='.5',
                                   inertial_scaling='1e5', characteristic_speed='1e-5',
-                                  local_time_stepping='false',
+                                  has_local_time_stepping='false',
                                   use_global_velocity_scaling=str(method != 'explicit').lower(),
                                   mass_scaling_reference_speed=method.split('-')[-1]
                                       if method != 'explicit' else 'shear')
