@@ -20,7 +20,7 @@ on:
       - 'nanoflann'
       - 'knn-bvh'
       - '3x3-C/Makefile'
-      - 'utils/gen_*'
+      - 'make/**'
       - '.github/workflows/macos-build.yml'
       # the leak check's model
       - 'benchmarks-cores/test-3d-tiny.cfg'

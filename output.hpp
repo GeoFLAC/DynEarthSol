@@ -44,6 +44,7 @@ private:
     const std::string &modelname;
     // Outlives this, like modelname.
     const Param &param_;
+    const RunRecords records_;
     // "no", or "<model>:<frame>" -- the frame's own answer to "was this a restart?"
     const std::string restart_from;
     // Copied, unlike modelname: it spares callers from keeping the originals alive.
@@ -104,7 +105,7 @@ private:
                                tensor_t& stress_avg, double_vec& delta_plstrain_avg);
 
 public:
-    Output(const Param& param, const BuildInfo& build, const CpuInfo& cpu,
+    Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
            const DeviceInfo& dev, const Manifest& manifest, int64_t start_time,
            int start_frame);
     ~Output();

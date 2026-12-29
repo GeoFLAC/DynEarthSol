@@ -57,8 +57,8 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
 void corner_overlaps(ConstArrayIndirectAccessor old_coordinate, ConstArrayIndirectAccessor new_coordinate,
                      double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM]);
 
-// Visit each target cell with its intersections and their total volume.
-// The intersection list is reused between calls.
+// Visit each target cell with its intersections and their total volume, one by one in the order of
+// the cells. The intersection list is reused between calls. The visitor must not change a mesh.
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
                          const array_t &new_coordinate, const conn_t &new_connectivity,
                          bool integrate_shape_products, bool integrate_first_moments,
@@ -149,6 +149,10 @@ struct SurfaceTopo {
     double zeff(ConstArrayAccessor p) const;
     double heff_at(ConstArrayAccessor p, double d) const;
 #ifndef THREED
+    // The profile of build(param, var, true), read where the mesh is and without a sort
+    // while surfinfo.top_nodes is in order of x; else it calls build(). For the main loop
+    // only: during remeshing surfinfo is not up to date.
+    void build_elev(const Param& param, const Variables& var);
     // Mean z_surf over [xa, xb], exact for the piecewise-linear profile. build()
     // resamples with this instead of elev() when the DCT grid is coarser than the
     // surface nodes, so unresolved relief is averaged rather than aliased.

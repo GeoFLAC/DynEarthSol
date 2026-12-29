@@ -7,6 +7,7 @@
 #include <iostream>
 #include <map>
 #include <memory>
+#include <optional>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -1116,6 +1117,46 @@ void SurfaceTopo::tabulate()
     atten = true;
 }
 
+#ifndef THREED
+void SurfaceTopo::build_elev(const Param& param, const Variables& var)
+{
+    const int ntop = var.surfinfo.ntop;
+    if (ntop < 2) {
+        build(param, var, true);
+        return;
+    }
+    on = false;
+    atten = false;
+    x.resize(ntop);
+    z.resize(ntop);
+    double* xs = x.data();
+    double* zs = z.data();
+#ifndef ACC
+    #pragma omp parallel for if(ntop >= min_threaded_loop) default(none) shared(var) firstprivate(ntop, xs, zs)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ntop)
+    for (int i = 0; i < ntop; ++i) {
+        const int n = (*var.surfinfo.top_nodes)[i];
+        xs[i] = (*var.coord)[n][0];
+        zs[i] = (*var.coord)[n][NDIMS-1];
+    }
+    // Nodes at one x count as unsorted too: build() alone decides their order.
+    int unsorted = 0;
+#ifndef ACC
+    #pragma omp parallel for if(ntop >= min_threaded_loop) default(none) firstprivate(ntop, xs) reduction(+:unsorted)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ntop) \
+        reduction(+:unsorted)
+    for (int i = 1; i < ntop; ++i)
+        unsorted += !(xs[i-1] < xs[i]);
+    #pragma acc wait
+    if (unsorted)
+        build(param, var, true);
+    else
+        on = true;
+}
+#endif
+
 double SurfaceTopo::elev(const double* p) const
 {
     if (!on) return 0.0;
@@ -1901,7 +1942,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     double dt_diffusion = std::numeric_limits<double>::max();
     // Local time stepping pairs D with each altitude and bounds the coupled
     // wave on the lumped mass. Otherwise the single-rate estimates apply.
-    const bool local_steps = param.control.local_time_stepping;
+    const bool local_steps = param.control.has_local_time_stepping;
     const bool subcycled = local_steps && param.control.hydraulic_dt_multiplier != 1;
     const bool adaptive = hydraulic_adaptive_step(param,var);
     double opening_rate = var.opening_rate, relative_mass_rate = var.max_relative_water_mass_rate;
@@ -2962,11 +3003,11 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
 #endif
 
 // The overlap of the source simplex with the target simplex and the half-spaces, in the
-// frame of the source simplex.
-static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayIndirectAccessor target,
-                                const Bounds &source_bounds, const Bounds &target_bounds,
-                                const HalfSpace *half_spaces, int half_space_count,
-                                bool integrate_shape_products, bool integrate_first_moments)
+// frame of the source simplex. Empty if one of the simplices is degenerate.
+static std::optional<SimplexOverlap> intersect(ConstArrayIndirectAccessor source, ConstArrayIndirectAccessor target,
+                                               const Bounds &source_bounds, const Bounds &target_bounds,
+                                               const HalfSpace *half_spaces, int half_space_count,
+                                               bool integrate_shape_products, bool integrate_first_moments)
 {
     SimplexOverlap result;
     Real scale = 0;
@@ -2988,8 +3029,7 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
             current[j][d]=(Real(target[j][d])-source[0][d])/scale;
         }
     Shape old_shape, current_shape;
-    if (!old_shape.build(old) || !current_shape.build(current))
-        die(EXIT_MESH_QUALITY, "Degenerate simplex in conservative remapping.");
+    if (!old_shape.build(old) || !current_shape.build(current)) return std::nullopt;
 #ifdef THREED
     // The inputs are doubles. Scale the coordinate tolerance by the
     // local extent of the simplex pair in each direction.
@@ -3088,6 +3128,11 @@ static SimplexOverlap intersect(ConstArrayIndirectAccessor source, ConstArrayInd
 #endif
 }
 
+[[noreturn]] static void die_degenerate()
+{
+    die(EXIT_MESH_QUALITY, "Degenerate simplex in conservative remapping.");
+}
+
 } } // namespace overlap
 
 SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
@@ -3097,8 +3142,10 @@ SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
     const auto old_bounds = overlap::simplex_bounds(old_coordinate);
     const auto new_bounds = overlap::simplex_bounds(new_coordinate);
     if (overlap::disjoint(old_bounds, new_bounds)) return {};
-    return overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, nullptr, 0,
-                              integrate_shape_products, integrate_first_moments);
+    const auto result = overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, nullptr, 0,
+                                           integrate_shape_products, integrate_first_moments);
+    if (!result) overlap::die_degenerate();
+    return *result;
 }
 
 double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
@@ -3109,12 +3156,13 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
         die(EXIT_INTERNAL_ASSERT, "Too many half-spaces for a simplex overlap.");
     const auto old_bounds = overlap::simplex_bounds(old_coordinate);
     const auto new_bounds = overlap::simplex_bounds(new_coordinate);
-    const SimplexOverlap result = overlap::disjoint(old_bounds, new_bounds) ? SimplexOverlap{} :
+    const auto result = overlap::disjoint(old_bounds, new_bounds) ? SimplexOverlap{} :
         overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, half_spaces, count,
                            false, donor_moment != nullptr);
+    if (!result) overlap::die_degenerate();
     if (donor_moment)
-        std::copy_n(result.donor_moment, NODES_PER_ELEM, donor_moment);
-    return result.volume;
+        std::copy_n(result->donor_moment, NODES_PER_ELEM, donor_moment);
+    return result->volume;
 }
 
 void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccessor target,
@@ -3214,43 +3262,61 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
     }
     using Candidate = nanoflann::ResultItem<std::uint32_t,double>;
     std::vector<Candidate> candidates, nearby;
-    candidates.reserve(64);
-    nearby.reserve(64);
-    std::vector<CellOverlap> overlaps;
-    for (int e = 0; e < static_cast<int>(new_connectivity.size()); ++e) {
-        const auto coordinate = new_coordinate.view_const(new_connectivity[e]);
-        const auto target_bounds = overlap::simplex_bounds(coordinate);
-        double center[NDIMS];
-        const double local_radius = enclose(coordinate,center);
-        candidates.clear();
-        for (const auto &entry : groups) {
-            const DonorGroup &group = entry.second;
-            const double reach = (group.radius+local_radius)*(1+1e-12);
-            group.tree->radiusSearch(center,reach*reach,nearby,nanoflann::SearchParameters(0,false));
-            for (const Candidate &item : nearby) {
-                const int old = group.elements[item.first];
-                const double bound = (radii[old]+local_radius)*(1+1e-12);
-                if (item.second <= bound*bound && !overlap::disjoint(bounds[old], target_bounds))
-                    candidates.emplace_back(old,item.second);
+    // The threads find the overlaps of a block of cells. The visits follow one by one in the order
+    // of the cells, which fixes the sums. The size of the block bounds the memory of the overlaps:
+    // about 3 MB in 3D with 14 overlaps per cell. Blocks of 4096 cells were not faster. The 8 cells
+    // that a thread takes at a time are untuned.
+    const int block_size = 1024;
+    const int cell_count = new_connectivity.size();
+    std::vector<std::vector<CellOverlap>> overlaps(std::min(block_size, cell_count));
+    double_vec covered_volume(overlaps.size());
+    for (int begin = 0; begin < cell_count; begin += block_size) {
+        int end = std::min(begin + block_size, cell_count);
+        int degenerate = 0;
+        #pragma omp parallel for default(none) schedule(dynamic, 8) reduction(|:degenerate) \
+            firstprivate(begin, end, candidates, nearby) \
+            shared(old_coordinate, old_connectivity, new_coordinate, new_connectivity, integrate_shape_products, \
+                   integrate_first_moments, enclose, radii, bounds, groups, overlaps, covered_volume)
+        for (int e = begin; e < end; ++e) {
+            const auto coordinate = new_coordinate.view_const(new_connectivity[e]);
+            const auto target_bounds = overlap::simplex_bounds(coordinate);
+            double center[NDIMS];
+            const double local_radius = enclose(coordinate,center);
+            candidates.clear();
+            for (const auto &entry : groups) {
+                const DonorGroup &group = entry.second;
+                const double reach = (group.radius+local_radius)*(1+1e-12);
+                group.tree->radiusSearch(center,reach*reach,nearby,nanoflann::SearchParameters(0,false));
+                for (const Candidate &item : nearby) {
+                    const int old = group.elements[item.first];
+                    const double bound = (radii[old]+local_radius)*(1+1e-12);
+                    if (item.second <= bound*bound && !overlap::disjoint(bounds[old], target_bounds))
+                        candidates.emplace_back(old,item.second);
+                }
             }
-        }
-        std::sort(candidates.begin(),candidates.end(),[](const Candidate &a, const Candidate &b) {
-            return a.second < b.second || (a.second == b.second && a.first < b.first);
-        });
+            std::sort(candidates.begin(),candidates.end(),[](const Candidate &a, const Candidate &b) {
+                return a.second < b.second || (a.second == b.second && a.first < b.first);
+            });
 
-        overlaps.clear();
-        double covered_volume = 0;
-        for (const auto &candidate : candidates) {
-            const int old = candidate.first;
-            const auto intersection = overlap::intersect(old_coordinate.view_const(old_connectivity[old]),
-                                                         coordinate, bounds[old], target_bounds, nullptr, 0,
-                                                         integrate_shape_products, integrate_first_moments);
-            if (intersection.volume > 0) {
-                overlaps.push_back({old, intersection});
-                covered_volume += intersection.volume;
+            auto &found = overlaps[e-begin];
+            found.clear();
+            double covered = 0;
+            for (const auto &candidate : candidates) {
+                const int old = candidate.first;
+                const auto intersection = overlap::intersect(old_coordinate.view_const(old_connectivity[old]),
+                                                             coordinate, bounds[old], target_bounds, nullptr, 0,
+                                                             integrate_shape_products, integrate_first_moments);
+                if (!intersection) {
+                    degenerate = 1;
+                } else if (intersection->volume > 0) {
+                    found.push_back({old, *intersection});
+                    covered += intersection->volume;
+                }
             }
+            covered_volume[e-begin] = covered;
         }
-        visit(e, overlaps, covered_volume);
+        if (degenerate) overlap::die_degenerate();
+        for (int e = begin; e < end; ++e) visit(e, overlaps[e-begin], covered_volume[e-begin]);
     }
 }
 

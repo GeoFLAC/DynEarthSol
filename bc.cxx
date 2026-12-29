@@ -1,5 +1,4 @@
 #include <algorithm>
-#include <array>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -13,8 +12,10 @@
 #include "field_table.hpp"
 #include "mpi_simulation.hpp"
 #include "matprops.hpp"
+#include "fields.hpp"
 #include "hydraulics.hpp"
 #include "markerset.hpp"
+#include "remeshing.hpp"
 #include "barycentric-fn.hpp"
 #include "geometry.hpp"
 #include "utils.hpp"
@@ -1238,15 +1239,15 @@ static double platen_average(const Variables& var, const array_t& field, bool we
 {
     // The preceding force/velocity update can still be on an async queue.
     #pragma acc wait
+    const int_vec& top = *var.bnodes[iboundz1];
+    const int count = top.size();
     double t = 0, m = 0;
     double low = std::numeric_limits<double>::max(), high = -low;
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, field) firstprivate(weighted) \
+    // On one CPU thread: on several, the last digits of the sums change from run to run.
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
         reduction(+:t,m) reduction(min:low) reduction(max:high)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:t,m) reduction(min:low) reduction(max:high)
-    for (int n=0; n<var.nnode; ++n) {
-        if (!((*var.bcflag)[n] & BOUNDZ1)) continue;
+    for (int i=0; i<count; ++i) {
+        const int n = top[i];
         const double mn = (*var.mass)[n];
         const double value = field[n][NDIMS-1];
         t += (weighted ? mn : 1.0) * value;
@@ -1448,11 +1449,6 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
     }
 
 }
-
-// OpenMP: a loop over fewer boundary nodes or elements than this runs on one thread, because
-// starting and joining the threads costs more than the loop. From timings of the 2D surface step
-// with 6 threads: 256 is slower than threading every loop at 150 top nodes with g++.
-static const int min_threaded_loop = 128;
 
 namespace {
 
@@ -1940,245 +1936,248 @@ namespace {
     }
 
 
-    void terrigenous_diffusion(const Param& param,const Variables& var, const double_vec& basin_x, const double_vec& basin_dx, const double_vec& basin_depth, \
-            const int nbasin,const int option, double_vec& dh_terrig, double dt_cycle) {
+    // Water depth (negative on land) below the sediment added so far, at the p-th surface
+    // node counted from the side of the source (0: left, 1: right).
+    #pragma acc routine seq
+    inline double basin_depth(const double* top, const double* fill, int ntop, int side, int p)
+    {
+        const int i = side == 0 ? p : ntop-1-p;
+        return top[i] - fill[i];
+    }
+
+    // How far (m) a filled node ends above the base level, so that it counts as land. Untuned.
+    constexpr double basin_overfill = 1e-2;
+
+    // Sediment enters from the left, then from the right. In each round a source fills the nearest
+    // basin, a stretch of sea with land on both sides: to the top when the supply of the round
+    // suffices, else by depth-dependent diffusion, which it does up to 10 times. A round needs the
+    // result of the one before, so only the loops over nodes inside it can run in parallel. A CPU
+    // build runs them on one thread: over a few hundred nodes, starting the threads for each loop
+    // costs more than it saves.
+    void terrigenous_deposition(const Param& param, const Variables& var)
+    {
         PROFILE_RANGE_DETAIL(__FUNCTION__);
+        const int ntop = var.surfinfo.ntop;
+        const int rounds = 10;
+        const double dt = var.dt;
+        const double base_level = var.surfinfo.base_level;
         const double S0 = param.control.terrig_sediment_area;
         const double C0 = param.control.terrig_sediment_diffusivity;
         const double C1 = param.control.terrig_depth_coefficient;
-        const double coeff = dt_cycle * C0;
-        double_vec basin_slope(nbasin+1);
-
-        // calculate basin slope
-        for (int i=0; i<nbasin+1;i++)
-            basin_slope[i] = -(basin_depth[i+1] - basin_depth[i]) / (basin_x[i+1] - basin_x[i]);
-
-        // set boundary condition of basin_slope
-        if (option == 0)
-            basin_slope[0] = - S0 / C0;
-        else
-            basin_slope[nbasin] = S0 / C0;
-
-        // calculate dh for depth-dependent terrigenous diffusion
-        for (int i=0; i<nbasin;i++)
-            dh_terrig[i] = coeff * exp(-C1*basin_depth[i+1]) * (basin_slope[i+1] - basin_slope[i]) / basin_dx[i];
-
-        // set boundary condition if basin is larger than 1
-        if (nbasin > 1) {
-            if (option == 0)
-                dh_terrig[nbasin-1] = 0.;
-            else
-                dh_terrig[0] = 0.;
-        }
-
-        for (int i=0;i<nbasin;i++)
-            // make sure the sedimentation is positive
-            if (dh_terrig[i] < 0.)
-                dh_terrig[i] = 0.;
-            // avoid deposition above the base level
-            else if (dh_terrig[i] > basin_depth[i+1])
-                dh_terrig[i] = basin_depth[i+1]+1e-2;
-
-        return;
-    }
-
-    std::array<int,2> find_basin(const double_vec& depth_tmp,const int ntop, const int option) {
-
-        std::array<int,2> basin = {-1, -1};
-
-        double_vec boundary(ntop-1);
-        for (int i=0;i<(ntop-1);i++)
-            boundary[i] = depth_tmp[i] * depth_tmp[i+1];
-
-        bool flag = false;
-
-        if (option == 0) {
-            for (int i=0;i<(ntop-1);i++) {
-                if (boundary[i] <= 0. && depth_tmp[i] < 0.) {
-                    basin[0] = i+1;
-                    // boundary[j] pairs nodes j and j+1, so j stops one node short of the last
-                    for (int j=i+1;j<ntop-1;j++) {
-                        if (boundary[j] <= 0. && depth_tmp[j+1] < 0.) {
-                            basin[1] = j;
-                            flag = true;
-                            break;
-                        } else if (boundary[j] <= 0.) {
-                            break;
-                        }
-                    }
-                    if (flag) break;
-                }
-            }
-        } else {
-            for (int i=ntop-2;i>-1;i--) {
-                if (boundary[i] <= 0. && depth_tmp[i+1] < 0.) {
-                    basin[1] = i;
-                    for (int j=i-1;j>=0;j--) {
-                        if (boundary[j] <= 0. && depth_tmp[j] < 0.) {
-                            basin[0] = j+1;
-                            flag = true;
-                            break;
-                        } else if (boundary[j] <= 0.) {
-                            break;
-                        }
-                    }
-                    if (flag) break;
-                }
-            }
-        }
-        return basin;
-    }
-
-    void hemipelagic_deposition(const Param& param,const Variables& var) {
-        PROFILE_RANGE_DETAIL(__FUNCTION__);
-        #pragma acc wait
-
-        const array_t& coord = *var.coord;
-        const SurfaceInfo& surfinfo = var.surfinfo;
-        const int_vec& top_nodes = *surfinfo.top_nodes;
-        const int ntop = surfinfo.ntop;
-        double_vec& dh = *var.surfinfo.dh;
-
         const bool is_report = param.control.is_reporting_terrigenous_info && var.steps%10000 == 0;
-        // hemipelagic sedimentation (Emmerich et al., 2009)
-        // maximum accumulation rate (m/s)
-        const double dh_hemipelagic = param.control.hemipelagic_sedimentation_rate * var.dt;
-        // pelagic sedimentation (Emmerich et al., 2009)
-        // maximum accumulation rate (m/s)
-        const double dh_pelagic = param.control.pelagic_sedimentation_rate * var.dt;
 
-        double max_dhi = 0.;
-
-        for (int i=0;i<ntop;i++) {
-            double depth = surfinfo.base_level - coord[top_nodes[i]][1];
-            if (depth > 0. ) {
-                double dhi = dh_hemipelagic * exp(-pow((depth - param.control.hemipelagic_max_depth)/param.control.hemipelagic_width,2));
-                dhi += dh_pelagic * (1. - exp(-pow(depth/param.control.pelagic_increasing_width,2)));
-                dh[i] += dhi;
-                if (dhi > max_dhi)
-                    max_dhi = dhi;
-            }
+        double_vec& work = *var.surfinfo.basin_work;
+        if (work.size() != 4 * static_cast<std::size_t>(ntop)) {
+            #pragma acc wait   // a kernel may still use the old array
+            work.resize(4 * static_cast<std::size_t>(ntop));
         }
-        if (is_report)
-            std::cout << "\tMax hemi/pelagic sedimentation rate (km/Myr): " << std::fixed << std::setprecision(3) << \
-                max_dhi*YEAR2SEC*1e3/var.dt << std::endl;
+        double* x = work.data();    // x of the surface nodes, left to right
+        double* top = x + ntop;     // water depth before this step's sediment
+        double* fill = top + ntop;  // sediment added so far
+        double* add = fill + ntop;  // sediment of this round
+        // First and last node of the first basin of each source (-1: none), then whether
+        // each source ran out of basins.
+        int* report = var.surfinfo.basin_report->data();
 
-    }
+        // One kernel holds all rounds. Outside the vector loops a single device thread runs;
+        // each vector loop ends with a wait of all its threads, which a longer vector makes
+        // dearer. Of 128, 256 and 1024, 256 is the fastest or within 11 % of it for 550 and
+        // 1750 surface nodes, on an A5000 and an A100.
+        #pragma acc parallel if(des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
+            vector_length(256) async firstprivate(ntop, rounds, dt, base_level, S0, C0, C1, is_report)
+        {
+            int found_basins[6] = {-1, -1, -1, -1, 0, 0};
+            double max_depth = 0., min_depth = 0.;
+            #pragma acc loop vector reduction(max:max_depth) reduction(min:min_depth)
+            for (int i=0; i<ntop; ++i) {
+                const int n = (*var.surfinfo.top_nodes)[i];
+                x[i] = (*var.coord)[n][0];
+                top[i] = base_level - (*var.coord)[n][1];
+                fill[i] = 0.;
+                max_depth = std::max(max_depth, top[i]);
+                min_depth = std::min(min_depth, top[i]);
+            }
 
+            bool more = max_depth * min_depth < 0.;   // there is land and sea
+            #pragma acc loop seq
+            for (int side=0; side<2; ++side) {
+                int itry = 0;
+                // Where the search for a basin starts. Sediment lands only beyond the first
+                // coast of the last basin, so no basin opens nearer to the source.
+                int from = 0;
+                double dt_next = 0.;
+                bool filling = more;
+                while (filling) {
+                    // 1. The basin nearest to the source: nodes a+1 ... b, from its side
+                    int a = ntop, b = ntop;
+                    bool search = true, found = false;
+                    while (search) {
+                        a = ntop;                     // land, then sea
+                        #pragma acc loop vector reduction(min:a)
+                        for (int p=from; p<ntop-1; ++p) {
+                            const double d = basin_depth(top, fill, ntop, side, p);
+                            if (d < 0. && d * basin_depth(top, fill, ntop, side, p+1) <= 0.)
+                                a = std::min(a, p);
+                        }
+                        b = ntop;                     // the next coast
+                        const int after = a + 1;
+                        #pragma acc loop vector reduction(min:b)
+                        for (int p=after; p<ntop-1; ++p) {
+                            if (basin_depth(top, fill, ntop, side, p) *
+                                    basin_depth(top, fill, ntop, side, p+1) <= 0.)
+                                b = std::min(b, p);
+                        }
+                        if (b == ntop)
+                            search = false;           // no coast left
+                        else if (basin_depth(top, fill, ntop, side, b+1) < 0.) {
+                            found = true;             // land again: a basin
+                            search = false;
+                        } else
+                            from = b;                 // no basin starts before b
+                    }
+                    if (!found) {
+                        found_basins[4+side] = 1;
+                        filling = false;
+                        continue;
+                    }
+                    from = a;
+                    const int b0 = side == 0 ? a+1 : ntop-1-b;   // first and last node, left to right
+                    const int b1 = side == 0 ? b   : ntop-2-a;
+                    if (found_basins[2*side] < 0) {
+                        found_basins[2*side] = b0;
+                        found_basins[2*side+1] = b1;
+                    }
 
-    void terrigenous_deposition(const Param& param,const Variables& var) {
-        PROFILE_RANGE_DETAIL(__FUNCTION__);
-        #pragma acc wait // here is not ACC parallelized yet
+                    ++itry;
+                    double dt_cycle = dt / rounds;
+                    if (dt_next > 0.) {
+                        dt_cycle = dt_next;
+                        dt_next = 0.;
+                    }
+                    const double area_ref = S0 * dt_cycle;
+                    const double coeff = dt_cycle * C0;
 
-        const array_t& coord = *var.coord;
-        const SurfaceInfo& surfinfo = var.surfinfo;
-        const int_vec& top_nodes = *surfinfo.top_nodes;
-        const int ntop = surfinfo.ntop;
-        double_vec& dh = *var.surfinfo.dh;
+                    // 2. Its area. A device adds in its own order, so it rounds differently.
+                    double area = 0.;
+                    #pragma acc loop vector reduction(+:area)
+                    for (int k=b0; k<=b1; ++k)
+                        area += std::fabs(x[k+1] - x[k-1]) / 2. * (top[k] - fill[k] + basin_overfill);
 
-        double_vec top_depth(ntop), dh_tmp(ntop);
+                    // 3. The diffusion of this round, from the depths before it
+                    #pragma acc loop vector
+                    for (int k=b0; k<=b1; ++k) {
+                        const double d = top[k] - fill[k];
+                        const double dx = std::fabs(x[k+1] - x[k-1]) / 2.;
 
-        double max_depth = 0., min_depth = 0.;
-        const bool is_report = param.control.is_reporting_terrigenous_info && var.steps%10000 == 0;
-        int iter = 10;
+                        double left  = -(d - (top[k-1] - fill[k-1])) / (x[k] - x[k-1]);
+                        double right = -((top[k+1] - fill[k+1]) - d) / (x[k+1] - x[k]);
+                        if (side == 0 && k == b0) left = - S0 / C0;    // the supply enters here
+                        if (side == 1 && k == b1) right = S0 / C0;
+                        double dhk = coeff * exp(-C1*d) * (right - left) / dx;
+                        if (b1 > b0 && k == (side == 0 ? b1 : b0))
+                            dhk = 0.;                 // the far coast
+                        if (dhk < 0.)
+                            dhk = 0.;                 // only deposition
+                        else if (dhk > d)
+                            dhk = d + basin_overfill; // no higher than a filled node
+                        add[k] = dhk;
+                    }
 
-        for (int i=0;i<ntop;i++) {
-            dh_tmp[i] = 0.;
-            top_depth[i] = surfinfo.base_level - coord[top_nodes[i]][1];
-            if (top_depth[i] > max_depth)
-                max_depth = top_depth[i];
-            if (top_depth[i] < min_depth)
-                min_depth = top_depth[i];
+                    // 4. Fill, in a loop of its own: the loop above reads the neighbours' fill
+                    const bool full = area <= area_ref;
+                    #pragma acc loop vector
+                    for (int k=b0; k<=b1; ++k)
+                        fill[k] += full ? top[k] - fill[k] + basin_overfill : add[k];
+
+                    if (full) {                       // not counted; go on with the rest of the time
+                        --itry;
+                        dt_next = dt_cycle * (1. - area/area_ref);
+                    }
+                    filling = itry < rounds;
+                }
+                // A left source that found no basin, or only filled basins to the top, also
+                // stops the right one.
+                if (itry == 0) more = false;
+            }
+
+            #pragma acc loop vector
+            for (int i=0; i<ntop; ++i)
+                (*var.surfinfo.dh)[i] += fill[i];
+
+            // Written only for the report: a write moves the memory page to the GPU, and the host
+            // reads other data of that page in every step.
+            if (is_report) {
+                #pragma acc loop seq
+                for (int k=0; k<6; ++k)
+                    report[k] = found_basins[k];
+            }
         }
 
         if (is_report) {
+            #pragma acc wait
             std::cout << "\t** Sedimentation report: \n";
-            out_basin_info(top_depth);
-        }
-
-        if (max_depth*min_depth >= 0.) {
-            if (is_report)
+            out_basin_info(double_vec(top, top + ntop));
+            if (report[0] < 0 && !report[4])
                 std::cout << "\tNo basin exist.\n";
-            return;
+            for (int side=0; side<2; ++side) {
+                if (report[2*side] >= 0)
+                    std::cout << "\tSource " << side << " : Basin at " << report[2*side]
+                              << " " << report[2*side+1] << "\n";
+                if (report[4+side])
+                    std::cout << "\tSource " << side << " : No accommodation space.\n";
+            }
         }
+    }
 
-        // run source from both side
-        for (int iside=0;iside<2;iside++){
-            double dt_next = 0.;
-            int itry = 0;
+    // Runs after terrigenous_deposition(), which has sized the scratch array.
+    void hemipelagic_deposition(const Param& param, const Variables& var)
+    {
+        PROFILE_RANGE_DETAIL(__FUNCTION__);
+        const int ntop = var.surfinfo.ntop;
+        const bool is_report = param.control.is_reporting_terrigenous_info && var.steps%10000 == 0;
+        // hemipelagic and pelagic sedimentation (Emmerich et al., 2009): the maximum
+        // accumulation rates (m/s) times dt
+        const double dh_hemipelagic = param.control.hemipelagic_sedimentation_rate * var.dt;
+        const double dh_pelagic = param.control.pelagic_sedimentation_rate * var.dt;
+        const double base_level = var.surfinfo.base_level;
+        const double depth_max = param.control.hemipelagic_max_depth;
+        const double width = param.control.hemipelagic_width;
+        const double pelagic_width = param.control.pelagic_increasing_width;
+        double* dhs = var.surfinfo.basin_work->data();   // this step's sediment, for the report
 
-            // decreae dt of terrigenous sedimentation to increase the stability
-            do {
-                double_vec depth_tmp(ntop);
-                for (int j=0;j<ntop;j++)
-                    depth_tmp[j] = top_depth[j] - dh_tmp[j];
-
-                const std::array<int,2> basin = find_basin(depth_tmp,ntop,iside);
-
-                // check if basin exist
-                if (basin[0] == -1 || basin[1] == -1) {
-                    if (is_report)
-                        std::cout << "\tSource " << iside << " : No accommodation space.\n";
-                    break;
-                } else {
-                    if (is_report && itry == 0)
-                        std::cout << "\tSource " << iside << " : Basin at " << basin[0] << " " << basin[1] << "\n";
-                }
-
-                itry++;
-                int nbasin = basin[1] - basin[0] + 1;
-                double_vec basin_x(nbasin+2), basin_dx(nbasin);
-                double_vec basin_depth(nbasin+2), dh_basin(nbasin);
-                double basin_area = 0.;
-                double dt_cycle = var.dt / iter;
-                if (dt_next > 0.){
-                    dt_cycle = dt_next;
-                    dt_next = 0.;
-                }
-                double area_ref = param.control.terrig_sediment_area * dt_cycle;
-
-                for (int j=0;j<nbasin+2;j++) {
-                    basin_x[j] = coord[top_nodes[basin[0]+j-1]][0];
-                    basin_depth[j] = depth_tmp[basin[0]+j-1];
-                }
-                // loops over all top facets
-                for (int j=0;j<nbasin;j++) {
-                    basin_dx[j] = std::fabs(basin_x[j+2] - basin_x[j]) / 2.;
-                    // calculate the area of the basin
-                    basin_area += basin_dx[j] * (basin_depth[j+1] + 1e-2);
-                }
-
-                // if the area of the basin is smaller than the reference area,
-                // use basin depth as the dh
-                if (basin_area <= area_ref) {
-                    itry -= 1;
-                    dt_next = dt_cycle * (1. - basin_area/area_ref);
-                    printf("dt_next %e dt_cycle %e\n",dt_next,dt_cycle);
-                    for (int j=0; j<nbasin; j++)
-                        dh_basin[j] = basin_depth[j+1] + 1e-2;
-                } else
-                    // calculate the terrigenous sedimentation
-                    terrigenous_diffusion(param,var,basin_x,basin_dx,basin_depth,nbasin,iside,dh_basin,dt_cycle);
-
-                for (int j=0; j<nbasin; j++)
-                    dh_tmp[basin[0]+j] += dh_basin[j];
-            } while (itry < iter);
-            if (itry == 0) break;
+#ifndef ACC
+        #pragma omp parallel for if(ntop >= min_threaded_loop) default(none) shared(var) \
+            firstprivate(ntop, dh_hemipelagic, dh_pelagic, base_level, depth_max, width, \
+                         pelagic_width, dhs)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(ntop, dh_hemipelagic, dh_pelagic, base_level, depth_max, width, \
+                         pelagic_width)
+        for (int i=0; i<ntop; ++i) {
+            const double depth = base_level - (*var.coord)[(*var.surfinfo.top_nodes)[i]][1];
+            double dhi = 0.;
+            if (depth > 0.) {
+                dhi = dh_hemipelagic * exp(-pow((depth - depth_max)/width, 2));
+                dhi += dh_pelagic * (1. - exp(-pow(depth/pelagic_width, 2)));
+                (*var.surfinfo.dh)[i] += dhi;
+            }
+            dhs[i] = dhi;
         }
-
-        for (int i=0; i<ntop; i++)
-            dh[i] += dh_tmp[i];
-
+        if (is_report) {
+            #pragma acc wait
+            const double max_dhi = ntop > 0 ? *std::max_element(dhs, dhs + ntop) : 0.;
+            std::cout << "\tMax hemi/pelagic sedimentation rate (km/Myr): " << std::fixed
+                      << std::setprecision(3) << max_dhi*YEAR2SEC*1e3/var.dt << std::endl;
+        }
     }
 }
 
 
-// Writes the volume of each element of ELEMS at the present coordinates into VOLUME. Before a
-// boundary moves, volume_old holds it for correct_boundary_elements: volume_old is free for
+// Writes the volume of each of the first N elements of ELEMS at the present coordinates into VOLUME. Before a
+// boundary moves, volume_old holds it for boundary_growth: volume_old is free for
 // this, as update_mesh swaps it into volume, which compute_volume fills.
-void save_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume)
+void save_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume)
 {
-    const int n = elems.size();
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
@@ -2190,11 +2189,10 @@ void save_boundary_volumes(const Variables& var, const int_vec& elems, double_ve
 }
 
 // update_mesh swaps volume into volume_old next, so the volume_old of ELEMS, which the
-// checkpoint stores, is the volume that correct_boundary_elements carried. No rheology reads
+// checkpoint stores, is the volume that boundary_growth carried. No rheology reads
 // volume/volume_old: the stress updates take the volume change from the strain increment.
-void restore_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume)
+void restore_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume)
 {
-    const int n = elems.size();
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(n) if(n >= min_threaded_loop)
 #endif
@@ -2244,10 +2242,10 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
             if (phi != sediment_phi) phi += (sediment_phi - phi) * added;
         }
         if (mix_fractions) {
-            // Fractions of the solid, which is the whole cell in a dry run, as in
-            // the remap: the retained solid (1 - phi0)(1 - added) and the deposited
-            // solid (1 - sediment_phi) added, per new volume.
-            const double kept = (hydraulic ? 1 - host_porosity : 1.) * (1 - added);
+            // Material fractions count solid only. Exclude both host and created
+            // pores from the retained solid when a hydraulic pore inventory exists.
+            const double porosity = pore_volume_fractions ? var.mat->phi(e) : host_porosity;
+            const double kept = (hydraulic ? 1 - porosity : 1.) * (1 - added);
             const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
             if (kept + deposited > 0) {
                 double* f = (*var.material_fractions)[e].data();
@@ -2261,6 +2259,47 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
             }
         }
     }
+}
+
+// Element E, the I-th that touches the bottom, whose volume restore_bottom_nodes scaled by RDV. The
+// rock that left or entered was at the pressure of its depth, by the density that the Winkler
+// traction takes (apply_stress_bcs), so the pressure follows the depth of the centroid; the
+// deviatoric stress stays. The rock that entered is unstrained.
+#pragma acc routine seq
+static inline void correct_bottom_rock(const Variables& var, int i, int e, double rdv, double gravity,
+                                       bool plane_strain, tensor_t& stress, tensor_t& strain, double_vec& plstrain)
+{
+    double rise = 0;    // of the centroid
+    for (int k = 0; k < NODES_PER_ELEM; ++k) {
+        const int n = (*var.connectivity)[e][k];
+        if ((*var.bcflag)[n] & BOUNDZ0) rise += (*var.ntmp)[n] / NODES_PER_ELEM;
+    }
+    const double pressure_drop = var.mat->rho(e) * gravity * rise;
+    for (int d = 0; d < NDIMS; ++d) stress[e][d] += pressure_drop;
+    if (plane_strain) (*var.stressyy)[e] += pressure_drop;
+
+    const double kept = rdv > 1. ? 1. / rdv : 1.;   // share of the volume
+    plstrain[e] *= kept;
+    (*var.plstrain_remesh)[e] *= kept;   // the remesh reads the growth since then
+    for (int j = 0; j < NSTR; ++j) {
+        const double before = strain[e][j];
+        strain[e][j] *= kept;
+        (*var.bottom_strain_jump)[i][j] = strain[e][j] - before;
+    }
+}
+
+// The growth of boundary element E by the move of its boundary alone. VOLUME_OLD holds the volume
+// before the move (save_boundary_volumes) and then carries the previous volume, scaled by the growth.
+// With finite-density surface diffusion (USE_UPDATED_SURFACE_VOLUME) the material update has already
+// swapped the two: VOLUME holds the volume before the move, and VOLUME_OLD the previous one.
+#pragma acc routine seq
+static inline double boundary_growth(const Variables& var, int e, double_vec& volume, bool use_updated_surface_volume)
+{
+    const double new_volume = compute_volume(var.coord->view_const((*var.connectivity)[e]));
+    const double rdv = new_volume / (use_updated_surface_volume ? volume[e] : (*var.volume_old)[e]);
+    (*var.volume_old)[e] = (use_updated_surface_volume ? (*var.volume_old)[e] : volume[e]) * rdv;
+    volume[e] = new_volume;
+    return rdv;
 }
 
 void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
@@ -2286,7 +2325,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     const bool water_load = param.bc.has_water_loading;
     const double sea_level = param.control.surf_base_level;
     const double water_weight = param.bc.sea_water_density * param.control.gravity;
-    const int n = elems.size();
+    const int n = var.ntop_elems;
 #ifndef ACC
     #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
         shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
@@ -2302,13 +2341,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     for (int i=0; i<n; i++) {
         const int e = elems[i];
 
-        ConstArrayIndirectAccessor coord1 = var.coord->view_const((*var.connectivity)[e]);
-        double new_volumes = compute_volume(coord1);
-        // With finite-density flow the material update has already swapped
-        // the volumes. Scale the previous volume by surface growth alone.
-        const double rdv = new_volumes / (use_updated_surface_volume ? volume[e] : (*var.volume_old)[e]);
-        (*var.volume_old)[e] = (use_updated_surface_volume ? (*var.volume_old)[e] : volume[e]) * rdv;
-        volume[e] = new_volumes;
+        const double rdv = boundary_growth(var, e, volume, use_updated_surface_volume);
         mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
                              mix_fractions, sediment, nmat, hydraulic);
         if (rdv <= 1.0) continue;
@@ -2470,6 +2503,103 @@ void correct_boundary_nodes(const Variables& var, array_t& coord)
     }
 }
 
+#pragma acc routine seq
+static bool is_inverted(ConstArrayIndirectAccessor c)
+{
+#ifdef THREED
+    return !(compute_volume(c) > 0);
+#else   // compute_volume() has no sign in 2D
+    return !((c[1][0] - c[0][0]) * (c[2][1] - c[0][1]) > (c[2][0] - c[0][0]) * (c[1][1] - c[0][1]));
+#endif
+}
+
+// mesh.is_restoring_bottom_every_step: the bottom nodes go back to z = -zlength, and rock crosses the
+// bottom. A node keeps its velocity, which is the rock's, and takes the reference position (coord0)
+// and the temperature of the rock now at its place. With outflow they come from the element above the
+// node; rock that enters has the node's displacement and temperature. An insulated bottom takes the
+// temperature of a remesh instead (legacy_bottom_temperature). The moves go to var.ntmp, for this
+// step's element correction, and to dhacc and bottom_inflow, for the markers. volume_old must hold the
+// present volumes of the elements (save_boundary_volumes).
+static void restore_bottom_nodes(const Param& param, const Variables& var)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    const double plane = -param.mesh.zlength;
+    const bool reset_temperature = legacy_bottom_temperature(param);
+    const int nbot = var.nbottom_nodes;
+#ifndef ACC
+    #pragma omp parallel default(none) shared(param, var) firstprivate(plane, reset_temperature, nbot) \
+        if(nbot >= min_threaded_loop)
+#endif
+    {
+        // The changes wait in tmp_result, as a node reads its neighbours.
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(plane, nbot)
+        for (int i = 0; i < nbot; ++i) {
+            const int n = (*var.bnodes[iboundz0])[i];
+            const double move = plane - (*var.coord)[n][NDIMS-1];
+            (*var.ntmp)[n] = move;
+            ElemCacheAccessor change = (*var.tmp_result)[i];
+            for (int d = 0; d <= NDIMS; ++d) change[d] = 0;
+            change[NDIMS-1] = move;
+            if (move <= 0) continue;
+
+            // The element above the node: the one with the largest smallest dN/dz of its other nodes,
+            // none of which is negative where it holds the vertical through the node.
+            double dndz[NODES_PER_ELEM] = {}, largest = -std::numeric_limits<double>::max();
+            int above = -1;
+            #pragma acc loop seq
+            for (int k = 0; k < var.support.size(n); ++k) {
+                const int e = var.support.patch(n)[k];
+                double gradient[NDIMS][NODES_PER_ELEM];
+                get_shape_gradients(var, e, gradient);
+                double smallest = std::numeric_limits<double>::max();
+                for (int j = 0; j < NODES_PER_ELEM; ++j)
+                    if ((*var.connectivity)[e][j] != n) smallest = std::min(smallest, gradient[NDIMS-1][j]);
+                if (smallest <= largest) continue;
+                largest = smallest;
+                above = e;
+                // get_shape_gradients() takes the volume at the start of the step.
+                const double scale = (*var.volume)[e] / (*var.volume_old)[e];
+                for (int j = 0; j < NODES_PER_ELEM; ++j) dndz[j] = gradient[NDIMS-1][j] * scale;
+            }
+            change[NDIMS-1] = 0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) {
+                const int m = (*var.connectivity)[above][j];
+                for (int d = 0; d < NDIMS; ++d) change[d] += move * dndz[j] * (*var.coord0)[m][d];
+                change[NDIMS] += move * dndz[j] * (*var.temperature)[m];
+            }
+        }
+
+#ifndef ACC
+        #pragma omp for
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(plane, reset_temperature, nbot)
+        for (int i = 0; i < nbot; ++i) {
+            const int n = (*var.bnodes[iboundz0])[i];
+            ConstElemCacheAccessor change = (*var.tmp_result)[i];
+            (*var.coord)[n][NDIMS-1] = plane;
+            (*var.surfinfo.dhacc)[n] += (*var.ntmp)[n];
+            // Rock that leaves takes the rock that entered last with it.
+            (*var.bottom_inflow)[n] = std::max(0., (*var.bottom_inflow)[n] - (*var.ntmp)[n]);
+            for (int d = 0; d < NDIMS; ++d) (*var.coord0)[n][d] += change[d];
+            double fixed;
+            if (prescribed_temperature(param, var, n, fixed)) continue;
+            if (reset_temperature) (*var.temperature)[n] = var.bottom_temperature;
+            else (*var.temperature)[n] += change[NDIMS];
+        }
+    }
+}
+
+static void stop_if_inverted(const Param& param, int elem)
+{
+    if (elem < 0) return;
+    die_error(EXIT_MESH_QUALITY, "mesh.is_restoring_bottom_every_step: with the bottom back on z = ", -param.mesh.zlength,
+              " m, element ", elem, " is inverted. Lower mesh.quality_check_step_interval or "
+              "ic.isostasy_adjustment_time_in_yr, or restart from a frame whose bottom is closer to that plane.");
+}
+
 void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo)
 {
     if (param.control.surface_process_option == 0) {
@@ -2499,16 +2629,29 @@ void update_max_surface_speed(const Param& param, const Variables& var, double d
     surfinfo.max_surf_vel = maxdh / dh_time;
 }
 
+// The elements that touch a boundary whose nodes move apart from the rock.
+static const int_vec& moved_elems(const Param& param, const Variables& var)
+{
+    return param.mesh.is_restoring_bottom_every_step ? *var.boundary_elems : *var.top_elems;
+}
+
+// Whether a boundary node has moved apart from the rock since the last mesh check. The moves of a restored
+// bottom node can cancel, so its inflow counts too.
 static bool boundary_moves_pending(const Variables& var)
 {
     const double_vec& dhacc = *var.surfinfo.dhacc;
-    const auto& nodes = *var.surfinfo.top_nodes;
-    return std::any_of(nodes.begin(), nodes.end(), [&dhacc](int n) { return dhacc[n] != 0.; });
+    const auto& top = *var.surfinfo.top_nodes;
+    if (std::any_of(top.begin(), top.end(), [&](int n) { return dhacc[n] != 0.; })) return true;
+    if (!var.bottom_inflow) return false;   // the bottom is not restored
+    const auto& bottom = *var.bnodes[iboundz0];
+    return std::any_of(bottom.begin(), bottom.end(),
+                       [&](int n) { return dhacc[n] != 0. || (*var.bottom_inflow)[n] != 0.; });
 }
 
-// At a mesh check or before a remesh: puts the markers of the boundary elements back at their places in the rock, from
-// the moves that dhacc accumulates, deletes those left outside, and adds sediment markers for the
-// deposited volume, which edvacc_surf accumulates.
+// At a mesh check or before a remesh: puts the markers of the boundary elements back at their places
+// in the rock, from the moves that dhacc accumulates, deletes those whose rock is or was outside, and
+// adds markers for the new rock: sediment for the deposited volume, which edvacc_surf accumulates, and
+// the inflow at the bottom (bottom_inflow).
 static void correct_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
                                      const double_vec& volume, std::vector<MarkerSet*> &markersets,
                                      int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
@@ -2530,13 +2673,20 @@ static void correct_boundary_markers(const Param& param, const Variables& var, c
     if (deposit_markers)
         markersets[0]->set_surface_marker(param, var, volume, param.mat.mattype_sediment,
                                          edvacc, elemmarkers, markers_in_elem);
+    if (param.mesh.is_restoring_bottom_every_step) {
+        markersets[0]->add_inflow_markers(var, volume, elemmarkers, markers_in_elem);
+        // Not before: the rock that entered takes the marker density of its element.
+        markersets[0]->replenish_boundary_markers(param, var, elems, var.ntop_elems, var.nboundary_elems);
+    }
     if (move_markers) {
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var) if(var.surfinfo.ntop >= min_threaded_loop)
+        #pragma omp parallel for default(none) shared(var, dhacc) if(var.nnode >= min_threaded_loop)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
-        for (int i=0;i<var.surfinfo.ntop;i++)
-            (*var.surfinfo.dhacc)[(*var.surfinfo.top_nodes)[i]] = 0.;
+        for (int n=0; n<var.nnode; n++) {
+            dhacc[n] = 0.;
+            if (var.bottom_inflow) (*var.bottom_inflow)[n] = 0.;
+        }
     }
 }
 
@@ -2550,8 +2700,8 @@ void correct_pending_markers(const Param& param, Variables& var)
     if (var.pore_strain)
         for (int i = 0; i < var.ntop_elems; ++i)
             mix_surface_sediment(var, i, (*var.top_elems)[i], 1., pores.data(), false, 0., false, 0, 0, true);
-    correct_boundary_markers(param, var, *var.top_elems, *var.volume, var.markersets, *var.elemmarkers,
-                             *var.markers_in_elem);
+    correct_boundary_markers(param, var, moved_elems(param, var), *var.volume, var.markersets,
+                             *var.elemmarkers, *var.markers_in_elem);
     refresh_materials(var);
     if (var.pore_strain) restore_surface_porosity(var, pores);
 }
@@ -2564,27 +2714,53 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
                                int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                                double *pore_volume_fractions)
 {
-    const int_vec& elems = *var.top_elems;
-    const bool nodes_move = param.control.surface_process_option != 0;
+    const bool restore_bottom = param.mesh.is_restoring_bottom_every_step;
+    const int_vec& elems = moved_elems(param, var);
+    const int n = restore_bottom ? var.nboundary_elems : var.ntop_elems;
+    const bool top_moves = param.control.surface_process_option != 0;
+    const bool nodes_move = top_moves || restore_bottom;
     const bool marker_step = var.steps != 0 &&
                              var.steps % param.mesh.quality_check_step_interval == 0;
     // With no moving node the element correction changes nothing, but on a marker step it puts
     // the volume at the present coordinates in volume for the marker updates.
     const bool correct = nodes_move || marker_step;
     const bool use_updated_surface_volume = uses_updated_surface_volume(param, var);
-    if (correct && !use_updated_surface_volume) save_boundary_volumes(var, elems, *var.volume_old);
-    if (nodes_move) correct_boundary_nodes(var, coord);
+    if (correct && !use_updated_surface_volume) save_boundary_volumes(var, elems, n, *var.volume_old);
+    if (top_moves) correct_boundary_nodes(var, coord);
+    if (restore_bottom) restore_bottom_nodes(param, var);
     if (correct)
-        correct_boundary_elements(param, var, elems, volume, stress, strain, strain_rate, plstrain,
+        correct_boundary_elements(param, var, *var.top_elems, volume, stress, strain, strain_rate, plstrain,
                                   pore_volume_fractions);
+    int inverted = -1;   // a bottom element; the device writes it by the next wait
+    if (restore_bottom) {
+        const int first = var.ntop_elems;
+        const double gravity = param.control.gravity;
+        const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var, elems, volume, stress, strain, plstrain) \
+            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted) if(n - first >= min_threaded_loop)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
+            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted)
+        for (int i = first; i < n; ++i) {
+            const int e = elems[i];
+            const double rdv = boundary_growth(var, e, volume, false);
+            correct_bottom_rock(var, i-first, e, rdv, gravity, plane_strain, stress, strain, plstrain);
+            if (is_inverted(var.coord->view_const((*var.connectivity)[e]))) inverted = std::max(inverted, e);
+        }
+    }
     // The main loop rebuilds the serpentinization grid on marker maintenance steps.
-    if (marker_step)
+    if (marker_step) {
+        #pragma acc wait
+        stop_if_inverted(param, inverted);
         correct_boundary_markers(param, var, elems, volume, markersets, elemmarkers, markers_in_elem);
-    // Last: the marker updates read the volume after the move.
-    if (correct && !use_updated_surface_volume) restore_boundary_volumes(var, elems, volume);
+    }
+    // Last: the marker updates read the volume after the move. It waits for the device.
+    if (correct && !use_updated_surface_volume) restore_boundary_volumes(var, elems, n, volume);
     if (use_updated_surface_volume) {
         #pragma acc wait   // The host reads the composition and pore targets.
     }
+    stop_if_inverted(param, inverted);
 }
 
 #ifndef THREED
