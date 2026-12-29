@@ -13,6 +13,8 @@ void create_surface_connectivity(Variables& var);
 // Each top facet as element * FACETS_PER_ELEM + facet, in the order of var.bfacets[iboundz1].
 int_vec top_facet_ids(const Variables& var);
 void create_top_elems(Variables& var);
+// var.boundary_elems, from var.top_elems. Stops the run if an element touches the top and the bottom.
+void create_boundary_elems(const Param& param, Variables& var);
 void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& surfinfo);
 void update_surface_info(const Variables& var, SurfaceInfo& surfinfo);
 // From surfinfo.top_nodes, ntop and var.connectivity_surface: the top-node numbering, each
@@ -60,18 +62,19 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity, int nelem, T_
  * num_labels() or the set's last id (MarkerSet::get_last_id(), which every
  * append increments) is not built_last_id().
  *
- * Thread safety: no member takes a lock. The mutators run in serial code
- * only: build_index() and the dominance and extent setters in
- * build_serpentinization_grid(), and invalidate_dominant_cell() in the host step between
- * the passes of subduction_phase_changes(). serialize() runs in
+ * Thread safety: no member takes a lock. The mutators are called from serial
+ * code only: build_index() and the dominance and extent setters in
+ * build_serpentinization_grid(), and drop_lost_cells() and update_below(), which
+ * run their own parallel loops, between the passes of
+ * subduction_phase_changes(). serialize() runs in
  * Output::write_checkpoint_arrays(), and restart() replaces the object through
- * deserialize(). Only label_cell(), neighbor_cell(),
- * is_dominant() and dominant_xext_ok() run from the passes (OpenMP threads,
- * or device kernels in an ACC build), and they never meet a writer: the
- * mutators run on the host between those loops, in program order, and each
- * loop ends (a thread join or an acc wait) before the next mutator runs. A
- * change that mutates the index while such a loop runs needs its own
- * synchronization.
+ * deserialize(). Only label_cell(), neighbor_cell(), is_dominant(),
+ * has_dominant_below() and dominant_xext_ok() run from the passes (OpenMP
+ * threads, or device kernels in an ACC build), and they never meet a writer:
+ * each loop ends before the next one starts (a thread join, or the order of the
+ * one async queue), and an acc wait precedes every host access. Pass 1 writes
+ * the lost_cells() flags, atomically. A change that mutates the index while
+ * such a loop runs needs its own synchronization.
  *
  * column_index()/vertical_index()/cell_of()/neighbor_cell() are pure
  * functions of dims_/lo_/dx_, fixed at construction
@@ -85,7 +88,7 @@ void average_nodal_to_elem(T_in nodal, const conn_t &connectivity, int nelem, T_
  * restarted run can diverge.
  *
  * `dominant_` (managed by clear_dominant()/set_dominant()/is_dominant()/
- * invalidate_dominant_cell()) flags the precomputed cells whose indexed-marker
+ * drop_lost_cells()) flags the precomputed cells whose indexed-marker
  * composition exceeds some threshold fraction of a designated material (for
  * serpentinization: see build_serpentinization_grid()). The caller computes it
  * once per build_index() call (in build_serpentinization_grid()) rather than
@@ -183,19 +186,23 @@ public:
     #pragma acc routine seq
     bool is_dominant(int cell) const { return dominant_[cell] != 0; }
 
-    // Set below[c] = 1 for every cell c that has a dominant cell at most
-    // nsteps cells strictly below it in its column, 0 elsewhere (below is
-    // resized to num_cells()): the walk down from every cell at once, in
-    // num_cells() + (dominant cells) * nsteps steps.
-    void cells_with_dominant_below(int nsteps, std::vector<char>& below) const;
+    // One flag per cell for pass 1 of subduction_phase_changes(): 1 where a
+    // wet-crust marker turned into a material that is not wet crust. All 0
+    // between calls.
+    int* lost_cells();
 
-    // Unflag `cell` (conservative: treated as non-dominant until the next
-    // build, not recounted). Called between the passes of
-    // subduction_phase_changes() for each cell where pass 1 turned a wet-crust
-    // marker into a material that is not wet crust, so pass 2 does not read a
-    // dominance that the conversion may have ended. Its wet-crust extent is
-    // then never read again.
-    void invalidate_dominant_cell(int cell);
+    // Unflag the dominance of the lost_cells(), and clear their flags.
+    // Conservative: such a cell is not recounted but stays non-dominant until
+    // the next build, so pass 2 does not read a dominance that the conversion
+    // may have ended. Its wet-crust extent is then never read again.
+    void drop_lost_cells();
+
+    // Make has_dominant_below(c) true for every cell c that has a dominant cell
+    // at most nsteps cells strictly below it in its column, false elsewhere.
+    // Does nothing while the last answer still holds.
+    void update_below(int nsteps);
+    #pragma acc routine seq
+    bool has_dominant_below(int cell) const { return below_[cell] != 0; }
 
     // --- Per-dominant-cell wet-crust horizontal extent (optional refinement) ---
     //
@@ -287,17 +294,24 @@ private:
     // Per-cell marker-id buckets, flat cell numbering (see cell_of()), in one
     // array: cell c holds ids_[cell_start_[c] .. cell_start_[c+1]). All empty
     // from construction until build_index() fills them; deserialize() derives
-    // them from the stored labels. With label_ and dominant_, the grid costs
-    // 5 bytes per cell and 8 per marker.
+    // them from the stored labels. With label_, dominant_, lost_ and below_, the
+    // grid costs 10 bytes per cell and 8 per marker.
     int_vec cell_start_;   // num_cells() + 1 offsets into ids_
     int_vec ids_;
     // One flag per cell: 1 when its indexed-marker population exceeds the
     // caller's dominance threshold (build_serpentinization_grid() for
     // serpentinization). Set once per build_index() by the caller via
     // clear_dominant()/set_dominant(); partially cleared between rebuilds via
-    // invalidate_dominant_cell() when a wet-crust marker turns into a material
+    // drop_lost_cells() when a wet-crust marker turns into a material
     // that is not wet crust. See the class doc above.
     std::vector<char> dominant_;
+
+    // See lost_cells() and update_below(). Not checkpointed: between calls lost_
+    // is all 0, and below_ follows from dominant_. below_steps_ is the nsteps
+    // below_ was made for, -1 when dominant_ has changed since.
+    int_vec lost_;
+    std::vector<char> below_;
+    int below_steps_ = -1;
 
     // Wet-crust horizontal extent per cell (see set_dominant_xext()), xext_stride
     // doubles per cell: lo[0..NDIMS-2], then hi[0..NDIMS-2]. Sized, NaN for a
