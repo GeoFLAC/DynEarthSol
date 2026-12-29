@@ -17,7 +17,8 @@ Earth's lithosphere and problems alike.
 ## Getting the Source Code
 This repository uses Git submodules for three libraries: `nanoflann` and `mmg`
 (always) and `knn-bvh` (with `openacc=1`). `make` initializes the ones a build
-needs, fetching them over the internet before compiling.
+needs. It downloads a submodule only if no local copy has the pinned commit (see
+[Building without a network](#building-without-a-network)).
 
 For environments without internet access (such as certain HPC compute nodes), pre-downloading all dependencies is highly recommended. To ensure all necessary source files are downloaded upfront, clone the repository with its submodules using the `--recurse-submodules` flag:
 
@@ -30,6 +31,35 @@ If you have already cloned the repository without the submodules, you can initia
 ```bash
 git submodule update --init --recursive
 ```
+
+### Building without a network
+`make` needs no network if a DES on the same machine, or on a shared disk, has
+the submodules. It takes them from there in
+
+* a `git worktree`, from its main clone, and
+* a clone of a local path, such as `git clone ~/DynEarthSol test`, from that
+  path.
+
+To use the MMG that is built there too, instead of compiling it again, add its
+two directories:
+
+```bash
+make MMG_INCLUDE=$HOME/DynEarthSol/mmg/build/include MMG_LIB_DIR=$HOME/DynEarthSol/mmg/build/lib
+```
+
+Git can also take a submodule from your own copy instead of GitHub, for example on
+a server that you reach over ssh. Make the copy once with `git clone --bare`, set
+`uploadpack.allowReachableSHA1InWant` to `true` in it, and redirect the URL on each
+machine:
+
+```bash
+git config --global url."ssh://server/path/mmg.git".insteadOf https://github.com/MmgTools/mmg.git
+```
+
+Do the same for `nanoflann` and, with `openacc=1`, for `knn-bvh` and its own
+submodule [lbvh](https://github.com/ToruNiina/lbvh). For a copy on a local path, git
+also needs `protocol.file.allow` set to `always`. Update the copies when DES moves a
+submodule.
 
 ## Requirements
 
@@ -142,7 +172,11 @@ defaults are not what you want.
   earlier keeps its cached flags and compilers until `mmg/build` is removed. A
   `mmg/build` configured at another path (the tree mounted into a container,
   say) is removed and rebuilt automatically.
-  `MMG_INCLUDE` and `MMG_LIB_DIR` point at a different build.
+  To use another build of MMG, set or export both `MMG_INCLUDE` (it holds
+  `mmg/mmg2d/libmmg2d.h`) and `MMG_LIB_DIR` (it holds `libmmg2d.a`; in 3D, the
+  `3d` files). `cmake --install` puts the library in `lib64` on some systems,
+  such as RHEL, and in `lib` on others. `make` then neither fetches nor builds the
+  submodule. It warns if that MMG is older than 5.8.
 * [knn-bvh](https://github.com/GeoFLAC/knn-bvh): K-nearest-neighbour searches
   on Bounding Volume Hierarchies, the GPU counterpart of nanoflann. Required with
   `openacc=1`.
