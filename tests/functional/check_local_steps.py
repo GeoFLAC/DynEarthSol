@@ -506,31 +506,52 @@ def coupled_waves(exe, out, dim):
 
 
 def compare_sync_interval(exe, out, cfg, first, model, keys):
-    """Separate local sampling error from the common time discretization."""
+    """Compare local and uniform updates from the same pre-step checkpoint."""
     dim = model.ndims
-    cfg['sim'].update(is_restarting='true', restarting_from_modelname='joint',
-                      restarting_from_frame=str(first-1))
-    duration = model.time[first]-model.time[first-1]
+    start = first-1
+    cfg['sim'].update(restarting_from_frame=str(start), max_steps=str(start+2))
+    cfg['control']['dt_fraction'] = str(float(cfg['control']['dt_fraction'])/2)
+    refined = run_model(exe, out, cfg, 'refined')
+    log = (out/'refined.log').read_text()
+    assert log.count('Local wave substeps') == 2 and 'Hydraulic local intervals' in log
+
+    # The second half step adapts to the new stiffness. Match each end time.
     cfg['control'].update(has_local_time_stepping='false', hydraulic_dt_multiplier='1')
-    solutions = []
-    for steps in (1, 4, 8, 16):
-        cfg['control']['fixed_dt'] = repr(float(duration/steps))
-        cfg['sim'].update(max_steps=str(first-1+steps), output_step_interval=str(steps))
-        m = run_model(exe, out, cfg, f'uniform{steps}')
-        np.testing.assert_allclose(m.time[-1], model.time[first], rtol=1.e-12)
-        solutions.append(m)
+
+    def uniform(steps, end, name):
+        cfg['control']['fixed_dt'] = repr(float((end-model.time[start])/steps))
+        cfg['sim'].update(max_steps=str(start+steps), output_step_interval=str(steps))
+        m = run_model(exe, out, cfg, name)
+        np.testing.assert_allclose(m.time[-1], end, rtol=1.e-12)
+        return m
+
+    solutions = [uniform(n, model.time[first], f'uniform{n}') for n in (1, 4, 8, 16)]
+    reference = uniform(16, refined.time[-1], 'refined_reference')
     for key in keys:
-        single, a, b, c = (m.read_field(m.frames[-1], key) for m in solutions)
-        changes = np.linalg.norm(c-model.read_field(first-1, key))
+        single, four, eight, sixteen = (m.read_field(m.frames[-1], key) for m in solutions)
+        initial = model.read_field(start, key)
+        changes = np.linalg.norm(sixteen-initial)
         local = model.read_field(first, key)
         assert changes > 0.
-        error = [np.linalg.norm(v-c)/changes for v in (local, single, a, b)]
+        error = [np.linalg.norm(v-sixteen)/changes for v in (local, single, four, eight)]
+        local_error, single_error, four_error, eight_error = error
         extra = np.linalg.norm(local-single)/changes
         print('joint errors', dim, key, changes, extra, *error)
-        # Compare both time integrators to the same refined solution.
-        # A centered update may cross it relative to the one-sided step.
-        assert error[0] < min(.01, error[1]), (key, error)
-        assert error[3] < error[2] < error[1], (key, error)
+        assert eight_error < four_error < single_error, (key, error)
+        assert local_error < single_error, (key, error)
+        # Apply the coarse 1% check when the last two reference levels
+        # agree to 1%. Always check that target on the refined interval.
+        tolerance = .01
+        if eight_error < tolerance:
+            assert local_error < tolerance, (key, error)
+        if key == 'pore pressure':
+            assert local_error < four_error, (key, error)
+        target = reference.read_field(reference.frames[-1], key)
+        change = np.linalg.norm(target-initial)
+        assert change > 0.
+        refined_error = np.linalg.norm(refined.read_field(refined.frames[-1], key)-target)/change
+        print('refined joint error', dim, key, refined_error)
+        assert refined_error < tolerance, (key, refined_error)
 
 
 def wave_controls(exe, out):
