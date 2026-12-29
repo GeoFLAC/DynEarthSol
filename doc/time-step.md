@@ -645,7 +645,7 @@ It projects quality and volume deficits onto admissible vertex directions
 and revisits the cells touching each moved vertex. On failure MMG starts
 from the original input. Either route transfers the fields once.
 
-After MMG, `mesh.mmg_repair_output` allows the same projection on a dry,
+After MMG, `mesh.repair_after_mmg` allows the same projection on a dry,
 isotropic mesh with one nonplastic material. It preserves boundary nodes.
 With `mesh.mmg_recover_altitude`, a second bounded trial tries to recover
 the previous shortest altitude. Rejecting it keeps the quality-checked mesh.
