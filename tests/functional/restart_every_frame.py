@@ -52,15 +52,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))   # Dynearthsol.py
-from des_test_utils import check_same_fields, read_config, run_des
+from des_test_utils import check_same_fields, read_config, run_des, runtime_key
 CONVERTER = ROOT / 'utils' / 'convert_checkpoint.py'
 sys.path.insert(0, str(CONVERTER.parent))
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION  # the revisions' one place
 SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
-
-
-# These differ between two processes; every other dataset must be equal.
-PER_PROCESS = ('walltime_sec', 'frame id')
 
 
 def run(executable, cfg, output, name, timeout, **sim):
@@ -122,7 +118,7 @@ def differences(output, a, b, frames, root_only=False):
         x = fields(output, a, frame, root_only)
         y = fields(output, b, frame, root_only)
         diff = sorted(key for key in x.keys() | y.keys()
-                      if key.split('/')[-1] not in PER_PROCESS and x.get(key) != y.get(key))
+                      if not runtime_key(key) and x.get(key) != y.get(key))
         if diff:
             result[f'{b}.{frame}'] = diff
     return result

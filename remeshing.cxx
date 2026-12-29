@@ -2745,7 +2745,7 @@ int collapse_short_boundary_segments_2d(int nnode, int nelem, int nseg,
         if (segflag[s] == 0)
             die(EXIT_INTERNAL_ASSERT, "collapse_short_boundary_segments_2d: a segment has no "
                 "boundary flag; var.segment must hold boundary facets only (see "
-                "drop_unflagged_facets)");
+                "keep_boundary_facets)");
         for (int k = 0; k < NODES_PER_FACET; ++k) {
             const int n = segment[s*NODES_PER_FACET + k];
             if (nadj_of[n] < 2) adj[2*n + nadj_of[n]] = s;
@@ -3103,7 +3103,8 @@ int majority_sign(const double *xz, const int *conn, int ne)
 // upward to preserve clearance above the restored bottom. The signed area is
 // linear in the lifted coordinate. Return the number of nodes lifted (0: nothing
 // inverted), or -1 if a triangle cannot be unfolded or the pass limit is reached.
-// TODO: Remove this fallback when bc.has_winkler_bottom_restore replaces it.
+// TODO: Remove this fallback if mesh.is_restoring_bottom_every_step becomes the only way to restore
+// the bottom: flatten_bottom() then moves nothing.
 int lift_to_unfold(double *xz, const int *conn, int nn, int ne, const int *seg, int ns,
                    double &max_lift)
 {
@@ -4198,6 +4199,13 @@ void side_profile_index_elems(SideProfile &p)
 #endif
 }
 
+bool legacy_bottom_temperature(const Param &param)
+{
+    return (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
+        (!param.mesh.conservative_temperature_remap || !std::isfinite(param.mesh.remesh_bottom_temperature)) &&
+        param.bc.tbc[iboundz0] == 0 && param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
+}
+
 namespace {
 
 // The node of n's element patch (var.support) nearest n over the first nd coordinates, among
@@ -4347,7 +4355,8 @@ void restore_outside_reference(Variables &var, const std::vector<char> &node_out
     // element away. Re-seat the horizontal components from the displacement of the nearest
     // connected node whose coord0 is no such copy: a top node for a top node, a node above the
     // floor for a bottom one (remesh() does the same for the pure-bottom nodes). The top's vertical
-    // reference comes from the surface trace; remesh() resets the bottom's vertical reference.
+    // reference comes from the surface trace; remesh() resets the bottom's vertical reference, unless
+    // restore_bottom_nodes() keeps it.
     // The error left is |grad u| x one spacing. Only coord0 needs this:
     // a smooth field is off only by its change over that distance, and update_temperature
     // re-imposes the top temperature. The other outside nodes (mid-wall, interior) keep the copy,
@@ -4667,13 +4676,6 @@ struct PrescribedInlet {
 double inlet_temperature(const PrescribedInlet &inlet, double z)
 {
     return adiabatic_temperature(inlet.temperature,inlet.temperature_reference_depth,inlet.adiabatic_gradient,z);
-}
-
-bool legacy_bottom_temperature(const Param &param)
-{
-    return (param.mesh.remeshing_option == 1 || param.mesh.remeshing_option == 13) &&
-        (!param.mesh.conservative_temperature_remap || !std::isfinite(param.mesh.remesh_bottom_temperature)) &&
-        param.bc.tbc[iboundz0] == 0 && param.ic.temperature_option != 4 && param.ic.temperature_option != 5;
 }
 
 // Density of one material at a temperature, as MatProps::rho evaluates it:
@@ -7264,6 +7266,7 @@ void rebuild_mesh_fields(const Param &param, Variables &var)
     validate_stress_remap_boundaries(param, var);
 
     create_top_elems(var);
+    create_boundary_elems(param, var);
 
     update_surface_info(var, var.surfinfo);
 }
@@ -7311,16 +7314,17 @@ void restore_bottom_conditions(const Param &param, Variables &var)
 
     if (param.mesh.remeshing_option==1 ||
         param.mesh.remeshing_option==13) {
-        /* Reset coord0 of the bottom nodes */
+        /* Reset coord0 of the bottom nodes, unless restore_bottom_nodes() keeps it */
+        const bool reset_reference = !param.mesh.is_restoring_bottom_every_step;
         const bool reset_bottom_temperature = legacy_bottom_temperature(param);
         int nbot = static_cast<int>(var.bnodes[iboundz0]->size());
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_bottom_temperature)
+        #pragma omp parallel for default(none) shared(param, var, nbot) firstprivate(reset_reference, reset_bottom_temperature)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_bottom_temperature)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(reset_reference, reset_bottom_temperature)
         for (int i=0; i<nbot; ++i) {
             int n = (*var.bnodes[iboundz0])[i];
-            (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
+            if (reset_reference) (*var.coord0)[n][NDIMS-1] = -param.mesh.zlength;
             if (reset_bottom_temperature) (*var.temperature)[n] = var.bottom_temperature;
         }
     }

@@ -305,12 +305,16 @@ endif
 ## (Usually you won't need to modify anything below)
 ########################################################################
 
-## MMG, built from the mmg submodule by `prepare`.
-# path to MMG3D header files
-MMG_INCLUDE = ./mmg/build/include
-
-# path of MMG3D library files, if not in standard system location
-MMG_LIB_DIR = ./mmg/build/lib
+## MMG, built from the mmg submodule by make/build_mmg.sh. Set both dirs to use another build,
+## with its headers in MMG_INCLUDE/mmg and libmmg2d.a or libmmg3d.a in MMG_LIB_DIR: `prepare`
+## then leaves the submodule alone.
+MMG_INCLUDE ?=
+MMG_LIB_DIR ?=
+ifeq ($(strip $(MMG_INCLUDE))$(strip $(MMG_LIB_DIR)),)
+	MMG_SUBMODULE = 1
+	MMG_INCLUDE := ./mmg/build/include
+	MMG_LIB_DIR := ./mmg/build/lib
+endif
 
 MMG_CXXFLAGS = -I$(MMG_INCLUDE)
 ifeq ($(ndims), 3)
@@ -613,6 +617,9 @@ CXXFLAGS += -I$(HDF5_INCLUDE_DIR)
 ## Its directory is an rpath: a conda or hand-built libhdf5 lies off the loader's path, and a
 ## conda one names itself @rpath/... on macOS. Apple ld takes this spelling, not -rpath=.
 LDFLAGS += $(HDF5_LIB)
+## zlib, for HDF5's deflate filter: DES compresses the chunks of a frame itself.
+## A conda env has it beside its HDF5, where the linker does not look by itself.
+LDFLAGS += $(firstword $(call firstfile,libz.$(HDF5_SHLIB_EXT),$(HDF5_LIB_DIR)) -lz)
 HDF5_RPATH := $(call needs_rpath,$(abspath $(HDF5_LIB_DIR)))
 ifneq ($(HDF5_RPATH),)
 LDFLAGS += -Wl,-rpath,$(HDF5_RPATH)
@@ -916,8 +923,8 @@ $(foreach f,$(FEATURES),$(eval $(call FEATURE_STAMP_RULE,$(f))))
 ## plausible binary, so nothing here may risk it.
 FEATURE_DEPS = .feature-deps.$(ndims)d$(suffix).mk
 
-$(FEATURE_DEPS): $(SRCS) $(INCS) utils/gen_feature_deps.py
-	@python3 utils/gen_feature_deps.py \
+$(FEATURE_DEPS): $(SRCS) $(INCS) make/gen_feature_deps.py
+	@python3 make/gen_feature_deps.py \
 		--obj-suffix .$(ndims)d$(suffix).o \
 		--stamp-prefix .build-flags- --stamp-suffix .$(ndims)d$(suffix) \
 		--sources $(SRCS) --headers $(INCS) -- $(FEATURES) > $@.tmp \
@@ -975,6 +982,14 @@ endef
 EXO_LIBHDF5 = ldd "$(EXO_LIB_DIR)/libexodus.so" 2>/dev/null \
 	| awk '$$1 ~ /^libhdf5/ && $$1 !~ /_hl/ && $$3 ~ /^\// {print $$3; exit}'
 
+## $(call header_meets,<header>,<condition>): shell test that the build's flags find <header>
+## and that the preprocessor <condition> holds in it; 1 asks for the header only. Another
+## library needs one more call in check-deps, for example with zlib.h,ZLIB_VERNUM >= 0x1280.
+## README.md, "The requirements in detail", lists the minimum versions: change both together.
+## \043 is the hash sign, which make would read as a comment.
+header_meets = printf '\043include <%s>\n\043if !(%s)\n\043error\n\043endif\n' '$(1)' '$(2)' \
+	| $(CXX) $(CXXFLAGS) -E -x c++ - > /dev/null 2>&1
+
 check-deps:
 	@test -n "$(CXX_SUPPORTED)" || { \
 		echo "Unsupported compiler '$(CXX)': no flags would be set. Use clang++,"; \
@@ -998,6 +1013,33 @@ check-deps:
 		echo "         Set both dirs (with one set, detection fills neither):"; \
 		echo "         make HDF5_INCLUDE_DIR=/prefix/include HDF5_LIB_DIR=/prefix/lib"; \
 		exit 1; }
+	@$(call header_meets,H5public.h,H5_VERSION_GE(1,10,3)) || { \
+		echo "Too old: DES needs HDF5 1.10.3 or newer. Found in $(HDF5_INCLUDE_DIR):"; \
+		grep -h 'define H5_VERS_INFO' "$(strip $(HDF5_INCLUDE_DIR))"/H5public*.h; \
+		exit 1; }
+	@# No test -f: the header can come from an SDK or from CPATH.
+	@$(call header_meets,zlib.h,1) || { \
+		echo "Missing: the zlib headers."; \
+		echo "         Install: apt install zlib1g-dev (Debian/Ubuntu), dnf install zlib-devel"; \
+		echo "                  (Fedora/RHEL), conda install zlib (a conda env)"; \
+		exit 1; }
+ifneq ($(MMG_SUBMODULE), 1)
+	@test -n "$(strip $(MMG_INCLUDE))" && test -n "$(strip $(MMG_LIB_DIR))" || { \
+		echo "Error: set both MMG_INCLUDE and MMG_LIB_DIR, or neither to build the mmg submodule."; \
+		echo "       Now MMG_INCLUDE='$(MMG_INCLUDE)' and MMG_LIB_DIR='$(MMG_LIB_DIR)'."; \
+		exit 1; }
+	@test -f "$(strip $(MMG_INCLUDE))/mmg/mmg$(ndims)d/libmmg$(ndims)d.h" || { \
+		echo "Missing: mmg/mmg$(ndims)d/libmmg$(ndims)d.h in MMG_INCLUDE='$(MMG_INCLUDE)'."; \
+		exit 1; }
+	@test -f "$(MMG_LIB)" || { \
+		echo "Missing: libmmg$(ndims)d.a in MMG_LIB_DIR='$(MMG_LIB_DIR)'."; \
+		echo "         cmake --install puts it in lib64 on some systems, in lib on others."; \
+		exit 1; }
+	@# A warning only. MMG 5.7.1 to 5.7.3 call themselves 5.7.0.
+	@$(call header_meets,mmg/common/mmgversion.h,MMG_VERSION_GE(5,8)) || { \
+		echo "Warning: DES is tested with MMG 5.8.0 or newer. Found in $(MMG_INCLUDE):"; \
+		grep -h 'define MMG_VERSION_RELEASE' "$(strip $(MMG_INCLUDE))"/mmg/common/mmgversion.h || true; }
+endif
 ifneq ($(OSNAME), Darwin)
 ifeq ($(useexo), 1)
 	@f=$$($(EXO_LIBHDF5)); d=$${f%/*}; \
@@ -1064,7 +1106,8 @@ endif
 	@echo "loader lib dirs    $(if $(strip $(LOADER_LIB_DIRS)),$(strip $(LOADER_LIB_DIRS)),unknown: every library directory gets an rpath)"
 	@echo "hdf5 include       $(if $(strip $(HDF5_INCLUDE_DIR)),$(HDF5_INCLUDE_DIR),** NOT FOUND **)"
 	@echo "hdf5 library       $(if $(strip $(HDF5_LIB)),$(HDF5_LIB),** NOT FOUND **)"
-	@echo "mmg archive        $(MMG_LIB)"
+	@echo "mmg include        $(MMG_INCLUDE)"
+	@echo "mmg archive        $(MMG_LIB)   ($(if $(MMG_SUBMODULE),built from the mmg submodule,set by MMG_INCLUDE and MMG_LIB_DIR))"
 	@echo "useexo             $(strip $(useexo))"
 	@echo "usegospl           $(strip $(usegospl))"
 	@echo "usegwb             $(strip $(usegwb))"
@@ -1098,70 +1141,19 @@ install-gospl-wrapper:
 	@chmod +x dynearthsol-gospl
 endif
 
-## $(call ensure_submodule,<path>,<a file the build needs in it>,<who needs it>): update a
-## submodule git reports as missing or on another commit; restore the deleted files of one whose
-## file is gone although git reports its checkout (its .git link kept), edited files as they are.
-define ensure_submodule
-@if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then \
-		if git submodule status $(1) | grep -q '^[-+]'; then \
-			echo "   Status mismatch. Updating submodule $(1)..."; \
-			git submodule update --init --recursive --progress --depth 1 $(1); \
-		elif [ ! -f "$(1)/$(2)" ]; then \
-			echo "   $(1)/$(2) is missing. Restoring the deleted files of submodule $(1)..."; \
-			git -C $(1) ls-files -z --deleted | xargs -0 git -C $(1) checkout --; \
-		fi; \
-	elif [ ! -f "$(1)/$(2)" ]; then \
-		echo "Error: $(3) requires the $(1) submodule, but git is unavailable or this source tree is not a git checkout."; \
-		echo "       Please provide $(1), e.g. with 'git submodule update --init --recursive $(1)'."; \
-		exit 1; \
-	fi
-endef
-
 ## check-deps first, as a prerequisite rather than another line in this recipe,
 ## so that the ordering holds under `make -j` and `make check-deps` still works
 ## on its own.
 prepare: check-deps $(FLAG_STAMPS)
-	$(call ensure_submodule,$(ANN_DIR),include/nanoflann.hpp,DES)
+	@sh make/get_submodule.sh $(ANN_DIR) include/nanoflann.hpp DES
 ifeq ($(openacc), 1)
-	$(call ensure_submodule,$(KNN_BVH_DIR),Makefile,openacc=1)
+	@sh make/get_submodule.sh $(KNN_BVH_DIR) Makefile openacc=1
+	@sh make/get_submodule.sh $(KNN_BVH_DIR)/lbvh lbvh/bvh.cuh openacc=1
 endif
-	$(call ensure_submodule,mmg,CMakeLists.txt,DES)
-
-	@# An mmg/build configured at another path (a mounted or copied tree) holds
-	@# another host's objects: rebuild it. -ef compares directories, not strings,
-	@# so a path reached through a symlink (macOS /tmp) still matches.
-	@if [ -f mmg/build/CMakeCache.txt ]; then \
-		cached=$$(sed -n 's/^CMAKE_CACHEFILE_DIR:INTERNAL=//p' mmg/build/CMakeCache.txt); \
-		if [ ! "$$cached" -ef mmg/build ]; then \
-			echo "   MMG was configured in $$cached, not here; rebuilding it..."; \
-			rm -rf mmg/build; \
-		fi; \
-	fi
-	@mkdir -p mmg/build
-	@# MMG is C, so CFLAGS is what reaches its objects -- and cmake caches CMAKE_C_FLAGS
-	@# from the environment on the FIRST configure, so an exported one is baked in.
-	@# MMG's optional SCOTCH, Elas and VTK stay off: cmake would take whichever the
-	@# environment offers (the gospl env's VTK stops the configure), and DES links
-	@# none of them. A cache without a Makefile is another generator's (CMAKE_GENERATOR)
-	@# or a failed configure's, and cmake will not change a cached generator: it goes.
-	@if [ ! -f "mmg/build/Makefile" ]; then \
-		command -v cmake >/dev/null || { \
-			echo "Missing: cmake, which configures the mmg submodule."; \
-			echo "         Install: brew install cmake (macOS), apt install cmake (Debian/Ubuntu)"; \
-			exit 1; }; \
-		echo "   Configuring MMG..."; \
-		cd mmg/build && rm -f CMakeCache.txt && CFLAGS="" CXXFLAGS="" LDFLAGS="" \
-		  cmake -G "Unix Makefiles" -DCMAKE_C_COMPILER="$(MMG_CC)" -DCMAKE_CXX_COMPILER="$(MMG_CXX)" \
-		        -DUSE_SCOTCH=OFF -DUSE_ELAS=OFF -DUSE_VTK=OFF ..; \
-	fi
-	@# The revision IN the archive, stamped only when it is built: the archive is reused
-	@# while the checkout drifts, and one built without a stamp claims no revision. It builds
-	@# only the two archives DES links, together, so that the one stamp names both.
-	@if [ ! -f "$(MMG_LIB)" ]; then \
-		rm -f mmg/build/.mmg-rev; \
-		$(MAKE) -C mmg/build libmmg2d_a libmmg3d_a && { git -C mmg describe --always --dirty \
-		  > mmg/build/.mmg-rev 2>/dev/null || rm -f mmg/build/.mmg-rev; }; \
-	fi
+ifeq ($(MMG_SUBMODULE), 1)
+	@sh make/get_submodule.sh mmg CMakeLists.txt DES
+	@MMG_LIB="$(MMG_LIB)" MMG_CC="$(MMG_CC)" MMG_CXX="$(MMG_CXX)" MAKE="$(MAKE)" sh make/build_mmg.sh
+endif
 
 build: $(EXE) tetgen/tetgen triangle/triangle take-snapshot
 
@@ -1245,7 +1237,7 @@ else
 endif
 
 ## The build identity: make derives the flag lists and exports them as DES_REV_*, and
-## utils/gen_build_revision.sh adds git, host and providers. Never list it in INCS.
+## make/gen_build_revision.sh adds git, host and providers. Never list it in INCS.
 comma := ,
 ## Flags as recorded: path- and define-free, ordered opt/codegen/language/debug/misc;
 ## -Xpreprocessor -fopenmp is glued with @ so the ranking keeps the pair (undone below).
@@ -1294,7 +1286,7 @@ export DES_REV_PREFIX_OPENMP = $(strip $(OPENMP_LIB_DIR))
 ## Exit 10: the header changed, so this variant's object compiled from it goes; another
 ## variant's is rebuilt by that variant's own build, which regenerates the header.
 build_revision.hpp: FORCE
-	@sh utils/gen_build_revision.sh $@; \
+	@sh make/gen_build_revision.sh $@; \
 	case $$? in \
 	    0) ;; \
 	    10) rm -f runtime_info.$(ndims)d$(suffix).o ;; \
