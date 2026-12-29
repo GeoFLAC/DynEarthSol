@@ -42,17 +42,25 @@ finite-density water, `update_porosity()` follows the mechanics in every mode.
 
 Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
 changes and, when no other branch has chosen it, the next time step), and every quality
-check (surface marker correction, remeshing and the end of an averaging window).
+check (marker correction at the surface and at a restored bottom, remeshing and the end of an
+averaging window).
 
 **Time-step hierarchy.** The existing global-step path is the default:
-`control.local_time_stepping` defaults to `false`. When enabled, eligible stages
-use local clocks or substeps inside a synchronized outer interval; unsupported
-sources and boundary conditions keep their existing path. This switch does not
-replace the solver used by every process. `control.fixed_dt` prescribes the outer
-interval. For explicit finite-density hydraulic coupling, omitting
-`control.hydraulic_dt_multiplier` selects automatic hydraulic timing only when
-local stepping is enabled and `control.fixed_dt = 0`; otherwise omission
-retains the global hydraulic diffusion limit. An entered value of 0 is invalid.
+`control.has_local_time_stepping` defaults to `false`. When enabled, eligible stages
+use local clocks or substeps inside a synchronized outer interval. This switch does not
+replace the solver used by every process. Hydraulic local stepping requires finite-density
+storage (`control.fluid_mass_option = 1`), isothermal flow, no fluid sources, and no
+time-varying hydraulic boundaries. Linear storage keeps its globally synchronized pressure
+update, including any explicit substeps, and is rejected when local stepping is requested.
+Constant prescribed flux boundaries are integrated
+on each node's active clock and accumulated over a slow node's synchronization interval.
+Automatic multiplier 0 is limited to finite-density explicit coupling.
+`control.fixed_dt` prescribes the outer
+interval. `control.hydraulic_dt_multiplier` defaults to 1 whether it is omitted
+or written explicitly. Set it to 0 to request automatic hydraulic timing; this
+requires local stepping, finite-density explicit hydraulic coupling, and
+`control.fixed_dt = 0`. Unsupported local-step combinations are checked at
+input time.
 The following sections give the process-specific limits and integration methods.
 
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
@@ -202,7 +210,7 @@ finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwi
 steps, at the slow updates of section 2.0.
 
 **Pressure feedback and the wave limit.** In explicit coupling, pressure can stiffen
-the rock by the undrained increment $B_e$. Without `control.local_time_stepping`, the
+the rock by the undrained increment $B_e$. Without `control.has_local_time_stepping`, the
 step is at most a fifth of the crossing time $h_e/\sqrt{(K_e+4G_e/3+B_e)/\rho_e}$, with
 the lightest density at residual saturation, or the scaled density in quasi-static runs.
 With it, DES adds $B_e$ to the dry wave estimate once. For a homogeneous saturated material $B_e=\alpha^2 M$, with Biot coefficient
@@ -227,18 +235,18 @@ diffusion limits $H$. The pressure solver still checks its own stability limit.
 With hydraulic diffusivity bound $D_e$ in element $e$,
 
 - $m=1$ keeps the global limit $h_{\min}^2/(2\max_e D_e)$.
-- $m>1$ multiplies it by $m$. With `control.local_time_stepping`, it uses
+- $m>1$ multiplies it by $m$. With `control.has_local_time_stepping`, it uses
   $m\min_{e:D_e>0} h_e^2/(2D_e)$ instead, pairing each height with its own diffusivity.
-- With `control.local_time_stepping`, `control.fluid_mass_option = 1`, explicit hydraulic
-  coupling and `control.fixed_dt = 0`, omitting $m$ leaves diffusion entirely to the
-  pressure solver.
+- $m=0$ asks the pressure solver to choose its hydraulic interval and is available only
+  with local stepping, `control.fluid_mass_option = 1`, explicit hydraulic coupling and
+  `control.fixed_dt = 0`.
 
 If all $D_e$ vanish, diffusion imposes no limit. Values above one require
 hydraulic diffusion and `control.fixed_dt = 0`.
 
 **Choosing the next interval.** After the pressure correction and velocity constraints,
 `prepare_next_coupled_step()` chooses the next finite-density step and rebuilds the
-nodal masses. With `control.local_time_stepping`, explicit coupling, positive diffusivity
+nodal masses. With `control.has_local_time_stepping`, explicit coupling, positive diffusivity
 and $m\ne1$, DES can shorten $H$ when it predicts first yield at a wet edge or sees rapid
 changes in water mass at nodes where pressure changed. The mass excludes the splitting buffer.
 The stress and flow updates supply the opening and relative water mass rates for
@@ -411,8 +419,9 @@ and `update_velocity()` applies the platen constraint before it returns.
 slant (a frame turned to each facet's normal), and each side
 can prescribe its components independently. On a moving mesh (`control.has_moving_mesh`) the
 node positions follow (C13-37), $\mathbf x_a^{t+\Delta t} = \mathbf x_a^t + \Delta t\,
-\mathbf u_a^{t+\Delta t}$ (`update_coordinate()`). The shape-function derivatives are
-computed from the coordinates where they are used.
+\mathbf u_a^{t+\Delta t}$ (`update_coordinate()`). The surface processes and
+the restore of the bottom (section 2.8) then move the boundary nodes. The shape-function
+derivatives are computed from the coordinates where they are used.
 
 With explicit finite-density flow, a predicted velocity moves the mesh.
 After flow and any surface exchange (sections 2.6 and 2.8), DES applies mixed stress
@@ -546,6 +555,35 @@ This exchange runs every physical step, independently of the marker checks.
 The [surface budget](../benchmarks/poromechanics/pore-storage.md#moving-meshes)
 gives the weights for a node shared by different materials.
 
+With `mesh.is_restoring_bottom_every_step`, the surface step also moves each bottom node by $d$ back to its
+plane $z=-H$, with $H$ = `mesh.zlength` (`restore_bottom_nodes()`), so rock crosses the bottom and
+the Winkler traction there is the compensation pressure. The node keeps its velocity, which is that
+of the rock. Its displacement reference (`coord0`) and its temperature become those of the rock now
+at the plane. Below rock that leaves ($d>0$) they come from the element above the node. With rock
+that enters ($d<0$) the reference moves by $d$ too, and the temperature stays. An insulated bottom
+takes the temperature that a remesh would give it (`legacy_bottom_temperature()`). The elements
+that touch the bottom (`correct_bottom_rock()`) keep their deviatoric stress and their materials.
+Their pressure follows their centroid, which moves by $d_c$,
+
+$$
+p \leftarrow p - \rho_e g\, d_c ,
+$$
+
+with the element density $\rho_e$ of the Winkler traction, which keeps the nodal forces of a
+lithostatic column in balance. Rock that enters dilutes the total and the plastic strain by the ratio
+of old to new volume. At each quality check, the markers of these elements are corrected with those
+of the surface: a marker below the plane is deleted, and the rock that entered gets markers of its
+element's main material at its element's marker density (`add_inflow_markers()`). Where rock leaves and
+then enters between two checks, the rock that enters is new for the markers too, as for the strain:
+each bottom node keeps the thickness of the rock that entered last,
+
+$$
+h \leftarrow \max(0,\, h - d) ,
+$$
+
+and the check replaces the markers in that layer. The averaged velocity and strain rate of a frame
+leave out the moves and the dilution by the restore.
+
 Every 10 steps, the phase changes convert the material of markers that cross a
 pressure–temperature reaction boundary (for example, oceanic crust to eclogite, or mantle to
 serpentinite, `mat.phase_change_option`), and the element composition is updated from them.
@@ -556,7 +594,8 @@ At each quality check the mesh is tested (`remesh_if_needed()`): the smallest el
 against `mesh.min_quality` (default 0.4), the smallest element volume against
 `mesh.smallest_size` times that of an equilateral element of side `mesh.resolution`, and, with `mesh.remeshing_option` 1 or 13, the
 distance of the bottom (and, for 13, the side walls) from their initial planes against
-`mesh.max_boundary_distortion` times `mesh.resolution`. A wall can pass that limit by up to one
+`mesh.max_boundary_distortion` times `mesh.resolution`. A bottom that section 2.8 restores in
+each step is always on its plane. A wall can pass that limit by up to one
 check interval of motion before it is restored. When a test fails, the boundaries are restored
 to their planes, nodes too close to a restored plane are deleted, and a new mesh is built, with
 Triangle or TetGen as in the 2013 paper or with MMG, which adapts the element size to a metric

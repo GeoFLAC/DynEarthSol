@@ -519,7 +519,7 @@ static void test_platen() {
     mass.assign(nn,1); flags.assign(nn,0);
     mass[0]=2;mass[last]=5;
     flags[0]=flags[last]=BOUNDZ1;
-    m->var.mass=&mass;m->var.bcflag=&flags;m->param.bc.vbc_z1=8;
+    m->var.mass=&mass;m->var.bcflag=&flags;m->var.bnodes[iboundz1]=new int_vec{0,last};m->param.bc.vbc_z1=8;
     for (int n=0;n<nn;++n)
         for (int d=0;d<NDIMS;++d) {
             m->vel[n][d]=n+d+1;
@@ -550,6 +550,7 @@ static void test_platen() {
             check("platen velocity projection is bitwise idempotent",
                   std::memcmp(&before,&after,sizeof(double))==0,1);
         }
+    delete m->var.bnodes[iboundz1];
     delete m;
 }
 
