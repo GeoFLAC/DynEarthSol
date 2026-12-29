@@ -2114,6 +2114,33 @@ def check_periodic_face_flux(exe, out, timeout, dt, density):
     return supplied
 
 
+def check_last_substep(exe, out, timeout):
+    # A short flux pulse bounds the first substep to about a third of the step; the second covers the
+    # rest. With this fixed_dt their sum rounds to just below the step in about a quarter of the steps.
+    # The nodes of this cell do not move, so the pore strain is the pressure change over the bulk
+    # modulus of the solid. A third substep would lose the change of its step.
+    folder = out/'last-substep'
+    folder.mkdir()
+    cfg = configuration()
+    steps, dt, initial = 20, .0613, 1e5
+    times = [(step + offset)*dt/YEAR2SEC for step in range(steps) for offset in (1e-4, 1e-4, .01, .01)]
+    ratios = [ratio for step in range(steps) for ratio in ((0, -1, -1, 0), (0, 1, 1, 0))[step % 2]]
+    cfg['sim'].update(max_steps=repr(steps), output_step_interval='1')
+    cfg['control'].update(fixed_dt=repr(dt), has_PT='false')
+    cfg['ic'].update(pore_pressure_option='2', pore_pressure_value=repr(initial))
+    cfg['bc'].update(hbc_x0='3', hbc_val_x0='1.7', num_hbc_period_x0=repr(len(times)),
+                     hbc_period_x0_time_in_yr=repr(times), hbc_period_x0_ratio=repr(ratios))
+    model = run_model(exe, folder, cfg, 'column', timeout=timeout)
+    assert len(model.frames) == steps + 1
+    bulk_modulus_s = float(cfg['mat']['bulk_modulus_s'].strip('[]'))
+    connectivity = model.read_field(model.frames[0], 'connectivity')
+    for frame in model.frames[1:]:
+        change = model.read_field(frame, 'pore pressure').ravel()[connectivity].mean(axis=1) - initial
+        strain = model.read_field(frame, 'pore strain').ravel()
+        np.testing.assert_allclose(strain*bulk_modulus_s, change, rtol=0, atol=1e-6)
+    print('PASS last-substep', flush=True)
+
+
 def check_well_balance(exe, out, timeout, dt, density):
     well_checks = []
     for name, rate in (('well-injection', 1e-5), ('well-extraction', -1e-5)):
@@ -2150,6 +2177,7 @@ def mass_checks(exe, out, timeout=600):
     dt, density = .01, 1000.
     well_checks = check_well_balance(exe, out, timeout, dt, density)
     supplied = check_periodic_face_flux(exe, out, timeout, dt, density)
+    check_last_substep(exe, out, timeout)
     return write_summary(out,dict(passed=True,cases=reports,wells=well_checks,
                                   face_period_mass_kg=supplied.tolist()))
 

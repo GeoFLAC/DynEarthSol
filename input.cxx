@@ -405,6 +405,15 @@ static void declare_parameters(opt::Registry &cfg,
          "On an unstructured mesh (meshing_elem_shape = 0), options 1 and 13 stop the run at a "
          "remesh (exit 42) when a top-surface node is within smallest_size^(1/NDIMS) * resolution "
          "of the restored bottom, or below it: the domain has necked through.\n")
+        ("mesh.is_restoring_bottom_every_step", opt::value<bool>(&p.mesh.is_restoring_bottom_every_step)->default_value(false),
+         "Put the bottom nodes back on z = -mesh.zlength in each step, not only at a remesh? Rock then crosses "
+         "the bottom, where without this the bottom moves until a remesh restores it. The rock that enters takes "
+         "the material, the deviatoric stress and the marker density of its element, and no plastic strain; "
+         "markers follow every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
+         "each step the temperature that a remesh gives it. Needs mesh.remeshing_option 1 or "
+         "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "
+         "elements; not available with hydraulic diffusion, the viscous rheology, an elastic foundation, "
+         "mesh.remesh_bottom_material or MPI.")
 
         ("mesh.conservative_plstrain_remap", opt::value<bool>(&p.mesh.conservative_plstrain_remap)->default_value(false),
          "Experimental overlap-weighted transfer of accumulated plastic strain as a cell average. "
@@ -2425,6 +2434,7 @@ static void check_mpi_support(const Param& p)
     const Feature features[] = {
         {"bc.vbc_z1 = 8", p.bc.vbc_z1 == 8},
         {"control.has_highpass_damping", p.control.has_highpass_damping},
+        {"mesh.is_restoring_bottom_every_step", p.mesh.is_restoring_bottom_every_step},
         {"bc.stress_bc_* = 4", std::find(std::begin(stress_bc), std::end(stress_bc), 4) != std::end(stress_bc)},
     };
     for (const Feature& feature : features) {
@@ -3335,6 +3345,28 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         free_supported_velocity(iboundz0, bc.has_winkler_foundation, "Winkler foundation",
                                 "bc.has_winkler_foundation");
         free_supported_velocity(iboundz1, bc.has_water_loading, "water loading", "bc.has_water_loading");
+
+        if (p.mesh.is_restoring_bottom_every_step) {
+            const struct { bool conflict; const char *needs; } conditions[] = {
+                {!bc.has_winkler_foundation, "bc.has_winkler_foundation = yes and gravity"},
+                {!p.control.has_moving_mesh, "control.has_moving_mesh = yes"},
+                {p.mesh.remeshing_option != 1 && p.mesh.remeshing_option != 13,
+                 "mesh.remeshing_option 1 or 13, which restore the bottom"},
+                // Its load, and the spring of the elastic foundation, act on a displaced bottom only.
+                {bc.winkler_delta_rho != 0, "bc.winkler_delta_rho = 0"},
+                {bc.has_elastic_foundation, "bc.has_elastic_foundation = no"},
+                // The remesh finds this inflow from a displaced bottom.
+                {p.mesh.remesh_bottom_material >= 0, "mesh.remesh_bottom_material = -1"},
+                // It takes the pressure from the total strain, which the incoming rock dilutes.
+                {vm.str("mat.rheology_type") == "viscous", "another mat.rheology_type than viscous"},
+                // The pore pressure and the pore volume of the rock that enters are not defined, and
+                // HydraulicStep::surface_exchange() would count that rock as sediment.
+                {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion = no"},
+            };
+            for (const auto &condition : conditions)
+                if (condition.conflict)
+                    die_error(EXIT_CONFIG_VALUE, "mesh.is_restoring_bottom_every_step needs ", condition.needs, ".");
+        }
 
         // A side-wall or z code that sets no component is refused: it left the side free
         // without the support code 0 gives.

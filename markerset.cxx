@@ -452,8 +452,6 @@ void MarkerSet::remap_marker(const Variables &var, const double *m_coord, \
 {
     const double *coord[NODES_PER_ELEM];
     double eta[NODES_PER_ELEM];
-    int_vec searched(var.nelem,0);
-    searched[e]=1;
     ConstConnAccessor conn = (*var.connectivity)[e];
 
 //    std::cout << "Try to remap in ";
@@ -463,8 +461,7 @@ void MarkerSet::remap_marker(const Variables &var, const double *m_coord, \
         const int* patch = var.support.patch(n);
         for (int pi = 0; pi < npatch; ++pi) {
             const int ee_v = patch[pi];
-            if (searched[ee_v]) continue;
-            searched[ee_v]=1;
+            if (ee_v == e) continue;
 
             ConstArrayIndirectAccessor coord = var.coord->view_const((*var.connectivity)[ee_v]);
 
@@ -1588,12 +1585,45 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 }
 
 
+void MarkerSet::replenish_boundary_markers(const Param& param, const Variables& var, const int_vec& elems,
+                                           int first, int last, const EMI_vec& emi)
+{
+    int_pair_vec unplenished_elems;
+    for (int i=first; i<last; i++) {
+        int e = elems[i];
+        int  nmarkers = (*var.markers_in_elem)[e].size();
+
+        if (nmarkers < param.markers.min_num_markers_in_element)
+            unplenished_elems.emplace_back(e, nmarkers);
+    }
+
+    switch (param.markers.replenishment_option) {
+    case 0:
+        replenish_markers_with_mattype_0(param, var, unplenished_elems, 3);
+        break;
+    case 1:
+        replenish_markers_with_mattype_from_cpdf(param, var, unplenished_elems, 3);
+        break;
+    case 2:
+        replenish_markers_with_mattype_from_nn(param, var, unplenished_elems, 3, true, emi);
+        break;
+    case 12:
+        replenish_markers_homogeneous_or_nn(param, var, unplenished_elems, 3, true, emi);
+        break;
+    default:
+        die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
+                  param.markers.replenishment_option);
+    }
+}
+
+
 void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var, const int_vec& elems,
                                         const double_vec& volume, const double_vec& dhacc,
                                         int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     const int n = elems.size();
+    const double plane = -param.mesh.zlength;   // of the restored bottom
     Barycentric_transformation bary(elems, *var.coord, *var.connectivity, volume);
 
     array_t coord0s(n*NODES_PER_ELEM, 0.);
@@ -1635,7 +1665,7 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
     }
 
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var,elems,coord0s,bary,markers_in_elem) firstprivate(n) reduction(+:nchange)
+    #pragma omp parallel for default(none) shared(var,elems,coord0s,bary,markers_in_elem) firstprivate(n,plane) reduction(+:nchange)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:nchange) async
     for (int i=0; i<n;i++) {
@@ -1644,16 +1674,28 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
         int nmarker = markers.size();
         for (int j=0; j<nmarker;j++) {
             int m = markers[j];
-            (*_tmp)[m] = 0.;
+            (*_tmp)[m] = 0.;    // 1: no longer in this element; 2: its rock has left the domain
             double m_coord[NDIMS], new_eta[NDIMS];
             for (int k=0; k<NDIMS; k++) {
                 m_coord[k] = 0.;
                 for (int l=0; l<NODES_PER_ELEM; l++)
                     m_coord[k] += (*_eta)[m][l] * coord0s[i*NODES_PER_ELEM+l][k];
             }
+            // A marker below the top of the rock that entered last is in rock that has left. The bottom
+            // nodes of the element give that top; where rock enters at one and leaves at another, it is
+            // slightly too high.
+            double above = 0;
+            for (int l=0; l<NODES_PER_ELEM; l++) {
+                const int n0 = (*var.connectivity)[e][l];
+                if (var.bottom_inflow && ((*var.bcflag)[n0] & BOUNDZ0))
+                    above += (*_eta)[m][l] * (m_coord[NDIMS-1] - plane - (*var.bottom_inflow)[n0]);
+            }
             // check if the marker is still in original element
             bary.transform(m_coord,i,new_eta);
-            if (bary.is_inside(new_eta)) {
+            if (above < 0) {
+                (*_tmp)[m] = 2.;
+                ++nchange;
+            } else if (bary.is_inside(new_eta)) {
                 set_eta(m, new_eta);
             } else {
                 ++(*_tmp)[m];
@@ -1691,10 +1733,10 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
                             m_coord[k] += (*_eta)[m][l] * coord0s[i*NODES_PER_ELEM+l][k];
                     }
 
-                    int inc, new_elem;
+                    int inc = 0, new_elem = e;
                     int mat = (*_mattype)[m];
-                    // find new element of the marker
-                    remap_marker(var,m_coord,e,new_elem,new_eta,inc);
+                    // find new element of the marker, unless its rock has left
+                    if ((*_tmp)[m] < 2.) remap_marker(var,m_coord,e,new_elem,new_eta,inc);
 
                     local_updates.emplace_back(m, e, new_elem, inc);
 
@@ -1746,41 +1788,8 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
         // delete recorded marker
         remove_markers(param, var, delete_marker, markers_in_elem);
 
-        int_pair_vec unplenished_elems;
-        for (int i=0; i<n; i++) {
-            int e = elems[i];
-            int  nmarkers = markers_in_elem[e].size();
-
-            if (nmarkers < param.markers.min_num_markers_in_element)
-                unplenished_elems.emplace_back(e, nmarkers);
-        }
-
-        // if (unplenished_elems.size() > 0) {
-        //     printf("replenish markers in %d elements.\n", (int)unplenished_elems.size());
-        //     for (int i=0; i<(int)unplenished_elems.size(); i++) {
-        //         int e = unplenished_elems[i].first;
-        //         int nmarkers = unplenished_elems[i].second;
-        //         printf("  Element %d has %d markers.\n", e, nmarkers);
-        //     }
-        // }
-
-        switch (param.markers.replenishment_option) {
-        case 0:
-            replenish_markers_with_mattype_0(param, var, unplenished_elems, 3);
-            break;
-        case 1:
-            replenish_markers_with_mattype_from_cpdf(param, var, unplenished_elems, 3);
-            break;
-        case 2:
-            replenish_markers_with_mattype_from_nn(param, var, unplenished_elems, 3, true, markers_in_elem_info);
-            break;
-        case 12:
-            replenish_markers_homogeneous_or_nn(param, var, unplenished_elems, 3, true, markers_in_elem_info);
-            break;
-        default:
-            die_error(EXIT_CONFIG_VALUE, "unknown markers.replenishment_option: ",
-                      param.markers.replenishment_option);
-        }
+        // The elements at a restored bottom come later (correct_boundary_markers).
+        replenish_boundary_markers(param, var, elems, 0, var.ntop_elems, markers_in_elem_info);
 
         // for (int i=0; i<var.ntop_elems; i++) {
         //     int e = (*var.top_elems)[i];
@@ -1795,6 +1804,75 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
         // }
     }
 
+}
+
+
+void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volume,
+                                   int_vec2D& elemmarkers, int_vec2D& markers_in_elem)
+{
+    PROFILE_RANGE_DETAIL(__FUNCTION__);
+    AMD_vec added;
+    for (const auto &[e, f] : *var.bfacets[iboundz0]) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        int nodes[NODES_PER_FACET];
+        double rise = 0;
+        for (int k = 0; k < NODES_PER_FACET; ++k) {
+            nodes[k] = conn[NODE_OF_FACET[f][k]];
+            rise += (*var.bottom_inflow)[nodes[k]] / NODES_PER_FACET;
+        }
+        if (rise <= 0) continue;
+        ConstArrayIndirectAccessor facet = var.coord->view_const(nodes);
+        const double entered = rise * compute_area_facet(facet);
+        const double share = entered / (NDIMS * volume[e]);     // of the element's height
+        if (!(share < 1))
+            die_error(EXIT_MESH_QUALITY, "Since the last mesh check, the rock that entered through the bottom "
+                      "filled the whole height of element ", e, ". Lower mesh.quality_check_step_interval or "
+                      "ic.isostasy_adjustment_time_in_yr.");
+
+        // The element narrows upward, and its markers fill the part above the new rock, which gets the
+        // same density. Part of the new rock is in the elements beside this one. The fraction of a
+        // marker becomes one with that probability, so no volume is carried over.
+        const double expected = markers_in_elem[e].size() * entered / (volume[e] * std::pow(1 - share, NDIMS));
+        std::mt19937 generator(e + var.steps);
+        std::uniform_real_distribution<double> uniform(0., 1.);
+        int count = static_cast<int>(expected);
+        if (uniform(generator) < expected - count) ++count;
+
+        const Barycentric_transformation bary(var.coord->view_const(conn), volume[e]);
+        for (int i = 0; i < count; ++i) {
+            // Uniform on the facet (normalized exponential weights) and over the thickness.
+            double weight[NODES_PER_FACET], sum = 0, point[NDIMS] = {}, eta[NDIMS];
+            for (double &w : weight) sum += w = -std::log(1. - uniform(generator));
+            for (int k = 0; k < NODES_PER_FACET; ++k)
+                for (int d = 0; d < NDIMS; ++d) point[d] += facet[k][d] * weight[k] / sum;
+            const double height = uniform(generator) * rise;
+            point[NDIMS-1] += height;
+
+            AppendMarkerData marker;
+            marker.elem = e;
+            bary.transform(point, 0, eta);
+            int found = bary.is_inside(eta);
+            if (!found) remap_marker(var, point, e, marker.elem, eta, found);
+            if (!found) {   // beyond a leaning side wall: back down to the facet
+                point[NDIMS-1] -= height;
+                bary.transform(point, 0, eta);
+            }
+            marker.eta[NDIMS] = 1;
+            for (int d = 0; d < NDIMS; ++d) {
+                marker.eta[d] = eta[d];
+                marker.eta[NDIMS] -= eta[d];
+            }
+            marker.mattype = dominant_material(var, e);
+            marker.genesis = 1;
+            added.push_back(marker);
+        }
+    }
+    append_markers(added);
+    const int first = _nmarkers - added.size();
+    for (std::size_t i = 0; i < added.size(); ++i) {
+        ++elemmarkers[added[i].elem][added[i].mattype];
+        markers_in_elem[added[i].elem].push_back(first + i);
+    }
 }
 
 

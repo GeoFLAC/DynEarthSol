@@ -36,6 +36,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - The derived output field `reference-pressure` writes the reference
   pressure of each element below the frame's surface; at the start, the one
   the initial stress starts from ([#210]).
+- Optional `mesh.is_restoring_bottom_every_step` (default no) puts a Winkler
+  bottom back on z = -`mesh.zlength` in every step: rock crosses the bottom,
+  which no longer drifts or causes a remesh. It needs `mesh.remeshing_option` 1
+  or 13 and is not available with hydraulic diffusion, the viscous rheology or
+  MPI ([#258]).
 - Optional high-pass mass damping (`control.has_highpass_damping`, default off)
   removes the strain-rate noise that slipping faults radiate in quasi-static
   runs. The damping rate is derived from the model unless set; the averaging
@@ -802,6 +807,24 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- With `ic.temperature_option = 3`, a fixed adiabatic boundary
+  (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
+  where the initial geotherm placed it. The start temperature changes at a
+  few boundary nodes ([#264]).
+- Finite-density flow no longer loses a part of the pore strain in steps whose
+  substeps add up to just below the step. The pressure changes in such
+  steps ([#264]).
+- **Breaking.** A run that cannot write a complete frame or `.info` row, as on
+  a full disk, stops with exit 21 instead of going on. `.info` lists only
+  complete frames ([#264]).
+- The motion of a rigid top plate (`bc.vbc_z1 = 8`) no longer depends on the
+  number of threads ([#264]).
+- GoSPL-coupled runs whose coupling interval changes, as in
+  `gospl_coupling_mode = steps`, now diffuse hillslopes over each interval;
+  before, every coupling diffused for the length of the first. The Docker
+  image takes gospl_extensions with the fix, and a source build needs a
+  gospl_extensions checkout from Dec 28, 2026 or later. Results of such runs
+  change ([#235]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
@@ -1237,7 +1260,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 - A 2D MMG remesh that folds the mesh above a bottom node snapped back to the
   bottom (exit 42) now lifts the interior nodes there and remeshes again; a
   remesh that does not fold is unchanged. This repair is temporary: the full
-  fix, `bc.has_winkler_bottom_restore`, comes in a later release ([#110]).
+  fix, `mesh.is_restoring_bottom_every_step`, comes in a later release
+  ([#110]).
 - `remeshing_option = 12` works with MMG remeshing in 2D; its first remesh used
   to scatter the mesh. With Triangle it deletes only the nodes cut off under
   the slanted x0 wall; it used to delete interior nodes too, coarsening the
@@ -1590,8 +1614,11 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#220]: https://github.com/GeoFLAC/DynEarthSol/pull/220
 [#221]: https://github.com/GeoFLAC/DynEarthSol/pull/221
 [#224]: https://github.com/GeoFLAC/DynEarthSol/pull/224
+[#235]: https://github.com/GeoFLAC/DynEarthSol/issues/235
 [#237]: https://github.com/GeoFLAC/DynEarthSol/pull/237
 [#239]: https://github.com/GeoFLAC/DynEarthSol/issues/239
 [#241]: https://github.com/GeoFLAC/DynEarthSol/pull/241
 [#242]: https://github.com/GeoFLAC/DynEarthSol/pull/242
+[#258]: https://github.com/GeoFLAC/DynEarthSol/pull/258
 [#259]: https://github.com/GeoFLAC/DynEarthSol/pull/259
+[#264]: https://github.com/GeoFLAC/DynEarthSol/pull/264

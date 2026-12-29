@@ -3269,6 +3269,27 @@ void create_top_elems(Variables& var)
 
 }
 
+void create_boundary_elems(const Param& param, Variables& var)
+{
+    MARK_CALL(var);
+    if (!param.mesh.is_restoring_bottom_every_step) return;
+    std::set<int> bottom;
+    for (int n : *var.bnodes[iboundz0])
+        bottom.insert(var.support.patch(n), var.support.patch(n) + var.support.size(n));
+    renew(var.boundary_elems, *var.top_elems);
+    for (int e : bottom) {
+        // The volume of such an element gives one growth for two moves.
+        if (std::binary_search(var.top_elems->begin(), var.top_elems->end(), e))
+            die_error(EXIT_MESH_QUALITY, "mesh.is_restoring_bottom_every_step needs at least two layers of "
+                      "elements: element ", e, " touches the top and the bottom.");
+        var.boundary_elems->push_back(e);
+    }
+    renew(var.bottom_strain_jump, bottom.size(), 0.);
+    renew(var.bottom_inflow, var.nnode, 0.);
+    var.nboundary_elems = var.boundary_elems->size();
+    var.nbottom_nodes = var.bnodes[iboundz0]->size();
+}
+
 // Inverse of elem_and_nodes, which the caller must have filled. Same two passes
 // as create_support(); lidx is left empty because only facet ids are read.
 static void create_support_surf(SurfaceInfo& surfinfo, int ntop, size_t etop)
