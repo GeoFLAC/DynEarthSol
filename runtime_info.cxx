@@ -690,6 +690,12 @@ double device_mem_used_dev_gib([[maybe_unused]] const DeviceInfo& dev)
     return 0;
 }
 
+const char* build_snapshot_block()
+{
+    return snapshot_sentinel;
+}
+
+
 BuildInfo probe_build_info()
 {
     BuildInfo b;

@@ -1,6 +1,11 @@
 #ifndef DYNEARTHSOL3D_BC_HPP
 #define DYNEARTHSOL3D_BC_HPP
 
+// OpenMP: a loop over fewer boundary nodes or elements than this runs on one thread, because
+// starting and joining the threads costs more than the loop. From timings of the 2D surface step
+// with 6 threads: 256 is slower than threading every loop at 150 top nodes with g++.
+const int min_threaded_loop = 128;
+
 bool is_on_boundary(const Variables &var, int node);
 void convert_bc_codes(Param &p);
 double find_max_vbc(const BC &bc);
@@ -44,11 +49,12 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 // Intersecting supports must leave the top nodes' vertical motion free.
 void apply_platen_velocity(const Param& param, const Variables& var, array_t& vel);
 void apply_platen_force(const Param& param, const Variables& var, array_t& force);
-// save_boundary_volumes(var, elems, *var.volume_old) goes before a boundary moves and
-// restore_boundary_volumes after correct_boundary_elements, which reads the saved volumes:
-// correct_boundaries and the MPI surface steps.
-void save_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume);
-void restore_boundary_volumes(const Variables& var, const int_vec& elems, double_vec& volume);
+// save_boundary_volumes(var, elems, n, *var.volume_old) goes before a boundary moves and
+// restore_boundary_volumes after the correction of its elements, which reads the saved volumes
+// (boundary_growth): correct_boundaries and the MPI surface steps. Both take the first n of elems.
+// Not with finite-density surface diffusion, where volume already holds the volume before the move.
+void save_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume);
+void restore_boundary_volumes(const Variables& var, const int_vec& elems, int n, double_vec& volume);
 void restore_surface_porosity(const Variables& var, const double_vec& surface_pores);
 void correct_boundary_elements(const Param& param, const Variables& var, const int_vec& elems, double_vec& volume,
                                tensor_t& stress, tensor_t& strain, tensor_t& strain_rate, double_vec& plstrain,
@@ -61,9 +67,9 @@ void correct_boundary_nodes(const Variables& var, array_t& coord);
 // surfinfo.max_surf_vel, which compute_dt reads: the largest surfinfo.dh over the time DH_TIME that
 // it covers. The speed of GoSPL's last coupling interval holds while DH_TIME is 0.
 void update_max_surface_speed(const Param& param, const Variables& var, double dh_time, SurfaceInfo& surfinfo);
-// For a remesh, which clears surfinfo.dhacc: corrects the markers first if it holds moves that they
-// have not seen. The mesh check of the same step has done that, unless the run restarts at a step that
-// was no mesh check in the frame's run.
+// For a remesh, which clears surfinfo.dhacc and bottom_inflow: corrects the markers first if these hold
+// moves that they have not seen. The mesh check of the same step has done that, unless the run restarts
+// at a step that was no mesh check in the frame's run.
 void correct_pending_markers(const Param& param, Variables& var);
 void surface_processes(const Param& param, const Variables& var, array_t& coord, tensor_t& stress, tensor_t& strain, \
                        tensor_t& strain_rate, double_vec& plstrain, double_vec& volume, \

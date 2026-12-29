@@ -48,7 +48,7 @@ struct MMGOutput {
 // trigger), hausd = mmg_hausd_factor x resolution; optim 0. Every node of a required element must
 // be required (asserted). At a node on a required edge (a required element's or req_edges) MMG
 // starts from the mean length of the required edges there, unless keep_metric marks the node
-// (apply_required_edge_size). out.seg holds boundary facets only (drop_unflagged_facets). Dies
+// (apply_required_edge_size). out.seg holds boundary facets only (keep_boundary_facets). Dies
 // with EXIT_MESH_MMG on any MMG failure, except MMG5_LOWFAILURE under tolerate_low_failure.
 void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out);
 
