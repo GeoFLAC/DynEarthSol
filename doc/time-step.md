@@ -609,6 +609,8 @@ coarsening. The criteria do not trigger a remesh.
 
 With `mesh.mmg_local_repair`, DES tries to restore quality using only free
 interior vertices when neither refinement nor coarsening is required.
+Boundary nodes, required edges, material contacts and cells with directional
+sizing stay fixed. Other patches remain eligible in the same mesh.
 It projects quality and volume deficits onto admissible vertex directions
 and revisits the cells touching each moved vertex. On failure MMG starts
 from the original input. Either route transfers the fields once.

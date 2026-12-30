@@ -2730,16 +2730,50 @@ ProjectionResult project_patch_constraints(const MMGOutput &out, const OutputSta
     return ProjectionResult::stalled;
 }
 
+// A physical shape correction must not undo directional sizing.
+bool directional_metric(const MMGInput &in, int n)
+{
+    const auto *m = in.metric_aniso + std::size_t(n)*NDIMS*(NDIMS+1)/2;
+    int k = 0;
+    for (int i=0; i<NDIMS; ++i)
+        for (int j=i; j<NDIMS; ++j)
+            if (m[k++] != (i == j ? m[0] : 0.)) return true;
+    return false;
+}
+
+void fix_reference_interfaces(OutputStars &stars, const int *reference)
+{
+    for (int n=0; n<int(stars.boundary.size()); ++n) {
+        const auto head = stars.first[n];
+        for (auto k=head; k<stars.next.size(); k=stars.next[k])
+            if (reference[k/NODES_PER_ELEM] != reference[head/NODES_PER_ELEM]) {
+                stars.boundary[n] = 1;
+                break;
+            }
+    }
+}
+
+void protect_input_vertices(const MMGInput &in, const Variables &var, OutputStars &stars)
+{
+    for (int n=0; n<in.nnode; ++n)
+        if ((in.required_node && in.required_node[n]) || (in.corner_node && in.corner_node[n]) ||
+            !single_material_star(var,n)) stars.boundary[n] = 1;
+    for (int k=0; k<2*in.n_req_edges; ++k) stars.boundary[in.req_edges[k]] = 1;
+    if (in.elem_ref) fix_reference_interfaces(stars,in.elem_ref);
+    if (!in.metric_aniso) return;
+    for (int n=0; n<in.nnode; ++n) {
+        if (!directional_metric(in,n)) continue;
+        for (auto k=stars.first[n]; k<stars.next.size(); k=stars.next[k]) {
+            const int *cell = in.conn + k/NODES_PER_ELEM*NODES_PER_ELEM;
+            for (int i=0; i<NODES_PER_ELEM; ++i) stars.boundary[cell[i]] = 1;
+        }
+    }
+}
+
 // Revisit the affected stars only. A rejected proposal never touches the input.
-bool repair_mesh_patches(const Mesh &mesh, MMGOutput &out, const int_vec &weak,
-                         const Variables *donor, const char *required)
+bool repair_mesh_patches(const Mesh &mesh, MMGOutput &out, const int_vec &weak, const OutputStars &stars)
 {
     const auto limits = repair_limits(mesh);
-    auto stars = build_vertex_stars(out);
-    if (donor) {
-        for (int n=0; n<out.nnode; ++n)
-            if ((required && required[n]) || !single_material_star(*donor,n)) stars.boundary[n] = 1;
-    }
     auto x = out.coord;
     const double target = limits.min_signed_measure*std::sqrt(mesh.mmg_remesh_defensive_tiny_ratio);
     auto result = project_patch_constraints(out,stars,x,weak,limits,target,true);
@@ -2766,8 +2800,7 @@ int_vec cells_below_mesh_limits(const Mesh &mesh, const double *x, const int *co
 
 bool try_local_mesh_repair(const Param &param, const Variables &var, const MMGInput &in, MMGOutput &out)
 {
-    if (in.metric_aniso || in.n_req_edges || in.elem_ref || in.corner_node ||
-        in.nnode != var.nnode || in.nelem != var.nelem) return false;
+    if (in.nnode != var.nnode || in.nelem != var.nelem) return false;
     const auto weak = cells_below_mesh_limits(param.mesh,in.coord,in.conn,in.nelem);
     if (weak.empty()) return false;
     MMGOutput trial;
@@ -2777,7 +2810,10 @@ bool try_local_mesh_repair(const Param &param, const Variables &var, const MMGIn
     trial.coord.assign(in.coord,in.coord+std::size_t(in.nnode)*NDIMS);
     trial.conn.assign(in.conn,in.conn+std::size_t(in.nelem)*NODES_PER_ELEM);
     trial.seg.assign(in.seg,in.seg+std::size_t(in.nseg)*NODES_PER_FACET);
-    if (!repair_mesh_patches(param.mesh,trial,weak,&var,in.required_node)) return false;
+    auto stars = build_vertex_stars(trial);
+    protect_input_vertices(in,var,stars);
+    if (!repair_mesh_patches(param.mesh,trial,weak,stars)) return false;
+    if (in.elem_ref) trial.elem_ref.assign(in.elem_ref,in.elem_ref+in.nelem);
     trial.segflag.assign(in.segflag,in.segflag+in.nseg);
     out = std::move(trial);
     if (param.mesh.meshing_verbosity >= 0)
