@@ -99,6 +99,7 @@ TESTS = [
 
     ('23', 'material remapping', 'python3 check_material_remap.py {exe} {out} --ndims {nd} --hydraulic'),
     ('23', 'conservative temperature remapping', 'python3 check_temperature_remap.py {exe} {exe} {out} --ndims {nd}'),
+    ('23', 'surface cosine decay', 'python3 check_surface_diffusivity.py {exe} {out}'),
     ('23', 'deposition', 'python3 check_material_surface.py {exe} {out} --ndims {nd}'),
     ('23', 'phase change', 'python3 check_material_phase_change.py {exe} {out} --ndims {nd}'),
     ('2', 'serpentinite above wet crust', 'python3 check_serpentinization.py {exe} {out}'),
