@@ -180,6 +180,19 @@ def check_dry_mass(exe, folder, dim, mixed=False):
                 heat_only_mass_error=(budget(heat_only,frame)[1]-initial[1])/initial[1])
 
 
+def check_hydraulic_mass_correction_rejected(exe, folder, dim):
+    """Reject the dry-only correction when hydraulic remapping owns the inventories."""
+    cfg = anomaly(dim)
+    cfg['sim'].update(modelname='invalid', max_steps='0')
+    cfg['control'].update(has_hydraulic_diffusion='true')
+    cfg['mesh'].update(conservative_temperature_remap='true', conservative_mass_remap='true')
+    rejected = run_des(exe, folder, 'invalid', cfg, check=False)
+    assert rejected.returncode == 11, rejected.stdout
+    assert ('hydraulic remapping already transfers water, solid mass and sensible heat together'
+            in rejected.stdout), rejected.stdout
+    return dict(exit_code=rejected.returncode)
+
+
 def check_local_heat(x, cells, old, base, corrected, mapped, untouched):
     quiet = (x[:, 0] > 3.6) & (x[:, 0] < 4.4)
     assert quiet.any() and untouched[quiet].all(), 'The quiet band must separate the repairs'
@@ -740,6 +753,8 @@ if __name__ == '__main__':
     for mixed in (False, True):
         case = 'dry-mixture' if mixed else 'dry-single'
         results[case] = check_dry_mass(args.candidate, args.output/case, args.ndims, mixed)
+    results['hydraulic-mass-correction-rejected'] = check_hydraulic_mass_correction_rejected(
+        args.candidate, args.output/'hydraulic-mass-correction-rejected', args.ndims)
     results['inlet-corner'] = check_inlet_corner(args.candidate, args.output/'inlet-corner', args.ndims)
     results['basal-locality'] = check_basal_locality(args.candidate, args.output/'basal-locality', args.ndims)
     results['fixed-temperature-profile'] = check_fixed_temperature_profile(
