@@ -1048,7 +1048,9 @@ def main():
                     top = f["segment"][...][(f["segflag"][...].ravel() & 32) != 0]
                     coord = f["coordinate"][...]
                     x = coord[np.unique(top), 0]
-                    diffusion = .5*np.diff(np.sort(x)).min()**2/control.getfloat("surface_diffusivity")
+                    # The 1D centered Laplacian has maximum rate 4*kappa/dx^2.
+                    dx = np.diff(np.sort(x)).min()
+                    diffusion = dx**2 / (4 * control.getfloat("surface_diffusivity"))
                     h = simplex_heights(coord, f["connectivity"][...]).min()
                     speed = max(f["max_vbc_val"][0], .5*f["max_surf_vel"][0])
                     wave = .5*h/(control.getfloat("inertial_scaling")*speed)
