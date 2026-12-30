@@ -1582,7 +1582,9 @@ namespace {
                 }
 #endif
                 const double old = first ? 0. : dh[i];
-                double conv = var.surfinfo.surf_diff * dt * slope / measure;
+                // Lump each projected facet equally among its vertices.
+                const double nodal_measure = measure / NODES_PER_FACET;
+                double conv = var.surfinfo.surf_diff * dt * slope / nodal_measure;
 #ifndef THREED
                 const double z = coord[n][1]+old;
                 if (z > var.surfinfo.base_level && conv > 0.)
@@ -1595,7 +1597,7 @@ namespace {
             }
         }
         #pragma acc wait
-        rate_bound = bound;
+        rate_bound = NODES_PER_FACET * bound;
         return peak;
     }
 
