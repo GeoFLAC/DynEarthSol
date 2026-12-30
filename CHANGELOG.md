@@ -845,7 +845,7 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
-- After remeshing, DES checks unresolved markers and interior nodes against the
+- After remeshing, DES checks unresolved markers and nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 
 - With `ic.temperature_option = 3`, a fixed adiabatic boundary
