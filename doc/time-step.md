@@ -170,17 +170,18 @@ smaller than $\min_e h_e\big/\!\left(5\sqrt{M_s/\rho}\right)$, the step that the
 floor of (5) allows.
 
 **Surface diffusion.** On a moving mesh the automatic limit is
-$\Delta t_{\rm surf}=h_s^2/(2\kappa_s)$. Here $h_s$ is the smallest horizontal
+$\Delta t_{\rm surf}=h_s^2/(2n_f\kappa_s)$. Here $h_s$ is the smallest horizontal
 spacing in the stored 2D profile or the minimum altitude of a projected top
 triangle in 3D. $\kappa_s$ includes the largest active erosion or deposition
 multiplier. A stationary mesh or zero diffusivity adds no limit.
 
 After mesh motion, each projected facet contributes its P1 gradient Gram
 matrix $D_f$ weighted by its length or area. DES divides the assembled rows by
-the incident measure. For a segment or triangle let
+the lumped nodal measure $m_i = \sum_{f\ni i}|f|/n_f$, where $n_f$ is
+2 for segments and 3 for triangles. The same normalization enters the bound
 
 $$
-B_f = \min\left(\operatorname{tr}D_f,\;2\max_i (D_f)_{ii}\right).
+B_f = n_f \min\left(\operatorname{tr}D_f,\;2\max_i (D_f)_{ii}\right).
 $$
 
 Both terms bound the largest eigenvalue. The first follows from positive
