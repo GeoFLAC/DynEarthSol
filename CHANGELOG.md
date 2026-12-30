@@ -29,10 +29,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - MPI supports a rigid top platen (`bc.vbc_z1 = 8`) across partition boundaries.
 - Force-balanced stress remapping now tests the force residual in the free directions, including shared platen motion.
 
-- `mesh.repair_after_mmg` checks shape and size after MMG on eligible dry, single-material, nonplastic meshes with an isotropic metric.
+- `mesh.repair_after_mmg` checks shape and size after MMG in every material model. Boundary nodes, sealed wetting fronts, material contacts and directionally sized regions stay fixed.
   Repair and optional minimum-altitude recovery (`mesh.mmg_recover_altitude`) use the same volume margin as the MMG retry check.
 
-- `mesh.mmg_local_repair` can repair isolated defects before MMG while preserving connectivity and material boundaries.
+- `mesh.mmg_local_repair` can repair isolated defects before MMG while preserving connectivity, material boundaries and directionally sized cells.
   The remesh summary reports `New mesh (local repair)` when this succeeds without MMG.
 
 - `mesh.conservative_mass_remap` lets dry mixtures conserve solid mass and sensible heat together during remeshing.
