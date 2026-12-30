@@ -30,6 +30,15 @@ struct YieldProjection {
 // unchanged.
 double project_to_yield(const MatProps::Strength &st, double *s, double *syy,
                         YieldProjection *lin = nullptr);
+// Shift a total-stress yield law by the pore-pressure contribution used by
+// the constitutive stress update.
+#pragma acc routine seq
+inline void apply_pore_pressure_to_strength(MatProps::Strength &strength, double pore_pressure)
+{
+    if (pore_pressure == 0) return;
+    strength.amc -= (strength.anphi - 1) * pore_pressure;
+    strength.ten_max -= pore_pressure;
+}
 // Replaces the stress change h (with hyy as for project_to_yield) by its image under the
 // derivative of the projection recorded in lin. The derivative is symmetric in the Frobenius
 // inner product, with eigenvalues in [0, 1].
