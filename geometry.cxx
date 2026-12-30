@@ -2492,7 +2492,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
 
     // On the current projection this limits the Euler diffusion number to one.
     const double dt_surface = surface_diffusivity > 0
-        ? 0.5 * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
+        ? (0.5 / NODES_PER_FACET) * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
     // The step is the smallest of the limits, times dt_fraction.
     // The single-rate estimate uses max D and the minimum mesh altitude.
     double dt_hydro_global = std::numeric_limits<double>::max();
