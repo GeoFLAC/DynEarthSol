@@ -146,6 +146,8 @@ def check_dry_mass(exe, folder, dim, mixed=False, local=False):
     cfg['mesh'].update(min_quality='.4' if mixed else '.48', smallest_size='.01')
 
     if local:
+        # Wall sizing must not disable an unrelated interior repair.
+        cfg['mesh'].update(remeshing_option='13', mmg_aniso_wall_ratio='2')
         cfg['mesh'].update(mmg_local_repair='yes', mmg_refinement_criteria='[plastic-strain]',
                            mmg_remesh_size_recovery_ratio='0', min_quality='.4')
 
