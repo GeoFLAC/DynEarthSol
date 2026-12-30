@@ -3005,12 +3005,7 @@ static void points_to_new_mesh(const Mesh &mesh, int npoints, const double *poin
 #endif
 
     if (nelem <= 0) {
-#ifdef THREED
-        std::cerr << "Error: tetrahedralization failed\n";
-#else
-        std::cerr << "Error: triangulation failed\n";
-#endif
-        die(EXIT_MESH_TETGEN);
+        die_error(EXIT_MESH_TETGEN, NDIMS == 3 ? "tetrahedralization failed" : "triangulation failed");
     }
 
 }

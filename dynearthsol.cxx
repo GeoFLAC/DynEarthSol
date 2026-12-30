@@ -1686,6 +1686,7 @@ int main(int argc, const char* argv[])
 #else
     get_input_parameters(argv[1], param, records);
 #endif
+    RunManifest run_manifest;   // outside the try block: the catch below ends in die(), which writes to it
     try {
 
     const BuildInfo build = probe_build_info();
@@ -1705,7 +1706,6 @@ int main(int argc, const char* argv[])
         std::cerr << "Error: this is an OpenACC (GPU) build and no usable device was "
                      "found; check CUDA_VISIBLE_DEVICES and ACC_DEVICE_TYPE, or run a "
                      "CPU build\n";
-        write_manifest(param, manifest, true);
         die(EXIT_RUNTIME_RESOURCE);
     }
 
@@ -1724,7 +1724,7 @@ int main(int argc, const char* argv[])
 #endif
     init_var(param, var);
 
-    var.output = new Output(param, records, build, cpu, dev, manifest, var.func_time.start_time,
+    var.output = new Output(param, records, build, cpu, dev, var.func_time.start_time,
                   (param.sim.is_restarting) ? param.sim.restarting_from_frame : 0);
 
     MonitorCheckpoint monitor_checkpoint_state;  // filled by restart()
@@ -1744,11 +1744,15 @@ int main(int argc, const char* argv[])
     // The real run starts here. The setup above writes no file, so a failed one leaves the
     // output of an earlier run as it is.
     create_output_directory(param.sim.modelname);
+    start_manifest(run_manifest, param, manifest, var);
     var.output->start_run();
 
+    bool adjusted = false;
     if (! param.sim.is_restarting) {
-        if (param.ic.isostasy_adjustment_time_in_yr > 0)
+        if (param.ic.isostasy_adjustment_time_in_yr > 0) {
             isostasy_adjustment(param, var);
+            adjusted = true;
+        }
 
         // Option 13: record the inflow walls' columns (detect_side_profile) after mesh and markers
         // exist and before the initial checkpoint. A restart reads the checkpointed ones instead.
@@ -1777,10 +1781,7 @@ int main(int argc, const char* argv[])
         
         // Step 1: Initialize Python/gospl_extensions (needed for generate_mesh)
         if (!var.gospl_driver->init_python()) {
-            std::cerr << "Failed to initialize Python for GoSPL" << std::endl;
-            delete var.gospl_driver;
-            var.gospl_driver = nullptr;
-            return -1;
+            die(EXIT_RUNTIME_GOSPL, "failed to initialize Python for GoSPL");
         }
         
         // Step 2: Generate GoSPL mesh from DynEarthSol surface nodes (or reuse existing on restart)
@@ -1838,11 +1839,8 @@ int main(int argc, const char* argv[])
                 std::cout << "GoSPL coupling mode: every " << var.gospl_driver->coupling_frequency << " step(s)"
                           << (var.gospl_driver->velocity_coupling ? " [velocity coupling enabled]" : "") << std::endl;
         } else {
-            std::cerr << "Failed to initialize GoSPL driver with config: " 
-                      << param.control.surface_process_gospl_config_file << std::endl;
-            delete var.gospl_driver;
-            var.gospl_driver = nullptr;
-            return -1;
+            die_error(EXIT_RUNTIME_GOSPL, "failed to initialize the GoSPL driver with config ",
+                      param.control.surface_process_gospl_config_file);
         }
     }
 #endif
@@ -1858,6 +1856,7 @@ int main(int argc, const char* argv[])
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_initial_equilibrium_pt(param, var));
             var.last_step_dt = var.dt;
+            adjusted = true;
         }
     }
     var.initial_equilibrium_done = true;
@@ -1877,8 +1876,11 @@ int main(int argc, const char* argv[])
 
     // Before the frame: the frame holds the monitor point state.
     monitor_initialize(param, var, monitor_checkpoint_state);
+    if (adjusted) end_stage(run_manifest, "first_frame");
+    else skip_stage(run_manifest, "first_frame");
     // A restart rewrites the frame it read.
     var.output->write_exact(var, var.checkpoint_stage);
+    end_stage(run_manifest, "time_loop");
 
     if (!var.output_schedule_restored) {
         var.output_start_time = var.reference_frame_time;
@@ -2118,6 +2120,7 @@ int main(int argc, const char* argv[])
 
     }
 
+    end_stage(run_manifest, "");
     heat_report.warn(var.steps);
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
@@ -2200,7 +2203,7 @@ int main(int argc, const char* argv[])
 #endif
     }
 
-    write_manifest_end(param, manifest, var, steps_taken,
+    write_manifest_end(run_manifest, param, steps_taken,
                        duration_ns, init_time, computation_time, peak_rss_gib);
 #ifdef USEMPI
     mpi->report();

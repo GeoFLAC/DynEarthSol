@@ -551,7 +551,8 @@ def process_vtkhdf_update(args):
 
 def read_run_records(modelname):
     '''[runtime.model] records of modelname.manifest, oldest first ([] without one).
-    Each restart appends one; one after the "could not start" seam wrote no frames.'''
+    Each restart appends one. Left out: a run that wrote no frame, whose [runtime.stages] lacks
+    "first_frame = passed", or whose record of an earlier build follows a "could not start" seam.'''
     records, rec, failed = [], None, False
     if not os.path.isfile(modelname + '.manifest'):
         return records
@@ -567,10 +568,13 @@ def read_run_records(modelname):
                     if not failed:
                         records.append(rec)
                     failed = False
+                elif line.strip() == '[runtime.stages]' and records:
+                    rec = records[-1]
+                    rec['first_frame'] = ''
             elif rec is not None and '=' in line:
                 key, value = line.split('=', 1)
                 rec[key.strip()] = value.strip()
-    return records
+    return [r for r in records if r.get('first_frame', 'passed') == 'passed']
 
 
 def restart_origin(modelname):

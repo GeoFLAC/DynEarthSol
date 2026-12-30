@@ -80,7 +80,7 @@ void create_output_directory(const std::string& modelname)
 }
 
 Output::Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
-               const DeviceInfo& dev, const Manifest& manifest, int64_t start_time,
+               const DeviceInfo& dev, int64_t start_time,
                int start_frame) :
     modelname(param.sim.modelname),
     param_(param),
@@ -92,7 +92,6 @@ Output::Output(const Param& param, const RunRecords& records, const BuildInfo& b
     build(build),
     cpu(cpu),
     dev(dev),
-    manifest(manifest),
     peak_rss_gib(0),
     start_time(start_time),
     average_interval(param.mesh.quality_check_step_interval),
@@ -132,10 +131,6 @@ void Output::write_info(const Variables& var, double dt)
 
     std::string filename(modelname + ".info");
 
-    // The record goes out with the first .info row, so .manifest and .info change together.
-    if (frame == start_frame_)
-        write_manifest(param_, manifest);
-
     // On the first output of a restart, back up the old .info and rewrite
     // it with only the rows for frames before start_frame_, so there are no
     // duplicate or stale entries when the new frame row is appended.
@@ -170,10 +165,7 @@ void Output::write_info(const Variables& var, double dt)
     }
 
     if (std::fputs(buffer, f) == EOF) {
-        std::cerr << "Error: failed writing to file '" << filename << "'\n";
-        std::cerr << "\tbuffer written:\n";
-        std::cerr << buffer << '\n';
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "failed writing to file '", filename, "'\n\tbuffer written:\n", buffer);
     }
 
     // The row is smaller than the buffer, so a full disk shows only here.

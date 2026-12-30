@@ -51,7 +51,6 @@ private:
     const BuildInfo build;
     const CpuInfo cpu;
     const DeviceInfo dev;
-    const Manifest manifest;
     // The running peak rss (sample_rss_gib). Per process: a restart leg starts its own, and
     // the legs chain through restart_from.
     double peak_rss_gib;
@@ -107,7 +106,7 @@ private:
 
 public:
     Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
-           const DeviceInfo& dev, const Manifest& manifest, int64_t start_time,
+           const DeviceInfo& dev, int64_t start_time,
            int start_frame);
     ~Output();
     void write(Variables& var);
@@ -116,7 +115,7 @@ public:
     // The frame of a fatal error, once the run started: the setup must not touch the frames of an
     // earlier run. The checks after the frame, which name the bad field, always run.
     void write_exact_error(const Variables& var);
-    // The setup is complete and the real run starts.
+    // The real run starts (start_manifest()).
     void start_run() { run_started_ = true; }
     void average_fields(Variables& var);
     // A restart: holds the averaged fields of the frame bin, if it has all of them.

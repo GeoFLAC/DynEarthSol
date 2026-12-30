@@ -45,6 +45,7 @@
 #include <mmg/common/mmgversion.h>
 #include "binaryio.hpp"
 #include "constants.hpp"
+#include "utils.hpp"
 
 namespace {
 
@@ -229,11 +230,16 @@ void add_section(Manifest& m, const std::string& name, const Fields& fs)
     m.push_back(sec);
 }
 
+void write_fields(std::FILE* f, const Fields& fs)
+{
+    for (const Field& field : fs)
+        std::fprintf(f, "%s = %s\n", field.first.c_str(), field.second.c_str());
+}
+
 void write_section(std::FILE* f, const std::string& section, const Fields& fs)
 {
     std::fprintf(f, "[%s]\n", section.c_str());
-    for (std::size_t i = 0; i < fs.size(); ++i)
-        std::fprintf(f, "%s = %s\n", fs[i].first.c_str(), fs[i].second.c_str());
+    write_fields(f, fs);
     std::fprintf(f, "\n");
 }
 
@@ -930,39 +936,134 @@ static void write_record(std::FILE* f, const Manifest& manifest)
 #endif
 }
 
-void write_manifest(const Param& param, const Manifest& manifest, bool keep_existing)
+namespace {
+
+// The start record and the open checklist, to which append_stage() adds.
+void write_start(std::FILE* f, const RunManifest& run)
 {
-    const std::string filename(param.sim.modelname + ".manifest");
-
-    // A fresh run truncates, like .info; a restart, or a run about to fail, appends: it
-    // replaces no frames, so it must not replace their record.
-    const bool append = param.sim.is_restarting || keep_existing;
-    std::FILE* f = open_manifest(filename, append ? "a" : "w", "run provenance");
-    if (f == nullptr) return;
-
-    // A seam between records, but none before the first (a restart into a new directory).
-    std::fseek(f, 0, SEEK_END);
-    if (append && std::ftell(f) > 0)
-        std::fprintf(f, keep_existing
-                        ? "# ---- a run that could not start follows ----\n\n"
-                        : "# ---- restart: another record follows ----\n\n");
-
-    write_record(f, manifest);
-
-    close_manifest(f, filename);
+    write_record(f, run.start);
+    std::fprintf(f, "\n[runtime.stages]\n");
+    write_fields(f, run.stages);
 }
 
-void write_manifest_end(const Param& param, const Manifest& manifest, const Variables& var,
+// Opens the file to append; null if it cannot. A file that was deleted or emptied during the run
+// first gets the start record and run.stages again.
+std::FILE* reopen_manifest(const RunManifest& run, const char* lost)
+{
+    std::FILE* f = open_manifest(run.filename, "a", lost);
+    if (f == nullptr) return f;
+    std::fseek(f, 0, SEEK_END);
+    if (std::ftell(f) == 0) {
+        std::fprintf(f, "# ---- the manifest went missing during the run: record rewritten ----\n\n");
+        write_start(f, run);
+    }
+    return f;
+}
+
+void add_stage_time(Fields& fs, const std::string& stage, int64_t ns)
+{
+    add(fs, stage + "_time_sec", format_double("%.3f", ns * 1e-9));
+}
+
+// Ends the stage that runs. ran: it had something to do, so its time counts.
+void append_stage(RunManifest& run, const char* result, bool ran = true)
+{
+    const int64_t now = get_nanoseconds();
+    Fields line;
+    add(line, run.stage, result);
+    // output_time in [runtime.end] covers the first frame.
+    if (ran && run.stage != "first_frame") add_stage_time(line, run.stage, now - run.stage_start);
+
+    if (std::FILE* f = reopen_manifest(run, "the end of a stage")) {
+        write_fields(f, line);
+        close_manifest(f, run.filename);
+    }
+    run.stages.insert(run.stages.end(), line.begin(), line.end());
+    run.stage_start = now;
+}
+
+void append_end(const RunManifest& run, const Fields& end)
+{
+    std::FILE* f = reopen_manifest(run, "run end");
+    if (f == nullptr) return;
+    std::fprintf(f, "\n");
+    write_section(f, "runtime.end", end);
+    close_manifest(f, run.filename);
+}
+
+// The first fields of [runtime.end], in the order that the grep in doc/provenance.md needs.
+Fields begin_end(const char* stopped_by, int64_t wall_ns)
+{
+    Fields end;
+    add(end, "end_time", local_now());
+    add(end, "stopped_by", stopped_by);
+    add_duration(end, "wall_time", wall_ns * 1e-9);
+    return end;
+}
+
+void record_failed_run(RunManifest& run, ExitCode code, const std::string& msg)
+{
+    if (!run.stage.empty()) append_stage(run, "failed");
+    Fields end = begin_end("error", get_nanoseconds() - run.var->func_time.start_time);
+    add(end, "exit_code", std::to_string(int(code)));
+    add(end, "exit_category", exit_category(code));
+    if (!msg.empty()) {
+        std::string line;   // msg on one line, each run of white space as one blank
+        std::istringstream words(msg);
+        for (std::string word; words >> word; ) line += (line.empty() ? "" : " ") + word;
+        add(end, "message", line);
+    }
+    add(end, "last_step", std::to_string(run.var->steps));
+    append_end(run, end);
+}
+
+} // namespace
+
+void start_manifest(RunManifest& run, const Param& param, const Manifest& manifest,
+                    const Variables& var)
+{
+    run.filename = param.sim.modelname + ".manifest";
+    run.start = manifest;
+    run.var = &var;
+    run.stage_start = get_nanoseconds();
+    add(run.stages, "input", "passed");
+    add(run.stages, "setup", "passed");
+    add_stage_time(run.stages, "setup", run.stage_start - var.func_time.start_time);
+    run.stage = "adjust";
+    set_failure_recorder([&run](ExitCode code, const std::string& msg) { record_failed_run(run, code, msg); });
+
+    // A fresh run starts the file over; a restart appends, as earlier frames stay.
+    std::FILE* f = open_manifest(run.filename, param.sim.is_restarting ? "a" : "w", "run provenance");
+    if (f == nullptr) return;
+    std::fseek(f, 0, SEEK_END);
+    if (std::ftell(f) > 0)
+        std::fprintf(f, "# ---- restart: another record follows ----\n\n");
+    write_start(f, run);
+    close_manifest(f, run.filename);
+}
+
+void end_stage(RunManifest& run, const char* next)
+{
+    append_stage(run, "passed");
+    run.stage = next;
+}
+
+void skip_stage(RunManifest& run, const char* next)
+{
+    append_stage(run, "skipped", false);
+    run.stage = next;
+}
+
+void write_manifest_end(RunManifest& run, const Param& param,
                         int steps_this_run, int64_t wall_ns, int64_t init_ns,
                         int64_t compute_ns, double peak_rss_gib)
 {
+    const Variables& var = *run.var;
+    set_failure_recorder(nullptr);
     // What a reader asks first leads: did it finish and why, how long, how far, what it
     // cost; then where the time went, each phase as time, count and average.
-    Fields end;
-    add(end, "end_time", local_now());
-    // Which of the time loop's two exits fired; max_steps when both did.
-    add(end, "stopped_by", var.steps >= param.sim.max_steps ? "max_steps" : "max_time_in_yr");
-    add_duration(end, "wall_time", wall_ns * 1e-9);
+    // stopped_by: which of the time loop's two exits fired; max_steps when both did.
+    Fields end = begin_end(var.steps >= param.sim.max_steps ? "max_steps" : "max_time_in_yr", wall_ns);
     add(end, "last_step", std::to_string(var.steps));
     // Below last_step only on a restart, which resumes the step count.
     add(end, "steps_this_run", std::to_string(steps_this_run));
@@ -1009,21 +1110,7 @@ void write_manifest_end(const Param& param, const Manifest& manifest, const Vari
             format_double("%.6g", var.func_time.surface_time * 1e-9 / var.nsurface));
     }
 
-    // Appended to this run's record: after its start sections, before any restart's seam.
-    const std::string filename(param.sim.modelname + ".manifest");
-    std::FILE* f = open_manifest(filename, "a", "run end");
-    if (f == nullptr) return;
-    // The start record exists only in this file: one deleted or emptied during the run
-    // gets it back from memory, so the end never stands alone.
-    std::fseek(f, 0, SEEK_END);
-    if (std::ftell(f) == 0) {
-        std::fprintf(f, "# ---- the manifest went missing during the run: record rewritten"
-                        " at its end ----\n\n");
-        write_record(f, manifest);
-    }
-    std::fprintf(f, "\n");
-    write_section(f, "runtime.end", end);
-    close_manifest(f, filename);
+    append_end(run, end);
 }
 
 DeviceInfo init_offload_device()

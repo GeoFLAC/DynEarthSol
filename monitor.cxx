@@ -67,9 +67,7 @@ void monitor_csv_restart_error(const std::string& filename,
 void monitor_csv_io_error(const std::string& filename, const char* operation,
                           ExitCode code)
 {
-    std::cerr << "Error: cannot " << operation << " monitor file '"
-              << filename << "'.\n";
-    die(code);
+    die_error(code, "cannot ", operation, " monitor file '", filename, "'.");
 }
 
 inline const char* axis_name(const int d)
