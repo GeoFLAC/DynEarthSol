@@ -9,7 +9,8 @@ file stays byte for byte, and only <file>.part is incomplete. The Python readers
 
 <model>.manifest: a run whose input or setup fails writes no file. A real run writes its start
 record before the adjustment; [runtime.stages] then lists each stage that ended, as passed, failed
-or skipped, and [runtime.end] gives the error of a failed run. A killed run has no [runtime.end].
+or skipped, and [runtime.end] gives the error of a failed run. A killed run has no [runtime.end];
+its record names the process and the Slurm or PBS job.
 2vtk.py does not count a run without a frame. The run creates the directory of sim.modelname, or
 stops before the adjustment.
 """
@@ -198,7 +199,8 @@ def check_adjustment(exe, out):
     folder = out / 'killed'
     write_case(folder, ISOSTASY)
     with (folder / 'run.log').open('w') as log:
-        process = subprocess.Popen([str(exe), 'run.cfg'], cwd=folder, stdout=log, stderr=subprocess.STDOUT)
+        process = subprocess.Popen([str(exe), 'run.cfg'], cwd=folder, stdout=log, stderr=subprocess.STDOUT,
+                                   env=dict(os.environ, SLURM_JOB_ID='4711', PBS_JOBID='12.server'))
     try:
         for _ in range(300):
             if (folder / 'run.manifest').is_file() and 'setup_time_sec' in (folder / 'run.manifest').read_text():
@@ -210,6 +212,9 @@ def check_adjustment(exe, out):
         process.wait()
     [record] = records(folder)
     assert stages(record) == SETUP and 'runtime.end' not in record, record
+    assert record['runtime.model']['pid'] == str(process.pid), record
+    env = record['runtime.env']
+    assert (env['SLURM_JOB_ID'], env['PBS_JOBID']) == ('4711', '12.server'), record
 
 
 def check_readers(exe, out):

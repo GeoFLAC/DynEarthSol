@@ -42,12 +42,12 @@ The manifest uses the cfg format, with these sections in this order:
 
 | Section | What it holds |
 |---|---|
-| `[runtime.model]` | the model name, the start time, and on a restart the model and frame it read |
+| `[runtime.model]` | the model name, the start time, the process ID (`pid`, of rank zero under MPI), and on a restart the model and frame it read |
 | `[runtime.host]` | the OS, the user@host running it, the CPU and its cores, the memory |
 | `[runtime.device]` | `kernel` (`CPU` or `GPU`) and `knn` (`kdtree` or `lbvh`), the neighbour search of the remesh; on a GPU run, the device, its driver and memory |
 | `[runtime.threads]` | whether OpenMP is on, the team size, and the wait policy |
 | `[runtime.mpi]` | MPI builds only: ranks, nodes, ranks per node, threads per rank, the MPI thread level and the MPI library |
-| `[runtime.env]` | the thread and device variables that are set, DES's own macOS default included |
+| `[runtime.env]` | the thread and device variables that are set, DES's own macOS default included, and the job ID of Slurm or PBS |
 | `[build.*]` | the executable's `build.snapshot` block, and `exe_mtime`, the file's own mtime |
 | `build.code-changes` | under `snapshot_diff=1` the diff, else a line saying it was not embedded |
 | `[runtime.stages]` | which stages the run completed; see below |
@@ -128,7 +128,9 @@ What a failure in each stage leaves, and what to do:
 
 `[runtime.end]` closes the record when the time loop ends or an error stops the run. The run of
 a record without it was killed, crashed or is still running. An error on an MPI rank other than zero
-also leaves none.
+also leaves none. `kill -0 <pid>` on the host of `runner` tells whether the process still exists; a
+system can give the `pid` of a dead run to another process. In a job, `sacct -j <SLURM_JOB_ID>` or
+`qstat -xf <PBS_JOBID>` tells how the job ended.
 
 Its first three fields are `end_time`, `stopped_by` (`max_steps`, `max_time_in_yr` or `error`) and
 `wall_time`, so this shows how every run of a sweep ended and how long it took:

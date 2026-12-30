@@ -807,6 +807,8 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
         add(run, "restart_from_frame", std::to_string(param.sim.restarting_from_frame));
     }
     add(run, "start_time", local_now());
+    // Tells on its host whether a run without [runtime.end] is still alive.
+    add(run, "pid", std::to_string(getpid()));
     add_section(m, "runtime.model", run);
 
     Fields host;
@@ -867,6 +869,7 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
     const char* const env_names[] = {
         "OMP_NUM_THREADS", "OMP_THREAD_LIMIT", "OMP_DYNAMIC", "OMP_PROC_BIND",
         "OMP_PLACES", "OMP_WAIT_POLICY", "KMP_BLOCKTIME",
+        "SLURM_JOB_ID", "PBS_JOBID",   // how a killed run ended, from the scheduler
     };
     // Device selection, on an ACC build only: elsewhere these steer nothing.
     const char* const acc_env_names[] = {
