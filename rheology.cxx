@@ -401,10 +401,10 @@ static void compute_slip_rate2(ConstTensorAccessor s, double& vx, double& vz, do
     }
 
     // Compute shear direction (rotated 45° from principal stress direction)
-    double theta_shear = 0.5 * atan2(sin2t, cos2t);
+    double theta_shear = 0.5 * portable::atan2(sin2t, cos2t);
     double shear_dir[2];
-    shear_dir[0] = cos(theta_shear + M_PI_4); // Shear direction X-component
-    shear_dir[1] = sin(theta_shear + M_PI_4); // Shear direction Z-component
+    shear_dir[0] = portable::cos(theta_shear + M_PI_4); // Shear direction X-component
+    shear_dir[1] = portable::sin(theta_shear + M_PI_4); // Shear direction Z-component
 
     slip_rate = std::abs(vx * shear_dir[0] + vz * shear_dir[1]);
 }
@@ -2332,7 +2332,7 @@ static DilationResponse dilation_response(const Param& param, const Variables& v
         }
         // S -> 0 at first contact gives 1/x. At zero conductance the
         // undrained limit is 1/S. The doubly zero case was excluded above.
-        const double response = S == 0 ? 1/x : x > 0 ? -std::expm1(-x/S)/x : 1/S;
+        const double response = S == 0 ? 1/x : x > 0 ? -portable::expm1(-x/S)/x : 1/S;
         r.inflow_stress_increment += coupling*response*supply/NODES_PER_ELEM;
         r.stress_per_unit_dilation += coupling*coupling*response/NODES_PER_ELEM;
     }

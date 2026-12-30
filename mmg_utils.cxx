@@ -127,9 +127,9 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     // The size band of the contract (mmg_utils.hpp); validate_parameters caps the ratio so that
     // hmin < hmax.
     const double res   = mesh.resolution;
-    const double hmax  = std::pow(mesh.largest_size,  1.0 / NDIMS) * res;
-    const double hmin  = std::pow(mesh.smallest_size, 1.0 / NDIMS) * res
-                         * std::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
+    const double hmax  = portable::pow(mesh.largest_size,  1.0 / NDIMS) * res;
+    const double hmin  = portable::pow(mesh.smallest_size, 1.0 / NDIMS) * res
+                         * portable::pow(mesh.mmg_remesh_defensive_tiny_ratio, 1.0 / NDIMS);
     const double hausd = mesh.mmg_hausd_factor * res;
 
     // The contract: a required element's nodes are required.

@@ -926,7 +926,7 @@ static void apply_highpass_damping(const Variables& var, array_t& force)
 {
     if (!var.vel_highpass_mean) return;
     const double dt = var.dt;
-    const double cf = -std::expm1(-var.highpass_rate * dt) / dt;
+    const double cf = -portable::expm1(-var.highpass_rate * dt) / dt;
     const array_t& vm = *var.vel_highpass_mean;
     if ((int)vm.size() != var.nnode)
         die(EXIT_INTERNAL_ASSERT, "vel_highpass_mean is not sized to the mesh; remeshing must interpolate it.");
@@ -948,7 +948,7 @@ void update_highpass_mean(Variables& var)
 {
     MARK_CALL(var);
     if (!var.vel_highpass_mean) return;
-    const double w = -std::expm1(-var.dt / var.highpass_averaging_time);
+    const double w = -portable::expm1(-var.dt / var.highpass_averaging_time);
     array_t& vm = *var.vel_highpass_mean;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vm) firstprivate(w)

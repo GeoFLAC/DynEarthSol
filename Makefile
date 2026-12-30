@@ -715,6 +715,7 @@ INCS =	\
 	runtime_info.hpp \
 	sortindex.hpp \
 	unsaturated.hpp \
+	portable_math.hpp \
 	utils.hpp
 
 ifeq ($(usegospl), 1)

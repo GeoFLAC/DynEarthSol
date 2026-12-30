@@ -183,7 +183,7 @@ static inline double tan_safe(const double_vec& tan_table, const double x) {
 #ifdef NPROF
     return tan_lookup(tan_table, x);
 #else
-    return std::tan(x);
+    return portable::tan(x);
 #endif
 }
 
@@ -192,7 +192,7 @@ static inline double log_safe(const double_vec& log_table, const double x) {
 #ifdef NPROF
     return log_lookup(log_table, x);
 #else
-    return std::log(x);
+    return portable::log(x);
 #endif
 }
 
@@ -201,7 +201,7 @@ static inline double sin_safe(const double_vec& sin_table, const double x) {
 #ifdef NPROF
     return sin_lookup(sin_table, x);
 #else
-    return std::sin(x);
+    return portable::sin(x);
 #endif
 }
 
@@ -214,9 +214,9 @@ static double pow_safe(const double_vec& log_table, const double x, const double
     } else if (x == 0.) {
         return 0.0; // Avoid log(0) which is undefined
     } else
-        return exp(y * log_lookup(log_table, x));
+        return portable::exp(y * log_lookup(log_table, x));
 #else
-    return std::pow(x, y);
+    return portable::pow(x, y);
 #endif
 }
 

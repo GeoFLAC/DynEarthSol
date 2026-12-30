@@ -15,6 +15,7 @@
 #include "profile_range.hpp"
 
 #include "constants.hpp"
+#include "portable_math.hpp"
 #include "array2d.hpp"
 #ifdef ACC
 #include "knn_bvh.hpp"

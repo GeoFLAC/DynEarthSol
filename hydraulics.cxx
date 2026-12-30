@@ -126,7 +126,7 @@ inline bool prescribed_pressure(PressureFaces faces, int side, const HydraulicBo
     const double increment = hydrostatic_pore_pressure(boundary.weight,z,-boundary.depth[side]);
     if (boundary.beta == 0.) value += increment;
     else if (increment != 0.)
-        value -= std::log1p(-boundary.beta*increment*std::exp(boundary.beta*value))/boundary.beta;
+        value -= portable::log1p(-boundary.beta*increment*portable::exp(boundary.beta*value))/boundary.beta;
     return true;
 }
 
@@ -698,7 +698,7 @@ static void buoyancy_profile(const Param &param, const Variables &var, double al
     area.assign(nlevel, 0);
     for (int k = 0; k < nlevel; ++k) {
         const double excess = ts[k]/count[k]-t0;
-        ts[k] = finite_density ? std::exp(-alpha_f*excess) : excess;
+        ts[k] = finite_density ? portable::exp(-alpha_f*excess) : excess;
     }
     for (int k = 1; k < nlevel; ++k)
         area[k] = area[k-1] + 0.5 * (ts[k-1] + ts[k]) * (zs[k] - zs[k-1]);
@@ -805,7 +805,7 @@ void initial_hydrostatic_state(const Param &param, const Variables &var,
                 const double compressive_head = -beta_f*weight*(zs.empty() ? depth : integral);
                 if (!(compressive_head > -1 && std::isfinite(compressive_head)))
                     die(EXIT_CONFIG_VALUE,"No finite hydrostatic pressure for the fluid EOS at this depth.");
-                p = -std::log1p(compressive_head)/beta_f;
+                p = -portable::log1p(compressive_head)/beta_f;
             } else {
                 p = hydrostatic_pore_pressure(weight, z, param.ic.hydrostatic_head);
                 if (!zs.empty()) p -= weight*alpha_f*integral;
@@ -889,7 +889,7 @@ static void prepare_pore_recovery(const Variables &var)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:invalid)
     for (int e = 0; e < var.nelem; ++e) {
         const double rate = var.mat->pore_recovery_rate(e);
-        const double change = (*var.recoverable_dilation)[e]*(-std::expm1(-var.dt*rate));
+        const double change = (*var.recoverable_dilation)[e]*(-portable::expm1(-var.dt*rate));
         const double loss = recovered_porosity(var.mat->phi0(e),var.mat->existing_biot(e),
                                                var.mat->existing_porosity(e),change);
         (*var.pore_closure_strain)[e] = change;
@@ -912,7 +912,7 @@ static double plastic_pore_strain_increment(double ref, double alpha, double phi
     // advances along that tail and cannot consume more than is present.
     if (volume > 0 && trial < pore_transition(ref,alpha))
         return biot_pore_strain(ref,alpha,trial+volume)-biot_pore_strain(ref,alpha,trial);
-    return -std::log1p(-volume/gap);
+    return -portable::log1p(-volume/gap);
 }
 
 static void commit_plastic_pore_content(const Variables &var)
@@ -1510,7 +1510,7 @@ enum FluidReference { fluid_phi, fluid_pressure, fluid_temperature, fluid_volume
 #pragma acc routine seq
 double effective_fluid_volume(const Param &param, const Variables &var, int e)
 {
-    return (*var.volume)[e]*(param.control.has_moving_mesh ? 1 : std::exp(trace((*var.strain)[e])));
+    return (*var.volume)[e]*(param.control.has_moving_mesh ? 1 : portable::exp(trace((*var.strain)[e])));
 }
 
 #pragma acc routine seq
@@ -1651,7 +1651,7 @@ double patch_fluid_content(const Variables &var, const Reference &reference, int
                 previous = m;
             }
         }
-        const double weight = r[fluid_volume]*std::exp(fraction*r[fluid_log_volume])/NODES_PER_ELEM;
+        const double weight = r[fluid_volume]*portable::exp(fraction*r[fluid_log_volume])/NODES_PER_ELEM;
         FluidState state{};
         if (no_host) {
             state.density = density;
@@ -1770,8 +1770,8 @@ static inline double minimum_patch_pressure(const Variables &var, const Referenc
     // runtimes flush a subnormal exponential before multiplication by rho0.
     // For rho0 >= 1 the exponential itself reaches the floor first.
     const double rho0 = var.mat->rho_fluid_reference();
-    const double exponent_floor = std::log(std::numeric_limits<double>::min())+std::log(16.0)-
-        (rho0 < 1 ? std::log(rho0) : 0.);
+    const double exponent_floor = portable::log(std::numeric_limits<double>::min())+portable::log(16.0)-
+        (rho0 < 1 ? portable::log(rho0) : 0.);
     double lower = exponent_floor;
     if (t != var.fluid_reference_temperature)
         lower += var.mat->alpha_fluid()*(t-var.fluid_reference_temperature);
@@ -1790,7 +1790,7 @@ static inline double minimum_patch_pressure(const Variables &var, const Referenc
             const double ref = var.mat->phi0(e);
             const double join = pore_transition(ref,alpha);
             const double pore_limit = biot_pore_strain(ref,alpha,join) +
-                (exponent_floor-std::log(join))*(ref/alpha) - r[fluid_pore_strain] -
+                (exponent_floor-portable::log(join))*(ref/alpha) - r[fluid_pore_strain] -
                 fraction*r[fluid_pore_motion] + fraction*r[fluid_recovery] +
                 var.mat->alpha_solid(e)*(t-r[fluid_temperature]);
             lower = std::max(lower, r[fluid_pressure]+(pore_limit+roundoff)/beta_s);
@@ -2184,7 +2184,7 @@ static inline bool add_plastic_pore_motion(const Variables &var, int e, ElemCach
         const double x = r[fluid_pore_strain]+eps;
         const auto trial = var.mat->host_state(e,x);
         const double target = plastic > 0 ? trial.phi+plastic :
-            trial.phi*std::exp(plastic/trial.phi);
+            trial.phi*portable::exp(plastic/trial.phi);
         increment = var.mat->pore_coordinate(e,target)-x;
     } else {
         increment = plastic_pore_strain_increment(var.mat->phi0(e),
@@ -2265,7 +2265,7 @@ double HydraulicStep::prepare_motion(const Param &param, Variables &var, bool tr
         auto r = step->reference[e];
         r[fluid_log_volume] = trial && param.control.has_moving_mesh ?
             var.dt*trace((*var.strain_rate)[e]) :
-            std::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
+            portable::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
         r[fluid_pore_motion] = r[fluid_log_volume];
         if (var.pending_plastic_pore_content && !add_plastic_pore_motion(var,e,r)) {
             invalid_motion |= 1;
@@ -2409,11 +2409,11 @@ bool relax_storage(double h, double p, double m, double beta, bool vented,
             const double full = inventory(0.);
             if (!(full <= m && f < drain)) return false;
             const double tau = (m-full)/(drain-f);
-            const double hit = tau*std::log1p((f-drain)/drain);
+            const double hit = tau*portable::log1p((f-drain)/drain);
             // The vent has nonzero net flux. Match the exponential
             // integral to duration*f + (span-duration)*drain.
             const double span = std::min(hit,h);
-            const double transfer = tau == 0 ? 0 : -f*tau*std::expm1(-span/tau);
+            const double transfer = tau == 0 ? 0 : -f*tau*portable::expm1(-span/tau);
             duration = (transfer-span*drain)/(f-drain);
             if (hit >= h) {
                 result = m+duration*f+(h-duration)*drain;
@@ -2447,7 +2447,7 @@ bool relax_storage(double h, double p, double m, double beta, bool vented,
     double distance = std::sqrt(std::numeric_limits<double>::epsilon())/beta;
     double start = f, end = f;
     while ((end > 0) == (f > 0) && end != 0) {
-        if (distance*beta > std::log(std::numeric_limits<double>::max())) return false;
+        if (distance*beta > portable::log(std::numeric_limits<double>::max())) return false;
         right = p+std::copysign(distance,f);
         end = flux(right,1.);
         if (!std::isfinite(end)) return false;
@@ -2475,7 +2475,7 @@ bool relax_storage(double h, double p, double m, double beta, bool vented,
     if ((delta < 0) != (f < 0) && std::fabs(delta) > 64*std::numeric_limits<double>::epsilon()*m) return false;
     const double tau = std::max(0.,delta/f);
     if (!std::isfinite(tau)) return false;
-    const double fraction = tau == 0 ? 1 : -std::expm1(-h/tau);
+    const double fraction = tau == 0 ? 1 : -portable::expm1(-h/tau);
     duration = wait+tau*fraction;
     result = fraction == 1 ? steady : m+fraction*(steady-m);
     return result >= 0 && std::isfinite(result);
@@ -2719,7 +2719,7 @@ void HydraulicStep::exchange_transport_state(const Param &param, Variables &var,
             {var.edvoldt->data(),hydraulic_dilation_predictor(param,var) ? 1 : 0}});
         for (int e = run.owned_elements; e < var.nelem; ++e) {
             auto r = reference[e];
-            r[fluid_log_volume] = std::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
+            r[fluid_log_volume] = portable::log(effective_fluid_volume(param,var,e)/r[fluid_volume]);
             if (!motion) r[fluid_pore_motion] = r[fluid_log_volume];
         }
         if (var.mat->has_opening_material) mpi_sync(var,initial_mass,MpiEntity::Node);
@@ -4000,7 +4000,7 @@ HydraulicStep::FluxAssembly HydraulicStep::select_transport_method(
             run.euler_steps = run.hydraulic_substeps;
             // The new pore storage grows roughly as t. Equal ratios of
             // end to start time balance stage counts across cycles.
-            run.growth = std::pow(interval/run.elapsed,1./rkl2_damping_cycles);
+            run.growth = portable::pow(interval/run.elapsed,1./rkl2_damping_cycles);
             run.startup_limit = 0;
         } else {
             saved_slope = storage_slope;
@@ -4995,7 +4995,7 @@ void HydraulicStep::select_cycles_after_short_start(Subcycle &run, const Substep
         // above the quadratic scale of a resolved transient.
         const double ratio = std::min(pass.defect,pass.exchange)/pass.exchange/
             (relative_change_limit*relative_change_limit);
-        run.intervals += int(std::ceil(std::log2(ratio)));
+        run.intervals += ceil_log2(ratio);
     }
     run.span = (interval-run.elapsed)/run.intervals;
     ++run.intervals;
@@ -5040,11 +5040,11 @@ void HydraulicStep::set_rkl_cycle_end(Subcycle &run, double drift_limit) const
     if (run.euler_steps && drift_limit < (run.growth-1)*run.elapsed) {
         // A newly wetted volume grows like t. Split the remaining
         // geometric intervals to keep density transport on its own clock.
-        const double left = std::log(interval/run.elapsed);
-        const double count = std::ceil(left/std::log1p(drift_limit/run.elapsed));
+        const double left = portable::log(interval/run.elapsed);
+        const double count = std::ceil(left/portable::log1p(drift_limit/run.elapsed));
         if (count < std::numeric_limits<int>::max()-run.integration_cycle_index) {
             run.intervals = run.integration_cycle_index+int(count);
-            run.growth = std::exp(left/count);
+            run.growth = portable::exp(left/count);
         }
     }
     if (run.integration_cycle_index+1 == run.intervals) run.integration_cycle_end = interval;

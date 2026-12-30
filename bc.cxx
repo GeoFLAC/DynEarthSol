@@ -2073,7 +2073,7 @@ namespace {
                         double right = -((top[k+1] - fill[k+1]) - d) / (x[k+1] - x[k]);
                         if (side == 0 && k == b0) left = - S0 / C0;    // the supply enters here
                         if (side == 1 && k == b1) right = S0 / C0;
-                        double dhk = coeff * exp(-C1*d) * (right - left) / dx;
+                        double dhk = coeff * portable::exp(-C1*d) * (right - left) / dx;
                         if (b1 > b0 && k == (side == 0 ? b1 : b0))
                             dhk = 0.;                 // the far coast
                         if (dhk < 0.)
@@ -2157,8 +2157,8 @@ namespace {
             const double depth = base_level - (*var.coord)[(*var.surfinfo.top_nodes)[i]][1];
             double dhi = 0.;
             if (depth > 0.) {
-                dhi = dh_hemipelagic * exp(-pow((depth - depth_max)/width, 2));
-                dhi += dh_pelagic * (1. - exp(-pow(depth/pelagic_width, 2)));
+                dhi = dh_hemipelagic * portable::exp(-portable::pow((depth - depth_max)/width, 2));
+                dhi += dh_pelagic * (1. - portable::exp(-portable::pow(depth/pelagic_width, 2)));
                 (*var.surfinfo.dh)[i] += dhi;
             }
             dhs[i] = dhi;
@@ -2409,7 +2409,7 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
                 if (!(gap > 0. && recoverable < phi))
                     die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
                 dilation = phi-recoverable >= pore_transition(ref,alpha)
-                    ? std::log1p(recoverable/gap)
+                    ? portable::log1p(recoverable/gap)
                     : biot_pore_strain(ref,alpha,phi)-biot_pore_strain(ref,alpha,phi-recoverable);
             }
         }

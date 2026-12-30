@@ -322,7 +322,7 @@ void MarkerSet::set_surface_marker(const Param& param, const Variables& var, con
         // Leave edvacc pending until remeshing restores the facet.
         double char_size = std::sqrt(elem_volume);
 #ifdef THREED
-        char_size = std::cbrt(elem_volume);
+        char_size = portable::cbrt(elem_volume);
 #endif
         if (!(base > 0.0) || edh > 2.0 * char_size) {
             (*var.etmp_int)[i] = -1;   // no marker from this facet this step
@@ -389,7 +389,7 @@ void MarkerSet::set_surface_marker(const Param& param, const Variables& var, con
             // aspect_deg = -1.0;
         } else {
             // slope: normal vector and z-axis angle
-            slope = std::acos(nz / norm);
+            slope = portable::acos(nz / norm);
             // asmith: direction of maximum slope (relative to north, clockwise)
             // aspect_deg = std::atan2(ny, nx) * 180.0 / M_PI;
             // aspect_deg = 90.0 - aspect_deg;
@@ -1826,7 +1826,7 @@ void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volum
         // The element narrows upward, and its markers fill the part above the new rock, which gets the
         // same density. Part of the new rock is in the elements beside this one. The fraction of a
         // marker becomes one with that probability, so no volume is carried over.
-        const double expected = markers_in_elem[e].size() * entered / (volume[e] * std::pow(1 - share, NDIMS));
+        const double expected = markers_in_elem[e].size() * entered / (volume[e] * portable::pow(1 - share, NDIMS));
         std::mt19937 generator(e + var.steps);
         std::uniform_real_distribution<double> uniform(0., 1.);
         int count = static_cast<int>(expected);
@@ -1836,7 +1836,7 @@ void MarkerSet::add_inflow_markers(const Variables& var, const double_vec& volum
         for (int i = 0; i < count; ++i) {
             // Uniform on the facet (normalized exponential weights) and over the thickness.
             double weight[NODES_PER_FACET], sum = 0, point[NDIMS] = {}, eta[NDIMS];
-            for (double &w : weight) sum += w = -std::log(1. - uniform(generator));
+            for (double &w : weight) sum += w = -portable::log(1. - uniform(generator));
             for (int k = 0; k < NODES_PER_FACET; ++k)
                 for (int d = 0; d < NDIMS; ++d) point[d] += facet[k][d] * weight[k] / sum;
             const double height = uniform(generator) * rise;
