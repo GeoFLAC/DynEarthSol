@@ -20,7 +20,8 @@ GRAVITY = 10.
 DT = 4e-4
 CONTACT = -.43
 CASES = ('lithostat', 'elastic-contact', 'maxwell-contact', 'yield-affine', 'accelerating',
-         'free-surface', 'elastic-high', 'all-free', 'fully-prescribed', 'uniform-pressure', 'platen')
+         'free-surface', 'elastic-high', 'all-free', 'fully-prescribed', 'uniform-pressure', 'platen',
+         'hydraulic-yield')
 ELASTIC_SHEAR = 80000.
 COHESION = 17000.  # yield cases: zero friction angle, so the yield limit is a Mohr radius
 YIELD_TOLERANCE = 1e-6  # the remapped stress's yield excess, a fraction of the shear strength
@@ -64,6 +65,14 @@ def seed_config(case, resolution):
     if case in ('yield-affine', 'free-surface'):
         cfg['mat'].update(rheology_type='elasto-plastic', cohesion0=f'[{COHESION:g}]', cohesion1=f'[{COHESION:g}]',
                           friction_angle0='[0]', friction_angle1='[0]', max_tension='1e6')
+    if case == 'hydraulic-yield':
+        cfg['control'].update(has_hydraulic_diffusion='true', has_PT='false', gravity='0',
+                              has_thermal_diffusion='false', has_poroelastic_pressure_feedback='false')
+        cfg['ic'].update(porosity_by_mattype='[0.3]', pore_pressure_option='2',
+                         pore_pressure_value='10000', weakzone_option='0')
+        cfg['mat'].update(rheology_type='elasto-plastic', cohesion0=f'[{COHESION:g}]', cohesion1=f'[{COHESION:g}]',
+                          friction_angle0='[30]', friction_angle1='[30]', max_tension='1e6',
+                          hydraulic_perm='[0]', failure_pressure_coeff='[1]')
     return cfg
 
 
@@ -75,6 +84,9 @@ def seed_stress(x, cells, case):
     if case == 'lithostat':
         return stress
     shear = 2 if dim == 2 else 4
+    if case == 'hydraulic-yield':
+        stress[:, shear] = 26000.
+        return stress
     if case == 'elastic-high':
         stress[:, shear] = ELASTIC_SHEAR
         return stress
@@ -196,6 +208,30 @@ def shear_excess(stress, dim):
         principal = np.linalg.eigvalsh(tensor)
         radius = .5*(principal[:, -1] - principal[:, 0])
     return float(np.max(radius/COHESION - 1.))
+
+
+def hydraulic_yield_margins(model, row, dim):
+    """Return Mohr-Coulomb and tension margins with the remapped pore pressure."""
+    stress = model.read_field(row['frame'], 'stress')
+    cells = model.read_field(row['frame'], 'connectivity')
+    pressure = model.read_field(row['frame'], 'pore pressure')[cells].mean(axis=1)
+    if dim == 2:
+        tensor = np.zeros((len(stress), 2, 2))
+        tensor[:, 0, 0], tensor[:, 1, 1] = stress[:, 0], stress[:, 1]
+        tensor[:, 0, 1] = tensor[:, 1, 0] = stress[:, 2]
+    else:
+        tensor = np.zeros((len(stress), 3, 3))
+        tensor[:, 0, 0], tensor[:, 1, 1], tensor[:, 2, 2] = stress[:, 0], stress[:, 1], stress[:, 2]
+        tensor[:, 0, 1] = tensor[:, 1, 0] = stress[:, 3]
+        tensor[:, 0, 2] = tensor[:, 2, 0] = stress[:, 4]
+        tensor[:, 1, 2] = tensor[:, 2, 1] = stress[:, 5]
+    principal = np.linalg.eigvalsh(tensor)
+    anphi = (1 + np.sin(np.deg2rad(30.))) / (1 - np.sin(np.deg2rad(30.)))
+    amc = 2*COHESION*np.sqrt(anphi)
+    ten_max = min(1e6, COHESION/np.tan(np.deg2rad(30.)))
+    shear = principal[:, 0] - anphi*principal[:, -1] + amc - (anphi - 1)*pressure
+    tension = principal[:, -1] - ten_max + pressure
+    return shear, tension, pressure
 
 
 def geometry(x, cells):
@@ -322,6 +358,16 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
                     excess = shear_excess(new[3], dim)
                     assert excess <= YIELD_TOLERANCE, (step, excess)
                     entry['yield_excess'] = excess
+                elif case == 'hydraulic-yield':
+                    shear, tension, pressure = hydraulic_yield_margins(model, after, dim)
+                    tolerance = 1e-6*max(2*COHESION*np.sqrt(3), float(np.max(np.abs(pressure))), 1.)
+                    assert np.min(pressure) > 0., float(np.min(pressure))
+                    assert np.min(shear) >= -tolerance, (step, float(np.min(shear)), tolerance)
+                    assert np.max(tension) <= tolerance, (step, float(np.max(tension)), tolerance)
+                    assert np.min(np.abs(shear)) <= tolerance, (step, float(np.min(np.abs(shear))), tolerance)
+                    entry.update(min_hydraulic_shear_margin_pa=float(np.min(shear)),
+                                 max_hydraulic_tension_margin_pa=float(np.max(tension)),
+                                 min_pore_pressure_pa=float(np.min(pressure)))
                 else:
                     assert held == 0, (case, step, held)
                 free = free_components(new[0], case)

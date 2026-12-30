@@ -4343,8 +4343,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 die(EXIT_CONFIG_VALUE, "mesh.conservative_mass_remap requires conservative_material_remap for mixtures.");
         }
 
-        if (p.mesh.force_balanced_stress_remap && (p.control.has_PT || p.control.has_hydraulic_diffusion))
-            die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap requires a dry run without PT.");
+        if (p.mesh.force_balanced_stress_remap && p.control.has_PT)
+            die(EXIT_CONFIG_VALUE, "mesh.force_balanced_stress_remap does not support PT.");
 
         get_numbers(vm, "mat.bulk_modulus", p.mat.bulk_modulus, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.shear_modulus", p.mat.shear_modulus, p.mat.nmat, nmat_key, true);

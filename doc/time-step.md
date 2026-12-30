@@ -668,9 +668,10 @@ Temperature, under its option, and the pore water, whenever hydraulic diffusion 
 nodal and conserved instead. The transfer integrates the sensible heat, and the fluid content or mass, with
 shape-function weights over the overlaps, then corrects the nodal temperatures and recovers
 the pore pressure from the transferred water. Markers keep their positions and are relocated in the new mesh; empty elements are
-refilled. With the experimental `mesh.force_balanced_stress_remap`, in a dry explicit run, the stress is
+refilled. With the experimental `mesh.force_balanced_stress_remap`, in an explicit run without PT, the stress is
 instead transferred by overlap and then corrected toward force balance.
-The correction uses homogeneous velocity constraints. It projects both the
+In hydraulic models, the yield limits use the same element-mean equivalent
+pore-pressure shift as the constitutive update. The correction uses homogeneous velocity constraints. It projects both the
 force residual and the preconditioned search direction onto the admissible
 space, removes rigid modes and checks the remaining force against the
 relative tolerance and the roundoff scale of the applied loads.
