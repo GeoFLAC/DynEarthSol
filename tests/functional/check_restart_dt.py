@@ -106,7 +106,7 @@ def diffusion_dt(folder, name, model, c):
     kappa = c.getfloat('surface_diffusivity')
     if model.ndims == 2:
         kappa *= max(1., c.getfloat('surf_diff_ratio_terrig'), c.getfloat('surf_diff_ratio_marine'))
-    return .5*height2 / kappa * c.getfloat('dt_fraction')
+    return .5*height2 / model.ndims / kappa * c.getfloat('dt_fraction')
 
 
 def surface_diffusion(executable, folder):
