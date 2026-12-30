@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -12,6 +13,8 @@
 #include <set>
 #include <sstream>
 #include <utility>   // For std::declval
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -62,6 +65,18 @@ void write_material_points(HDF5Output &bin, const std::string &prefix, const int
     bin.write_aux_array(weights, (prefix + " point weights").c_str());
 }
 
+}
+
+void create_output_directory(const std::string& modelname)
+{
+    const std::size_t slash = modelname.rfind('/');
+    const std::string dir = slash == std::string::npos ? "./" : modelname.substr(0, slash + 1);
+    int error = 0;
+    for (std::size_t i = dir.find('/', 1); i != std::string::npos; i = dir.find('/', i + 1))
+        if (mkdir(dir.substr(0, i).c_str(), 0777) != 0 && errno != EEXIST) error = errno;
+    if (access(dir.c_str(), W_OK | X_OK) != 0)
+        die_error(EXIT_IO_OPEN, "cannot create or write to the directory '", dir,
+                  "' of sim.modelname: ", std::strerror(error ? error : errno), ".");
 }
 
 Output::Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
@@ -1284,7 +1299,7 @@ void Output::write_exact(Variables& var, CheckpointStage stage)
 
 void Output::write_exact_error(const Variables& var)
 {
-    _write(var, false, true);
+    if (run_started_) _write(var, false, true);
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);

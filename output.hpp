@@ -62,6 +62,7 @@ private:
     const bool may_overwrite_;
     const int start_frame_;
     int frame;
+    bool run_started_ = false;
     int64_t run_time_ns;
 
     // The step of the last frame written, -1 if none.
@@ -112,7 +113,11 @@ public:
     void write(Variables& var);
     // stage: where in its step the state is, which a restart from this frame resumes.
     void write_exact(Variables& var, CheckpointStage stage=checkpoint_regular);
+    // The frame of a fatal error, once the run started: the setup must not touch the frames of an
+    // earlier run. The checks after the frame, which name the bad field, always run.
     void write_exact_error(const Variables& var);
+    // The setup is complete and the real run starts.
+    void start_run() { run_started_ = true; }
     void average_fields(Variables& var);
     // A restart: holds the averaged fields of the frame bin, if it has all of them.
     void read_averages(HDF5Input& bin, const Variables& var);
@@ -132,6 +137,9 @@ public:
 
 // "<modelname>.<kind>.NNNNNN.vtkhdf": kind is "save" for a frame, "marker" for its marker file.
 std::string frame_filename(const std::string& modelname, const char *kind, int frame);
+
+// Creates the missing directories of modelname; stops if it cannot, or cannot write there.
+void create_output_directory(const std::string& modelname);
 
 
 #endif

@@ -1732,7 +1732,21 @@ int main(int argc, const char* argv[])
     if (! param.sim.is_restarting) {
         init(param, var);
         var.info_display_next_step = param.sim.info_display_step_interval;
+    }
+    else {
+        // The serpentinization grid is not built here: restart() restores it
+        // or leaves var.vtopo null (see the gate there).
+        restart(param, var, monitor_checkpoint_state);
+    }
+    if (param.bc.vbc_z1 == 8)
+        validate_platen_constraints(param, var);
 
+    // The real run starts here. The setup above writes no file, so a failed one leaves the
+    // output of an earlier run as it is.
+    create_output_directory(param.sim.modelname);
+    var.output->start_run();
+
+    if (! param.sim.is_restarting) {
         if (param.ic.isostasy_adjustment_time_in_yr > 0)
             isostasy_adjustment(param, var);
 
@@ -1753,12 +1767,6 @@ int main(int argc, const char* argv[])
         // bounding box sees the settled mesh.
         build_serpentinization_grid(param, var);
     }
-    else {
-        // The serpentinization grid is not built here: restart() restores it
-        // or leaves var.vtopo null (see the gate there).
-        restart(param, var, monitor_checkpoint_state);
-    }
-
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
     // Initialize GoSPL driver if surface process option is 11
@@ -1844,10 +1852,8 @@ int main(int argc, const char* argv[])
 #endif
     // Publish and monitor the accepted initial state, not the pre-equilibrium
     // candidate. The first checkpoint therefore records initialization as done.
-    if (param.bc.vbc_z1 == 8) {
-        validate_platen_constraints(param, var);
+    if (param.bc.vbc_z1 == 8)
         apply_platen_velocity(param, var, *var.vel);
-    }
     if (param.ic.has_body_force_adjustment && !var.initial_equilibrium_done) {
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_initial_equilibrium_pt(param, var));
