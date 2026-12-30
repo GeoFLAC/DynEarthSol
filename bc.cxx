@@ -1481,7 +1481,7 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 }
 
 #ifdef ACC
-// Avoid the shared-memory race in NVHPC 25.7's OpenACC max reduction.
+// Avoid racecheck warnings from NVHPC 25.7's generated OpenACC max reduction.
 // Nonnegative doubles, including +infinity, sort in unsigned bit order.
 __device__ void atomic_surface_max(double* maximum, double value)
 {
