@@ -1,4 +1,7 @@
 #include <algorithm>
+#ifdef ACC
+#include <cuda_runtime.h>
+#endif
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1477,7 +1480,26 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 }
 
+#ifdef ACC
+// Avoid the shared-memory race in NVHPC 25.7's OpenACC max reduction.
+// Nonnegative doubles, including +infinity, sort in unsigned bit order.
+__device__ void atomic_surface_max(double* maximum, double value)
+{
+    if (value > 0)
+        atomicMax(reinterpret_cast<unsigned long long*>(maximum),
+                  static_cast<unsigned long long>(__double_as_longlong(value)));
+}
+#endif
+
 namespace {
+
+#ifdef ACC
+    #pragma acc routine seq bind(atomic_surface_max)
+#endif
+    inline void update_surface_max(double* maximum, double value)
+    {
+        *maximum = std::max(*maximum, value);
+    }
 
     // The horizontal projection stays fixed throughout the surface update.
     // Bound the moved operator from the same projected gradients used
@@ -1508,7 +1530,7 @@ namespace {
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:bound) async firstprivate(first,owned)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(bound) async firstprivate(first,owned)
             for (int i=0; i<nsurf; ++i) {
 #ifdef THREED
                 ConstArrayIndirectAccessor coord_f = var.coord->view_const((*var.connectivity_surface)[i]);
@@ -1516,7 +1538,7 @@ namespace {
                 const double u = coord_f[2][0]-coord_f[0][0], v = coord_f[2][1]-coord_f[0][1];
                 const double projected_area = 0.5*(x*v-y*u);
                 if (!(projected_area > 0)) {
-                    bound = std::numeric_limits<double>::infinity();
+                    update_surface_max(&bound, std::numeric_limits<double>::infinity());
                     (*var.etmp)[i] = 1;
                     for (int j=0; j<NODES_PER_FACET; ++j) (*var.tmp_result)[i][j] = 0;
                     continue;
@@ -1546,7 +1568,7 @@ namespace {
                     // squared norm. The trace can be tighter on thin triangles.
                     const double trace = D[0][0] + D[1][1] + D[2][2];
                     const double largest = std::max(D[0][0], std::max(D[1][1], D[2][2]));
-                    bound = std::max(bound, std::min(trace, 2*largest));
+                    update_surface_max(&bound, std::min(trace, 2*largest));
                 }
                 double z[NODES_PER_FACET];
                 for (int j=0; j<NODES_PER_FACET; ++j)
@@ -1562,12 +1584,12 @@ namespace {
                 if (n0 >= owned && n1 >= owned) continue;
                 const double dx = std::fabs(coord[n1][0] - coord[n0][0]);
                 if (!(dx > 0)) {
-                    bound = std::numeric_limits<double>::infinity();
+                    update_surface_max(&bound, std::numeric_limits<double>::infinity());
                     (*var.etmp)[i] = 1;
                     for (int j=0; j<NODES_PER_FACET; ++j) (*var.tmp_result)[i][j] = 0;
                     continue;
                 }
-                if (first) bound = std::max(bound, 2/(dx*dx));
+                if (first) update_surface_max(&bound, 2/(dx*dx));
                 const double z0 = coord[n0][1] + (first ? 0. : dh[i]);
                 const double z1 = coord[n1][1] + (first ? 0. : dh[i+1]);
                 (*var.etmp)[i] = dx;
@@ -1579,7 +1601,7 @@ namespace {
 #ifndef ACC
             #pragma omp for
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(max:peak) async firstprivate(first,owned,dt)
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(peak) async firstprivate(first,owned,dt)
             for (int i=0; i<ntop; ++i) {
                 const int n = top_nodes[i];
                 if (n >= owned) continue;
@@ -1619,7 +1641,7 @@ namespace {
                     conv *= var.surfinfo.diff_ratio_marine;
 #endif
                 dh[i] = old - conv;
-                peak = std::max(peak, std::fabs(dh[i]));
+                update_surface_max(&peak, std::fabs(dh[i]));
             }
         }
         #pragma acc wait
