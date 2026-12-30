@@ -46,6 +46,7 @@ class HDF5Output
 private:
     hid_t file_id = -1;
     const std::string file_name;
+    const bool backs_up;
     const int compression_level;
     long nnode = 0, nelem = 0, nnode_cell = 0;
     bool has_metadata = false;
@@ -59,6 +60,7 @@ private:
     // PointData or its CellData. Inside a CheckpointScope, every array goes to /Checkpoint.
     enum class Group { block, point, cell };
 
+    std::string part_name() const { return file_name + ".part"; }
     void write_header();
     hsize_t group_length(Group group, std::size_t size, const char *name) const;
     static std::string group_path(Group group, hsize_t len);
@@ -75,10 +77,14 @@ private:
                             Group group);
 
 public:
+    // The data go to <filename>.part: close() completes that file and publish() gives it its name,
+    // so <filename> is always a complete file. rename_if_exists: publish() first keeps an existing
+    // one (rename_to_old_backup()).
     HDF5Output(const char *filename, const int hdf5_compression_level,
                const bool rename_if_exists=false);
     ~HDF5Output();
     void close();   // ends the run if the file is not completely on disk
+    void publish();   // after close()
 
     // While one lives, the arrays written go to the file's /Checkpoint group, outside /VTKHDF,
     // so ParaView does not list the restart state; each keeps its root name for the readers. A

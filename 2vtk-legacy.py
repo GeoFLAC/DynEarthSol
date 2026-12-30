@@ -593,6 +593,8 @@ def saved_frames(modelname):
     '''Frame numbers of the modelname.save.* files on disk, whatever its .info lists.'''
     frames = set()
     for fn in glob.glob(modelname + '.save.*'):
+        if fn.endswith('.part'):   # an incomplete frame
+            continue
         num = fn[len(modelname + '.save.'):].split('.')[0]
         if num.isdigit():
             frames.add(int(num))
