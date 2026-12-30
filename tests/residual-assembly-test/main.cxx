@@ -4313,7 +4313,7 @@ static void test_surface_interval() {
     }
     surf.support_surf.idx_data.push_back(n);
     surf.support_surf.rebind();
-    // The unit segment and right triangle have peak modes of rate 2 and 3.
+    // The unit segment and right triangle have peak modes of rate 4 and 9.
     // Include both old stability endpoints where the segment failed to decay.
     auto check_mode = [&](double dt, double amplitude) {
         for (int i=0; i<n; ++i) m->coord[i][NDIMS-1] = i == 0 ? 1 : 0;
@@ -4333,7 +4333,8 @@ static void test_surface_interval() {
 #ifdef THREED
     check_mode(.5/3, .25*.25);
     check_mode(1./3, std::pow(.25,4));
-    check_mode(1.25/3, std::pow(.25,5));
+    // With B = 12 and dt = .4, five steps damp the mode by (1 - 9*.4/5)^5.
+    check_mode(.4, std::pow(.28,5));
     // The equilateral triangle has two nonzero eigenvalues of 6.
     // At dt = .12, using only the trace would force a second step.
     m->coord[2][0] = .5;
