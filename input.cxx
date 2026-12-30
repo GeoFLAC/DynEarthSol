@@ -441,10 +441,10 @@ static void declare_parameters(opt::Registry &cfg,
          "After mesh.repair_after_mmg, try to recover the previous minimum altitude by moving interior vertices.")
         ("mesh.repair_after_mmg", opt::value<bool>(&p.mesh.repair_after_mmg)->default_value(false),
          "After MMG, try to repair cell quality by moving eligible interior vertices "
-         "on dry, single-material, nonplastic meshes. Keep boundary vertices fixed.")
+         "in any material model. Keep boundaries, contacts and directional sizing fixed.")
         ("mesh.mmg_local_repair", opt::value<bool>(&p.mesh.mmg_local_repair)->default_value(false),
-         "Try fixed-connectivity interior repair before MMG. Required size changes, protected interfaces "
-         "and failed repairs use normal adaptation.")
+         "Try fixed-connectivity interior repair before MMG. Keep contacts and directionally sized cells fixed. "
+         "Required size changes and failed repairs use normal adaptation.")
         ("mesh.conservative_mass_remap", opt::value<bool>(&p.mesh.conservative_mass_remap)->default_value(false),
          "Balance dry mass and sensible heat within temperature bounds. Requires conservative_temperature_remap "
          "and, for mixtures, conservative_material_remap. Default false.")

@@ -2759,15 +2759,50 @@ ProjectionResult project_patch_constraints(const MMGOutput &out, const OutputSta
     return ProjectionResult::stalled;
 }
 
-// Revisit the affected stars only. A rejected proposal never touches the input.
-bool repair_mesh_patches(const Mesh &mesh, const RepairLimits &limits, MMGOutput &out, const int_vec &weak,
-                         const Variables *donor, const char *required)
+// A physical shape correction must not undo directional sizing.
+bool directional_metric(const MMGInput &in, int n)
 {
-    auto stars = build_vertex_stars(out);
-    if (donor) {
-        for (int n=0; n<out.nnode; ++n)
-            if ((required && required[n]) || !single_material_star(*donor,n)) stars.boundary[n] = 1;
+    const auto *m = in.metric_aniso + std::size_t(n)*NDIMS*(NDIMS+1)/2;
+    int k = 0;
+    for (int i=0; i<NDIMS; ++i)
+        for (int j=i; j<NDIMS; ++j)
+            if (m[k++] != (i == j ? m[0] : 0.)) return true;
+    return false;
+}
+
+void fix_reference_interfaces(OutputStars &stars, const int *reference)
+{
+    for (int n=0; n<int(stars.boundary.size()); ++n) {
+        const auto head = stars.first[n];
+        for (auto k=head; k<stars.next.size(); k=stars.next[k])
+            if (reference[k/NODES_PER_ELEM] != reference[head/NODES_PER_ELEM]) {
+                stars.boundary[n] = 1;
+                break;
+            }
     }
+}
+
+void protect_input_vertices(const MMGInput &in, const Variables &var, OutputStars &stars)
+{
+    for (int n=0; n<in.nnode; ++n)
+        if ((in.required_node && in.required_node[n]) || (in.corner_node && in.corner_node[n]) ||
+            !single_material_star(var,n)) stars.boundary[n] = 1;
+    for (int k=0; k<2*in.n_req_edges; ++k) stars.boundary[in.req_edges[k]] = 1;
+    if (in.elem_ref) fix_reference_interfaces(stars,in.elem_ref);
+    if (!in.metric_aniso) return;
+    for (int n=0; n<in.nnode; ++n) {
+        if (!directional_metric(in,n)) continue;
+        for (auto k=stars.first[n]; k<stars.next.size(); k=stars.next[k]) {
+            const int *cell = in.conn + k/NODES_PER_ELEM*NODES_PER_ELEM;
+            for (int i=0; i<NODES_PER_ELEM; ++i) stars.boundary[cell[i]] = 1;
+        }
+    }
+}
+
+// Revisit the affected stars only. A rejected proposal never touches the input.
+bool repair_mesh_patches(const Mesh &mesh, const RepairLimits &limits, MMGOutput &out,
+                         const int_vec &weak, const OutputStars &stars)
+{
     auto x = out.coord;
     const double target = limits.min_signed_measure*std::sqrt(mesh.mmg_remesh_defensive_tiny_ratio);
     auto result = project_patch_constraints(out,stars,x,weak,limits,target,true);
@@ -2794,8 +2829,7 @@ int_vec cells_below_mesh_limits(const RepairLimits &limits, const double *x, con
 
 bool try_local_mesh_repair(const Param &param, const Variables &var, const MMGInput &in, MMGOutput &out)
 {
-    if (in.metric_aniso || in.n_req_edges || in.elem_ref || in.corner_node ||
-        in.nnode != var.nnode || in.nelem != var.nelem) return false;
+    if (in.nnode != var.nnode || in.nelem != var.nelem) return false;
     const auto limits = repair_limits(param.mesh);
     const auto weak = cells_below_mesh_limits(limits,in.coord,in.conn,in.nelem);
     if (weak.empty()) return false;
@@ -2806,7 +2840,10 @@ bool try_local_mesh_repair(const Param &param, const Variables &var, const MMGIn
     trial.coord.assign(in.coord,in.coord+std::size_t(in.nnode)*NDIMS);
     trial.conn.assign(in.conn,in.conn+std::size_t(in.nelem)*NODES_PER_ELEM);
     trial.seg.assign(in.seg,in.seg+std::size_t(in.nseg)*NODES_PER_FACET);
-    if (!repair_mesh_patches(param.mesh,limits,trial,weak,&var,in.required_node)) return false;
+    auto stars = build_vertex_stars(trial);
+    protect_input_vertices(in,var,stars);
+    if (!repair_mesh_patches(param.mesh,limits,trial,weak,stars)) return false;
+    if (in.elem_ref) trial.elem_ref.assign(in.elem_ref,in.elem_ref+in.nelem);
     trial.segflag.assign(in.segflag,in.segflag+in.nseg);
     out = std::move(trial);
     if (param.mesh.meshing_verbosity >= 0)
@@ -2814,23 +2851,72 @@ bool try_local_mesh_repair(const Param &param, const Variables &var, const MMGIn
     return true;
 }
 
-static bool material_allows_mesh_repair(const Param &param)
+// MMG renumbers vertices. Transfer physical constraints by position,
+// without carrying the temporary MMG freeze of quiet elements into DES.
+void protect_adapted_stars(const MMGInput &in, const MMGOutput &out, const Variables &var,
+                           const int_vec *old_nodes, const Param &param, OutputStars &stars)
 {
-    return !param.control.has_hydraulic_diffusion && param.mat.nmat == 1 &&
-           !(param.mat.rheol_type & MatProps::rh_plastic);
+    const bool mixtures = param.mat.nmat > 1;
+    const auto &mesh = param.mesh;
+    const double tolerance = 32*std::numeric_limits<double>::epsilon()*
+                             std::max({mesh.xlength,mesh.ylength,mesh.zlength});
+    std::vector<char> fixed(in.nnode);
+    for (int n=0; n<in.nnode; ++n) {
+        // Interface subdivision can append nodes after a collapse.
+        const int old = old_nodes ? (n < int(old_nodes->size()) ? (*old_nodes)[n] : -1) : n;
+        fixed[n] = in.required_node[n] == sealed_front || (in.corner_node && in.corner_node[n]) ||
+                   (mixtures && (old < 0 || old >= var.nnode || !single_material_star(var,old)));
+    }
+    for (int k=0; k<2*in.n_req_edges; ++k) fixed[in.req_edges[k]] = 1;
+    if (!in.metric_aniso && std::find(fixed.begin(),fixed.end(),1) == fixed.end()) return;
+
+    CentroidCloud points(out.coord.data(),out.nnode);
+    CentroidKDTree tree(NDIMS,points);
+    struct FixVertices {
+        std::vector<char> &fixed;
+        std::size_t count = 0;
+        bool addPoint(double, std::size_t n) {
+            fixed[n] = 1;
+            ++count;
+            return true;
+        }
+        std::size_t size() const { return count; }
+    };
+    for (int e=0; e<in.nelem; ++e) {
+        const auto *cell = in.conn + std::size_t(e)*NODES_PER_ELEM;
+        bool directional = false;
+        if (in.metric_aniso)
+            for (int i=0; i<NODES_PER_ELEM; ++i)
+                directional |= directional_metric(in,cell[i]);
+
+        // Enclose the constrained face (the entire cell for mixtures
+        // or directional sizing), including new vertices on that face.
+        CentroidKDTree::BoundingBox box;
+        bool found = false;
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            if (!directional && !fixed[cell[i]]) continue;
+            const auto *x = in.coord + std::size_t(cell[i])*NDIMS;
+            for (int d=0; d<NDIMS; ++d) {
+                box[d].low = found ? std::min(box[d].low,x[d]) : x[d];
+                box[d].high = found ? std::max(box[d].high,x[d]) : x[d];
+            }
+            found = true;
+        }
+        if (!found) continue;
+        // MMG scales the whole mesh and then restores physical coordinates.
+        for (auto &axis : box) {
+            axis.low -= tolerance;
+            axis.high += tolerance;
+        }
+        FixVertices result{stars.boundary};
+        tree.findWithinBox(result,box);
+    }
 }
 
-// Do not expand a patch into a protected material contact or refinement front.
-static bool mmg_output_allows_repair(const Param &param, const MMGInput &in, const std::vector<char> &nodes)
-{
-    return !in.tolerate_low_failure && !in.metric_aniso && !in.n_req_edges && !in.elem_ref && !in.corner_node &&
-           material_allows_mesh_repair(param) && std::find(nodes.begin(),nodes.end(),sealed_front) == nodes.end();
-}
-
-bool recover_patch_altitudes(const Mesh &mesh, MMGOutput &out, const int_vec &weak, double target)
+bool recover_patch_altitudes(const Mesh &mesh, MMGOutput &out, const int_vec &weak, double target,
+                             OutputStars &stars)
 {
     const auto limits = repair_limits(mesh, mmg_output_volume_floor(mesh));
-    auto stars = build_vertex_stars(out);
     const auto cell = [&](int e) { return out.conn.data()+std::size_t(e)*NODES_PER_ELEM; };
     std::vector<char> selected(out.nnode);
     int_vec free;
@@ -2891,7 +2977,8 @@ bool recover_patch_altitudes(const Mesh &mesh, MMGOutput &out, const int_vec &we
     return false;
 }
 
-void recover_remesh_altitudes(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
+template<class GetStars>
+void recover_remesh_altitudes(const Mesh &mesh, const MMGInput &in, MMGOutput &out, GetStars get_stars)
 {
     double target = std::numeric_limits<double>::max();
     int apex;
@@ -2904,20 +2991,39 @@ void recover_remesh_altitudes(const Mesh &mesh, const MMGInput &in, MMGOutput &o
         if (shortest_altitude(out.coord.data(),c,apex) < target) weak.push_back(e);
     }
     if (weak.empty()) return;
-    const bool recovered = recover_patch_altitudes(mesh,out,weak,target);
+    const bool recovered = recover_patch_altitudes(mesh,out,weak,target,get_stars());
     if (mesh.meshing_verbosity >= 0)
         std::cout << "    MMG minimum altitude: target " << target << " m, "
                   << (recovered ? "recovered" : "unchanged") << ".\n";
 }
 
-// Return only cells still requiring a retry. Success checks all moved
-// vertex stars. On failure the original coordinates and bad list are intact.
-int_vec repair_adapted_mesh(const Mesh &mesh, MMGOutput &out)
+// Build adjacency only when a repair has work, once per MMG output.
+int_vec repair_adapted_mesh(const Param &param, const MMGInput &in, MMGOutput &out,
+                            const Variables &var, const int_vec *old_nodes, bool last_attempt)
 {
-    auto bad = collect_bad_output(mesh, out);
-    if (bad.empty()) return {};
-    const auto limits = repair_limits(mesh, mmg_output_volume_floor(mesh));
-    if (repair_mesh_patches(mesh, limits, out, bad, nullptr, nullptr)) return {};
+    const auto &mesh = param.mesh;
+    OutputStars stars;
+    auto get_stars = [&]() -> OutputStars& {
+        if (stars.first.empty()) {
+            stars = build_vertex_stars(out);
+            if (!out.elem_ref.empty()) fix_reference_interfaces(stars,out.elem_ref.data());
+            if (in.metric_aniso || param.mat.nmat > 1 || in.n_req_edges || in.corner_node ||
+                std::find(in.required_node,in.required_node+in.nnode,sealed_front) != in.required_node+in.nnode)
+                protect_adapted_stars(in,out,var,old_nodes,param,stars);
+        }
+        return stars;
+    };
+    auto bad = collect_bad_output(mesh,out);
+    if (!bad.empty()) {
+        const auto limits = repair_limits(mesh,mmg_output_volume_floor(mesh));
+        if (repair_mesh_patches(mesh,limits,out,bad,get_stars())) {
+            if (mesh.meshing_verbosity >= 0)
+                std::cout << "    Local mesh repair after MMG: " << bad.size() << " initial cells.\n";
+            bad.clear();
+        }
+    }
+    if (mesh.mmg_recover_altitude && (bad.empty() || last_attempt))
+        recover_remesh_altitudes(mesh,in,out,get_stars);
     return bad;
 }
 
@@ -2925,17 +3031,19 @@ int_vec repair_adapted_mesh(const Mesh &mesh, MMGOutput &out)
 // remeshing, unfreeze around it (unfreeze_near_bad_output) and re-run MMG on the same input; the
 // last mesh is kept (req_node / req_elem contract: remeshing.hpp).
 void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &out,
-                             std::vector<char> &req_node, std::vector<char> &req_elem)
+                             std::vector<char> &req_node, std::vector<char> &req_elem,
+                             const Variables *donor, const int_vec *old_nodes)
 {
     if (in.required_node != req_node.data() || in.required_elem != req_elem.data())
         die(EXIT_INTERNAL_ASSERT, "mmg_adapt_quality_gated: in must point into req_*");
-    const bool repair = param.mesh.repair_after_mmg && mmg_output_allows_repair(param,in,req_node);
+    const bool repair = param.mesh.repair_after_mmg && donor && !in.tolerate_low_failure;
+    constexpr int last_attempt = 3;
     for (int attempt = 0; ; ++attempt) {
         mmg_adapt(param.mesh, in, out);
-        const auto bad = repair ? repair_adapted_mesh(param.mesh, out)
+        const auto bad = repair ? repair_adapted_mesh(param,in,out,*donor,old_nodes,attempt == last_attempt)
                                 : collect_bad_output(param.mesh, out);
         if (bad.empty()) break;
-        if (attempt >= 3) {   // 4 MMG passes: heuristic cap, untuned
+        if (attempt >= last_attempt) {   // 4 MMG passes: heuristic cap, untuned
             // Retries exhausted: keep the last mesh, but say so when it is still bad --
             // a silent bad element re-triggers remeshing a few steps later.
             std::cout << "      [quality] WARNING: retries exhausted; keeping a mesh with "
@@ -2947,7 +3055,6 @@ void mmg_adapt_quality_gated(const Param &param, const MMGInput &in, MMGOutput &
         if (unfreeze_near_bad_output(param, out, bad, in.nnode, in.nelem,
                                      in.coord, in.conn, attempt, req_node, req_elem) == 0) break;
     }
-    if (repair && param.mesh.mmg_recover_altitude) recover_remesh_altitudes(param.mesh,in,out);
 }
 
 // ======================= end FREEZE / REQUIRED POLICY =======================
@@ -3581,13 +3688,14 @@ static void build_wall_anisotropic_metric(const Param &param, const SideInflowSt
 
 
 const char *repair_or_adapt_mesh(const Param &param, const Variables &var, bool needs_adaptation,
+                                 const int_vec *old_nodes,
                                  const MMGInput &in, MMGOutput &out,
                                  std::vector<char> &req_node, std::vector<char> &req_elem)
 {
     if (param.mesh.mmg_local_repair && !needs_adaptation && try_local_mesh_repair(param,var,in,out))
         return "local repair";
 
-    mmg_adapt_quality_gated(param, in, out, req_node, req_elem);
+    mmg_adapt_quality_gated(param, in, out, req_node, req_elem, &var, old_nodes);
     return "MMG";
 }
 
@@ -3747,6 +3855,7 @@ const char *optimize_mesh(const Param &param, Variables &var, int bad_quality,
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, nullptr, 0, split_node.data() };
     MMGOutput mmg_out;
     const char *engine = repair_or_adapt_mesh(param, var, adapt || collapse_needed,
+                                              collapse_needed ? remap.new_to_old_node : nullptr,
                                               mmg_in, mmg_out, req_node, req_elem);
 
     load_adapted_mesh(var, mmg_out);
@@ -4064,6 +4173,7 @@ const char *optimize_mesh_2d(const Param &param, Variables &var, int bad_quality
     MMGInput  mmg_in = { mnode, melem, mseg, mcoord, mconn1, mseg1, msegflag, mmetric, rn, re, false, mmetric_aniso, ie_ptr, n_ie, split_node.data() };
     MMGOutput mmg_out;
     const char *engine = repair_or_adapt_mesh(param, var, adapt || collapse_needed,
+                                              collapse_needed ? remap.new_to_old_node : nullptr,
                                               mmg_in, mmg_out, req_node, req_elem);
     // Use the same fold test as check_mesh_tangle() before calling lift_to_unfold().
     auto out_measure = [&](int e, double &m, double &tol) {
@@ -4085,7 +4195,8 @@ const char *optimize_mesh_2d(const Param &param, Variables &var, int bad_quality
             std::cout << "      [fold] " << engine << " returned a folded mesh; lifted " << nlifted
                       << " interior node(s) of the inverted input triangle(s), by up to "
                       << max_lift << " m, and re-ran MMG.\n";
-            mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem);
+            mmg_adapt_quality_gated(param, mmg_in, mmg_out, req_node, req_elem, &var,
+                                    collapse_needed ? remap.new_to_old_node : nullptr);
             engine = "MMG";
         }
         else
