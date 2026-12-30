@@ -134,7 +134,7 @@ def column_velocity(exe, out, dim, h):
     assert model.ndims == dim and len(rows) > frames, len(rows)
     # The wave limit of the residual-saturation density, at dt_fraction.
     x, hmin, volume = mesh_measures(model)
-    expected_dt = fraction * hmin / (5 * math.sqrt(modulus / density(LAW.sr)))
+    expected_dt = .5 * fraction * hmin * math.sqrt(density(LAW.sr) / BULK)
     steps = [row['dt'] for row in rows[1:]]
     dt = steps[0]
     assert all(abs(d / expected_dt - 1) < 2e-13 for d in steps), (steps, expected_dt)

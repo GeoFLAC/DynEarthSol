@@ -227,7 +227,8 @@ double_vec dt_controls(const Param& param);
 // material: mat.mattype_ref, then K, G, rho0 and alpha of each material.
 double_vec dynamic_step_inputs(const Param& param);
 
-double compute_dt(const Param& param, Variables& var);
+class HydraulicStep;
+double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled = nullptr);
 
 // Whether the time loop chooses dt at every step, and not only at the slow updates.
 inline bool chooses_dt_every_step(const Param& param)

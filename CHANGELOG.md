@@ -53,7 +53,28 @@ For a release, the full auto-generated list of merged pull requests is in its
   at local pressure and temperature with its initial porosity. With several
   materials, DES turns on `mesh.conservative_material_remap` and refuses an
   explicit `false`.
-- Increasing `control.hydraulic_dt_multiplier` above its default of 1
+- `control.has_local_time_stepping = yes` lets each region take its own
+  explicit steps. The default `no` keeps the existing step limits and
+  explicit Euler pressure update. `control.hydraulic_dt_multiplier` now
+  defaults to 1 whether omitted or written: this keeps the global diffusion
+  limit. Set it to 0 to request automatic hydraulic timing with local stepping,
+  finite-density explicit hydraulic coupling and `control.fixed_dt = 0`.
+  Constant prescribed hydraulic flux is accumulated on local clocks;
+  unsupported local combinations now fail during input validation. Local
+  hydraulic stepping requires finite-density storage (`control.fluid_mass_option = 1`);
+  linear storage keeps its globally synchronized pressure update and is rejected with this option.
+  Mechanics still chooses the outer interval from the coupled wave limit
+  and the other active limits. The finite-density solver can
+  use stabilized RKL2 stages and local clocks. Local clocks can
+  synchronize early when a pore first fills.
+  Disconnected saturated regions can use separate exponential responses
+  within the same mechanical step. Large connected regions can use
+  Chebyshev sweeps over neighboring nodes to avoid storing a dense
+  pressure response. Near hydrostatic balance, saturated regions can
+  take fewer pressure updates without changing the Darcy flux law.
+  Automatic stepping weighs the work of each pressure solve against
+  the cost of repeating the flow update.
+- Increasing `control.hydraulic_dt_multiplier` above 1
   lets the automatic mechanics step span several hydraulic substeps within
   the pressure solver's diffusion limit. Values above 1 require hydraulic
   diffusion and `control.fixed_dt = 0` ([#197]).
@@ -455,6 +476,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- Automatic explicit mechanics now uses the dry elastic timestep with a
+  correction for pore pressure stiffness and inertia. As porosity and Biot
+  coupling vanish, the wave limit approaches the dry value. Coupled runs
+  can take larger steps and remesh at different times. Prescribed timesteps
+  are unchanged.
 - **Breaking.** All materials share one pore fluid. Enter `mat.fluid_rho0`,
   `mat.fluid_alpha`, `mat.fluid_bulk_modulus`, `mat.fluid_visc` and
   `mat.fluid_heat_capacity` as numbers, for example `fluid_rho0 = 1000`.

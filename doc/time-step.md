@@ -45,6 +45,24 @@ changes and, when no other branch has chosen it, the next time step), and every 
 check (marker correction at the surface and at a restored bottom, remeshing and the end of an
 averaging window).
 
+**Time-step hierarchy.** The existing global-step path is the default:
+`control.has_local_time_stepping` defaults to `false`. When enabled, eligible stages
+use local clocks or substeps inside a synchronized outer interval. This switch does not
+replace the solver used by every process. Hydraulic local stepping requires finite-density
+storage (`control.fluid_mass_option = 1`), isothermal flow, no fluid sources, and no
+time-varying hydraulic boundaries. Linear storage keeps its globally synchronized pressure
+update, including any explicit substeps, and is rejected when local stepping is requested.
+Constant prescribed flux boundaries are integrated
+on each node's active clock and accumulated over a slow node's synchronization interval.
+Automatic multiplier 0 is limited to finite-density explicit coupling.
+`control.fixed_dt` prescribes the outer
+interval. `control.hydraulic_dt_multiplier` defaults to 1 whether it is omitted
+or written explicitly. Set it to 0 to request automatic hydraulic timing; this
+requires local stepping, finite-density explicit hydraulic coupling, and
+`control.fixed_dt = 0`. Unsupported local-step combinations are checked at
+input time.
+The following sections give the process-specific limits and integration methods.
+
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
 fields that each one changes, and for each field the steps in which it can change. A build with
 `fieldcheck=1`, as in CI, stops the run if a step skips a call, changes the order, or changes a field in a
@@ -124,11 +142,13 @@ lumps the thermal capacitance (C13-41) and, with hydraulic diffusion, the hydrau
 
 ### 2.1.3 Time step
 
-The next step (`compute_dt()` in `geometry.cxx`) is the smallest of the limits that apply,
-times `control.dt_fraction` (default 1):
+DES chooses the next mechanical step first. The pressure solver then divides that
+interval into as many hydraulic steps as it needs (section 2.6). For automatic stepping,
+`compute_dt()` in `geometry.cxx` first sets a ceiling $H$ from the active limits and
+`control.dt_fraction` (default 1).
 
 $$
-\Delta t = c_{\Delta t}\,\min\!\left(
+H = c_{\Delta t}\,\min\!\left(
 \frac{h_{\min}}{2 c_1 V},\ \frac{h_{\min}}{2V},\ \frac{\eta_{\min}}{2G},\
 \frac{h_{\min}^2}{2\kappa},\ \Delta t_{\rm hydro},\ \Delta t_{\rm RSF},\ \Delta t_{\rm adv}
 \right) , \tag{6}
@@ -139,8 +159,7 @@ dynamic runs the bulk sound speed $\sqrt{K/\rho}$ of the reference material `mat
 capped at half the P-wave crossing time $h_e/\big(2\sqrt{(K_e+4G_e/3)/\rho_e}\big)$ of the
 stiffest element; with transversely isotropic elasticity, also the
 wave of its stiffest direction, at a fifth of the crossing time), the advection of the mesh, the Maxwell relaxation
-time, thermal diffusion, the hydraulic diffusion and wave limits (the diffusion limit times
-`control.hydraulic_dt_multiplier` when the pressure is subcycled), the change of the
+time, thermal diffusion, the hydraulic limits below, the change of the
 rate-and-state state variable per step when `control.rsf_dtheta_max` is set, and Darcy heat
 advection. Without global velocity scaling or `control.characteristic_speed`, $V$ in these
 terms also covers half the fastest surface speed when surface processes are on; for GoSPL that
@@ -153,6 +172,66 @@ floor of (5) allows.
 The step is recomputed every step with global velocity scaling, evolving porosity or
 finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwise every 10
 steps, at the slow updates of section 2.0.
+
+**Pressure feedback and the wave limit.** In explicit coupling, pressure can stiffen
+the rock by the undrained increment $B_e$. Without `control.has_local_time_stepping`, the
+step is at most a fifth of the crossing time $h_e/\sqrt{(K_e+4G_e/3+B_e)/\rho_e}$, with
+the lightest density at residual saturation, or the scaled density in quasi-static runs.
+With it, DES adds $B_e$ to the dry wave estimate once. For a homogeneous saturated material $B_e=\alpha^2 M$, with Biot coefficient
+$\alpha$ and Biot modulus $M$. For evolving pores DES bounds the response over the
+element corners. With dry elastic limit $t_d$ before `dt_fraction`, the
+[wave estimate](../benchmarks/poromechanics/README.md#mechanical-wave-limit-with-pore-pressure)
+for a simplex with $N$ vertices is
+
+$$
+t_{\rm wave}^{-2} = \frac{1}{r\,t_d^2} + \frac{N^2}{4}\max_e\frac{B_e}{\rho_e h_e^2}.
+$$
+
+Here $h_e$ is the minimum altitude and $\rho_e$ a lower bound on the density used
+for inertia. For physical inertia $r=\min(1,\min_e \rho_e/\rho_{s,e})$, with solid
+density $\rho_{s,e}$. With scaled inertia $r=1$. Global velocity scaling uses the
+larger of two lower bounds on $\min_e \rho_e h_e^2/B_e$, one from the scaled density
+and one from the density floor in (5). As porosity and $\alpha$ go to zero,
+$B_e$ vanishes and $r$ approaches one, recovering the dry wave limit.
+
+**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$, default 1) controls how
+diffusion limits $H$. The pressure solver still checks its own stability limit.
+With hydraulic diffusivity bound $D_e$ in element $e$,
+
+- $m=1$ keeps the global limit $h_{\min}^2/(2\max_e D_e)$.
+- $m>1$ multiplies it by $m$. With `control.has_local_time_stepping`, it uses
+  $m\min_{e:D_e>0} h_e^2/(2D_e)$ instead, pairing each height with its own diffusivity.
+- $m=0$ asks the pressure solver to choose its hydraulic interval and is available only
+  with local stepping, `control.fluid_mass_option = 1`, explicit hydraulic coupling and
+  `control.fixed_dt = 0`.
+
+If all $D_e$ vanish, diffusion imposes no limit. Values above one require
+hydraulic diffusion and `control.fixed_dt = 0`.
+
+**Choosing the next interval.** After the pressure correction and velocity constraints,
+`prepare_next_coupled_step()` chooses the next finite-density step and rebuilds the
+nodal masses. With `control.has_local_time_stepping`, explicit coupling, positive diffusivity
+and $m\ne1$, DES can shorten $H$ when it predicts first yield at a wet edge or sees rapid
+changes in water mass at nodes where pressure changed. The mass excludes the splitting buffer.
+The stress and flow updates supply the opening and relative water mass rates for
+this estimate. `compute_dt()` uses the largest rates across MPI ranks and clears
+them after reading them. A restart uses the saved step size.
+
+At $m=0$, DES also checks how much the pressure correction changed the stress and
+how much the volumetric loading of the water changed during the completed step $h$.
+Let $R$ be the larger of the two [normalized changes](../benchmarks/poromechanics/README.md#automatic-coupling-interval).
+For $R>0$ the 5% target gives a second limit
+
+$$
+H_c = \min\!\left(H,\max\!\left(H/4,\sqrt{0.1\,hH/R}\right)\right).
+$$
+
+For $R=0$, $H_c=H$. DES takes the smaller of $H_c$ and the wetting estimate.
+This predicts the next interval without repeating the completed step. Check accuracy
+by refining the step. Remeshing can shorten the interval further. An automatic
+finite-density restart keeps the saved next interval when the controls are unchanged.
+The checkpoint records `hydraulic timestep ratio` for both $m=0$ and $m>1$.
+If the entry is absent, the saved calculation used $m=1$.
 
 ## 2.2 Nodal mixed discretization
 
@@ -234,8 +313,10 @@ partly filled, or that opens for the first time ($S = 0$), is vented: it builds 
 once the inflow over the step fills its deficit and the opening predicted at zero liquid
 pressure; until then the predictor adds nothing there. In an element without host porosity,
 only inflow from wetted corners counts, and a first opening counts only the part of the step
-after yield. Only the yield estimate sees this prediction; the transport of section 2.6 advances
-the water with the accepted plastic volume.
+after yield. If the elastic trial path unloads and then reaches yield again,
+`post_yield_time_fraction()` uses the last crossing on loading. The predicted pressure
+shift enters the yield test and is removed before storing the stress. Transport in
+section 2.6 uses the accepted plastic volume and corrects the stress once.
 With evolving porosity, compaction and dilation follow the pore volume, and dilation stops at
 the critical state. A return that finds no admissible stress stops the run with a message,
 rather than accepting a stress outside the yield surface.
@@ -351,16 +432,45 @@ enabled: the plastic pore-volume change, thermal pressurization
 (`mat.dual_porosity_exchange`), and wells and point sources. With feedback, the volumetric coupling term is
 evaluated from the strain rate before the stress update in the explicit strain form; after it,
 from the mean-stress change for a purely elastic run without mixed stress, and otherwise from the
-strain with the fixed-stress correction above. Without feedback there is no coupling term. The update is explicit and
-can be subcycled (`control.hydraulic_dt_multiplier`). With `control.fluid_mass_option = 1`,
-the finite-density form conserves water mass instead, with partly saturated pores, evolving
+strain with the fixed-stress correction above. Without feedback there is no coupling term. For linear storage,
+`update_pore_pressure()` takes explicit substeps using the assembled stability limit.
+
+With `control.fluid_mass_option = 1` the finite-density form conserves water mass,
+with partly saturated pores, evolving
 pore volume and local recovery of pressure after remeshing. `HydraulicStep::advance()`
-transports water and heat once per physical step. With surface diffusion, `update_mesh()`
+advances water and heat to the end of the physical step. With surface diffusion, `update_mesh()`
 calls it on the deformed elements before erosion and deposition. Otherwise the main loop
 calls it after any mesh motion. In either form the porosity follows
 `control.porosity_evolution_option`: 0, fixed; 1, Eulerian Biot porosity from the volumetric
 strain, the pressure and the temperature, with the plastic pore-volume change; 2, the same with a
 porosity from the plastic strain that sets the permeability.
+
+**Inside a finite-density step.** `HydraulicStep::advance()` assembles the Darcy
+fluxes and local limits for the remaining time. It selects a method, advances the
+active nodes and elements, and repeats until all pressures are synchronized.
+An explicit Euler step is the fallback. These choices reduce the work when the
+hydraulic time scales differ.
+
+- A connected group with [vanishing storage](../benchmarks/poromechanics/README.md#vanishing-storage-in-connected-pores)
+  can pass water through at local flux balance if it connects to storage outside the
+  group. A sealed group cannot lose water this way.
+- Local time stepping recomputes fluxes in fast elements on each fine step. Slow
+  elements reuse a flux over a common window, evaluated at predicted midpoint
+  pressures where the solution is smooth. Each transfer leaves one node and enters
+  the other in equal amounts. A donor limit keeps the transfer within the available mass.
+- For explicit mechanics, a stabilized Runge–Kutta–Legendre (RKL2) cycle of duration
+  $T$ uses the smallest odd stage count $s\ge 3$ with $T/d\le (s-1)(s+2)/4$, where
+  $d$ is the diffusion step limit. This bound assumes a frozen diffusion operator with
+  real nonpositive spectrum. DES checks density drift and mesh motion separately.
+- When the work estimate favors it, DES integrates [fast pressure differences](../benchmarks/poromechanics/README.md#exponential-integration-of-fast-pressure-differences)
+  with a local exponential update of the linearized response. The remaining modes
+  still obey their step limits.
+
+Local stepping, RKL2 and exponential integration require isothermal flow with
+constant pressure or sealed boundaries and no wells or point sources. Only explicit
+mechanics uses the last two methods. A failed stage can trigger a shorter hydraulic
+step or a return to Euler. All substeps finish before surface exchange, remeshing or
+output. Use `debug.dt` to see which methods ran.
 
 ## 2.7 The pseudo-transient alternative
 

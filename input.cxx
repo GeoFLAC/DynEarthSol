@@ -21,7 +21,7 @@
 #include "phasechanges.hpp"
 #include "utils.hpp"
 #include "bc.hpp"
-#include "fields.hpp"
+#include "hydraulics.hpp"
 
 
 static void declare_point_source(opt::Registry &cfg, const char *section,
@@ -726,6 +726,11 @@ static void declare_parameters(opt::Registry &cfg,
          "initial domain, which the startup line prints; check the localization against a run\n"
          "without damping.\n")
 
+        ("control.has_local_time_stepping", opt::value<bool>(&p.control.has_local_time_stepping)->default_value(false),
+         "Enable local explicit stepping in supported solvers (off by default). Hydraulic local "
+         "clocks require finite-density storage (control.fluid_mass_option=1), isothermal flow "
+         "without fluid sources or time-varying hydraulic boundaries. "
+         "Constant prescribed flux boundaries are supported. See control.hydraulic_dt_multiplier for hydraulic timing.")
         ("control.ref_pressure_option", opt::value<int>(&p.control.ref_pressure_option)->default_value(0),
          "How to define reference pressure?\n"
          "0: using density of the mat.mattype_ref-th material to compute lithostatic pressure.\n"
@@ -867,8 +872,10 @@ static void declare_parameters(opt::Registry &cfg,
          "Remeshing transfers pore volume by overlap. Linear storage conserves fluid content "
          "on each connected remeshing patch.")
         ("control.hydraulic_dt_multiplier", opt::value<int>(&p.control.hydraulic_dt_multiplier)->default_value(1),
-         "Integer multiplier of the hydraulic diffusion limit for the automatic mechanics timestep, at least 1. "
-         "Values above 1 require control.fixed_dt=0 and hydraulic diffusion. "
+         "Omitted or 1 keeps the global hydraulic diffusion limit. Values above 1 multiply it, or the elementwise "
+         "limit with control.has_local_time_stepping; they require hydraulic diffusion and fixed_dt=0. Set this "
+         "to 0 for automatic hydraulic timing. That requires local stepping, finite-density explicit hydraulic "
+         "coupling and fixed_dt=0. Negative values are rejected. "
          "The pressure solver uses its assembled diffusion limit to choose its substep count. "
          "With control.has_PT=true, the explicit hydraulic wave limit does not apply. "
          "Check coupling accuracy during rapid transients by reducing the multiplier or timestep.")
@@ -3172,6 +3179,34 @@ static void check_heat_capacity(const Param &p, bool has_retention)
     }
 }
 
+static bool automatic_hydraulic_timing_supported(const Param &p)
+{
+    return p.control.has_local_time_stepping && p.control.fluid_mass_option == 1 &&
+           hydraulic_explicit_coupling(p) && p.control.fixed_dt == 0.0;
+}
+
+static void check_local_time_stepping(const Param &p)
+{
+    // Local hydraulic clocks require finite-density storage and cannot
+    // integrate independent heat/source quadrature or time-dependent boundaries.
+    if (!p.control.has_local_time_stepping) return;
+    if (!p.control.has_hydraulic_diffusion)
+        die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping requires hydraulic diffusion.");
+    if (p.control.fluid_mass_option != 1)
+        die(EXIT_CONFIG_VALUE,
+            "control.has_local_time_stepping with hydraulic diffusion requires finite-density storage "
+            "(control.fluid_mass_option=1).");
+    if (has_temperature_transport(p))
+        die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support heat transport.");
+    if (p.bc.num_wells > 0 || p.fluid_point_sources.enabled)
+        die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support fluid sources.");
+    for (int side = 0; side < nbdrytypes_hydro; ++side) {
+        if (p.bc.hbc_period_time[side].size() > 1)
+            die_error(EXIT_CONFIG_VALUE, "control.has_local_time_stepping with hydraulic diffusion does not support a time-varying bc.hbc_",
+                      side_name[side], " period table.");
+    }
+}
+
 static bool read_saturation_laws(const opt::Registry &vm, Param &p, const char *nmat_key)
 {
     get_numbers(vm, "mat.pore_saturation_option", p.mat.pore_saturation_option, p.mat.nmat, nmat_key, true);
@@ -3744,9 +3779,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if ( p.control.dt_fraction < 0 || p.control.dt_fraction > 1 ) {
             die(EXIT_CONFIG_VALUE, "control.dt_fraction must be between 0 and 1.");
         }
-        if (p.control.hydraulic_dt_multiplier < 1 ||
-            (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion))
-            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier must be at least 1 and requires hydraulic diffusion above 1.");
+        if (p.control.hydraulic_dt_multiplier < 0)
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier must be nonnegative.");
+        if (p.control.hydraulic_dt_multiplier == 0 && !automatic_hydraulic_timing_supported(p))
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier = 0 requires control.has_local_time_stepping=yes, "
+                "control.fluid_mass_option=1, explicit hydraulic coupling, and control.fixed_dt=0.");
+        if (p.control.hydraulic_dt_multiplier > 1 && !p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires hydraulic diffusion.");
         if (p.control.hydraulic_dt_multiplier > 1 && p.control.fixed_dt != 0.0)
             die(EXIT_CONFIG_VALUE, "control.hydraulic_dt_multiplier above 1 requires control.fixed_dt=0.");
         if ( p.control.damping_factor < 0 || p.control.damping_factor > 1 ) {
@@ -4205,6 +4244,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
         read_pressure_boundaries(vm, p);
         read_wells(vm, p);
+        check_local_time_stepping(p);
 
         if (p.ic.nhlayer < 0) {
             die(EXIT_CONFIG_VALUE, "ic.num_radiogenic_heat_layer must be >= 0.");
