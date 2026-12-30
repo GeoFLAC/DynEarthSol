@@ -4388,21 +4388,21 @@ static void test_surface_interval() {
         check("surface speed over outer interval",surf.max_surf_vel,(1-amplitude)*(n-1)/(n*dt));
         check("mechanical interval unchanged",v.dt,dt);
     };
-    check_mode(.1, 1.-n*.1);
+    check_mode(.05, 1.-n*n*.05);
 #ifdef THREED
-    check_mode(.5, .25*.25);
-    check_mode(1., std::pow(.25,4));
-    check_mode(1.25, std::pow(.25,5));
-    // The equilateral triangle has two nonzero eigenvalues of 2.
-    // At dt = .36, using only the trace would force a second step.
+    check_mode(.5/3, .25*.25);
+    check_mode(1./3, std::pow(.25,4));
+    check_mode(1.25/3, std::pow(.25,5));
+    // The equilateral triangle has two nonzero eigenvalues of 6.
+    // At dt = .12, using only the trace would force a second step.
     m->coord[2][0] = .5;
     m->coord[2][1] = std::sqrt(.75);
-    check_mode(.36, .28);
+    check_mode(.12, .28);
 #else
-    check_mode(.9, .01);
+    check_mode(.45, .01);
+    check_mode(.5, 0.);
+    check_mode(.625, 1./216.);
     check_mode(1., 0.);
-    check_mode(1.25, 1./216.);
-    check_mode(2., 0.);
 #endif
     delete v.connectivity_surface;
     delete v.etmp;
