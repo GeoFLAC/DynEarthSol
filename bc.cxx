@@ -1636,7 +1636,9 @@ namespace {
             for (int i=0; i<ntop; ++i) {
                 // we don't treat edge nodes specially, i.e. reflecting bc is used for erosion.
                 int n = top_nodes[i];
-                double conv =  var.surfinfo.surf_diff * var.dt * total_slope[n] / total_dx[n];
+                // Each linear facet assigns equal shares of its projected measure to its nodes.
+                const double nodal_measure = total_dx[n] / NODES_PER_FACET;
+                double conv = var.surfinfo.surf_diff * var.dt * total_slope[n] / nodal_measure;
     #ifdef THREED
                 dh[i] -= conv;
     #else
