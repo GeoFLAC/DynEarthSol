@@ -205,9 +205,11 @@ inline double pressure_of_effective_saturation(const SaturationLaw &r, double se
 // Pore content sum_k [w_k*(1 - Sr_k)*Se_k(x) - f_k*(1 - S_k(x))*x] and,
 // optionally, its x-derivative. law(k) returns a reference that stays valid
 // for the call; consecutive entries of one law share its Se(x) evaluation.
+// noinline for nvc++ 26.5, as for table_relative_permeability() in hydraulics.cxx: with nofma=1 a kernel
+// crashes otherwise. Callers in kernels pass no slope.
 #pragma acc routine seq
 template <class Patch>
-inline double pore_content(const Patch &patch, double x, double *slope = nullptr)
+__attribute__((noinline)) double pore_content(const Patch &patch, double x, double *slope = nullptr)
 {
     double c = 0, dc = 0;
     const SaturationLaw *last = nullptr;

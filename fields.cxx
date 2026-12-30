@@ -702,9 +702,9 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
     int negative = 0;
     double minimum = 0, omitted_energy = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum) if(sums_in_parallel())
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
     for (int e = 0; e < owned; ++e) {
         const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;

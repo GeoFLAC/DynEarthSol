@@ -1278,7 +1278,7 @@ namespace {
 
         ms.calculate_marker_coord(var, points); // coordinate of markers
 
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
         array_t point_tmp(1);
         PointCloud cloud(point_tmp);
 #else
@@ -1894,7 +1894,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
 
         #pragma acc wait
 
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
         array_t point_tmp(1);
         PointCloud cloud(point_tmp);
 #else

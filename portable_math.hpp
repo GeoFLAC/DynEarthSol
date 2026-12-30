@@ -2,7 +2,7 @@
 #define DYNEARTHSOL3D_PORTABLE_MATH_HPP
 
 // Elementary functions for all computations that change the fields of a model. By default they are those of
-// std::. With PORTABLE_MATH they give the same bits on every host and GPU, so that a GPU
+// std::. With PORTABLE_MATH, which nofma=1 defines, they give the same bits on every host and GPU, so that a GPU
 // run can be compared with a CPU run: the math libraries of g++, of nvc++ and of a GPU round the last digit
 // differently. They then use only +, -, *, / and sqrt(), which IEEE 754 rounds in one way, if the compiler forms no
 // fused multiply-add. They are slower, and their errors are at most about 2 units in the last place; for pow() they

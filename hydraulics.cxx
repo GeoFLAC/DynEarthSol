@@ -1126,9 +1126,9 @@ static PressureSources assemble_pressure_sources(const Param &param, const Varia
 
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, ppressure, tmp_result, stress, old_mean_stress, param) \
-        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared, has_partial_saturation, weighted_storage, bishop_term, feedback, kr_table, se_table, nmat) reduction(+:source, exchanged)
+        firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, prepared, has_partial_saturation, weighted_storage, bishop_term, feedback, kr_table, se_table, nmat) reduction(+:source, exchanged) if(sums_in_parallel())
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(prepared, kr_table, se_table) firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, has_partial_saturation, weighted_storage, bishop_term, feedback, nmat) reduction(+:source, exchanged) async
+    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector deviceptr(prepared, kr_table, se_table) firstprivate(dt, fixed_stress_strain, mean_stress, mpi_ee, has_partial_saturation, weighted_storage, bishop_term, feedback, nmat) reduction(+:source, exchanged) async
     for (int e = 0; e < mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         ElemCacheAccessor tr = tmp_result[e];
@@ -1231,7 +1231,7 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
                                    double &stored_volume, double &well_volume, double &boundary_volume)
 {
     // Preserve the element exchange and the imposed boundary flux in the nodal sums.
-    double stored = stored_volume, wells = well_volume, boundary = boundary_volume;
+    double stored = 0, wells = 0, boundary = 0;
     const int mpi_ne = mpi_node_end(var);
     const bool has_partial_saturation = var.mat->active_retention;
     const bool has_wells = param.bc.num_wells > 0;
@@ -1241,9 +1241,9 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var, tdot, ppressure, pending_pressure_drop, tmp_result) \
         firstprivate(has_wells, has_points, well_ratio, boundary_value, dt, has_partial_saturation, mpi_ne, porous_tags, faces) \
-        reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage)
+        reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage) if(sums_in_parallel())
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copyin(boundary_value) \
+    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector copyin(boundary_value) \
         reduction(+:stored, wells, boundary) reduction(|:invalid, bad_source_storage) \
         firstprivate(has_points, mpi_ne, faces) deviceptr(porous_tags)
     for (int n = 0; n < mpi_ne; n++) {
@@ -1302,9 +1302,9 @@ static void advance_pressure_nodes(const Param &param, const Variables &var, dou
     }
 
     #pragma acc wait
-    stored_volume = stored;
-    well_volume = wells;
-    boundary_volume = boundary;
+    stored_volume += stored;
+    well_volume += wells;
+    boundary_volume += boundary;
     if (bad_source_storage)
         die(EXIT_RUNTIME_LOOKUP, "A fluid source reaches a node with invalid hydraulic storage.");
     if ((has_partial_saturation || boundary_value.hydrostatic) && mpi_any(var, invalid))
@@ -5929,10 +5929,10 @@ int HydraulicStep::advance_nodes(const Param &param, Variables &var, const Subcy
     #pragma omp parallel for default(none) shared(param,var,trial) \
         firstprivate(owned_nodes,step,wells,porous_tags) \
         firstprivate(history,sync,draining,inverses,stabilized,window,age,fine_nodes,contiguous,rows,column,rhs,matrix) \
-        reduction(+:boundary) schedule(static,contiguous ? 1+(inverses-1)/omp_get_max_threads() : 8) reduction(|:status) if(inverses >= 128)
+        reduction(+:boundary) schedule(static,contiguous ? 1+(inverses-1)/omp_get_max_threads() : 8) reduction(|:status) if(sums_in_parallel() && inverses >= 128)
 #endif
     #pragma acc parallel loop firstprivate(draining,window,trial) deviceptr(porous_tags,rows,column,rhs,matrix,history) copyin(step[0:1]) \
-        reduction(+:boundary) reduction(|:status) if(des_acc_offload_enabled() && var.nnode >= 256)
+        reduction(+:boundary) reduction(|:status) if(sums_in_parallel() && des_acc_offload_enabled() && var.nnode >= 256)
     for (int idx = 0; idx < inverses; ++idx) {
         const int n = transport_node(step->fine_node.data(),idx,inverses,fine_nodes,owned_nodes);
         const bool update_node = sync || (step->fine_node[n] & 1);
@@ -6062,18 +6062,15 @@ void HydraulicStep::commit_euler(const Param &param, Variables &var, Subcycle &r
     const int fine_nodes = run.fine_nodes, inverses = pass.inverses;
     const double age = run.time_since_lts_sync, window = run.lts_sync_interval;
     const bool sync = pass.sync, draining = pass.draining;
-    double boundary = run.boundary;
     const double dt = pass.dt;
-    double extraction = run.extraction;
-    double supplied_heat = run.supplied_heat, well_heat = run.well_heat;
-    double carried_heat = run.carried_heat, thermal_reaction = run.thermal_reaction;
+    double boundary = 0, extraction = 0, supplied_heat = 0, well_heat = 0, carried_heat = 0, thermal_reaction = 0;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param,var) firstprivate(owned_nodes,step,thermal,has_source,dt,cf,faces,porous_tags,sync,draining,age,window,inverses,fine_nodes) \
-        reduction(+:boundary,extraction,supplied_heat,well_heat,carried_heat,thermal_reaction) if(var.nnode >= 256)
+        reduction(+:boundary,extraction,supplied_heat,well_heat,carried_heat,thermal_reaction) if(sums_in_parallel() && var.nnode >= 256)
 #endif
     #pragma acc parallel loop gang vector firstprivate(owned_nodes,faces) copyin(step[0:1]) deviceptr(porous_tags) \
         reduction(+:boundary,extraction,supplied_heat,well_heat,carried_heat,thermal_reaction) \
-        if(des_acc_offload_enabled() && var.nnode >= 256)
+        if(sums_in_parallel() && des_acc_offload_enabled() && var.nnode >= 256)
     for (int idx = 0; idx < inverses; ++idx) {
         const int n = transport_node(step->fine_node.data(),idx,inverses,fine_nodes,owned_nodes);
         const bool frozen = window > 0 && !(step->fine_node[n] & 1);
@@ -6115,12 +6112,12 @@ void HydraulicStep::commit_euler(const Param &param, Variables &var, Subcycle &r
         step->mass[n] = step->candidate_mass[n];
         (*var.ppressure)[n] = step->trial_pressure[n];
     }
-    run.boundary = boundary;
-    run.extraction = extraction;
-    run.supplied_heat = supplied_heat;
-    run.well_heat = well_heat;
-    run.carried_heat = carried_heat;
-    run.thermal_reaction = thermal_reaction;
+    run.boundary += boundary;
+    run.extraction += extraction;
+    run.supplied_heat += supplied_heat;
+    run.well_heat += well_heat;
+    run.carried_heat += carried_heat;
+    run.thermal_reaction += thermal_reaction;
 }
 
 void HydraulicStep::synchronize_transport(const Param &param, Variables &var, Subcycle &run, const Substep &pass)
@@ -6417,10 +6414,10 @@ void HydraulicStep::update_fluid_state(const Param &param, Variables &var, Subcy
     int invalid = 0;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var,param) firstprivate(step,owned_nodes,faces,porous_tags,thermal) \
-        firstprivate(adaptive) reduction(max:turnover) reduction(+:stored,buffer,reset,scale) reduction(|:invalid) if(var.nnode >= 256)
+        firstprivate(adaptive) reduction(max:turnover) reduction(+:stored,buffer,reset,scale) reduction(|:invalid) if(sums_in_parallel() && var.nnode >= 256)
 #endif
     #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned_nodes,faces,thermal) deviceptr(porous_tags) \
-        firstprivate(adaptive) reduction(max:turnover) reduction(+:stored,buffer,reset,scale) reduction(|:invalid) if(des_acc_offload_enabled() && var.nnode >= 256)
+        firstprivate(adaptive) reduction(max:turnover) reduction(+:stored,buffer,reset,scale) reduction(|:invalid) if(sums_in_parallel() && des_acc_offload_enabled() && var.nnode >= 256)
     for (int n = 0; n < var.nnode; ++n) {
         (*var.pending_pressure_drop)[n] = step->initial_pressure[n]-(*var.ppressure)[n];
         (*var.pending_temperature)[n] = (*var.temperature)[n]-step->temperature[n];
@@ -6528,10 +6525,10 @@ void HydraulicStep::surface_exchange(const Param &param, Variables &var)
     // writes only its own corner before reading the new patch mass.
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param,var) firstprivate(step,owned,density,cp,cf,expansion) \
-        reduction(+:water,heat) reduction(|:invalid) if(var.nnode >= 256)
+        reduction(+:water,heat) reduction(|:invalid) if(sums_in_parallel() && var.nnode >= 256)
 #endif
     #pragma acc parallel loop gang vector copyin(step[0:1]) firstprivate(owned,density,cp,cf,expansion) \
-        reduction(+:water,heat) reduction(|:invalid) if(des_acc_offload_enabled() && var.nnode >= 256)
+        reduction(+:water,heat) reduction(|:invalid) if(sums_in_parallel() && des_acc_offload_enabled() && var.nnode >= 256)
     for (int n = 0; n < var.nnode; ++n) {
         double removed = 0, added = 0;
         const double current = apply_surface_volume_changes(var, step->transport, n, removed, added);

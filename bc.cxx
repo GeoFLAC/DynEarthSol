@@ -1244,7 +1244,7 @@ static double platen_average(const Variables& var, const array_t& field, bool we
     double t = 0, m = 0;
     double low = std::numeric_limits<double>::max(), high = -low;
     // On one CPU thread: on several, the last digits of the sums change from run to run.
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
+    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
         reduction(+:t,m) reduction(min:low) reduction(max:high)
     for (int i=0; i<count; ++i) {
         const int n = top[i];
@@ -1983,7 +1983,7 @@ namespace {
         // each vector loop ends with a wait of all its threads, which a longer vector makes
         // dearer. Of 128, 256 and 1024, 256 is the fastest or within 11 % of it for 550 and
         // 1750 surface nodes, on an A5000 and an A100.
-        #pragma acc parallel if(des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
+        #pragma acc parallel if(sums_in_parallel() && des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
             vector_length(256) async firstprivate(ntop, rounds, dt, base_level, S0, C0, C1, is_report)
         {
             int found_basins[6] = {-1, -1, -1, -1, 0, 0};

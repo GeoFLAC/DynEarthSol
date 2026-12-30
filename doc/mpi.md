@@ -67,8 +67,8 @@ OpenACC regions enforce this boundary; command boundaries drain pending kernels
 before host state changes. MMG is followed by collection, repartitioning and
 managed-state refresh. Managed allocation also covers the root state container.
 
-GPU MPI builds use IEEE division. As in other builds, `nofma=1` (opt-in) disables
-host and device FMA, which brings GPU results closer to CPU ones.
+GPU MPI builds use IEEE division. Their results differ from those of a CPU build in the
+last digits. For an exact comparison, build both with `nofma=1`.
 Use the project's supported NVHPC SDK and target the installed GPU architecture.
 Keep MPI/SDK runtimes separate when staging libraries: an HDF5 library directory
 containing an older SDK can make a newer compiler link the old OpenACC runtime.

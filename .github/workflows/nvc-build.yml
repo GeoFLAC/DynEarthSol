@@ -116,6 +116,11 @@ jobs:
       if: matrix.nvhpc == '26.5'
       run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
 
+    # Only built: the runners have no GPU to compare with a CPU. An AVX-512 target
+    # (cascadelake) stops at compiler errors that x86-64-v3 does not show.
+    - name: make ndims=${{ matrix.ndims }} openacc=1 nofma=1 GPU_CC=80 for an AVX-512 host
+      run: make cleanall openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 nofma=1 GPU_CC=80 NVHPC_HOST_TARGET=cascadelake
+
     - name: make ndims=${{ matrix.ndims }} nprof=1 opt=0
       run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0
 
