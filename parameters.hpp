@@ -1356,10 +1356,6 @@ struct Variables {
 #endif
     }
 
-    double_vec *log_table = nullptr; // for log(x) lookup table
-    double_vec *tan_table = nullptr; // for tan(x) lookup table
-    double_vec *sin_table = nullptr; // for sin(x) lookup table
-
 };
 
 #endif

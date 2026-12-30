@@ -1609,8 +1609,7 @@ static bool find_turn(const double trial[3], double a1, double a2, const Strengt
 // so it lies within its values at the corners of their ranges. Where the curvature of the
 // strength is known, it also lies within curvature (y-x)^2/8 of the chord between its values
 // at x and y, which follows cohesion and friction together: the bound narrows with the square
-// of y-x even where their changes nearly cancel. Twice the lookup tables' error covers the
-// difference between their strength and the smooth one.
+// of y-x even where their changes nearly cancel.
 #pragma acc routine seq
 static void violation_range(const double trial[3], const StrengthCurve& curve, int nd,
                             double x, double y, double v[2], double tol[2])
@@ -1641,19 +1640,18 @@ static void violation_range(const double trial[3], const StrengthCurve& curve, i
                 lo = std::min(lo, f);
                 hi = std::max(hi, f);
             }
-        double curvature = range.curvature_ten, error = range.error_ten;
+        double curvature = range.curvature_ten;
         if (s < return_face_count(nd)) {
             int low, high;
             face_stresses(s, nd, low, high);
             const double scale = std::fabs(trial[high] + q);
             curvature = range.curvature_anphi < 0 || range.curvature_amc < 0 ? -1 :
                 scale*range.curvature_anphi + range.curvature_amc;
-            error = scale*range.error_anphi + range.error_amc;
         }
         if (curvature >= 0) {
             const double fx = surface_violation(s, ends[0], nd, trial);
             const double fy = surface_violation(s, ends[1], nd, trial);
-            const double slack = curvature*chord + 2*error;
+            const double slack = curvature*chord;
             lo = std::max(lo, std::min(fx, fy) - slack);
             hi = std::min(hi, std::max(fx, fy) + slack);
         }

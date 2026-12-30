@@ -236,15 +236,6 @@ double ref_pressure(const Param& param, double z)
 }
 
 
-// Only an NPROF build creates the lookup tables, and only there do the *_safe functions read them;
-// elsewhere they are null, and binding a reference to null is undefined even if it is never read.
-static const double_vec& table_or_empty(const double_vec *table)
-{
-    static const double_vec empty;
-    return table ? *table : empty;
-}
-
-
 DiffusionShape::DiffusionShape()
 {
     for (int i = 0; i < NDIMS; ++i) matrix[i][i] = 1;
@@ -700,9 +691,6 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   strain_rate(*var.strain_rate),
   elemmarkers(*var.elemmarkers),
   material_fractions(var.material_fractions),
-  log_table(table_or_empty(var.log_table)),
-  tan_table(table_or_empty(var.tan_table)),
-  sin_table(table_or_empty(var.sin_table)),
   porosity(var.porosity),
   pore_strain(var.pore_strain), structural_porosity(var.structural_porosity), new_porosity_at_vertex(var.new_porosity_at_vertex)
 {
@@ -790,7 +778,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
         for (int m = 0; m < nm; ++m) {
             visc_pow_edot[m] = 1 / visc_exponent[m] - 1;
             const double pow1 = -1 / visc_exponent[m];
-            visc_coef_term[m] = pow_safe(log_table, 0.75 * visc_coefficient[m], pow1);
+            visc_coef_term[m] = portable::pow(0.75 * visc_coefficient[m], pow1);
             visc_nR[m] = visc_exponent[m] * gas_constant;
         }
     }
@@ -1694,7 +1682,7 @@ MatProps::CreepState MatProps::creep_state(int e) const
 double MatProps::material_visc(int m, CreepState state) const
 {
     // Viscosity law from Chen and Morgan (1990, JGR).
-    return 0.25 * pow_safe(log_table, state.rate, visc_pow_edot[m]) * visc_coef_term[m]
+    return 0.25 * portable::pow(state.rate, visc_pow_edot[m]) * visc_coef_term[m]
          * portable::exp((visc_activation_energy[m] + visc_activation_volume[m] * state.pressure)
          / (visc_nR[m] * state.temperature)) * 1e6;
 }
@@ -1959,7 +1947,7 @@ MatProps::AngleFactors MatProps::piece_factors(const StrengthPiece& piece, doubl
                                                double psi) const
 {
     if (piece.rsf == 1) phi = portable::atan(rsf_coefficient(phi, piece.rsf_terms)) / DEG2RAD;
-    return angle_factors(piece.element, phi, psi, piece.rsf != 0);
+    return angle_factors(piece.element, phi, psi);
 }
 
 void MatProps::rsf_terms(int e, double slip_rate, double state_variable, int state_model,
@@ -2079,10 +2067,7 @@ MatProps::Strength MatProps::piece_strength(const StrengthPiece& piece, double o
 //   anphi'' = dphi^2 (1 + u^2)(1 + 3u^2)/2,
 //   amc''   = (1 + u^2)(2 dcohesion dphi + cohesion dphi^2 u),
 //   (cohesion w)'' = (1 + w^2)(2 cohesion dphi^2 w - 2 dcohesion dphi),
-// each largest in size at the largest u, w and cohesion. The lookup tables of the GPU build
-// interpolate sin and tan linearly, within h^2/8 of sin and h^2 tan (1 + tan^2)/4 of tan for
-// a table step h, and anphi, sqrt_anphi and cohesion/tan_phi follow them through their
-// derivatives, bounded here twice over.
+// each largest in size at the largest u, w and cohesion.
 MatProps::StrengthRange MatProps::piece_strength_range(const StrengthPiece& piece,
                                                        double x, double y) const
 {
@@ -2104,7 +2089,6 @@ MatProps::StrengthRange MatProps::piece_strength_range(const StrengthPiece& piec
     range.ten_max[1] = t_lo > 0 ? std::min(tension_max, c_hi / t_lo) : tension_max;
 
     range.curvature_amc = range.curvature_anphi = range.curvature_ten = -1;
-    range.error_amc = range.error_anphi = range.error_ten = 0;
     if (piece.rsf == 1 && piece.dfriction != 0) return range;
     const double dphi = (piece.rsf == 2 ? 0 : piece.dfriction) * DEG2RAD;
     const double dc = std::fabs(piece.dcohesion * dphi);
@@ -2114,15 +2098,6 @@ MatProps::StrengthRange MatProps::piece_strength_range(const StrengthPiece& piec
         const double w = 1 / t_lo;
         range.curvature_ten = (1 + w * w) * 2 * (dc + c_hi * dphi * dphi * w);
     }
-#ifdef NPROF
-    if (piece.rsf != 0) return range;
-    const double sin_error = SIN_XDELTA * SIN_XDELTA / 8;
-    const double tan_error = TAN_XDELTA * TAN_XDELTA * t_hi * (1 + t_hi * t_hi) / 4;
-    // d anphi/d sin = (anphi + 1)^2/2, d sqrt_anphi = d anphi/(2 sqrt_anphi).
-    range.error_anphi = (range.anphi[1] + 1) * (range.anphi[1] + 1) * sin_error;
-    range.error_amc = 2 * c_hi * range.error_anphi / u_lo;
-    if (t_lo > 0) range.error_ten = 2 * c_hi * tan_error / (t_lo * t_lo);
-#endif
     return range;
 }
 
@@ -2224,11 +2199,11 @@ double MatProps::dilation_capacity(int e, double trial) const
     return -portable::log1p(-gap/slope);
 }
 
-MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi, bool rsf) const
+MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi) const
 {
     if (psi < 0 && pore_strain) psi *= compaction_factor(e);
-    const double sphi = rsf ? portable::sin(phi * DEG2RAD) : sin_safe(sin_table,phi * DEG2RAD);
-    double spsi = rsf ? portable::sin(psi * DEG2RAD) : sin_safe(sin_table,psi * DEG2RAD);
+    const double sphi = portable::sin(phi * DEG2RAD);
+    double spsi = portable::sin(psi * DEG2RAD);
     if (psi > 0 && !critical_state_porosity.empty())
         spsi = std::min(sphi,spsi*dilation_factor(e));
 
@@ -2237,8 +2212,7 @@ MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi, bo
     factors.anpsi = (1 + spsi) / (1 - spsi);
     factors.sqrt_anphi = std::sqrt(factors.anphi);
     factors.zero_friction = phi == 0;
-    factors.tan_phi = factors.zero_friction ? 0 :
-        rsf ? portable::tan(phi*DEG2RAD) : tan_safe(tan_table,phi*DEG2RAD);
+    factors.tan_phi = factors.zero_friction ? 0 : portable::tan(phi*DEG2RAD);
     return factors;
 }
 
@@ -2260,7 +2234,7 @@ MatProps::PlasticProps MatProps::plastic_props_rsf(int e, double pls, double sli
     if (!frozen_history) update_state_variable(e, slip_rate, state_variable, dt, state_model);
     const Weakening w = plastic_weakening_rsf(e, pls, slip_rate, dyn_fric_coeff, state_variable,
                                               state_model, frozen_history);
-    return PlasticProps{strength_from(w.cohesion, angle_factors(e, w.friction, w.dilation, true)), w.hardening};
+    return PlasticProps{strength_from(w.cohesion, angle_factors(e, w.friction, w.dilation)), w.hardening};
 }
 
 void MatProps::rsf_friction_from_state(int e, double pls, double slip_rate,

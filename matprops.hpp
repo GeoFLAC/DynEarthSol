@@ -428,12 +428,10 @@ public:
     // The strength of a piece over the offsets from x to y, for a cohesion that is not
     // negative: the lowest and highest amc, anphi and ten_max, and bounds of the size of
     // their second derivatives per unit plastic strain (for ten_max, of cohesion/tan_phi
-    // before the cap at tension_max; -1 where not known) and of the error of the lookup
-    // tables in them.
+    // before the cap at tension_max; -1 where not known).
     struct StrengthRange {
         double amc[2], anphi[2], ten_max[2];
         double curvature_amc, curvature_anphi, curvature_ten;
-        double error_amc, error_anphi, error_ten;
     };
     #pragma acc routine seq
     StrengthRange piece_strength_range(const StrengthPiece& piece, double x, double y) const;
@@ -581,10 +579,6 @@ private:
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;
 
-    const double_vec &log_table;
-    const double_vec &tan_table;
-    const double_vec &sin_table;
-
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm;
     double_vec dual_porosity_storage, dual_porosity_exchange;
@@ -622,10 +616,8 @@ private:
     #pragma acc routine seq
     void rsf_terms(int e, double slip_rate, double state_variable, int state_model,
                    double terms[2]) const;
-    // rsf selects the library trigonometry of rate-and-state instead of the
-    // tables of Mohr-Coulomb.
     #pragma acc routine seq
-    AngleFactors angle_factors(int e, double phi, double psi, bool rsf) const;
+    AngleFactors angle_factors(int e, double phi, double psi) const;
     // The angle factors of the piece at friction angle phi and dilation angle
     // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
     #pragma acc routine seq

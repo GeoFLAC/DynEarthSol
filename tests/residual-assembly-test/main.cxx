@@ -62,7 +62,7 @@ struct Fixture {
     tensor_t stress;
     elem_cache tmp_result;
     double_vec volume;
-    double_vec temperature, pressure, pressure_increment, porosity, lookup;
+    double_vec temperature, pressure, pressure_increment, porosity;
     double_vec thermal_mass, heat_source, old_temperature, hydraulic_mass;
     double_vec volume_rate, balance, matrix_pressure;
     uint_vec boundary_flags;
@@ -170,8 +170,7 @@ static void build_mesh(Fixture& m) {
 }
 
 // Uniform temperature, pore pressure and pending pressure increment on the
-// fixture's nodes, one marker of material 0 per element, and var bound to them
-// and to the lookup tables.
+// fixture's nodes, one marker of material 0 per element, and var bound to them.
 static void bind_fields(Fixture& m, double temperature, double pressure = 0,
                         double pressure_increment = 0) {
     m.temperature.assign(m.var.nnode, temperature);
@@ -182,7 +181,6 @@ static void bind_fields(Fixture& m, double temperature, double pressure = 0,
     m.var.ppressure = &m.pressure;
     m.var.pending_pressure_drop = &m.pressure_increment;
     m.var.elemmarkers = &m.markers;
-    m.var.log_table = m.var.tan_table = m.var.sin_table = &m.lookup;
 }
 
 // Rebuild the fixture's material and seed its element pore fractions.
