@@ -11,7 +11,7 @@
 # Key variables (override on the command line)
 # --------------------------------------------
 #   CASE    Config file to use          (default: test-3d-equ-tiny.cfg)
-#   FRAME   Output frame to compare     (default: 4)
+#   FRAME   Output frame to compare     (default: 4); --all = every number of every frame
 #   OMP     OMP_NUM_THREADS             (default: 1)
 #   NDIMS   2 or 3 — picks dynearthsol2d / dynearthsol3d  (default: 3)
 #   ACC     1 = GPU build via OpenACC   (default: 0)
@@ -38,7 +38,7 @@
 # Comparison exit codes (from compare.py)
 # ----------------------------------------
 #   0  No serious differences (bit-exact or round-off only).
-#   1  At least one field has relative diff >= 1e-8, or contains NaN/Inf.
+#   1  At least one field has relative diff >= 1e-8, or contains NaN/Inf; any difference with FRAME=--all.
 
 CASE := test-3d-equ-tiny.cfg
 #CASE := test-tiny-long.cfg
