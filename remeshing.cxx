@@ -6988,6 +6988,22 @@ struct StressRemapSolver {
                 ? var.mat->rsf_strength_piece(e, pls, 0., (*var.state_variable)[e], (*var.dyn_fric_coeff)[e],
                                               param.mat.state_var_model, true).strength
                 : var.mat->strength_here(e, pls).strength;
+            if (param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e)) {
+                const auto pressure = element_pressure<false>(var,e,*var.ppressure,*var.pending_pressure_drop,
+                                                               false,true);
+                double pore_pressure = var.mat->failure_pressure_coeff(e)*pressure.equivalent;
+                if (var.mat->has_opening_material_fraction(e)) {
+                    const double b = var.mat->pore_frame(e).plastic;
+                    double filled_pressure = 0.;
+                    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+                        const int n = (*var.connectivity)[e][i];
+                        filled_pressure += (*var.ppressure)[n] *
+                            (*var.water_saturation_in_new_pores)[n] / NODES_PER_ELEM;
+                    }
+                    pore_pressure += b*(filled_pressure-pressure.equivalent);
+                }
+                apply_pore_pressure_to_strength(strength[e],pore_pressure);
+            }
         }
     }
 
