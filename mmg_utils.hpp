@@ -4,6 +4,20 @@
 #include <vector>
 #include "parameters.hpp"
 
+struct CentroidCloud {
+    const double *pts;  // AoS layout: x0,y0,z0, x1,y1,z1, ...
+    int n;
+    CentroidCloud(const double *p, int n_) : pts(p), n(n_) {}
+    inline size_t kdtree_get_point_count() const { return (size_t)n; }
+    inline double kdtree_get_pt(size_t i, size_t d) const {
+        return pts[i * NDIMS + d];
+    }
+    template<class BBOX> bool kdtree_get_bbox(BBOX&) const { return false; }
+};
+using CentroidKDTree = nanoflann::KDTreeSingleIndexAdaptor<
+    nanoflann::L2_Simple_Adaptor<double, CentroidCloud>,
+    CentroidCloud, NDIMS>;
+
 // The input of one mmg_adapt pass. Index arrays are 0-based; mmg_adapt never writes them.
 struct MMGInput {
     int nnode, nelem, nseg;
