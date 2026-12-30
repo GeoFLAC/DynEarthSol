@@ -634,12 +634,18 @@ coarsening. The criteria do not trigger a remesh.
 
 With `mesh.mmg_local_repair`, DES tries to restore quality using only free
 interior vertices when neither refinement nor coarsening is required.
+Boundary nodes, required edges, material contacts and cells with directional
+sizing stay fixed. Other patches remain eligible in the same mesh.
 It projects quality and volume deficits onto admissible vertex directions
 and revisits the cells touching each moved vertex. On failure MMG starts
 from the original input. Either route transfers the fields once.
 
-After MMG, `mesh.repair_after_mmg` allows the same projection on a dry,
-isotropic mesh with one nonplastic material. It preserves boundary nodes.
+After MMG, `mesh.repair_after_mmg` uses the same physical quality and
+volume checks before transferring fields. This applies to dry, hydraulic,
+plastic and mixed models. Temporary MMG freezes end after adaptation.
+DES protects the new vertices inside the bounding box of each constrained
+face, mixed cell or directionally sized cell. This handles renumbering and
+new vertices without assuming that the two meshes share indices.
 With `mesh.mmg_recover_altitude`, a second bounded trial tries to recover
 the previous shortest altitude. Rejecting it keeps the quality-checked mesh.
 

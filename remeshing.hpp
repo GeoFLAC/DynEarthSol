@@ -47,7 +47,8 @@ inline bool r5_oversized(double esize, double target) { return esize >= 2.0 * ta
 // initial refinements (mesh.cxx). req_node/req_elem must be the vectors in.required_node /
 // required_elem point into (asserted); the gate edits them in place.
 void mmg_adapt_quality_gated(const Param&, const MMGInput &in, MMGOutput &out,
-                             std::vector<char> &req_node, std::vector<char> &req_elem);
+                             std::vector<char> &req_node, std::vector<char> &req_elem,
+                             const Variables *donor = nullptr, const int_vec *old_nodes = nullptr);
 #ifndef THREED
 // Bisects the over-long required interface edges (iface) and their triangles before MMG; grows
 // the arrays in place. Called by remesh() (pull_down) and refine_initial_side_walls.
