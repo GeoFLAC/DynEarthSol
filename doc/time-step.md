@@ -799,8 +799,10 @@ $$
 \chi'_q = \frac{1}{\Omega_q}\sum_{p}\chi_p\,\Omega_{p\cap q} . \tag{13}
 $$
 
-For dry material, `mesh.conservative_mass_remap` adds a mass constraint to
-the temperature correction on each connected patch. At cell mean temperature
+For dry material, `mesh.conservative_mass_remap` adds a solid-mass constraint to
+the temperature correction on each connected patch. Hydraulic runs already use
+`ContentRemap` to transfer water, solid mass and sensible heat together, so this
+dry-only correction is rejected when hydraulic diffusion is enabled. At cell mean temperature
 $u$ above 273 K, each component contributes $m_i=V w_i \rho_{0i}(1-\alpha_i u)$
 and sensible heat $m_i c_i u$. The two sums use the same volume fractions $w_i$.
 The correction respects fixed temperatures and local bounds. When both targets
@@ -811,9 +813,10 @@ Temperature, under its option, and the pore water, whenever hydraulic diffusion 
 nodal and conserved instead. The transfer integrates the sensible heat, and the fluid content or mass, with
 shape-function weights over the overlaps, then corrects the nodal temperatures and recovers
 the pore pressure from the transferred water. Markers keep their positions and are relocated in the new mesh; empty elements are
-refilled. With the experimental `mesh.force_balanced_stress_remap`, in a dry explicit run, the stress is
+refilled. With the experimental `mesh.force_balanced_stress_remap`, in an explicit run without PT, the stress is
 instead transferred by overlap and then corrected toward force balance.
-The correction uses homogeneous velocity constraints. It projects both the
+In hydraulic models, the yield limits use the same element-mean equivalent
+pore-pressure shift as the constitutive update. The correction uses homogeneous velocity constraints. It projects both the
 force residual and the preconditioned search direction onto the admissible
 space, removes rigid modes and checks the remaining force against the
 relative tolerance and the roundoff scale of the applied loads.

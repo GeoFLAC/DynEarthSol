@@ -155,11 +155,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   content and the fixed-stress buffer on local patches after remeshing.
   Prescribed face values are reapplied and the immobile reservoir's
   content is recovered by cell ([#209]).
-- Experimental `mesh.force_balanced_stress_remap` for dry explicit runs. The
+- Experimental `mesh.force_balanced_stress_remap` for explicit runs without PT. The
   correction starts from the overlap-weighted stress and uses the default
   stress remap outside the old mesh. It matches the force target on free
   velocity components after removing the force residual along allowed rigid
-  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies.
+  motions. Mohr-Coulomb and tension yield limits apply to plastic rheologies,
+  with the hydraulic pore-pressure shift used by the constitutive update when flow is on.
   The correction starts on patches of rebuilt cells and adds up to three
   layers of neighboring cells where needed. The log reports unresolved
   force mismatch, the residual along allowed rigid motions and the platen

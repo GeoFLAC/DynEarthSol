@@ -1217,17 +1217,6 @@ static StrengthCurve start_curve(const StrengthLaw& law)
     return curve;
 }
 
-// Stored stress is total: sigma' = sigma + q I. Translating the yield
-// intercept and tensile cap evaluates skeleton strength with the same
-// return algorithm, without shifting and rounding the stored tensor.
-#pragma acc routine seq
-static void pore_strength(double q, double anphi, double &amc, double &ten_max)
-{
-    if (q == 0) return;
-    amc -= (anphi - 1) * q;
-    ten_max -= q;
-}
-
 // Strength after a plastic increment delta on the prepared piece; at delta =
 // 0 it equals the strength of the weakening law at pls, shifted by the law's
 // pore pressure.
@@ -1237,7 +1226,7 @@ static Strength strength_at(const StrengthCurve& curve, double delta)
     Strength r = curve.law.mat->piece_strength(curve.piece, delta - curve.from);
     if (curve.dilation_scale != 1 && r.anpsi > 1)
         r.anpsi = 1 + curve.dilation_scale*(r.anpsi-1);
-    pore_strength(curve.law.pore, r.anphi, r.amc, r.ten_max);
+    apply_pore_pressure_to_strength(r, curve.law.pore);
     return r;
 }
 
@@ -1643,7 +1632,7 @@ static void violation_range(const double trial[3], const StrengthCurve& curve, i
         for (int j = 0; j < 2; ++j) {
             Strength& c = corner[i][j];
             c = {range.amc[j], range.anphi[i], range.anphi[i], range.ten_max[j]};
-            pore_strength(q, c.anphi, c.amc, c.ten_max);
+            apply_pore_pressure_to_strength(c, q);
             amc[0] = std::min(amc[0], c.amc);
             amc[1] = std::max(amc[1], c.amc);
         }
@@ -2786,7 +2775,7 @@ static StrengthLaw weakening_law(const MatProps* mat, int e, double pls, double 
 {
     piece = mat->strength_here(e, pls);
     Strength strength = piece.strength;
-    pore_strength(q, strength.anphi, strength.amc, strength.ten_max);
+    apply_pore_pressure_to_strength(strength, q);
     return {mat, e, pls, strength, piece.dcohesion, false, 0, 0, 0, 0, false, &piece,
             start_angles, q};
 }
@@ -2803,7 +2792,7 @@ static StrengthLaw update_rsf_state_and_strength(
         mat->plastic_props_rsf(e, pls, slip_rate, dyn_fric_coeff, state_variable, dt,
                                state_model, frozen_history);
     Strength strength = props.strength;
-    pore_strength(pore_pressure_contribution, strength.anphi, strength.amc, strength.ten_max);
+    apply_pore_pressure_to_strength(strength, pore_pressure_contribution);
     return {mat, e, pls, strength, props.hardn, true, slip_rate, state_variable,
             dyn_fric_coeff, state_model, frozen_history, nullptr, start_angles, pore_pressure_contribution};
 }
