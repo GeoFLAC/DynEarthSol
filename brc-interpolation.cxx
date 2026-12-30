@@ -1,6 +1,9 @@
 #include "algorithm"
 #include "iostream"
 #include <cstdio>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include <memory>
 #include <numeric>
 #include <limits>
@@ -237,7 +240,9 @@ void locate_interior_nodes(const int_vec &missing, const array_t &coord,
             el[i] = old_support.patch(nn)[0];
             bary.transform(old_coord[nn],el[i],r);
             if (!affected || nn >= (int)affected->size() || !(*affected)[nn])
-                std::printf("Warning: prepare_interpolation: interior node %d outside the old mesh.\n",i);
+                std::printf("Warning: prepare_interpolation: interior node %d outside the old mesh, "
+                            "nearest old node %d at distance %.6g m.\n", i, nn,
+                            std::sqrt(dist2<ConstArrayAccessor>(points[k], old_coord[nn])));
             outside_node(i,nn,el[i]);
         }
         store_barycentric_weights(brc,i,r);
@@ -293,6 +298,11 @@ void prepare_interpolation(const Variables &var,
         }
     }
 
+#ifdef _OPENMP
+    std::vector<ElementSearch> searches(omp_get_max_threads());
+#else
+    ElementSearch search;
+#endif
     int unresolved = 0;
     array_t block_queries;
 
@@ -318,12 +328,14 @@ void prepare_interpolation(const Variables &var,
 
         neighbor* neighbors = kdtree.search(block_queries, (end - start), max_el);
 
-        ElementSearch search;
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   outside_node) private(search) reduction(+:unresolved)
+                   outside_node, searches) reduction(+:unresolved)
         for (int i = start; i < end; i++) {
             
+#ifdef _OPENMP
+            ElementSearch &search = searches[omp_get_thread_num()];
+#endif
             int local_i = i - start;
             
             ConstArrayAccessor q = (*var.coord)[i];
