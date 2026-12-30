@@ -862,6 +862,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - After remeshing, DES checks unresolved markers and interior nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 
+- **Breaking change** ([#277](https://github.com/GeoFLAC/DynEarthSol/issues/277)).
+  Surface diffusion now uses the specified diffusivity. To recover the old
+  rate, divide `control.surface_diffusivity` by 2 in 2D or 3 in 3D.
+  Recheck explicit time steps if retaining the original input.
+
 - With `ic.temperature_option = 3`, a fixed adiabatic boundary
   (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
   where the initial geotherm placed it. The start temperature changes at a
