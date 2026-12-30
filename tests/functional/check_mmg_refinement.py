@@ -100,7 +100,7 @@ def check_density_front(exe, out, ndims):
         print(state, 'density front', counts)
 
 
-def check_output_volume_margin(exe, out, ndims):
+def check_output_volume_margin(exe, out, ndims, wet=False):
     # A refined thermal front contains cells above the remesh trigger but
     # below the retry threshold. Interior motion should suffice on this box.
     cfg = anomaly(ndims)
@@ -111,8 +111,22 @@ def check_output_volume_margin(exe, out, ndims):
                 mmg_remesh_defensive_tiny_ratio='1.5')
     cfg['control']['has_thermal_diffusion'] = 'yes'
     cfg['mat'].update(therm_cond='[0]', heat_capacity='[1000]')
+    mesh['meshing_verbosity'] = '0'
+    if wet:
+        cfg['control'].update(has_hydraulic_diffusion='yes', has_poroelastic_pressure_feedback='no')
+        cfg['mat'].update(rheology_type='elasto-plastic', hydraulic_perm='[0]', num_materials='2')
+        cfg['ic'].update(mattype_option='1', num_mattype_layers='2', layer_mattypes='[0,1]',
+                         mattype_layer_depths='[0.1]', porosity_by_mattype='[.1,.2]',
+                         pore_pressure_option='2', pore_pressure_value='40000')
+        mesh['conservative_material_remap'] = 'yes'
     log = run_des(exe, out, 'input', cfg).stdout
     assert log.count('Remeshing starts') == 1, log
+    if 'Local mesh repair after MMG:' not in log:
+        # Different triangulations can already meet the margin on the
+        # first pass. Verify that claim independently with repair off.
+        mesh.update(repair_after_mmg='no', mmg_recover_altitude='no')
+        baseline = run_des(exe, out/'unrepaired', 'input', cfg).stdout
+        assert 'MMG attempt ' not in baseline and '[quality] WARNING' not in baseline, baseline
     assert 'MMG attempt ' not in log and '[quality] WARNING' not in log, log
 
     model = Dynearthsol(str(out/cfg['sim']['modelname']))
@@ -182,6 +196,7 @@ def main():
         check_recovery(args.exe, out/criterion, ndims, criterion, rows[-1]['nelem'])
 
     check_output_volume_margin(args.exe, out/'margin', ndims)
+    check_output_volume_margin(args.exe, out/'wet-margin', ndims, wet=True)
     check_altitude_recovery(args.exe, out/'altitude', ndims)
     check_density_front(args.exe, out/'fronts', ndims)
     combined, _ = first_remesh('combined', 'plastic-strain, temperature-difference, density-contrast')
