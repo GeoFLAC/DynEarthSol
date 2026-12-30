@@ -630,8 +630,10 @@ $$
 \chi'_q = \frac{1}{\Omega_q}\sum_{p}\chi_p\,\Omega_{p\cap q} . \tag{13}
 $$
 
-For dry material, `mesh.conservative_mass_remap` adds a mass constraint to
-the temperature correction on each connected patch. At cell mean temperature
+For dry material, `mesh.conservative_mass_remap` adds a solid-mass constraint to
+the temperature correction on each connected patch. Hydraulic runs already use
+`ContentRemap` to transfer water, solid mass and sensible heat together, so this
+dry-only correction is rejected when hydraulic diffusion is enabled. At cell mean temperature
 $u$ above 273 K, each component contributes $m_i=V w_i \rho_{0i}(1-\alpha_i u)$
 and sensible heat $m_i c_i u$. The two sums use the same volume fractions $w_i$.
 The correction respects fixed temperatures and local bounds. When both targets
