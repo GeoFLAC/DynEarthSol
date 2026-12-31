@@ -226,14 +226,11 @@ namespace {
             #pragma omp parallel for default(none) shared(var, ptr_conn, nnode_cell, start, end, \
                 sample_eta, nsample, queries, changed)
 #endif
-            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
+            #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2)
             for (int i=start; i<end; i++) {
-                int e = changed[i];
-                int query_start = i - start;
-                ConstArrayIndirectAccessor coord = var.coord->view_const((*ptr_conn)[e]);
-
                 for (int j=0; j<nsample; j++) {
-                    ArrayAccessor x = queries[query_start*nsample + j];
+                    const auto coord = var.coord->view_const((*ptr_conn)[changed[i]]);
+                    ArrayAccessor x = queries[(i-start)*nsample + j];
                     for (int d=0; d<NDIMS; d++) {
                         x[d] = 0;
                         for (int n=0; n<nnode_cell; n++)
@@ -284,12 +281,9 @@ namespace {
                     }
                 }
 
-                // Count
                 int total_count = 0;
                 for (int k=0; k<elem_size; ++k)
                     total_count += elem_count_buf[k];
-
-                // std::cout << "  has " << total_count << " points\n";
 
                 // count ratio of new element volume outside the old boundary
                 empty_vec[i] = double(nsample - ninside) / nsample;

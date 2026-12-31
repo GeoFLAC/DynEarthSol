@@ -50,6 +50,8 @@ public:
     template <typename T>
     void transform(T point, int e, double *result) const;
     bool is_inside_elem(ConstArrayAccessor point, int elem) const;
+    int_vec find_containing_elements(const array_t &points, const array_t &coord,
+                                     const conn_t &conn, const array_t *centers = nullptr) const;
     #pragma acc routine seq
     bool is_inside(const double *result) const;
 

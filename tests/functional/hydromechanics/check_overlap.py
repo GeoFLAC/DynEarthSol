@@ -52,12 +52,36 @@ def build_driver(output, dimension):
     if dimension == 3:
         command.append('-DTHREED')
     command.extend([str(ROOT/'tests/functional/hydromechanics/overlap_driver.cxx'),
-                    str(ROOT/'geometry.cxx'), str(ROOT/'utils.cxx'),
+                    str(ROOT/'barycentric-fn.cxx'), str(ROOT/'geometry.cxx'), str(ROOT/'utils.cxx'),
                     # Unused sections, which refer to the rest of DES, are dropped.
                     '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections',
                     '-o', str(exe)])
     run_solver(command, log=output / f'build-{dimension}d.log', check=True, timeout=120)
     return exe
+
+
+def check_containing_cells(exe, unit):
+    # Long, thin simplices, a shared face, a vertex, and a real outflow.
+    for scale in (1., 1.e6):
+        cell = unit*scale
+        cell[:, -1] *= 1.e-4
+        points = .25*cell
+        points[0] = .5*cell[1]
+        points[1] = .75*cell[1]
+        points[2] = -cell[2]
+        expected = np.zeros(len(cell), dtype=int)
+        expected[1:3] = [1, -1]
+        # In parent barycentric coordinates the bisector is w0 = w1.
+        # This oracle is independent of both the search tree and the C++ transform.
+        n, dim = cell.shape
+        weights = np.random.default_rng(42).dirichlet(np.ones(n), (32, n))
+        queries = np.concatenate(([points, cell], weights @ cell))
+        owners = np.concatenate(([expected, np.arange(n) == 1], weights[:, :, 1] > weights[:, :, 0]))
+        result = overlap_output(exe, [(cell, q) for q in queries], '--owners').reshape(-1, n, dim+2)
+        np.testing.assert_array_equal(result[:, :, 0], owners)
+        np.testing.assert_array_equal(result[:, :, 1], owners)
+        inside = owners >= 0
+        np.testing.assert_allclose(result[:, :, 2:][inside], queries[inside], atol=2.e-15*scale, rtol=0.)
 
 
 def check_corner_volumes(dimension, exe, unit):
@@ -111,6 +135,9 @@ def check_overlap_moments(dimension, exe, unit, pairs, expected):
     np.testing.assert_allclose(product, transpose.swapaxes(1, 2), rtol=1e-9, atol=2e-12)
     first = overlap_output(exe, pairs, '--first-moments')
     both = overlap_output(exe, pairs, '--both')
+    # Discarding separated candidate pairs must preserve the integrated moments.
+    visited = overlap_output(exe, pairs, '--visit')
+    np.testing.assert_allclose(visited, both, rtol=2e-10, atol=2e-12)
     n = dimension+1
     np.testing.assert_array_equal(first[:, 0], volume)
     np.testing.assert_array_equal(both[:, :1+n*n], np.column_stack((volume, product.reshape(-1, n*n))))
@@ -253,6 +280,28 @@ def overlap_cases(rng, dimension):
     return unit, pairs, expected
 
 
+def check_small_receivers(exe, unit):
+    # Every receiver is strictly inside the unit donor. Barycentric values
+    # at its vertices give all P1 products by the tetrahedral mass matrix.
+    for scale in (2.**-12, 1., 2.**16):
+        for lengths in ([2.**-18]*3, [.25, .25, 2.**-18]):
+            target = .125 + unit*lengths
+            pair = [(unit*scale, target*scale)]
+            row = overlap_output(exe, pair, '--visit')[0]
+            volume = np.prod(lengths)*scale**3/6
+            weights = np.c_[1-target.sum(axis=1), target]
+            products = (1+np.eye(4)) @ weights / 20
+            expected = np.r_[1., products.ravel(), weights.mean(axis=0), np.full(4, .25)]
+            np.testing.assert_allclose(row/volume, expected, rtol=2e-11, atol=0.)
+            # Move the centroid onto the shared face 2x+y+z=1 of a bisected donor.
+            across = target - target.mean(axis=0) + [.375, .125, .125]
+            split = overlap_output(exe, [(unit*scale, across*scale)], '--split')[0]
+            np.testing.assert_allclose(split, [2., volume], rtol=2e-11, atol=0.)
+            # Two coincident donors must still reach the consumer as an excess.
+            duplicate = overlap_output(exe, pair, '--duplicate')[0]
+            np.testing.assert_allclose(duplicate, [2., 2*volume], rtol=2e-11, atol=0.)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('output', type=Path)
@@ -265,6 +314,9 @@ def main():
         exe = build_driver(output, dimension)
         check_shared_edge(dimension, exe)
         unit, pairs, expected = overlap_cases(rng, dimension)
+        if dimension == 3:
+            check_small_receivers(exe, unit)
+        check_containing_cells(exe, unit)
         check_corner_volumes(dimension, exe, unit)
         volume = check_overlap_moments(dimension, exe, unit, pairs, expected)
         records.append(dict(dimension=dimension, pairs=len(pairs),

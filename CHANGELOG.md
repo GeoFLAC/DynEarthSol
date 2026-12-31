@@ -476,6 +476,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- Conservative remapping skips disjoint cells before computing intersections.
+- Single-GPU remeshing reduces the cost of locating samples in the old mesh.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
@@ -844,6 +846,13 @@ For a release, the full auto-generated list of merged pull requests is in its
   that each source fills ([#265]).
 
 ### Fixed
+
+- Small tetrahedra inside larger donors no longer trigger a false excess-volume
+  error from face tolerances during conservative remapping. Overlapping donors
+  still produce an error with the coordinates of the affected cells.
+
+- After remeshing, DES checks unresolved markers and interior nodes against the
+  mesh before dropping markers or copying a nearby node in stretched cells.
 
 - **Breaking change** ([#277](https://github.com/GeoFLAC/DynEarthSol/issues/277)).
   Surface diffusion now uses the specified diffusivity. To recover the old
