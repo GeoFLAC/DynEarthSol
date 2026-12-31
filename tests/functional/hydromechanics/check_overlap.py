@@ -298,7 +298,11 @@ def check_small_receivers(exe, unit):
             weights = np.c_[1-target.sum(axis=1), target]
             products = (1+np.eye(4)) @ weights / 20
             expected = np.r_[1., products.ravel(), weights.mean(axis=0), np.full(4, .25)]
-            np.testing.assert_allclose(row/volume, expected, rtol=2e-11, atol=0.)
+            np.testing.assert_allclose(row[0]/volume, expected[0], rtol=2e-11, atol=0.)
+            # Barycentric gradients amplify coordinate roundoff by the inverse
+            # receiver width. On some platforms long double has only 53 bits.
+            moment_rtol = max(2e-11, np.finfo(np.longdouble).eps / min(lengths))
+            np.testing.assert_allclose(row[1:]/volume, expected[1:], rtol=moment_rtol, atol=0.)
             # Move the centroid onto the shared face 2x+y+z=1 of a bisected donor.
             across = target - target.mean(axis=0) + [.375, .125, .125]
             split = overlap_output(exe, [(unit*scale, across*scale)], '--split')[0]
