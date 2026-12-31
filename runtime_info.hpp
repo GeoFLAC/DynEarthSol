@@ -114,6 +114,7 @@ void skip_stage(RunManifest& run, const char* next);
 // Why a run ended before its limits of steps and model time.
 struct EarlyStop {
     std::string stopped_by;    // "walltime" or "signal SIGTERM"; empty: it did not
+    int signal = 0;            // the number of that signal, 0 for none
     ExitCode code = EXIT_OK;   // stays EXIT_OK where the signal itself ends the process
     std::string message;       // why no restart is possible; empty if one is
     int restart_frame = -1;    // the frame to restart from, -1 if no restart is possible

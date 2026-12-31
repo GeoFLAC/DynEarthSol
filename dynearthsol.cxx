@@ -1489,11 +1489,15 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
 }
 
 
+// Both are atomic because threads can run the handler at the same time, and while the main thread
+// reads stop_signal.
+//
 // The last signal that asked the run to stop, 0 for none.
-static volatile std::sig_atomic_t stop_signal = 0;
-// When the first signal of each kind in stop_signals came, in ms; 0 before it. Threads can run the
-// handler at the same time.
+static std::atomic<int> stop_signal{0};
+// When the first signal of each kind in stop_signals came, in ms; 0 before it.
 static std::atomic<int64_t> first_signal_ms[std::size(stop_signals)];
+static_assert(std::atomic<int>::is_always_lock_free && std::atomic<int64_t>::is_always_lock_free,
+              "a signal handler must not wait for a lock");
 
 // A second signal of the same kind kills the run, but not within a second of the first: GNU timeout
 // sends its signal twice at once. It calls only what is safe in a handler.
@@ -1507,7 +1511,7 @@ static void on_stop_signal(int signal)
     while (stop_signals[kind].number != signal) ++kind;
     int64_t first_ms = 0;
     if (first_signal_ms[kind].compare_exchange_strong(first_ms, now_ms))
-        stop_signal = signal;
+        stop_signal.store(signal, std::memory_order_relaxed);
     else if (now_ms - first_ms > 1000) {
         std::signal(signal, SIG_DFL);
         std::raise(signal);
@@ -1555,10 +1559,10 @@ static void check_early_stop(const Param &param, const Variables &var, StepClock
     clock.last_check = now;
     clock.last_output_time = var.func_time.output_time;
 
-    const int signal = stop_signal;
-    if (signal != 0) {
+    stop.signal = stop_signal.load(std::memory_order_relaxed);
+    if (stop.signal != 0) {
         for (const StopSignal& s : stop_signals)
-            if (s.number == signal) stop.stopped_by = std::string("signal ") + s.name;
+            if (s.number == stop.signal) stop.stopped_by = std::string("signal ") + s.name;
     }
     else if (param.sim.max_walltime_sec > 0 &&
              (now - var.func_time.start_time + 2 * (clock.longest_step + clock.longest_frame)) * 1e-9 >=
@@ -1588,10 +1592,9 @@ static std::string restart_obstacle(const Param &param, const Variables &var)
         die(stop.code, stop.message.c_str());
     }
     write_manifest_stop(run_manifest, stop);
-    const int signal = stop_signal;
     std::cerr << "Stopped in the isostasy adjustment, before the first frame: " << stop.stopped_by << ".\n";
-    std::signal(signal, SIG_DFL);
-    std::raise(signal);
+    std::signal(stop.signal, SIG_DFL);
+    std::raise(stop.signal);
     std::abort();   // not reached: the default action of these signals ends the process
 }
 
