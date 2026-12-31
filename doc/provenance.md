@@ -340,6 +340,8 @@ max_steps = 5   # command line; was 1000
 * A key that the file does not set gets a line at the end of its section.
 * The command line wins over the file, the file over a cfg that a restart inherits, and that over the
   defaults.
+* `--output-dir=dir` is stored as the `sim.modelname` that it gives:
+  `modelname = dir/result   # command line; was result`.
 * The shell must not split or change a value: `'--mat.rho0=[3000, 3300]'`. A value cannot hold a `#`.
 
 ### A restart from the stored cfg

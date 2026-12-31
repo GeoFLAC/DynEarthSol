@@ -4602,6 +4602,7 @@ static bool cfg_flag(const std::map<std::string, std::string>& raw, const char *
 
 std::optional<CommandLine> parse_command_line(int argc, const char* const argv[])
 {
+    const std::string OUTPUT_DIR = "--output-dir=";
     CommandLine line;
     int files = 0;
     for (int i = 1; i < argc; ++i) {
@@ -4610,6 +4611,10 @@ std::optional<CommandLine> parse_command_line(int argc, const char* const argv[]
         if (validate || arg == "--dry-run") {
             if (line.mode != RunMode::run) return std::nullopt;
             line.mode = validate ? RunMode::validate : RunMode::dry_run;
+        }
+        else if (arg.rfind(OUTPUT_DIR, 0) == 0) {
+            if (!line.output_dir.empty() || arg == OUTPUT_DIR) return std::nullopt;
+            line.output_dir = arg.substr(OUTPUT_DIR.size());
         }
         else if (arg[0] == '-' && arg != "-h" && arg != "--help" && arg != "--list-fields")
             line.overrides.push_back(arg);
@@ -4630,6 +4635,9 @@ void print_usage(std::ostream& out, const std::string& program)
            "       " << program << " --list-fields\n"
            "Arguments, in any order:\n"
            "  --section.key=value   replace this key of the file, or add it\n"
+           "  --output-dir=dir      put the frames, .info and .manifest in dir, which takes the place of the\n"
+           "                        directory in sim.modelname; a run coupled with GoSPL still needs a\n"
+           "                        working directory of its own\n"
            "  --validate            check the input and stop; does not look for a mesh file or a restart frame,\n"
            "                        and writes no file\n"
            "  --dry-run             also set up the model, print its size and dt, and stop; writes no file\n";
@@ -4697,13 +4705,14 @@ void get_input_parameters(const CommandLine& arguments, Param& p, RunRecords& re
     }
     records.defaults = cfg.defaults_text();
     const std::string filename = arguments.filename + (arguments.overrides.empty() ? "" : " with the command line");
-    const std::string input = read_config(filename, "", [&] {
+    std::string input = read_config(filename, "", [&] {
         return apply_overrides(opt::Registry::load_file(arguments.filename.c_str()), arguments.overrides, cfg);
     });
-    const auto raw = read_config(filename, "", [&] {
+    const auto scan = [&] {
         std::istringstream lines(input);
         return cfg.scan_lines(lines);
-    });
+    };
+    auto raw = read_config(filename, "", scan);
     const auto flag = [&](const char *key) { return cfg_flag(raw, key); };
     const bool inheriting = flag("sim.is_inheriting_frame_cfg");
     // main() chose the start order of MPI from input_inherits_frame_cfg(), the same scan.
@@ -4718,6 +4727,20 @@ void get_input_parameters(const CommandLine& arguments, Param& p, RunRecords& re
 
     const ParentRecords parent = reads_frames && flag("sim.is_restarting") ? read_parent_records(raw)
                                                                             : ParentRecords{};
+    if (!arguments.output_dir.empty()) {
+        std::string name;
+        if (raw.count("sim.modelname")) name = raw.at("sim.modelname");
+        else if (inheriting)
+            for (const CfgLine& l : split_cfg(parent.cfg).body)
+                if (l.key == "sim.modelname") name = l.value;
+        if (!name.empty()) {
+            const std::string dir = arguments.output_dir + (arguments.output_dir.back() == '/' ? "" : "/");
+            input = read_config("--output-dir", "", [&] {
+                return apply_overrides(input, {"--sim.modelname=" + dir + name.substr(name.rfind('/') + 1)}, cfg);
+            });
+            raw = read_config(filename, "", scan);
+        }
+    }
     std::vector<std::string> replaced;   // MergedCfg::replaced, for restart_report()
     if (inheriting) {
         std::string merged;

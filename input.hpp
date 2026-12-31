@@ -16,6 +16,7 @@ enum class RunMode { run, validate, dry_run };
 struct CommandLine {
     std::string filename;                 // or -h, --help, --list-fields
     std::vector<std::string> overrides;   // every other argument: "--section.key=value", or an error
+    std::string output_dir;               // takes the place of the directory in sim.modelname
     RunMode mode = RunMode::run;
 };
 

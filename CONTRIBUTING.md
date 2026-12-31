@@ -29,6 +29,8 @@ the submodules.
 * Exit via `die(EXIT_...)` in `utils.hpp`, which prints the code and its
   category, so never `exit()` a bare number. `exit_codes.hpp` lists the codes
   and what their digits mean; a new code goes there.
+* A command-line flag is an alias of a cfg key, or a mode that ends before the
+  run starts, and it does what its name says. Any other setting is a key.
 
 ## Source files and classes
 

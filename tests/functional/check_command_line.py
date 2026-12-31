@@ -14,6 +14,8 @@
   itself can be asked for on the command line.
 - A refused override names itself and stops the run before it writes a file, with exit 11 for a
   wrong key or value and 10 for an argument in another form.
+- --output-dir replaces the directory of sim.modelname, from the file, an override or the cfg that a
+  restart inherits, and the run leaves nothing beside it.
 - --validate checks the input, and --dry-run also sets up the model, a fresh one or a restart. Both
   exit with 0, or with the code of the error, and change no file, not even those of a finished run of
   the same name. --dry-run prints the mesh and dt of the first frame, and finds a missing mesh file.
@@ -138,6 +140,9 @@ def check_refused(command, out):
     folder = out/'refused'
     folder.mkdir(parents=True)
     write_config(folder/'run.cfg', base())
+    nameless = base()
+    del nameless['sim']['modelname']
+    write_config(folder/'nameless.cfg', nameless)
     for arguments, code, message in (
             (['--sim.max_step=5'], CONFIG_VALUE, "--sim.max_step=5: unrecognised option"),
             (['--sim.max_steps=5', '--sim.max_steps=5'], CONFIG_VALUE, '--sim.max_steps=5: given more than once'),
@@ -145,19 +150,40 @@ def check_refused(command, out):
             (['--sim.max_steps=5\nmax_time_in_yr=1'], CONFIG_VALUE, 'or a line break'),
             (['--sim.max_steps=five'], CONFIG_VALUE, '--max_steps: not a decimal integer'),
             (['--mat.rho0=3000'], CONFIG_VALUE, 'must be a list'),
+            (['--output-dir=out', 'nameless.cfg'], CONFIG, "the option 'sim.modelname' is required but missing"),
             (['--sim.max_steps'], CONFIG, '--sim.max_steps: no argument of DES; a key has the form --section.key=value'),
             (['--max_steps=5'], CONFIG, '--max_steps=5: no argument of DES'),
             (['--dry-run=mesh'], CONFIG, '--dry-run=mesh: no argument of DES'),
             (['-n=5'], CONFIG, '-n=5: no argument of DES')):
-        result = run(command, folder, 'run.cfg', *arguments)
+        result = run(command, folder, *([] if 'nameless.cfg' in arguments else ['run.cfg']), *arguments)
         assert result.stdout.count(message) == 1, (arguments, result.stdout[-2000:])
         assert result.returncode == code, (arguments, result.returncode)
-        assert sorted(p.name for p in folder.iterdir()) == ['run.cfg'], arguments
+        assert sorted(p.name for p in folder.iterdir()) == ['nameless.cfg', 'run.cfg'], arguments
     for arguments in ([], ['run.cfg', 'run.cfg'], ['--sim.max_steps=5'], ['run.cfg', '--sim.max_steps', '5'],
-                      ['run.cfg', '--validate', '--dry-run']):
+                      ['run.cfg', '--validate', '--dry-run'], ['run.cfg', '--output-dir='],
+                      ['run.cfg', '--output-dir', 'out'], ['run.cfg', '--output-dir=a', '--output-dir=b']):
         result = run(command, folder, *arguments)
         assert result.returncode != 0 and 'Usage: ' in result.stdout, (arguments, result.stdout[-2000:])
     print('refused arguments name themselves and leave no file')
+
+
+def check_output_dir(command, out):
+    folder = out/'output-dir'
+    folder.mkdir(parents=True)
+    write_config(folder/'run.cfg', base())
+    completed(command, folder, 'run.cfg', '--output-dir=a/b/')
+    completed(command, folder, 'run.cfg', '--output-dir=c', '--sim.modelname=x/y/other')
+    (folder/'leg.cfg').write_text('[sim]\nis_restarting = yes\nis_inheriting_frame_cfg = yes\n'
+                                  'restarting_from_modelname = a/b/run\nrestarting_from_frame = 1\n')
+    completed(command, folder, 'leg.cfg', '--output-dir=d')
+    assert sorted(p.name for p in folder.iterdir()) == ['a', 'c', 'd', 'leg.cfg', 'run.cfg'], list(folder.iterdir())
+    for name in ('a/b/run', 'c/other'):
+        assert (folder/f'{name}.manifest').is_file() and (folder/f'{name}.save.000002.vtkhdf').is_file(), name
+    assert_same_frames(folder/'a/b/run', folder/'c/other', 3, 'output directory')
+    different = physical_differences(fields(folder/'a/b/run.save.000002'), fields(folder/'d/run.save.000002'))
+    assert not different, different[:8]
+    assert 'modelname = c/other   # command line; was ' in stored_cfg(folder/'c/other.save.000000.vtkhdf')
+    print('--output-dir moves the output of a run and of a restart')
 
 
 def snapshot(folder):
@@ -204,4 +230,5 @@ if __name__ == '__main__':
     check_stored(command, folder)
     check_precedence(command, out)
     check_refused(command, out)
+    check_output_dir(command, out)
     check_modes(command, out)
