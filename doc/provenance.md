@@ -132,8 +132,9 @@ also leaves none. `kill -0 <pid>` on the host of `runner` tells whether the proc
 system can give the `pid` of a dead run to another process. In a job, `sacct -j <SLURM_JOB_ID>` or
 `qstat -xf <PBS_JOBID>` tells how the job ended.
 
-Its first three fields are `end_time`, `stopped_by` (`max_steps`, `max_time_in_yr` or `error`) and
-`wall_time`, so this shows how every run of a sweep ended and how long it took:
+Its first three fields are `end_time`, `stopped_by` (`max_steps`, `max_time_in_yr`, `walltime`, a
+signal such as `signal SIGTERM`, or `error`) and `wall_time`, so this shows how every run of a sweep
+ended and how long it took:
 
 ```bash
 grep -A3 '^\[runtime.end\]' */*.manifest
@@ -142,7 +143,10 @@ grep -A3 '^\[runtime.end\]' */*.manifest
 After an error, the others are `exit_code`, `exit_category`, `message` (if the error has one) and
 `last_step`. The message is one line: the text that the error printed, or a short form of it.
 
-After a normal end, the others are:
+After a stop by `sim.max_walltime` or a signal, `exit_code`, `exit_category` and either `restart_frame`
+or, if no restart is possible, `message` follow; see [below](#a-run-that-stops-early).
+
+After the time loop, the others are:
 
 | Fields | What they say |
 |---|---|
@@ -162,6 +166,49 @@ After a normal end, the others are:
   did not remesh, and the three phase-change fields when no phase change ran.
 * Every total is written twice, to read and in seconds to the millisecond:
   `wall_time = 3d 01:01:11` (the day part from one day up) and `wall_time_sec = 262871.412`.
+
+### A run that stops early
+
+`sim.max_walltime`, SIGTERM, SIGINT (Ctrl-C) and SIGUSR1 end a run at the end of a step. It writes a
+frame of that step, off the output schedule, and a restart from it goes on exactly as a run that
+never stopped. Only the averages of the output window that the stop cut are lost, and with
+`sim.is_waiting_for_full_window` the frame of that window. A second signal of the same kind kills the
+run, unless it comes within a second of the first, as from GNU `timeout`.
+
+| Exit code | Meaning | A job script |
+|---|---|---|
+| 0 | the run reached its own end | is done |
+| 70 | stopped early | restarts from `restart_frame` |
+| 71 | stopped early, and a restart with the cfg as it is does not work; `message` says why | must not restart by itself |
+
+Exit code 71 comes with `sim.has_marker_output = no`, once GoSPL has coupled without
+`control.gospl_allow_inexact_restart = yes`, and if the wall time ends in the isostasy adjustment,
+before the first frame. A signal in that adjustment ends the process as if DES did not catch it (143
+for SIGTERM). After a stop in the adjustment the manifest says `adjust = failed`.
+
+* The wall time counts as `wall_time` does, and a run always makes at least one step. So a limit below
+  the time of the setup gives a chain of jobs of one step each. DES keeps a reserve of twice its
+  longest step and frame so far, so a much longer remesh can still pass the limit: set it some minutes
+  below that of the batch job.
+* Send a signal to the process that `pid` names, on its host: `kill -USR1 <pid>`. A launcher or a
+  wrapper script may not pass a signal on; see [mpi.md](mpi.md#stopping-a-run).
+* A Slurm script that restarts until the model is done. `restart.cfg` holds the four keys of a
+  [restart from the stored cfg](#a-restart-from-the-stored-cfg); the script fills in the frame.
+  Without a `restart_frame` (the first job was killed, failed or ended with 71) it starts `run.cfg`
+  over, and that replaces the frames of that job:
+
+```bash
+grep -qs '^restart_frame = ' result.manifest && cfg=restart.cfg || cfg=run.cfg
+./dynearthsol2d $cfg
+code=$?
+if [ $code -eq 70 ]; then
+    frame=$(sed -n 's/^restart_frame = //p' result.manifest | tail -1)
+    sed -i "s/^restarting_from_frame = .*/restarting_from_frame = $frame/" restart.cfg
+    sbatch job.sh
+    exit 0      # Slurm marks a job with any other code as failed
+fi
+exit $code
+```
 
 ### Which executable wrote it
 

@@ -48,6 +48,7 @@ const char* exit_category(int code)
     case 4: return "mesh generation";
     case 5: return "runtime";
     case 6: return "internal error";
+    case 7: return "stopped early";
     default: return "unknown";
     }
 }
@@ -73,6 +74,15 @@ void die(ExitCode code, const char* msg)
     std::cerr << "[DES exit " << int(code) << "] " << exit_category(code)
               << ": " << msg << '\n';
     record_and_exit(code, msg);
+}
+
+void hold_stop_signals(bool on)
+{
+    sigset_t held;
+    sigemptyset(&held);
+    sigaddset(&held, SIGTERM);
+    sigaddset(&held, SIGINT);
+    pthread_sigmask(on ? SIG_BLOCK : SIG_UNBLOCK, &held, nullptr);
 }
 
 void die_together(ExitCode code, const char* msg)

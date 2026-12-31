@@ -155,6 +155,8 @@ TESTS = [
     ('2', 'rigid top plate with one and with three threads', 'python3 bc/check_platen_threads.py {exe} {out}'),
     ('2', 'external temperature input', 'python3 external_temperature/check_external_temperature.py --exe {exe}'),
     ('3', 'external temperature input', 'python3 external_temperature/check_external_temperature.py --exe3d {exe}'),
+    ('2', 'runs that a signal or the wall time stops',
+     'python3 check_early_stop.py {exe} {out} --jobs {two}'),
     ('2', 'files of failed, killed and finished runs', 'python3 check_run_files.py {exe} {out}'),
     ('2', 'bad config files are rejected', 'python3 bad_input/check_bad_input.py --exe {exe}'),
     ('3', 'bad mesh settings are rejected', 'python3 bad_input/check_bad_input.py --only-3d --exe3d {exe}'),
