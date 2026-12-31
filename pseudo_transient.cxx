@@ -45,17 +45,24 @@ double pt_residual_rms(const Variables& var, const VelocityConstraints& constrai
     if (scale == 0) return 0;
     // Scale before squaring: large forces must not overflow and tiny imbalances
     // must not underflow to an artificial zero residual.
-    double sum = 0;
+    const int blocks = sum_blocks(nn), size = sum_block(nn);
+    double *const terms = var.ntmp->data();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force) firstprivate(scale, nn) reduction(+:sum) if(sums_in_parallel())
+    #pragma omp parallel for default(none) shared(var, force) firstprivate(scale, nn, blocks, size, terms)
 #endif
-    #pragma acc parallel loop gang vector firstprivate(nn) reduction(+:sum) if(sums_in_parallel())
-    for (int n=0; n<nn; ++n)
-        for (int d=0; d<NDIMS; ++d) {
-            const double f = force[n][d]/scale;
-            sum += f*f;
-        }
-    double totals[] = {sum, static_cast<double>(rank)};
+    #pragma acc parallel loop gang vector async firstprivate(nn, blocks, size) deviceptr(terms)
+    for (int b=0; b<blocks; ++b) {
+        double square = 0;
+        #pragma acc loop seq
+        for (int n=b*size; n<std::min(nn, (b+1)*size); ++n)
+            for (int d=0; d<NDIMS; ++d) {
+                const double f = force[n][d]/scale;
+                square += f*f;
+            }
+        terms[b] = square;
+    }
+    ReproducibleSum totals[] = {0, static_cast<double>(rank)};
+    add_terms(totals, 1, terms, blocks);
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) var.mpi->sum(totals, 2);
 #endif
@@ -139,7 +146,7 @@ struct PTWorkspace {
     array_t magnitude;
     double_vec stress_fraction, mobility, height, effective_viscosity;
     // Adaptive dynamic relaxation only (PT_option=1); empty otherwise.
-    double_vec mass_rows;
+    double_vec mass_rows, secant_terms;
     array_t mass, momentum, previous_force;
 
     PTWorkspace(int nelem, int nnode, bool adaptive)
@@ -148,6 +155,7 @@ struct PTWorkspace {
           stress_fraction(adaptive ? 0 : nelem), mobility(adaptive ? 0 : nnode),
           height(adaptive ? 0 : nelem), effective_viscosity(nelem),
           mass_rows(adaptive ? static_cast<std::size_t>(nelem)*NODES_PER_ELEM*NDIMS : 0),
+          secant_terms(adaptive ? static_cast<std::size_t>(sum_blocks(nnode))*3 : 0),
           mass(adaptive ? nnode : 0), momentum(adaptive ? nnode : 0),
           previous_force(adaptive ? nnode : 0) {}
 };
@@ -163,23 +171,32 @@ void update_adaptive_dr(const Variables& var, PTWorkspace& w, int iteration, dou
     const int nn = mpi_node_end(var);
     double num = 0, den = 0, drive = 0;
     if (iteration > 0) {
+        const int blocks = sum_blocks(nn), size = sum_block(nn);
+        double *const terms = w.secant_terms.data();
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, w) firstprivate(nn) reduction(+:num,den,drive) if(sums_in_parallel())
+        #pragma omp parallel for default(none) shared(var, w) firstprivate(nn, blocks, size, terms)
 #endif
-        #pragma acc parallel loop gang vector firstprivate(nn) reduction(+:num,den,drive) if(sums_in_parallel())
-        for (int n=0; n<nn; ++n)
-            for (int d=0; d<NDIMS; ++d) {
-                const double dv = w.momentum[n][d];
-                num += dv*(w.previous_force[n][d] - w.undamped[n][d]);
-                den += w.mass[n][d]*dv*dv;
-                drive += dv*w.undamped[n][d];
-            }
-#ifdef USEMPI
-        if (var.mpi && var.mpi->in_kernel()) {
-            double totals[] = {num, den, drive};
-            var.mpi->sum(totals, 3); num=totals[0]; den=totals[1]; drive=totals[2];
+        #pragma acc parallel loop gang vector async firstprivate(nn, blocks, size) deviceptr(terms)
+        for (int b=0; b<blocks; ++b) {
+            double block_num = 0, block_den = 0, block_drive = 0;
+            #pragma acc loop seq
+            for (int n=b*size; n<std::min(nn, (b+1)*size); ++n)
+                for (int d=0; d<NDIMS; ++d) {
+                    const double dv = w.momentum[n][d];
+                    block_num += dv*(w.previous_force[n][d] - w.undamped[n][d]);
+                    block_den += w.mass[n][d]*dv*dv;
+                    block_drive += dv*w.undamped[n][d];
+                }
+            terms[b] = block_num;
+            terms[blocks+b] = block_den;
+            terms[2*blocks+b] = block_drive;
         }
+        ReproducibleSum totals[3];
+        add_terms(totals, 3, terms, blocks);
+#ifdef USEMPI
+        if (var.mpi && var.mpi->in_kernel()) var.mpi->sum(totals, 3);
 #endif
+        num = totals[0]; den = totals[1]; drive = totals[2];
         if (num > 0 && den > 0)
             lowest = std::max(1e-12, std::min(1.0, num/den));
     }

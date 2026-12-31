@@ -27,7 +27,11 @@ uses the loaded nodal-force scale because it measures cancellation; independent
 upstream checks also require its actual RMS to satisfy the configured convergence
 target. Pending pore-pressure increments use the pore-pressure level as their
 scale: subtracting pressure levels near hydrostatic equilibrium can lose relative
-accuracy in an almost zero increment. Byte equality is recorded separately. Each run's own fresh/restart
+accuracy in an almost zero increment. Byte equality is recorded separately.
+Build all executables with `nofma=1` to get it: an MPI build adds the residual norms
+exactly, an ordinary serial build rounds within blocks. Without it, a last digit can decide a tie
+in a remesh, as in `running-remesh` in 3D with `PT_option = 1`, which then exceeds the tolerance.
+Each run's own fresh/restart
 continuation must pass the upstream byte-exact checker; this is stricter than
 the comparison between serial and MPI partitions.
 
@@ -36,8 +40,7 @@ for MMG meshes, preserving their stopping tolerances. Configurations, process
 commands and logs are retained. The two remesh cases exercise boundary options
 0 and 11; with MMG enabled both use MMG. Mesh-quality loop-limit warnings in this
 fixture do not establish acceptable production mesh quality. `--threads 2` checks the hybrid execution path;
-ADR restart can lose byte equality with multiple OpenMP threads, as documented
-by upstream, so that failure must not be hidden by relaxing the restart checker.
+the restart check must be byte-exact there too.
 
 ## Full NVIDIA GPU MPI checks
 

@@ -692,6 +692,8 @@ struct MpiSimulation::Impl {
     mpi_host_vector<unsigned char> bytes;
     mpi_host_vector<double> send, recv, scatter, reduced;
     mpi_host_vector<int> reduced_int, send_int, recv_int;
+    mpi_host_vector<std::int64_t> reduced_digits;
+    std::vector<std::int64_t> packed_digits;
     int_vec counts, offsets, queries_n, queries_e;
     array_t average_coord;
     tensor_t average_strain, average_stress;
@@ -2152,6 +2154,21 @@ double MpiSimulation::sum(double value) {
 
 void MpiSimulation::sum(double* data, int count) {
     impl_->allreduce(data, count, MPI_DOUBLE, MPI_SUM, impl_->reduced);
+}
+
+void MpiSimulation::sum(ReproducibleSum* data, int count) {
+    constexpr int digits = ReproducibleSum::digits;
+    std::vector<std::int64_t>& values = impl_->packed_digits;
+    values.resize(count*digits);
+    for (int i=0; i<count; ++i) {
+        data[i].carry();
+        std::copy_n(data[i].digit, digits, &values[i*digits]);
+    }
+    impl_->allreduce(values.data(), int(values.size()), MPI_INT64_T, MPI_SUM, impl_->reduced_digits);
+    for (int i=0; i<count; ++i) {
+        std::copy_n(&values[i*digits], digits, data[i].digit);
+        data[i].carry();
+    }
 }
 
 void MpiSimulation::maximum(double* data, int count) {

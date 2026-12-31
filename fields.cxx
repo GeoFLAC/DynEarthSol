@@ -700,31 +700,35 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
     #pragma acc wait
     int invalid = 0;
     int negative = 0;
-    double minimum = 0, omitted_energy = 0;
+    double minimum = 0;
+    double *const omitted_terms = var.etmp->data();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum) if(sums_in_parallel())
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned, omitted_terms) reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
 #endif
-    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) deviceptr(omitted_terms) reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
     for (int e = 0; e < owned; ++e) {
         const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;
         const double energy = density * (*var.volume)[e];
+        omitted_terms[e] = 0;
         if (power < 0) {
             ++negative;
             minimum = std::min(minimum, density);
-            omitted_energy -= energy;
+            omitted_terms[e] = -energy;
             (*var.shear_heating_rate)[e] = 0;
         }
         if (energy > 0) (*var.pending_shear_heat)[e] += energy;
         if (!(std::isfinite(energy) && std::isfinite((*var.pending_shear_heat)[e]))) invalid = 1;
     }
     if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
+    ReproducibleSum omitted_energy;
+    if (negative) add_terms(&omitted_energy, 1, omitted_terms, owned);
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
         negative = var.mpi->sum(negative);
         if (negative) {
             var.mpi->minimum(&minimum, 1);
-            omitted_energy = var.mpi->sum(omitted_energy);
+            var.mpi->sum(&omitted_energy, 1);
         }
     }
 #endif

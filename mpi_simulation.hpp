@@ -2,6 +2,7 @@
 #define DES_MPI_SIMULATION_HPP
 #include "parameters.hpp"
 struct PTResult;
+struct ReproducibleSum;
 struct ShearHeatReport;
 struct MpiNodeRows {const int* ids; int count;};
 #ifndef USEMPI
@@ -80,6 +81,7 @@ public:
     double maximum(double value);
     double sum(double value);
     void sum(double* data, int count);
+    void sum(ReproducibleSum* data, int count);
     void maximum(double* data, int count);
     int sum(int value);
     int prefix(int value);

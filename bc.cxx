@@ -1241,22 +1241,26 @@ static double platen_average(const Variables& var, const array_t& field, bool we
     #pragma acc wait
     const int_vec& top = *var.bnodes[iboundz1];
     const int count = top.size();
-    double t = 0, m = 0;
+    double_vec top_terms(2*static_cast<std::size_t>(count));   // value times weight, then mass, of each top node
+    double *const terms = top_terms.data();
     double low = std::numeric_limits<double>::max(), high = -low;
-    // On one CPU thread: on several, the last digits of the sums change from run to run.
-    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
-        reduction(+:t,m) reduction(min:low) reduction(max:high)
+    // On one CPU thread: the nodes are few.
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(terms) \
+        firstprivate(count, weighted) reduction(min:low) reduction(max:high)
     for (int i=0; i<count; ++i) {
         const int n = top[i];
         const double mn = (*var.mass)[n];
         const double value = field[n][NDIMS-1];
-        t += (weighted ? mn : 1.0) * value;
-        m += mn;
+        terms[i] = (weighted ? mn : 1.0) * value;
+        terms[count+i] = mn;
         if (weighted) {
             low = std::min(low, value);
             high = std::max(high, value);
         }
     }
+    ReproducibleSum sums[2];
+    add_terms(sums, 2, terms, count);
+    const double t = sums[0], m = sums[1];
     if (!(m > 0 && std::isfinite(m)))
         die(EXIT_CONFIG_VALUE, "A rigid top platen requires top nodes with positive finite mass.");
     // A uniform velocity is already admissible. Preserve its exact value,
@@ -1983,7 +1987,7 @@ namespace {
         // each vector loop ends with a wait of all its threads, which a longer vector makes
         // dearer. Of 128, 256 and 1024, 256 is the fastest or within 11 % of it for 550 and
         // 1750 surface nodes, on an A5000 and an A100.
-        #pragma acc parallel if(sums_in_parallel() && des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
+        #pragma acc parallel if(des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
             vector_length(256) async firstprivate(ntop, rounds, dt, base_level, S0, C0, C1, is_report)
         {
             int found_basins[6] = {-1, -1, -1, -1, 0, 0};
@@ -1999,6 +2003,10 @@ namespace {
             }
 
             bool more = max_depth * min_depth < 0.;   // there is land and sea
+            // 2^-60 of an area that no basin exceeds. In integer multiples of it, the area of a basin
+            // does not depend on the order in which the threads add.
+            const double area_unit = (x[ntop-1] - x[0]) * (max_depth - min_depth + basin_overfill)
+                / (1LL << 60);
             #pragma acc loop seq
             for (int side=0; side<2; ++side) {
                 int itry = 0;
@@ -2057,11 +2065,13 @@ namespace {
                     const double area_ref = S0 * dt_cycle;
                     const double coeff = dt_cycle * C0;
 
-                    // 2. Its area. A device adds in its own order, so it rounds differently.
-                    double area = 0.;
-                    #pragma acc loop vector reduction(+:area)
+                    // 2. Its area
+                    long long area_units = 0;
+                    #pragma acc loop vector reduction(+:area_units)
                     for (int k=b0; k<=b1; ++k)
-                        area += std::fabs(x[k+1] - x[k-1]) / 2. * (top[k] - fill[k] + basin_overfill);
+                        area_units += static_cast<long long>(std::fabs(x[k+1] - x[k-1]) / 2.
+                            * (top[k] - fill[k] + basin_overfill) / area_unit);
+                    const double area = area_units * area_unit;
 
                     // 3. The diffusion of this round, from the depths before it
                     #pragma acc loop vector

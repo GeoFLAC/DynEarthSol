@@ -21,8 +21,8 @@ constexpr bool des_acc_offload_enabled() {
 }
 #endif
 
-// The if() clause of every loop that sums doubles, in the OpenMP pragma and, before des_acc_offload_enabled(), in the
-// OpenACC one. The last digits of a sum depend on the order of its terms, so a nofma=1 build adds on one host thread,
+// The if() clause of the loops that sum the water balances, in the OpenMP pragma and, before des_acc_offload_enabled(),
+// in the OpenACC one. The last digits of a sum depend on the order of its terms, so a nofma=1 build adds on one host thread,
 // once the queued kernels are done. The sum must start from 0: OpenMP adds another start value at the end, a loop on
 // the host at the start.
 #ifdef PORTABLE_MATH
