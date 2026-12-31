@@ -28,7 +28,7 @@ CPPFLAGS += -DACC
 # shows in the build log.
 CXXFLAGS = -std=c++17 -O2 -Minfo=accel --diag_suppress=declared_but_not_referenced -acc=gpu -cuda
 ifeq ($(nofma),1)
-CXXFLAGS += -mno-fma -gpu=cc$(GPU_CC),mem:managed,nofma
+CXXFLAGS += -Mnofma -Kieee -Mvect=noassoc -DPORTABLE_MATH -gpu=cc$(GPU_CC),mem:managed,nofma
 else
 CXXFLAGS += -gpu=cc$(GPU_CC),mem:managed
 endif
@@ -36,7 +36,7 @@ endif
 
 .PHONY: check clean
 .DEFAULT_GOAL := check
-$(TARGET): main.cxx $(ROOT)/unsaturated.hpp
+$(TARGET): main.cxx $(ROOT)/unsaturated.hpp $(ROOT)/portable_math.hpp
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) main.cxx $(LDFLAGS) -o $@
 check: $(TARGET)
 	./$(TARGET)

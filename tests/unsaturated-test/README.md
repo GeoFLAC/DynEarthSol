@@ -12,7 +12,7 @@ make check backend=serial
 OMP_NUM_THREADS=4 make check backend=omp
 make check backend=asan
 make check backend=acc              # NVHPC and a GPU
-make check backend=acc nofma=1      # the production nofma=1 variant
+make check backend=acc nofma=1      # the debug build with the bits of a CPU
 ```
 
 `GPU_CC` defaults to the detected device, with a fallback of 80, and can be

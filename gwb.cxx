@@ -200,7 +200,7 @@ double gwb_fault_weight(const Param &param, const double *x)
         for (const auto &name : fault_names) {
             const double d = w->distance_to_plane(p, depth, name).get_distance_from_surface();
             if (std::isfinite(d))
-                weight = std::max(weight, std::exp(-d * d / (2 * sigma * sigma)));
+                weight = std::max(weight, portable::exp(-d * d / (2 * sigma * sigma)));
         }
     }
     catch (const std::exception &e) { gwb_failed(param, e.what()); }

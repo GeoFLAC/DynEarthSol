@@ -17,7 +17,7 @@ ifneq (, $(findstring nvc++, $(CC)))
 		CFLAGS += -tp=$(strip $(NVHPC_HOST_TARGET))
 	endif
 	ifeq ($(nofma), 1)
-		CFLAGS += -mno-fma
+		CFLAGS += -Mnofma
 	endif
 
 	ifeq ($(nprof), 1)

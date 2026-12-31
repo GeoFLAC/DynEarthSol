@@ -47,9 +47,9 @@ double pt_residual_rms(const Variables& var, const VelocityConstraints& constrai
     // must not underflow to an artificial zero residual.
     double sum = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force) firstprivate(scale, nn) reduction(+:sum)
+    #pragma omp parallel for default(none) shared(var, force) firstprivate(scale, nn) reduction(+:sum) if(sums_in_parallel())
 #endif
-    #pragma acc parallel loop gang vector firstprivate(nn) reduction(+:sum)
+    #pragma acc parallel loop gang vector firstprivate(nn) reduction(+:sum) if(sums_in_parallel())
     for (int n=0; n<nn; ++n)
         for (int d=0; d<NDIMS; ++d) {
             const double f = force[n][d]/scale;
@@ -164,9 +164,9 @@ void update_adaptive_dr(const Variables& var, PTWorkspace& w, int iteration, dou
     double num = 0, den = 0, drive = 0;
     if (iteration > 0) {
 #ifndef ACC
-        #pragma omp parallel for default(none) shared(var, w) firstprivate(nn) reduction(+:num,den,drive)
+        #pragma omp parallel for default(none) shared(var, w) firstprivate(nn) reduction(+:num,den,drive) if(sums_in_parallel())
 #endif
-        #pragma acc parallel loop gang vector firstprivate(nn) reduction(+:num,den,drive)
+        #pragma acc parallel loop gang vector firstprivate(nn) reduction(+:num,den,drive) if(sums_in_parallel())
         for (int n=0; n<nn; ++n)
             for (int d=0; d<NDIMS; ++d) {
                 const double dv = w.momentum[n][d];

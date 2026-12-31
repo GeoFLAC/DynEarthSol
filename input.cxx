@@ -2378,7 +2378,7 @@ static void initialize_reference_material(Param &p, int m, double ref, bool has_
     if (phi > 0 && mat.permeability_evolution_option) {
         if (k > 0) {
             k = mat.permeability_evolution_option == 1 ? kozeny_carman(k,ref,phi) :
-                k*std::pow(phi/ref, mat.permeability_exponent[m]);
+                k*portable::pow(phi/ref, mat.permeability_exponent[m]);
             if (!(k > 0 && std::isfinite(k)))
                 die_error(EXIT_CONFIG_VALUE, "Unrepresentable initial permeability for material ", m);
         }
@@ -2396,8 +2396,8 @@ static double reference_dilation(double start, double end, double psi0, double p
     double span = end-start;
     if (psi0*psi1 < 0) span *= std::fabs((psi0 > 0 ? psi0 : psi1)/(psi0-psi1));
     const double half = (b-a)*.5;
-    const double mean = std::sin(.5*(a+b))*(half == 0 ? 1 : std::sin(half)/half);
-    return 2*(start*std::sin(a)+span*mean);
+    const double mean = portable::sin(.5*(a+b))*(half == 0 ? 1 : portable::sin(half)/half);
+    return 2*(start*portable::sin(a)+span*mean);
 }
 
 static void resolve_dilation_limits(Param &p)
@@ -2425,7 +2425,7 @@ static void resolve_dilation_limits(Param &p)
         if (!(0 <= start && start <= end && std::isfinite(end)))
             die(EXIT_CONFIG_VALUE, "Automatic critical state porosity requires 0 <= pls0 <= pls1.");
         const double strain = reference_dilation(start,end,d0,d1);
-        limit = ref - (mat.failure_pressure_coeff[m]-ref)*std::expm1(-strain);
+        limit = ref - (mat.failure_pressure_coeff[m]-ref)*portable::expm1(-strain);
         if (!(ref < limit && limit < 1))
             die_error(EXIT_CONFIG_VALUE,"Cannot estimate mat.critical_state_porosity for material ",m,
                       ". Check pls0, pls1 and failure_pressure_coeff or supply a measured limit.");
@@ -2511,7 +2511,7 @@ static void read_anisotropy(const opt::Registry &vm, Param &p)
         else
             for (int m = 0; m < mat.nmat; ++m) a.insert(a.end(), {0, 0, 1});
         for (std::size_t i = 0; i < a.size(); i += FULL_NDIMS) {
-            const double norm = std::hypot(a[i], a[i+1], a[i+2]);
+            const double norm = portable::hypot(a[i], a[i+1], a[i+2]);
             if (!(norm > 0 && std::isfinite(norm)))
                 die(EXIT_CONFIG_VALUE, "mat.ti_axis must be nonzero and finite.");
 #ifndef THREED
