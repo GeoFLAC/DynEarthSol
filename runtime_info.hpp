@@ -92,12 +92,26 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
                           const std::vector<std::pair<std::string, std::string> >* mpi = nullptr);
 // One screen line per section, "[group][topic] key=value, ...", the [build] group first.
 void report_build_and_runtime_info(const Manifest& manifest);
-// keep_existing: append even on a fresh run, for a run about to fail.
-void write_manifest(const Param& param, const Manifest& manifest,
-                    bool keep_existing = false);
-// Appends [runtime.end] when the time loop ends; a record without one did not end normally.
-// manifest is the start record, written again first if the file went missing.
-void write_manifest_end(const Param& param, const Manifest& manifest, const Variables& var,
+// The .manifest of a real run: the start record, then [runtime.stages], a checklist in which each
+// stage gets its line when it ends, then [runtime.end]. A record without an end was killed,
+// crashed or still runs, in the stage after the last one listed. Outlives every die() of the run.
+struct RunManifest {
+    std::string filename;
+    Manifest start;           // written again if the file goes missing during the run
+    std::vector<std::pair<std::string, std::string> > stages;
+    std::string stage;        // the one that runs; empty after the time loop
+    int64_t stage_start = 0;
+    const Variables* var = nullptr;
+};
+// The setup is complete and the real run starts: writes the start record with the stages "input"
+// and "setup", makes die() record a failure from here on, and begins the stage "adjust".
+void start_manifest(RunManifest& run, const Param& param, const Manifest& manifest,
+                    const Variables& var);
+// The stage that runs passed, or had nothing to do; begins the next one, "" after the last.
+void end_stage(RunManifest& run, const char* next);
+void skip_stage(RunManifest& run, const char* next);
+// Appends [runtime.end] after a normal end.
+void write_manifest_end(RunManifest& run, const Param& param,
                         int steps_this_run, int64_t wall_ns, int64_t init_ns,
                         int64_t compute_ns, double peak_rss_gib);
 void report_mesh_info(const Variables& var, const char* tag);

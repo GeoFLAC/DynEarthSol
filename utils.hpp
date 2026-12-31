@@ -5,7 +5,10 @@
 #include "exit_codes.hpp"
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <iostream>
+#include <sstream>
+#include <string>
 #include <vector>
 #include <utility>
 #include <cfloat>
@@ -30,6 +33,16 @@
 // (NVC++-W-1053). A declaration alone leaves nothing to promote.
 [[noreturn]] void die(ExitCode code);
 [[noreturn]] void die(ExitCode code, const char* msg);
+// die(code) after the site printed its diagnostic. msg, that text or a short form of it, goes only
+// to the failure record.
+[[noreturn]] void die_printed(ExitCode code, const std::string& msg);
+
+// What die() calls once, before it stops the run; msg is empty if there is none. It must not call
+// die().
+using FailureRecorder = std::function<void(ExitCode code, const std::string& msg)>;
+void set_failure_recorder(FailureRecorder recorder);
+// "user input", "I/O", ...: the meaning of the first digit of an exit code.
+const char* exit_category(int code);
 
 // Print "Error: ", args and a newline to std::cerr, then die(code). For example:
 //   die_error(EXIT_CONFIG_VALUE, "mesh.resolution = ", d, " is not positive.");
@@ -37,9 +50,10 @@
 template <typename... Args>
 [[noreturn]] void die_error(ExitCode code, const Args&... args)
 {
-    std::cerr << "Error: ";
-    (std::cerr << ... << args) << '\n';
-    die(code);
+    std::ostringstream msg;
+    (msg << ... << args);
+    std::cerr << "Error: " << msg.str() << '\n';
+    die_printed(code, msg.str());
 }
 
 // For a failure that every MPI rank reaches together: rank zero reports it and stops the
@@ -477,19 +491,19 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
                                "temperature", "tmass", "force", "vel", "coord"};
         const int counts[] = {n_volume, n_dpressure, n_viscosity, n_stress,
                               n_temperature, n_tmass, n_force, n_vel, n_coord};
-        std::cerr << "Error: " << total << " NaN values";
+        std::ostringstream msg;
+        msg << total << " NaN values";
         if (func_name)
-            std::cerr << " in " << func_name;
-        std::cerr << " --";
+            msg << " in " << func_name;
+        msg << " --";
         for (std::size_t i=0; i<std::size(counts); i++)
             if (counts[i] > 0)
-                std::cerr << ' ' << names[i] << '=' << counts[i];
+                msg << ' ' << names[i] << '=' << counts[i];
         if (first_elem < var.nelem)
-            std::cerr << " (first elem " << first_elem << ")";
+            msg << " (first elem " << first_elem << ")";
         if (first_node < var.nnode)
-            std::cerr << " (first node " << first_node << ")";
-        std::cerr << std::endl;
-        die(EXIT_RUNTIME_NAN);
+            msg << " (first node " << first_node << ")";
+        die_error(EXIT_RUNTIME_NAN, msg.str());
     }
 }
 
