@@ -16,6 +16,8 @@ import subprocess
 import sys
 import time
 
+import h5py
+
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from check_early_stop import STOPPED, model, signal_run
@@ -101,11 +103,13 @@ def check_frames(exe, out):
 
     # A pair of layout revision 4 needs its .chkpt file.
     shutil.copy(f'{last}.vtkhdf', folder / 'kept')
+    with h5py.File(f'{last}.vtkhdf', 'r') as f:
+        revision = int(f.attrs['restart_revision'])
     set_attribute(f'{last}.vtkhdf', 'revision', 4)
     edit_checkpoint(last, add={'markerset.nmarkers': [1]})
     assert inspect(folder / 'run')['restart']['frame'] == 0
     (folder / 'run.chkpt.000001.vtkhdf').touch()
-    assert inspect(folder / 'run')['restart'] == {'frame': 1, 'restart_revision': 5, 'convert': 'needed'}
+    assert inspect(folder / 'run')['restart'] == {'frame': 1, 'restart_revision': revision, 'convert': 'needed'}
     (folder / 'run.chkpt.000001.vtkhdf').unlink()
     shutil.move(folder / 'kept', f'{last}.vtkhdf')
 
@@ -172,13 +176,11 @@ def check_damaged(exe, out):
 
 
 def drop_dataset(path, name):
-    import h5py
     with h5py.File(path, 'r+') as f:
         del f[name]
 
 
 def set_attribute(path, name, value):
-    import h5py
     with h5py.File(path, 'r+') as frame:
         if value is None:
             del frame.attrs[name]
