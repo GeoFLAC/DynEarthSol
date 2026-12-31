@@ -110,8 +110,14 @@ int main(int argc, char **argv)
         }
         if (mode == "--visit") {
             conn_t cell(1);
-            for (int j=0; j<NODES_PER_ELEM; ++j) cell[0][j] = j;
-            visit_cell_overlaps(old,cell,current,cell,products,first_moments,
+            array_t mesh(NODES_PER_ELEM+1);
+            for (int j=0; j<NODES_PER_ELEM; ++j) {
+                cell[0][j] = j;
+                for (int d=0; d<NDIMS; ++d) mesh[j][d] = old[j][d];
+            }
+            // A node of no cell sets the extent of the old mesh.
+            for (int d=0; d<NDIMS; ++d) mesh[NODES_PER_ELEM][d] = argc > 2 ? std::atof(argv[2]) : old[0][d];
+            visit_cell_overlaps(mesh,cell,current,cell,products,first_moments,
                 [&](int, const std::vector<CellOverlap> &rows, double) {
                     if (!rows.empty()) result = rows.front().intersection;
                 });
