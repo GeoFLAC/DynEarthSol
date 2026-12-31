@@ -917,6 +917,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   image takes gospl_extensions with the fix, and a source build needs a
   gospl_extensions checkout from Dec 28, 2026 or later. Results of such runs
   change ([#235]).
+- GoSPL counts time in the same year as the rest of DES, 365.2422 days; it was
+  365 days. The coupling interval that GoSPL gets, and the velocities in m/yr,
+  change by 0.07 %, and results of coupled runs with them ([#158]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
@@ -1675,6 +1678,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
+[#158]: https://github.com/GeoFLAC/DynEarthSol/issues/158
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#161]: https://github.com/GeoFLAC/DynEarthSol/pull/161
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163

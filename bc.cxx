@@ -1690,8 +1690,7 @@ namespace {
         }
 
         // Accumulate time and steps since last coupling
-        const double SEC_PER_YR = 3.1536e7;
-        double dt_years = var.dt / SEC_PER_YR;
+        double dt_years = var.dt / YEAR2SEC;
         GoSPLCoupling& coupling = *var.gospl_coupling;
         coupling.years += dt_years;
         coupling.steps++;
@@ -1777,13 +1776,13 @@ namespace {
 #endif
                     vz_yr[i] = (coords[i*3+NDIMS-1] - surface_coords_start[i*3+NDIMS-1]) / total_dt;
                 } else {
-                    vx_yr[i] = (*var.vel)[n][0]       * SEC_PER_YR;
+                    vx_yr[i] = (*var.vel)[n][0]       * YEAR2SEC;
 #ifdef THREED
-                    vy_yr[i] = (*var.vel)[n][1]        * SEC_PER_YR;
+                    vy_yr[i] = (*var.vel)[n][1]        * YEAR2SEC;
 #else
                     vy_yr[i] = 0.0;
 #endif
-                    vz_yr[i] = (*var.vel)[n][NDIMS-1]  * SEC_PER_YR;
+                    vz_yr[i] = (*var.vel)[n][NDIMS-1]  * YEAR2SEC;
                 }
             }
             int r = var.gospl_driver->set_surface_velocity(
@@ -1854,7 +1853,7 @@ namespace {
         if (log_event)
             std::cout << "GoSPL: dh [" << min_dh << ", " << max_dh << "]"
                       << " mean=" << sum_dh / ntop << std::endl;
-        return total_dt * SEC_PER_YR;
+        return total_dt * YEAR2SEC;
     }
 #endif
 
