@@ -3508,8 +3508,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     // The status line prints only on quality-check steps, so round the interval up to a
     // multiple of quality_check_step_interval.
-    if (p.sim.info_display_step_interval <= 0)
-        p.sim.info_display_step_interval = p.mesh.quality_check_step_interval * 100;
+    if (p.sim.info_display_step_interval <= 0) {
+        const int q = p.mesh.quality_check_step_interval;
+        // A cfg turns the quality check off with a huge interval, 100 times which is no int.
+        p.sim.info_display_step_interval = q <= std::numeric_limits<int>::max() / 100 ? q * 100 : q;
+    }
     if (p.sim.info_display_step_interval % p.mesh.quality_check_step_interval != 0) {
         int q = p.mesh.quality_check_step_interval;
         p.sim.info_display_step_interval = ((p.sim.info_display_step_interval + q - 1) / q) * q;
