@@ -68,9 +68,9 @@ struct RefineFloors {
 RefineFloors refine_floors(const Mesh &m)
 {
     RefineFloors f;
-    f.hmin         = std::pow(m.smallest_size, 1.0/NDIMS) * m.resolution;
-    f.smallest_vol = m.smallest_size * sizefactor * std::pow(m.resolution, NDIMS);
-    f.min_dist     = std::pow(m.smallest_size * sizefactor, 1.0/NDIMS) * m.resolution;
+    f.hmin         = portable::pow(m.smallest_size, 1.0/NDIMS) * m.resolution;
+    f.smallest_vol = m.smallest_size * sizefactor * portable::pow(m.resolution, NDIMS);
+    f.min_dist     = portable::pow(m.smallest_size * sizefactor, 1.0/NDIMS) * m.resolution;
     return f;
 }
 
@@ -960,7 +960,7 @@ static double plastic_size_target(const Variables &var, double coeff, int n)
         vol_ratio += (*var.volume)[patch[i]] / (1.0 + coeff * (*var.plstrain)[patch[i]]);
     vol_ratio /= (*var.volume_n)[n];
 #ifdef THREED
-    return (*var.init_elem_size_n)[n] * std::cbrt(vol_ratio);
+    return (*var.init_elem_size_n)[n] * portable::cbrt(vol_ratio);
 #else
     return (*var.init_elem_size_n)[n] * std::sqrt(vol_ratio);
 #endif
@@ -1184,7 +1184,7 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
 #endif
             if (rate < 0.0) {
                 // cap 8x volume (~2.8x edge in 2D, 2x in 3D): an untuned heuristic bound
-                const double inflate = std::min(8.0, std::exp(-rate * tau));
+                const double inflate = std::min(8.0, portable::exp(-rate * tau));
                 etmp[e] *= inflate;
                 max_inflate = std::max(max_inflate, inflate);
                 ++n_inflated;
@@ -1216,7 +1216,7 @@ void compute_metric_field(const Param &param, const Variables &var, double_vec &
             vol_ratio += etmp[patch[i]];
         vol_ratio /= (*var.volume_n)[n];
 #ifdef THREED
-        metric[n] = (*var.init_elem_size_n)[n] * std::cbrt(vol_ratio);
+        metric[n] = (*var.init_elem_size_n)[n] * portable::cbrt(vol_ratio);
 #else
         metric[n] = (*var.init_elem_size_n)[n] * std::sqrt(vol_ratio);
 #endif
@@ -1391,7 +1391,7 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
         // q^(1/3) in 3D, as bad_mesh_quality: the freeze test and the trigger use one scale
         double q = elem_quality(coord, connectivity, *var.volume, e);
 #ifdef THREED
-        q = std::pow(q, 1.0 / 3);
+        q = portable::pow(q, 1.0 / 3);
 #endif
         const bool low_q = q < q_thr;
         const bool tiny  = (*var.volume)[e] < repair_vol;
@@ -1993,7 +1993,7 @@ std::vector<char> detect_flatten_broken(const Param &param, std::vector<char> &a
         if (!touched) continue;
         double q = packed_elem_quality(qcoord, el);
 #ifdef THREED
-        if (q > 0.0) q = std::cbrt(q);   // match rule_repair_and_refine's normalization
+        if (q > 0.0) q = portable::cbrt(q);   // match rule_repair_and_refine's normalization
 #endif
         if (q < param.mesh.min_quality) flatten_broken[e] = 1;
     }
@@ -2231,7 +2231,7 @@ std::pair<double, double> mmg_output_volume_quality(const MMGOutput &out, int e)
     const double m = signed_elem_measure(out.coord.data(), el);
     double q = packed_elem_quality(out.coord.data(), el, m);
 #ifdef THREED
-    if (q > 0.) q = std::cbrt(q);
+    if (q > 0.) q = portable::cbrt(q);
 #endif
     return {m / (NDIMS == 3 ? 6. : 2.), q};
 }
@@ -2399,8 +2399,8 @@ int unfreeze_near_bad_output(const Param &param, const MMGOutput &out,
 double mmg_metric_floor(const Mesh &m)
 {
     const double r = m.mmg_remesh_defensive_tiny_ratio;
-    return std::min(refine_floors(m).hmin * std::pow(r, 2.0 / NDIMS),
-                    std::pow(m.largest_size, 1.0 / NDIMS) * m.resolution);
+    return std::min(refine_floors(m).hmin * portable::pow(r, 2.0 / NDIMS),
+                    portable::pow(m.largest_size, 1.0 / NDIMS) * m.resolution);
 }
 
 // esize[e] = the edge of an equilateral element of e's volume; target[n] = min over n's elements
@@ -2414,8 +2414,8 @@ void plastic_size_targets(double coeff, const conn_t &connectivity, const double
     for (int e = 0; e < nelem; ++e) {
         ConstConnAccessor conn = connectivity[e];
 #ifdef THREED
-        esize[e] = std::cbrt(volume[e] / sizefactor);
-        const double red = std::cbrt(1.0 / (1.0 + coeff * plstrain[e]));
+        esize[e] = portable::cbrt(volume[e] / sizefactor);
+        const double red = portable::cbrt(1.0 / (1.0 + coeff * plstrain[e]));
 #else
         esize[e] = std::sqrt(volume[e] / sizefactor);
         const double red = std::sqrt(1.0 / (1.0 + coeff * plstrain[e]));
@@ -2436,7 +2436,7 @@ double to_internal_quality(double q)
 
 double to_user_quality(double q)
 {
-    return NDIMS == 3 ? std::cbrt(q) : q;
+    return NDIMS == 3 ? portable::cbrt(q) : q;
 }
 
 
@@ -4233,7 +4233,7 @@ void initialize_elem_size_n(const Variables &var, double_vec &init_elem_size_n)
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
     for (int e = 0; e < var.nelem; e++) {
 #ifdef THREED
-        double elem_size = std::cbrt((*var.volume)[e] / sizefactor);
+        double elem_size = portable::cbrt((*var.volume)[e] / sizefactor);
 #else
         double elem_size = std::sqrt((*var.volume)[e] / sizefactor);
 #endif
@@ -4418,7 +4418,7 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
                                   *var.volume, worst_elem);
 #ifdef THREED
     // normalizing q so that its magnitude is about the same in 2D and 3D
-    q = std::pow(q, 1.0/3);
+    q = portable::pow(q, 1.0/3);
 #endif
     min_quality = q;
     if (q < param.mesh.min_quality) {
@@ -6011,7 +6011,7 @@ bool fraction_gradient(const FractionStencil &stencil, const conn_t &connectivit
     const double det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
     const double scale = a[0][0] + a[1][1];
 #endif
-    if (!(det > 1e-12 * std::pow(scale / NDIMS, NDIMS))) return false;
+    if (!(det > 1e-12 * portable::pow(scale / NDIMS, NDIMS))) return false;
     for (int d = 0; d < NDIMS; ++d)
         for (int m = 0; m < nmat; ++m) {
             double g = 0;
@@ -6130,8 +6130,8 @@ double simplex_offset(SimplexValues h, double share)
     const double a = h[1] - h[0], b = h[2] - h[0], c = h[3] - h[0];
     const double below_1 = a > 0. ? a * a / (b * c) : 0.;
     const double below_2 = h[3] > h[2] ? 1. - (c - b) * (c - b) / (c * (c - a)) : 1.;
-    if (below <= below_1) return -(h[0] + std::cbrt(below * a * b * c));
-    if (below >= below_2) return -(h[3] - std::cbrt(share * c * (c - a) * (c - b)));
+    if (below <= below_1) return -(h[0] + portable::cbrt(below * a * b * c));
+    if (below >= below_2) return -(h[3] - portable::cbrt(share * c * (c - a) * (c - b)));
     const double cubic = (a - b - c) / ((b - a) * (c - a));
     double lower = 0., upper = b - a;
     double w = (below - below_1) / (below_2 - below_1) * upper;
@@ -6416,7 +6416,7 @@ FractionInterfaces fraction_interfaces(const array_t &coord, const conn_t &conne
             remaining = {};
             remaining.add(corners);
             const double cell_volume = remaining.volume[0];
-            const double length = std::pow(cell_volume, 1. / NDIMS);
+            const double length = portable::pow(cell_volume, 1. / NDIMS);
             neighbors.clear();
             for (int i = 0; i < NODES_PER_ELEM; ++i) {
                 const int n = connectivity[e][i];
@@ -6530,11 +6530,13 @@ std::optional<double> transfer_material_fractions(
             }
             destination[last] -= moved;
             // Subtraction can leave a positive residue on the empty side
-            // of a cut. A trace of intact solid would carry a filling
+            // of a cut, 1e-14 of the new cell at 4000 cell sizes from the
+            // origin. A trace of intact solid would carry a filling
             // history. Check its support before moving any water.
-            if (coupled && destination[last] > 0. &&
-                destination[last] <= 64 * std::numeric_limits<double>::epsilon() * volume &&
-                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) == 0.)
+            const double cell_volume = (*var.volume)[e];
+            if (coupled && destination[last] > 0. && destination[last] <= 1e-12 * cell_volume &&
+                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) <=
+                    64 * std::numeric_limits<double>::epsilon() * cell_volume)
                 destination[last] = 0.;
         }
         if (coupled) {

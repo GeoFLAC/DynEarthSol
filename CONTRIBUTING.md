@@ -80,7 +80,9 @@ make fresh-restart-cmp  # fresh run → checkpoint → restart → diff (determi
 
 `compare.py` is called automatically by `cmp`, `restart`, and
 `fresh-restart-cmp`. It prints the relative difference (max, stddev) for every
-field and exits 1 if any field exceeds 1e-8 or contains NaN/Inf. Run
+field and exits 1 if any field exceeds 1e-8 or contains NaN/Inf. `make cmp FRAME=--all`
+compares every number of every file and accepts no difference and no NaN/Inf;
+[doc/cpu-gpu-comparison.md](doc/cpu-gpu-comparison.md) compares a CPU and a GPU build that way. Run
 `python compare.py --help` (or read its module docstring) for manual usage and
 restart-troubleshooting instructions.
 
