@@ -51,7 +51,7 @@ namespace {
                     double ymin_, double ymax_,
 #endif
                     double zmin_, double zmax_) :
-            az(std::tan(azimuth * DEG2RAD)), incl(1/std::tan(inclination * DEG2RAD)), halfwidth(halfwidth_),
+            az(portable::tan(azimuth * DEG2RAD)), incl(1/portable::tan(inclination * DEG2RAD)), halfwidth(halfwidth_),
 #ifdef THREED
             ymin(ymin_), ymax(ymax_),
 #endif
@@ -103,10 +103,10 @@ namespace {
                             double ymin_, double ymax_,
 #endif
                             double zmin_, double zmax_) :
-            nx(-std::cos(azimuth * DEG2RAD) * std::sin(inclination * DEG2RAD)),
-            nz(-std::cos(inclination * DEG2RAD)),
+            nx(-portable::cos(azimuth * DEG2RAD) * portable::sin(inclination * DEG2RAD)),
+            nz(-portable::cos(inclination * DEG2RAD)),
 #ifdef THREED
-            ny( std::sin(azimuth * DEG2RAD) * std::sin(inclination * DEG2RAD)),
+            ny( portable::sin(azimuth * DEG2RAD) * portable::sin(inclination * DEG2RAD)),
             ymin(ymin_), ymax(ymax_),
 #endif
             xmin(xmin_), xmax(xmax_),
@@ -236,8 +236,8 @@ namespace {
 #endif
                              double zmin_, double zmax_,
                              double amplitude, double sigma) :
-            az(std::tan(azimuth * DEG2RAD)),
-            incl(1 / std::tan(inclination * DEG2RAD)),
+            az(portable::tan(azimuth * DEG2RAD)),
+            incl(1 / portable::tan(inclination * DEG2RAD)),
             halfwidth(halfwidth_),
 #ifdef THREED
             ymin(ymin_), ymax(ymax_),
@@ -254,7 +254,7 @@ namespace {
 #ifdef THREED
             if (x[1] <= ymin || x[1] >= ymax) return false;
             const double dy = x[1] - x0[1];
-            const double x_shift = gaussian_amplitude * std::exp(-dy * dy * inv2sigma2);
+            const double x_shift = gaussian_amplitude * portable::exp(-dy * dy * inv2sigma2);
             return std::fabs( (x[0] - x0[0] - x_shift)
                               - az * dy
                               + incl * (x[NDIMS-1] - x0[NDIMS-1]) ) < halfwidth;
@@ -315,7 +315,7 @@ namespace {
 
         double contains(const double x[NDIMS]) const
         {
-            return exp(-( ((x[0] - x0[0])*(x[0] - x0[0])
+            return portable::exp(-( ((x[0] - x0[0])*(x[0] - x0[0])
 #ifdef THREED
                      + (x[1] - x0[1])*(x[1] - x0[1])
 #endif
@@ -696,7 +696,7 @@ void initial_friction_coeff(const Param &param, const Variables &var,
         if (nsum > 0) {
             avg_angle = friction_angle_sum / nsum;
         }
-        friction_coeff[e] = std::tan(DEG2RAD * avg_angle);
+        friction_coeff[e] = portable::tan(DEG2RAD * avg_angle);
     }
 }
 
@@ -792,20 +792,20 @@ void radiogenic_heat_and_adiabat(const Param &param, const Variables &var, doubl
         // The continental reference profile uses alpha/c_p = 4e-8 kg/J.
         const double zPotT = fixed_adiabat
             ? adiabatic_temperature(mantle_temperature, mantle_reference_depth, mantle_gradient, -z)
-            : mantle_temperature * std::exp(param.control.gravity * z * 4e-8);
+            : mantle_temperature * portable::exp(param.control.gravity * z * 4e-8);
 
         double radius_sq;
         double dx = p[0] - param.ic.radiogenic_heat_dome_center_x * param.mesh.xlength;
 #ifdef THREED
         double dy = p[1] - param.ic.radiogenic_heat_dome_center_y * param.mesh.ylength;
-        double dx_rot = dx * std::cos(az) - dy * std::sin(az);
-        double dy_rot = dx * std::sin(az) + dy * std::cos(az);
-        radius_sq = std::pow(dx_rot * wx_r, 2) + std::pow(dy_rot * wy_r, 2);
+        double dx_rot = dx * portable::cos(az) - dy * portable::sin(az);
+        double dy_rot = dx * portable::sin(az) + dy * portable::cos(az);
+        radius_sq = portable::pow(dx_rot * wx_r, 2) + portable::pow(dy_rot * wy_r, 2);
 #else
-        radius_sq = std::pow(dx * wx_r, 2);
+        radius_sq = portable::pow(dx * wx_r, 2);
 #endif
 
-        const double xsfh = param.ic.surface_heat_flux + param.ic.radiogenic_heat_dome_amplitude / 1e6 * exp(-radius_sq);
+        const double xsfh = param.ic.surface_heat_flux + param.ic.radiogenic_heat_dome_amplitude / 1e6 * portable::exp(-radius_sq);
         hp[0] = (1. - F)*xsfh/rho[0]/layer_bdy[1];
 
         double t = param.bc.surface_temperature;
@@ -875,7 +875,7 @@ void initial_temperature(const Param &param, const Variables &var,
             for (int i=0; i<var.nnode; ++i) {
                 double w = -(*var.coord)[i][NDIMS-1] / std::sqrt(4 * diffusivity * age);
                 temperature[i] = param.bc.surface_temperature +
-                    (param.bc.mantle_temperature - param.bc.surface_temperature) * std::erf(w);
+                    (param.bc.mantle_temperature - param.bc.surface_temperature) * portable::erf(w);
             }
             break;
         }
@@ -899,7 +899,7 @@ void initial_temperature(const Param &param, const Variables &var,
             const double t_top = param.bc.surface_temperature;
             const double t_bot = param.bc.mantle_temperature;
 
-            const double tr = dens_c * hs * hr*hr / cond_c * exp(1.-exp(-hc/hr));
+            const double tr = dens_c * hs * hr*hr / cond_c * portable::exp(1.-portable::exp(-hc/hr));
             const double q_m = (t_bot - t_top - tr) / (hc / cond_c+(hl-hc) / cond_m);
             const double tm  = t_top + (q_m/cond_c) * hc + tr;
             const double tau_d = hl*hl / (pi*pi*diff_m);
@@ -909,7 +909,7 @@ void initial_temperature(const Param &param, const Variables &var,
                 double tss;
                 // steady state part
                 if (y <= hc)
-                    tss = t_top + (q_m/cond_c)*y + (dens_c*hs*hr*hr/cond_c) * exp(1.-exp(-y/hr));
+                    tss = t_top + (q_m/cond_c)*y + (dens_c*hs*hr*hr/cond_c) * portable::exp(1.-portable::exp(-y/hr));
                 else 
                     tss = tm + (q_m/cond_m) * (y - hc);
                 // time-dependent part
@@ -919,7 +919,7 @@ void initial_temperature(const Param &param, const Variables &var,
                 for (int k=1;k<101;k++) {
                     an = 1.*k;
                     pp = -pp;
-                    tt = tt +pp/(an)*exp(-an*an*age/tau_d)*sin(pi*k*(hl-y)/hl);
+                    tt = tt +pp/(an)*portable::exp(-an*an*age/tau_d)*portable::sin(pi*k*(hl-y)/hl);
                 }
 
                 temperature[i] = tss + 2./pi*(t_bot-t_top)*tt;
@@ -970,7 +970,7 @@ void initial_temperature(const Param &param, const Variables &var,
                 rhohp[i] = hp[i] * rho[i];
                 thickness[i] = layer_bdy[i+1] - layer_bdy[i];
                 dT_layer_init[i] = dTh_sum;
-                dTh_sum += hp[i]*rho[i]*hr*hr*(1-exp(-thickness[i]/hr)) / cond[i];
+                dTh_sum += hp[i]*rho[i]*hr*hr*(1-portable::exp(-thickness[i]/hr)) / cond[i];
                 avg_cond += thickness[i]/cond[i];
             }
 
@@ -989,7 +989,7 @@ void initial_temperature(const Param &param, const Variables &var,
                     if (y >= layer_bdy[j] && y < layer_bdy[j+1]) {
                         // Temperature contribution (K) from H = H0 * exp(-depth_in_layer/hr).
                         // See Turcotte and Schubert, Geodynamics (2nd ed.).
-                        double dTr = rhohp[j] * hr*hr *(1-exp(-(y-layer_bdy[j])/hr)) / cond[j];
+                        double dTr = rhohp[j] * hr*hr *(1-portable::exp(-(y-layer_bdy[j])/hr)) / cond[j];
                         temperature[i] = t_top + dT_layer_init[j] + qm * (y-layer_bdy[j]) / cond[j] + dTr;
                         is_layer = true;
                         break;
@@ -1017,7 +1017,7 @@ void initial_temperature(const Param &param, const Variables &var,
                 bool is_layer = false;
                 for (int k=0;k<nlayer;k++) {
                     if (y >= layer_bdy[k] && y < layer_bdy[k+1]) {
-                        radiogenic_source[e] = hp[k] * exp(-(y-layer_bdy[k])/hr);
+                        radiogenic_source[e] = hp[k] * portable::exp(-(y-layer_bdy[k])/hr);
                         is_layer = true;
                         break;
                     }
@@ -1052,7 +1052,7 @@ void initial_temperature(const Param &param, const Variables &var,
             if (param.ic.temperature_option == 5)  // steady conduction across the layer
                 t = param.bc.surface_temperature - (param.bc.mantle_temperature -
                     param.bc.surface_temperature) * x[NDIMS-1] / param.mesh.zlength;
-            temperature[n] = t+param.ic.temperature_anomaly_amplitude*std::exp(-r2);
+            temperature[n] = t+param.ic.temperature_anomaly_amplitude*portable::exp(-r2);
         }
         break;
     case 91:

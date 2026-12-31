@@ -1,6 +1,7 @@
 # Flags for a test that builds its own executable; include it after ROOT and CXX.
 # OMP_CXXFLAGS and OMP_LDFLAGS turn OpenMP on, GC_LDFLAGS drops the functions
-# that the test never calls.
+# that the test never calls. FP_CXXFLAGS: the nofma=1 of the root Makefile.
+FP_CXXFLAGS := -ffp-contract=off -DPORTABLE_MATH
 OMP_CXXFLAGS := -fopenmp
 OMP_LDFLAGS := -fopenmp
 GC_LDFLAGS := -Wl,--gc-sections

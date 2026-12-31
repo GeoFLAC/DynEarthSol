@@ -713,9 +713,9 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
     int negative = 0;
     double minimum = 0, omitted_energy = 0;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum) if(sums_in_parallel())
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
     for (int e = 0; e < owned; ++e) {
         const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;
@@ -937,7 +937,7 @@ static void apply_highpass_damping(const Variables& var, array_t& force)
 {
     if (!var.vel_highpass_mean) return;
     const double dt = var.dt;
-    const double cf = -std::expm1(-var.highpass_rate * dt) / dt;
+    const double cf = -portable::expm1(-var.highpass_rate * dt) / dt;
     const array_t& vm = *var.vel_highpass_mean;
     if ((int)vm.size() != var.nnode)
         die(EXIT_INTERNAL_ASSERT, "vel_highpass_mean is not sized to the mesh; remeshing must interpolate it.");
@@ -959,7 +959,7 @@ void update_highpass_mean(Variables& var)
 {
     MARK_CALL(var);
     if (!var.vel_highpass_mean) return;
-    const double w = -std::expm1(-var.dt / var.highpass_averaging_time);
+    const double w = -portable::expm1(-var.dt / var.highpass_averaging_time);
     array_t& vm = *var.vel_highpass_mean;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, vm) firstprivate(w)

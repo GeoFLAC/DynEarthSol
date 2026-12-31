@@ -362,7 +362,7 @@ namespace {
 
         #pragma acc wait
 
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
         array_t point_tmp(1);
         PointCloud cloud(point_tmp);
 #else

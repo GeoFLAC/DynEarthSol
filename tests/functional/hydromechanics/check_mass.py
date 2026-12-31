@@ -1241,6 +1241,32 @@ def opening_heat_checks(exe, out, timeout=600):
     return write_summary(out,results)
 
 
+def check_empty_cut(exe, folder, initial, timeout):
+    # Leaning contacts far from the origin: the last of three rocks in a cut cell gets its share by
+    # subtraction, which leaves a rounding residue where the new cell holds none of it.
+    folder.mkdir()
+    cfg = copy.deepcopy(initial)
+    set_column_geometry(folder, cfg, origin=1000.1, lean=.13)
+    cfg['mesh'].update(resolution='.28', quality_check_step_interval='20', min_quality='.001',
+                       max_boundary_distortion='1', smallest_size='.01', largest_size='1')
+    cfg['control']['has_moving_mesh'] = 'true'
+    cfg['mat']['fluid_bulk_modulus'] = '1e6'
+    for speed in ('-.019', '-.0194'):
+        cfg['bc'].update(vbc_val_z1=speed)
+        cfg['sim'].update(max_steps='300', output_step_interval='20')
+        before = run_model(exe, folder, cfg, 'before'+speed, timeout=timeout)
+        remeshing = copy.deepcopy(cfg)
+        remeshing['bc'].update(hbc_x0='0', hbc_val_x0='0')
+        remeshing['mesh'].update(quality_check_step_interval='1', min_quality='.95')
+        remeshing['sim'].update(is_restarting='true', restarting_from_modelname=before.modelname,
+                                restarting_from_frame=str(before.frames[-1]), max_steps='302', output_step_interval='1')
+        mapped = run_model(exe, folder, remeshing, 'mapped'+speed, timeout=timeout)
+        old, new = (m.read_field(m.frames[-1], 'connectivity') for m in (before, mapped))
+        assert len(old) != len(new)     # it remeshed
+        shares = mapped.read_field(mapped.frames[-1], 'material volume fractions')
+        assert not np.any((shares > 0) & (shares <= 1e-12)), shares[(shares > 0) & (shares <= 1e-12)]
+
+
 def check_column_connectivity(exe, out, timeout, cfg, check_frame, result):
     for name, connected in (('blocked', False), ('connected', True)):
         folder = out/name
@@ -1280,6 +1306,14 @@ def check_column_connectivity(exe, out, timeout, cfg, check_frame, result):
                 np.testing.assert_array_equal(other.read_field(start, 'relative permeability')[intact], k > 0)
         result[name+'_remap_relative_error'] = check_opening_remap(
             exe, folder/'moving', moving, timeout, connected)
+        if not connected:
+            # Here a new element only touches an old one of another rock, with an overlap of rounding
+            # size. Neither its rock nor its created pores may cross.
+            for speed, size in (('-.016', '.2'), ('-.022', '.25')):
+                touching = copy.deepcopy(moving)
+                touching['bc']['vbc_val_z1'] = speed
+                touching['mesh']['resolution'] = size
+                check_opening_remap(exe, folder/f'touching{speed}', touching, timeout, connected)
         if connected:
             partial_samples = 0
             for frame in m.frames:
@@ -1291,6 +1325,7 @@ def check_column_connectivity(exe, out, timeout, cfg, check_frame, result):
                     np.testing.assert_array_equal(m.read_field(frame, 'pore pressure')[partial], 0.)
             assert partial_samples > 0
             result['partial_samples'] = partial_samples
+            check_empty_cut(exe, folder/'far', moving, timeout)
 
             mixed_stress = copy.deepcopy(case)
             mixed_stress['control']['is_using_mixed_stress'] = 'true'
@@ -1504,15 +1539,17 @@ def dem_frame_check():
     return check_frame
 
 
-def set_column_geometry(out, cfg):
+def set_column_geometry(out, cfg, origin=0., lean=0.):
     # Three columns. The first is a sealed or pressurized aquifer.
     # The middle column can interrupt flow to the initially intact interior.
     poly = out/'columns.poly'
-    points = [(x/4., z/4.) for z in range(-4,1) for x in range(5)]
+    def place(x, z):
+        return x+origin+(lean*z if 0 < x < 1 else 0), z
+    points = [place(x/4., z/4.) for z in range(-4,1) for x in range(5)]
     sides = [(range(5),16), (range(4,25,5),2), (range(20,25),32),
              (range(0,21,5),1), (range(1,22,5),0), (range(2,23,5),0)]
     edges = [(i,j,tag) for nodes,tag in sides for i,j in zip(nodes,nodes[1:])]
-    write_poly(poly, points, edges, [(x,-.375,m,.04) for m,x in enumerate((.125,.375,.625))])
+    write_poly(poly, points, edges, [(*place(x,-.375),m,.04) for m,x in enumerate((.125,.375,.625))])
     cfg['mesh'].update(meshing_option='90', meshing_elem_shape='0', poly_filename=str(poly),
                        xlength='1', zlength='1', resolution='.25', min_angle='0')
     cfg['ic'].update(mattype_option='0', porosity_by_mattype='[.2,0,0]')

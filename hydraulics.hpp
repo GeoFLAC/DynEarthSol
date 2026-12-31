@@ -16,7 +16,7 @@
 #pragma acc routine seq
 inline double fluid_density(double rho0, double beta, double alpha, double p, double t, double t0)
 {
-    return rho0*std::exp(beta*p-alpha*(t-t0));
+    return rho0*portable::exp(beta*p-alpha*(t-t0));
 }
 
 #pragma acc routine seq
@@ -126,7 +126,7 @@ inline double fixed_mesh_fluid_volume(const Variables &var, int e)
 {
     double dilation = 0;
     for (int d=0; d<NDIMS; ++d) dilation += (*var.strain)[e][d];
-    return (*var.volume)[e]*std::exp(dilation);
+    return (*var.volume)[e]*portable::exp(dilation);
 }
 
 #pragma acc routine seq
@@ -518,7 +518,7 @@ inline double hydraulic_bulk_density(const Param &param, const Variables &var, i
     if (!var.fixed_stress_buffer) return hydraulic_bulk_density(*var.mat,e,sat);
     double p, t, strain = 0, density = 0, capacity = 0, water = 0, mobile = 0;
     for (int d = 0; d < NDIMS; ++d) strain += (*var.strain)[e][d];
-    const double ratio = param.control.has_moving_mesh ? 1 : std::exp(strain);
+    const double ratio = param.control.has_moving_mesh ? 1 : portable::exp(strain);
     const auto conn = (*var.connectivity)[e];
     fluid_means(var, e, p, t);
     for (int j = 0; j < NODES_PER_ELEM; ++j) {
@@ -889,7 +889,7 @@ private:
     void compute_integration_stage_sources(const Param &param, const Variables &var, const Subcycle &run,
                                const StageTrial &trial, double time, double stop);
     int advance_nodes(const Param &param, Variables &var, const Subcycle &run, const Substep &pass,
-                      StageTrial trial, double &boundary);
+                      StageTrial trial, double &boundary_mass);
     bool advance_stage(const Param &param, Variables &var, Subcycle &run, Substep &pass);
     void set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const;
     void restore_initial_fluid_state(Variables &var, Subcycle &run);

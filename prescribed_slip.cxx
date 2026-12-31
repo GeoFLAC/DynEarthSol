@@ -46,7 +46,7 @@ double patch_area(double length, double width)
 // Moment (N m) of moment magnitude mw, Hanks and Kanamori (1979) as in earthquake_state.cxx
 double moment_of_magnitude(double mw)
 {
-    return std::pow(10.0, 1.5 * mw + 9.1);
+    return portable::pow(10.0, 1.5 * mw + 9.1);
 }
 
 
@@ -66,11 +66,11 @@ SlipPatch scaled_patch(const Source& src)
     for (int d=0; d<NDIMS; ++d)
         p.center[d] = src.hypocenter[d];
 
-    const double rise = p.center[NDIMS-1] + 0.5 * p.width * std::sin(p.dip * DEG2RAD);
+    const double rise = p.center[NDIMS-1] + 0.5 * p.width * portable::sin(p.dip * DEG2RAD);
     if (rise > 0) {
         double strike_dir_3d[3], dip_dir_3d[3], fault_normal_3d[3], slip_dir_3d[3];
         slip_patch_frame(p.strike, p.dip, p.rake, strike_dir_3d, dip_dir_3d, fault_normal_3d, slip_dir_3d);
-        const double shift = rise / std::sin(p.dip * DEG2RAD);  // along down dip
+        const double shift = rise / portable::sin(p.dip * DEG2RAD);  // along down dip
 #ifdef THREED
         for (int d=0; d<NDIMS; ++d) p.center[d] += shift * dip_dir_3d[d];
 #else
@@ -176,8 +176,8 @@ double band_moment(const double t[NSTR], double mu_volume)
     double norm = 0;
     for (int i=0; i<NSTR; ++i) {
         const double weighted = t[i] * mu_volume;
-        norm = std::hypot(norm, weighted);
-        if (i >= NDIMS) norm = std::hypot(norm, weighted);
+        norm = portable::hypot(norm, weighted);
+        if (i >= NDIMS) norm = portable::hypot(norm, weighted);
     }
     return std::sqrt(2.0) * norm;
 }
@@ -331,7 +331,7 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
                       << " (band sum " << band_moment(patch_strain, shear_modulus_integral) << ")";
 #ifdef THREED
             std::cout << std::fixed << std::setprecision(2)
-                      << ", Mw " << (2.0 / 3.0) * (std::log10(moment) - 9.1);
+                      << ", Mw " << (2.0 / 3.0) * (portable::log10(moment) - 9.1);
 #endif
             std::cout << '\n';
         }
@@ -347,7 +347,7 @@ void build_slip_eigenstrain(const Param& param, Variables& var)
               << "    total M0 " << total_moment << (NDIMS == 3 ? " N m" : " N m/m");
 #ifdef THREED
     std::cout << std::fixed << std::setprecision(2)
-              << ", Mw " << (2.0 / 3.0) * (std::log10(total_moment) - 9.1);
+              << ", Mw " << (2.0 / 3.0) * (portable::log10(total_moment) - 9.1);
 #endif
     std::cout << '\n';
     std::cout.flags(flags);
@@ -434,9 +434,9 @@ void scaling_relation_size(int option, double mw, double rake, double& length, d
     // rupture length (RLD) and the down-dip rupture width (RW). Rake classes as theirs:
     // within 45 degrees of horizontal is strike slip, otherwise reverse (up) or normal.
     (void) option;  // only option 1 so far; input.cxx validates it
-    const double s = std::sin(rake * DEG2RAD);
+    const double s = portable::sin(rake * DEG2RAD);
     double a_len, b_len, a_wid, b_wid;
-    if (std::fabs(s) < std::sin(45 * DEG2RAD)) {
+    if (std::fabs(s) < portable::sin(45 * DEG2RAD)) {
         a_len = -2.57; b_len = 0.62; a_wid = -0.76; b_wid = 0.27;  // strike slip
     }
     else if (s > 0) {
@@ -445,8 +445,8 @@ void scaling_relation_size(int option, double mw, double rake, double& length, d
     else {
         a_len = -1.88; b_len = 0.50; a_wid = -1.14; b_wid = 0.35;  // normal
     }
-    length = 1e3 * std::pow(10.0, a_len + b_len * mw);
-    width = 1e3 * std::pow(10.0, a_wid + b_wid * mw);
+    length = 1e3 * portable::pow(10.0, a_len + b_len * mw);
+    width = 1e3 * portable::pow(10.0, a_wid + b_wid * mw);
 }
 
 
@@ -458,21 +458,21 @@ void slip_patch_frame(double strike, double dip, double rake,
     const double delta = dip * DEG2RAD;
     const double lambda = rake * DEG2RAD;
 
-    along_strike[0] = std::sin(phi);
-    along_strike[1] = std::cos(phi);
+    along_strike[0] = portable::sin(phi);
+    along_strike[1] = portable::cos(phi);
     along_strike[2] = 0;
 
-    down_dip[0] = std::cos(delta) * std::cos(phi);
-    down_dip[1] = -std::cos(delta) * std::sin(phi);
-    down_dip[2] = -std::sin(delta);
+    down_dip[0] = portable::cos(delta) * portable::cos(phi);
+    down_dip[1] = -portable::cos(delta) * portable::sin(phi);
+    down_dip[2] = -portable::sin(delta);
 
-    normal[0] = std::sin(delta) * std::cos(phi);
-    normal[1] = -std::sin(delta) * std::sin(phi);
-    normal[2] = std::cos(delta);
+    normal[0] = portable::sin(delta) * portable::cos(phi);
+    normal[1] = -portable::sin(delta) * portable::sin(phi);
+    normal[2] = portable::cos(delta);
 
     // rake 90 (thrust) moves the hanging wall up dip
     for (int i=0; i<3; ++i)
-        slip_dir[i] = std::cos(lambda) * along_strike[i] - std::sin(lambda) * down_dip[i];
+        slip_dir[i] = portable::cos(lambda) * along_strike[i] - portable::sin(lambda) * down_dip[i];
 }
 
 #ifndef THREED

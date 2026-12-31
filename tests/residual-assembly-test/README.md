@@ -20,6 +20,12 @@ defaults to the detected device and can be overridden. Accelerator checks use th
 root build graph; do not run them concurrently with another root build. The test
 entry point replaces only application `main`; all physical routines are real.
 
+The test is built with the rounding of `nofma=1`. The results of `portable_math.hpp`
+and of the eigenvalue routines in `3x3-C` are compared with stored hashes, on the
+host and in a kernel. A hash changes with a compiler flag that alters rounding, or
+with a change of a function. For an intended change, store the hashes that the failed
+check prints.
+
 Two positively oriented simplices share one vertex. Checks cover cancellation,
 Neumann traction, gravity with porous bulk density, and artificial damping.
 The optional output is the unprojected assembled physical force before damping.
