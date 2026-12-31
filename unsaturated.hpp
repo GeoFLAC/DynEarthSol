@@ -10,6 +10,8 @@
 #include <cfloat>
 #include <cmath>
 
+#include "portable_math.hpp"
+
 // Model 0 uses linear saturated storage.
 enum SaturationModel { saturation_full = 0, saturation_van_genuchten = 1,
                       saturation_brooks_corey = 2, saturation_gardner = 3 };
@@ -48,20 +50,20 @@ inline double effective_saturation(const SaturationLaw &r, double p, double *dse
     double se;
     switch (r.model) {
     case saturation_van_genuchten: {
-        const double y = std::pow(x, r.n);
-        se = std::pow(1 + y, 1 / r.n - 1);
+        const double y = portable::pow(x, r.n);
+        se = portable::pow(1 + y, 1 / r.n - 1);
         if (dse) {
-            const double rate = x < 1 ? std::pow(x,r.n-1)/(1+y) : (1-1/(1+y))/x;
+            const double rate = x < 1 ? portable::pow(x,r.n-1)/(1+y) : (1-1/(1+y))/x;
             *dse = r.alpha*((r.n-1)*se*rate);
         }
         break;
     }
     case saturation_brooks_corey:
-        se = std::pow(x, -r.n);
+        se = portable::pow(x, -r.n);
         if (dse) *dse = r.alpha*(r.n * se / x);
         break;
     default:
-        se = std::exp(-x);
+        se = portable::exp(-x);
         if (dse) *dse = r.alpha*se;
     }
     return se;
@@ -116,23 +118,23 @@ struct VanGenuchtenIntegral {
             d *= (i+1-a)/(i+1);
             high[i] = a*d/(b+i+1);
         }
-        half_power = std::exp2(-b);
-        base = std::exp2(-a)*polynomial(low,.5)+.5*half_power*polynomial(high,.5);
+        half_power = portable::pow(2, -b);
+        base = portable::pow(2, -a)*polynomial(low,.5)+.5*half_power*polynomial(high,.5);
     }
 
     #pragma acc routine seq
     double integral(double x, double n) const
     {
         const double a = 1/n, b = 1-2*a;
-        const double y = std::pow(x,n);
-        if (x <= 1) return x*std::pow(1+y,-a)*polynomial(low,y/(1+y));
+        const double y = portable::pow(x,n);
+        if (x <= 1) return x*portable::pow(1+y,-a)*polynomial(low,y/(1+y));
         const double t = 1/(1+y);
         // Separate the leading complementary term. Its exponent
         // tends to zero as n approaches the asinh case.
-        const double log_t = t > 0 ? std::log(t) : -n*std::log(x);
-        const double exponent = b*(log_t+std::log(2.));
-        const double leading = -a*half_power*std::expm1(exponent)/b;
-        return base+leading-std::exp((b+1)*log_t)*polynomial(high,t);
+        const double log_t = t > 0 ? portable::log(t) : -n*portable::log(x);
+        const double exponent = b*(log_t+portable::log(2.));
+        const double leading = -a*half_power*portable::expm1(exponent)/b;
+        return base+leading-portable::exp((b+1)*log_t)*polynomial(high,t);
     }
 };
 
@@ -146,11 +148,11 @@ inline double equivalent_pressure(const SaturationLaw &r, double p, const VanGen
     const double x = -r.alpha*p;
     double integral;
     if (r.model == saturation_van_genuchten)
-        integral = r.n == 2 ? std::asinh(x) : vg->integral(x,r.n);
+        integral = r.n == 2 ? portable::asinh(x) : vg->integral(x,r.n);
     else if (r.model == saturation_brooks_corey)
-        integral = 1+(r.n == 1 ? std::log(x) : std::expm1((1-r.n)*std::log(x))/(1-r.n));
+        integral = 1+(r.n == 1 ? portable::log(x) : portable::expm1((1-r.n)*portable::log(x))/(1-r.n));
     else
-        integral = -std::expm1(-x);
+        integral = -portable::expm1(-x);
     return r.sr*p-(1-r.sr)*integral/r.alpha;
 }
 
@@ -165,14 +167,14 @@ inline double relative_permeability(const SaturationLaw &r, double p, double *ef
     if (r.model == saturation_van_genuchten) {
         // Se^(1/m) = 1/(1+y), so 1 - (1 - Se^(1/m))^m = -expm1(-m*log1p(1/y)),
         // accurate both near saturation and in the dry tail.
-        const double y = std::pow(-r.alpha * p, r.n), m = 1 - 1 / r.n;
-        if (effective) *effective = std::pow(1 + y, 1 / r.n - 1);
-        const double inner = -std::expm1(-m * std::log1p(1 / y));
-        return std::pow(1 + y, -0.5 * m) * inner * inner;
+        const double y = portable::pow(-r.alpha * p, r.n), m = 1 - 1 / r.n;
+        if (effective) *effective = portable::pow(1 + y, 1 / r.n - 1);
+        const double inner = -portable::expm1(-m * portable::log1p(1 / y));
+        return portable::pow(1 + y, -0.5 * m) * inner * inner;
     }
     const double se = effective_saturation(r, p);
     if (effective) *effective = se;
-    return r.model == saturation_brooks_corey ? std::pow(se, 3 + 2 / r.n) : se;
+    return r.model == saturation_brooks_corey ? portable::pow(se, 3 + 2 / r.n) : se;
 }
 
 // Unsaturated-branch inverse of Se, for 0 < se < 1.
@@ -181,11 +183,11 @@ inline double pressure_of_effective_saturation(const SaturationLaw &r, double se
 {
     switch (r.model) {
     case saturation_van_genuchten:
-        return -std::pow(std::expm1(-std::log(se) / (1 - 1 / r.n)), 1 / r.n) / r.alpha;
+        return -portable::pow(portable::expm1(-portable::log(se) / (1 - 1 / r.n)), 1 / r.n) / r.alpha;
     case saturation_brooks_corey:
-        return -std::pow(se, -1 / r.n) / r.alpha;
+        return -portable::pow(se, -1 / r.n) / r.alpha;
     default:
-        return std::log(se) / r.alpha;
+        return portable::log(se) / r.alpha;
     }
 }
 
@@ -203,9 +205,11 @@ inline double pressure_of_effective_saturation(const SaturationLaw &r, double se
 // Pore content sum_k [w_k*(1 - Sr_k)*Se_k(x) - f_k*(1 - S_k(x))*x] and,
 // optionally, its x-derivative. law(k) returns a reference that stays valid
 // for the call; consecutive entries of one law share its Se(x) evaluation.
+// noinline for nvc++ 26.5, as for table_relative_permeability() in hydraulics.cxx: with nofma=1 a kernel
+// crashes otherwise. Callers in kernels pass no slope.
 #pragma acc routine seq
 template <class Patch>
-inline double pore_content(const Patch &patch, double x, double *slope = nullptr)
+__attribute__((noinline)) double pore_content(const Patch &patch, double x, double *slope = nullptr)
 {
     double c = 0, dc = 0;
     const SaturationLaw *last = nullptr;

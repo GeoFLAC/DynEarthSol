@@ -62,8 +62,8 @@ inline bool overlap_exceeds_cell_volume(double covered, double volume)
     return covered - volume > 1e-9 * volume;
 }
 
-// Visit each target cell with its intersections and their total volume, one by one in the order of
-// the cells. The intersection list is reused between calls. The visitor must not change a mesh.
+// Visit each target cell with its intersections above rounding and their total volume, one by one in
+// the order of the cells. The intersection list is reused between calls. The visitor must not change a mesh.
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
                          const array_t &new_coordinate, const conn_t &new_connectivity,
                          bool integrate_shape_products, bool integrate_first_moments,

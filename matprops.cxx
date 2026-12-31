@@ -258,15 +258,6 @@ double ref_pressure(const Param& param, double z)
 }
 
 
-// Only an NPROF build creates the lookup tables, and only there do the *_safe functions read them;
-// elsewhere they are null, and binding a reference to null is undefined even if it is never read.
-static const double_vec& table_or_empty(const double_vec *table)
-{
-    static const double_vec empty;
-    return table ? *table : empty;
-}
-
-
 DiffusionShape::DiffusionShape()
 {
     for (int i = 0; i < NDIMS; ++i) matrix[i][i] = 1;
@@ -479,7 +470,7 @@ KelvinMatrix axis_frame(const double n[FULL_NDIMS])
     const double along = use_x ? n[0] : n[1];
     double u[FULL_NDIMS] = {use_x ? 1.0 : 0.0, use_x ? 0.0 : 1.0, 0};
     for (int d = 0; d < FULL_NDIMS; ++d) u[d] -= along * n[d];
-    const double norm = std::hypot(u[0], u[1], u[2]);
+    const double norm = portable::hypot(u[0], u[1], u[2]);
     for (double& x : u) x /= norm;
     const double v[FULL_NDIMS] = {n[1]*u[2] - n[2]*u[1], n[2]*u[0] - n[0]*u[2], n[0]*u[1] - n[1]*u[0]};
     const double* row[FULL_NDIMS] = {u, v, n};
@@ -722,9 +713,6 @@ MatProps::MatProps(const Param& p, const Variables& var) :
   strain_rate(*var.strain_rate),
   elemmarkers(*var.elemmarkers),
   material_fractions(var.material_fractions),
-  log_table(table_or_empty(var.log_table)),
-  tan_table(table_or_empty(var.tan_table)),
-  sin_table(table_or_empty(var.sin_table)),
   porosity(var.porosity),
   pore_strain(var.pore_strain), structural_porosity(var.structural_porosity), new_porosity_at_vertex(var.new_porosity_at_vertex)
 {
@@ -812,7 +800,7 @@ MatProps::MatProps(const Param& p, const Variables& var) :
         for (int m = 0; m < nm; ++m) {
             visc_pow_edot[m] = 1 / visc_exponent[m] - 1;
             const double pow1 = -1 / visc_exponent[m];
-            visc_coef_term[m] = pow_safe(log_table, 0.75 * visc_coefficient[m], pow1);
+            visc_coef_term[m] = portable::pow(0.75 * visc_coefficient[m], pow1);
             visc_nR[m] = visc_exponent[m] * gas_constant;
         }
     }
@@ -1158,21 +1146,21 @@ FrameCurve FrameCurve::calibrated(double ref, double kd, double g, double a, dou
     // endpoint. The restart law stores this quantity bit for bit.
     // x = log(Gs/Gref). Kref/Ks decreases monotonically from 1 to
     // at most 1-alpha on this interval. Use expm1 near the dense end.
-    double lo = 0, hi = -2.5*std::log1p(-a);
+    double lo = 0, hi = -2.5*portable::log1p(-a);
     for (;;) {
         const double x = (lo+hi)/2;
         if (x == lo || x == hi) break;
-        const double change = (dem_fixed_point_ratio/drained_shear_bulk_ratio)*std::expm1(-.6*x);
-        const double residual = a < .5 ? -std::expm1(-.4*x)-std::exp(-.4*x)*change-a :
-                                         (1-a)-std::exp(-.4*x)*(1+change);
+        const double change = (dem_fixed_point_ratio/drained_shear_bulk_ratio)*portable::expm1(-.6*x);
+        const double residual = a < .5 ? -portable::expm1(-.4*x)-portable::exp(-.4*x)*change-a :
+                                         (1-a)-portable::exp(-.4*x)*(1+change);
         if (residual < 0) lo = x;
         else hi = x;
     }
     const double x = (lo+hi)/2;
     const double gs = drained_shear_bulk_ratio == dem_fixed_point_ratio ?
-        dem_fixed_point_ratio*ks : g*std::exp(x);
-    const double t_ref = .5*x-std::log1p((drained_shear_bulk_ratio-dem_fixed_point_ratio)*std::expm1(.6*x)/(drained_shear_bulk_ratio+dem_fixed_point_ratio))/6;
-    double limit = ref/(-std::expm1(-t_ref));
+        dem_fixed_point_ratio*ks : g*portable::exp(x);
+    const double t_ref = .5*x-portable::log1p((drained_shear_bulk_ratio-dem_fixed_point_ratio)*portable::expm1(.6*x)/(drained_shear_bulk_ratio+dem_fixed_point_ratio))/6;
+    double limit = ref/(-portable::expm1(-t_ref));
     if (std::fabs(limit-1) <= 32*std::numeric_limits<double>::epsilon()) limit = 1;
     return {ks,gs,limit};
 }
@@ -1189,23 +1177,23 @@ DrainedFrame FrameCurve::at(double phi) const
         return {ks*factor,gs*factor,c*(2-c)};
     }
     // y = log(Gs/G). The derivative of the scalar residual lies in [0.8,1.2].
-    const double t = -std::log1p(-phi/limit);
+    const double t = -portable::log1p(-phi/limit);
     // Avoid subtracting nearly equal terms as beta approaches dem_fixed_point_ratio.
     double y = 2*t;
     for (int i = 0; i < 5; ++i) {
-        const double db = (grain_shear_bulk_ratio-dem_fixed_point_ratio)*std::expm1(-.6*y);
+        const double db = (grain_shear_bulk_ratio-dem_fixed_point_ratio)*portable::expm1(-.6*y);
         const double beta = db > -.5*grain_shear_bulk_ratio ? grain_shear_bulk_ratio+db :
-            dem_fixed_point_ratio+(grain_shear_bulk_ratio-dem_fixed_point_ratio)*std::exp(-.6*y);
-        const double log_ratio = db > -.5*grain_shear_bulk_ratio ? std::log1p(db/(grain_shear_bulk_ratio+dem_fixed_point_ratio)) :
-            std::log((beta+dem_fixed_point_ratio)/(grain_shear_bulk_ratio+dem_fixed_point_ratio));
+            dem_fixed_point_ratio+(grain_shear_bulk_ratio-dem_fixed_point_ratio)*portable::exp(-.6*y);
+        const double log_ratio = db > -.5*grain_shear_bulk_ratio ? portable::log1p(db/(grain_shear_bulk_ratio+dem_fixed_point_ratio)) :
+            portable::log((beta+dem_fixed_point_ratio)/(grain_shear_bulk_ratio+dem_fixed_point_ratio));
         const double next = y-(y-2*t+log_ratio/3)/(1+.2*(dem_fixed_point_ratio-beta)/(beta+dem_fixed_point_ratio));
         if (next == y) break;
         y = next;
     }
-    const double db = (grain_shear_bulk_ratio-dem_fixed_point_ratio)*std::expm1(-.6*y);
-    const double log_k = -y-(db > -.5*grain_shear_bulk_ratio ? std::log1p(db/grain_shear_bulk_ratio) :
-                             std::log((dem_fixed_point_ratio+(grain_shear_bulk_ratio-dem_fixed_point_ratio)*std::exp(-.6*y))/grain_shear_bulk_ratio));
-    return {ks*std::exp(log_k),gs*std::exp(-y),-std::expm1(log_k)};
+    const double db = (grain_shear_bulk_ratio-dem_fixed_point_ratio)*portable::expm1(-.6*y);
+    const double log_k = -y-(db > -.5*grain_shear_bulk_ratio ? portable::log1p(db/grain_shear_bulk_ratio) :
+                             portable::log((dem_fixed_point_ratio+(grain_shear_bulk_ratio-dem_fixed_point_ratio)*portable::exp(-.6*y))/grain_shear_bulk_ratio));
+    return {ks*portable::exp(log_k),gs*portable::exp(-y),-portable::expm1(log_k)};
 }
 
 // Tabulate x(phi) = integral dphi/(alpha(phi)-phi) once per material.
@@ -1288,7 +1276,7 @@ MatProps::StoragePoint MatProps::material_state(int m, double x) const
 static inline MatProps::StoragePoint quadratic_storage(const FrameCurve &c, double ref, double x)
 {
     const double cap = c.porosity_at_zero_stiffness*(2-c.porosity_at_zero_stiffness);
-    const double p = cap/(1+((cap-ref)/ref)*std::exp(-(2/c.porosity_at_zero_stiffness-1)*x));
+    const double p = cap/(1+((cap-ref)/ref)*portable::exp(-(2/c.porosity_at_zero_stiffness-1)*x));
     const double fraction = p/c.porosity_at_zero_stiffness;
     return {p,fraction*(2-fraction)};
 }
@@ -1313,14 +1301,14 @@ MatProps::StoragePoint MatProps::curve_state(int m, double x, int *interval) con
     int lo = offsets[m], hi = offsets[m+1]-1;
     if (x <= samples[lo].x) {
         const auto &a = samples[lo];
-        const double rate = a.slope/a.phi, p = a.phi*std::exp(rate*(x-a.x));
+        const double rate = a.slope/a.phi, p = a.phi*portable::exp(rate*(x-a.x));
         return {p,(1+rate)*p};
     }
     if (x >= samples[hi].x) {
         const auto &last = samples[hi];
         // With unit critical porosity the DEM frame has alpha = 1 to
         // working precision here. Integrate dphi/dx = 1-phi to infinity.
-        if (c.porosity_at_zero_stiffness == 1) return {1-(1-last.phi)*std::exp(last.x-x),1};
+        if (c.porosity_at_zero_stiffness == 1) return {1-(1-last.phi)*portable::exp(last.x-x),1};
         if (x == last.x) return {last.phi,last.phi+last.slope};
         return {c.porosity_at_zero_stiffness,1};
     }
@@ -1376,12 +1364,12 @@ double MatProps::curve_coordinate(int m, double phi, int *interval) const
     const auto &c = frames[m];
     if (c.quadratic()) {
         const double cap = c.porosity_at_zero_stiffness*(2-c.porosity_at_zero_stiffness), ref = porosity0[m];
-        return std::log((phi/ref)*((cap-ref)/(cap-phi)))/(2/c.porosity_at_zero_stiffness-1);
+        return portable::log((phi/ref)*((cap-ref)/(cap-phi)))/(2/c.porosity_at_zero_stiffness-1);
     }
     int lo = offsets[m], hi = offsets[m+1]-1;
     const auto &first = samples[lo];
     if (phi <= first.phi)
-        return first.x+std::log(phi/first.phi)*first.phi/first.slope;
+        return first.x+portable::log(phi/first.phi)*first.phi/first.slope;
     if (interval && *interval >= lo && *interval < hi &&
         phi >= samples[*interval].phi && phi < samples[*interval+1].phi) {
         lo = *interval;
@@ -1396,7 +1384,7 @@ double MatProps::curve_coordinate(int m, double phi, int *interval) const
     // Only the final knot can be the right endpoint of the lookup.
     // Invert the upper tail directly, avoiding a zero Newton tangent.
     if (phi >= b.phi)
-        return c.porosity_at_zero_stiffness == 1 ? b.x+std::log((1-b.phi)/(1-phi)) : b.x;
+        return c.porosity_at_zero_stiffness == 1 ? b.x+portable::log((1-b.phi)/(1-phi)) : b.x;
     // Cubic Hermite interpolation of x(phi) using dx/dphi = 1/(alpha-phi).
     const double h = b.x-a.x, d = b.phi-a.phi, t = (phi-a.phi)/d;
     const double z = t*(1-t)*((1-t)*(d/a.slope-h)-t*(d/b.slope-h));
@@ -1504,7 +1492,7 @@ MatProps::StoragePoint MatProps::opened_state(int e, double pore, double dx, Ope
                 // The exponential tail is translation invariant. Shift from
                 // the actual pore fraction so small increments retain precision.
                 const double rate = tail.slope/tail.phi;
-                const double p = ref*std::exp(rate*dx);
+                const double p = ref*portable::exp(rate*dx);
                 s = {p,(1+rate)*p};
             } else {
                 int interval = a.interval;
@@ -1716,8 +1704,8 @@ MatProps::CreepState MatProps::creep_state(int e) const
 double MatProps::material_visc(int m, CreepState state) const
 {
     // Viscosity law from Chen and Morgan (1990, JGR).
-    return 0.25 * pow_safe(log_table, state.rate, visc_pow_edot[m]) * visc_coef_term[m]
-         * std::exp((visc_activation_energy[m] + visc_activation_volume[m] * state.pressure)
+    return 0.25 * portable::pow(state.rate, visc_pow_edot[m]) * visc_coef_term[m]
+         * portable::exp((visc_activation_energy[m] + visc_activation_volume[m] * state.pressure)
          / (visc_nR[m] * state.temperature)) * 1e6;
 }
 
@@ -1877,7 +1865,7 @@ KelvinVector MatProps::ti_stress_increment(int e, const KelvinVector& strain, co
 // and state terms.
 static double rsf_coefficient(double static_friction_angle, const double terms[2])
 {
-    const double mu_0 = std::tan(DEG2RAD * static_friction_angle);
+    const double mu_0 = portable::tan(DEG2RAD * static_friction_angle);
     return std::max(mu_0 + terms[0] + terms[1], 1e-6);
 }
 
@@ -1980,8 +1968,8 @@ void MatProps::finish_piece(StrengthPiece& piece) const
 MatProps::AngleFactors MatProps::piece_factors(const StrengthPiece& piece, double phi,
                                                double psi) const
 {
-    if (piece.rsf == 1) phi = std::atan(rsf_coefficient(phi, piece.rsf_terms)) / DEG2RAD;
-    return angle_factors(piece.element, phi, psi, piece.rsf != 0);
+    if (piece.rsf == 1) phi = portable::atan(rsf_coefficient(phi, piece.rsf_terms)) / DEG2RAD;
+    return angle_factors(piece.element, phi, psi);
 }
 
 void MatProps::rsf_terms(int e, double slip_rate, double state_variable, int state_model,
@@ -2012,11 +2000,11 @@ void MatProps::rsf_terms(int e, double slip_rate, double state_variable, int sta
     const double theta_eff = std::max(state_variable, 1e-30);
 
     if (state_model == 0) {
-        terms[0] = (mean_direct_a - mean_evolution_b) * std::log(v_eff / reference_velocity);
+        terms[0] = (mean_direct_a - mean_evolution_b) * portable::log(v_eff / reference_velocity);
         terms[1] = 0;
     } else {
-        const double log_v = std::log(v_eff / reference_velocity);
-        const double log_theta = std::log((reference_velocity * theta_eff) / critical_slip_distance);
+        const double log_v = portable::log(v_eff / reference_velocity);
+        const double log_theta = portable::log((reference_velocity * theta_eff) / critical_slip_distance);
         terms[0] = mean_direct_a * log_v;
         terms[1] = mean_evolution_b * log_theta;
     }
@@ -2036,14 +2024,14 @@ MatProps::Weakening MatProps::plastic_weakening_rsf(int e, double pls, double sl
     if (frozen_history) {
         // Initialization solves an instantaneous skeleton correction. Its
         // numerical correction velocity is not a physical RSF slip rate.
-        w.friction = std::atan(dyn_fric_coeff) / DEG2RAD;
+        w.friction = portable::atan(dyn_fric_coeff) / DEG2RAD;
         return w;
     }
 
     double terms[2];
     rsf_terms(e, slip_rate, state_variable, state_model, terms);
     const double mu_d = rsf_coefficient(w.friction, terms);
-    w.friction = std::atan(mu_d) / DEG2RAD;
+    w.friction = portable::atan(mu_d) / DEG2RAD;
     dyn_fric_coeff = mu_d;
     return w;
 }
@@ -2066,7 +2054,7 @@ MatProps::StrengthPiece MatProps::rsf_strength_piece(int e, double pls, double s
         // The stored coefficient, as in plastic_weakening_rsf.
         piece.rsf = 2;
         piece.rsf_terms[0] = piece.rsf_terms[1] = 0;
-        piece.friction = std::atan(dyn_fric_coeff) / DEG2RAD;
+        piece.friction = portable::atan(dyn_fric_coeff) / DEG2RAD;
         piece.dfriction = 0;
     }
     else {
@@ -2101,10 +2089,7 @@ MatProps::Strength MatProps::piece_strength(const StrengthPiece& piece, double o
 //   anphi'' = dphi^2 (1 + u^2)(1 + 3u^2)/2,
 //   amc''   = (1 + u^2)(2 dcohesion dphi + cohesion dphi^2 u),
 //   (cohesion w)'' = (1 + w^2)(2 cohesion dphi^2 w - 2 dcohesion dphi),
-// each largest in size at the largest u, w and cohesion. The lookup tables of the GPU build
-// interpolate sin and tan linearly, within h^2/8 of sin and h^2 tan (1 + tan^2)/4 of tan for
-// a table step h, and anphi, sqrt_anphi and cohesion/tan_phi follow them through their
-// derivatives, bounded here twice over.
+// each largest in size at the largest u, w and cohesion.
 MatProps::StrengthRange MatProps::piece_strength_range(const StrengthPiece& piece,
                                                        double x, double y) const
 {
@@ -2126,7 +2111,6 @@ MatProps::StrengthRange MatProps::piece_strength_range(const StrengthPiece& piec
     range.ten_max[1] = t_lo > 0 ? std::min(tension_max, c_hi / t_lo) : tension_max;
 
     range.curvature_amc = range.curvature_anphi = range.curvature_ten = -1;
-    range.error_amc = range.error_anphi = range.error_ten = 0;
     if (piece.rsf == 1 && piece.dfriction != 0) return range;
     const double dphi = (piece.rsf == 2 ? 0 : piece.dfriction) * DEG2RAD;
     const double dc = std::fabs(piece.dcohesion * dphi);
@@ -2136,15 +2120,6 @@ MatProps::StrengthRange MatProps::piece_strength_range(const StrengthPiece& piec
         const double w = 1 / t_lo;
         range.curvature_ten = (1 + w * w) * 2 * (dc + c_hi * dphi * dphi * w);
     }
-#ifdef NPROF
-    if (piece.rsf != 0) return range;
-    const double sin_error = SIN_XDELTA * SIN_XDELTA / 8;
-    const double tan_error = TAN_XDELTA * TAN_XDELTA * t_hi * (1 + t_hi * t_hi) / 4;
-    // d anphi/d sin = (anphi + 1)^2/2, d sqrt_anphi = d anphi/(2 sqrt_anphi).
-    range.error_anphi = (range.anphi[1] + 1) * (range.anphi[1] + 1) * sin_error;
-    range.error_amc = 2 * c_hi * range.error_anphi / u_lo;
-    if (t_lo > 0) range.error_ten = 2 * c_hi * tan_error / (t_lo * t_lo);
-#endif
     return range;
 }
 
@@ -2206,15 +2181,15 @@ void MatProps::update_state_variable(int e, double slip_rate, double& state_vari
             // decays exponentially with rate V/Dc (Ruina, 1983).
             double log_ratio, scaled_dt;
             if (normal_rate && ratio >= min_normal && ratio <= max_finite) {
-                log_ratio = std::log(ratio);
+                log_ratio = portable::log(ratio);
                 scaled_dt = rate * dt;
             } else {
-                const double log_rate = std::log(slip_rate) - std::log(critical_slip_distance);
-                log_ratio = log_rate + std::log(theta);
-                scaled_dt = normal_rate ? rate * dt : std::exp(log_rate + std::log(dt));
+                const double log_rate = portable::log(slip_rate) - portable::log(critical_slip_distance);
+                log_ratio = log_rate + portable::log(theta);
+                scaled_dt = normal_rate ? rate * dt : portable::exp(log_rate + portable::log(dt));
             }
-            const double log_change = std::expm1(-scaled_dt) * log_ratio;
-            state_variable = std::clamp(theta * std::exp(log_change), theta_min, theta_max);
+            const double log_change = portable::expm1(-scaled_dt) * log_ratio;
+            state_variable = std::clamp(theta * portable::exp(log_change), theta_min, theta_max);
         }
         break;
     default:
@@ -2243,14 +2218,14 @@ double MatProps::dilation_capacity(int e, double trial) const
     const double slope = failure_pressure_coeff(e)-pore;
     if (gap <= 0) return 0;
     if (trial*slope <= gap || slope <= gap) return trial;
-    return -std::log1p(-gap/slope);
+    return -portable::log1p(-gap/slope);
 }
 
-MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi, bool rsf) const
+MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi) const
 {
     if (psi < 0 && pore_strain) psi *= compaction_factor(e);
-    const double sphi = rsf ? std::sin(phi * DEG2RAD) : sin_safe(sin_table,phi * DEG2RAD);
-    double spsi = rsf ? std::sin(psi * DEG2RAD) : sin_safe(sin_table,psi * DEG2RAD);
+    const double sphi = portable::sin(phi * DEG2RAD);
+    double spsi = portable::sin(psi * DEG2RAD);
     if (psi > 0 && !critical_state_porosity.empty())
         spsi = std::min(sphi,spsi*dilation_factor(e));
 
@@ -2259,8 +2234,7 @@ MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi, bo
     factors.anpsi = (1 + spsi) / (1 - spsi);
     factors.sqrt_anphi = std::sqrt(factors.anphi);
     factors.zero_friction = phi == 0;
-    factors.tan_phi = factors.zero_friction ? 0 :
-        rsf ? std::tan(phi*DEG2RAD) : tan_safe(tan_table,phi*DEG2RAD);
+    factors.tan_phi = factors.zero_friction ? 0 : portable::tan(phi*DEG2RAD);
     return factors;
 }
 
@@ -2282,7 +2256,7 @@ MatProps::PlasticProps MatProps::plastic_props_rsf(int e, double pls, double sli
     if (!frozen_history) update_state_variable(e, slip_rate, state_variable, dt, state_model);
     const Weakening w = plastic_weakening_rsf(e, pls, slip_rate, dyn_fric_coeff, state_variable,
                                               state_model, frozen_history);
-    return PlasticProps{strength_from(w.cohesion, angle_factors(e, w.friction, w.dilation, true)), w.hardening};
+    return PlasticProps{strength_from(w.cohesion, angle_factors(e, w.friction, w.dilation)), w.hardening};
 }
 
 void MatProps::rsf_friction_from_state(int e, double pls, double slip_rate,
@@ -2415,7 +2389,7 @@ double MatProps::material_permeability(int m, double pore) const
     if (!permeability_evolution_option || !k) return k;
     const double ref = permeability_reference_porosity.empty() ? porosity0[m] : permeability_reference_porosity[m];
     return permeability_evolution_option == 1 ? kozeny_carman(k,ref,pore) :
-           k * std::pow(pore/ref,permeability_exponent[m]);
+           k * portable::pow(pore/ref,permeability_exponent[m]);
 }
 
 double MatProps::perm(int e) const
@@ -2453,7 +2427,7 @@ double MatProps::pore_recovery_rate(int e) const
         if (weight == 0 || pore_recovery_time[m] == 0) continue;
         const double t0 = pore_recovery_temperature[m];
         rate += weight*(t0/t)/pore_recovery_time[m] *
-                std::exp(-pore_recovery_energy[m]/gas_constant*(1/t-1/t0));
+                portable::exp(-pore_recovery_energy[m]/gas_constant*(1/t-1/t0));
     }
     return rate/total;
 }

@@ -827,7 +827,7 @@ Manifest compose_manifest(const Param& param, const BuildInfo& build,
     add(device, "kernel", dev.kernel);
     // The neighbour-search structure of the remesh. No library name: "nano..." matches a
     // case-blind search of the log for NaN.
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
     add(device, "knn", "lbvh");
 #else
     add(device, "knn", "kdtree");
