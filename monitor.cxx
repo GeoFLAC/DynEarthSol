@@ -275,9 +275,7 @@ void bind(const Param& param, const Variables& var, MonitorPointState& p)
 
 std::string monitor_filename(const Param& param, int point_id)
 {
-    char suffix[64];
-    std::snprintf(suffix, sizeof(suffix), "_point_%d.csv", point_id);
-    return param.monitor.output_prefix + suffix;
+    return param.sim.modelname + ".monitor_point_" + std::to_string(point_id) + ".csv";
 }
 
 bool read_monitor_csv_line(std::FILE* fp, const std::string& filename,

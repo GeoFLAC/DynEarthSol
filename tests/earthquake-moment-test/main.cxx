@@ -44,6 +44,7 @@ int main()
     mat.therm_cond={0}; mat.fluid_bulk_modulus=1;
     MatProps properties(param,var); var.mat=&properties;
     param.sim.seismic_moment_calculate_output=true;
+    param.sim.modelname="moment";
     param.sim.earthquake_start_factor=2; param.sim.earthquake_end_factor=1;
     param.sim.earthquake_output_step_interval=1;
     const double expected[elements] = {mat.shear_modulus[0]*fault_area[0]*slip[0],
@@ -74,7 +75,7 @@ int main()
     check(state.cumulative_moment_by_mat[1],0);
     std::fill(plastic_increment.begin(),plastic_increment.end(),0.0);
     update_earthquake_tracking(param,var);
-    std::ifstream stream("seismic_moment_magnitude.txt");
+    std::ifstream stream("moment.seismic_moment_magnitude.txt");
     const std::string output((std::istreambuf_iterator<char>(stream)),{});
 #ifdef THREED
     if (output.find("M0, N m") == std::string::npos ||

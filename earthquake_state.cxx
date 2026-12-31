@@ -109,6 +109,11 @@ void init_earthquake_state(const Param& param, EarthquakeState& state)
     state.cumulative_moment_by_mat.assign(param.mat.nmat, 0.0);
 }
 
+static std::string moment_filename(const Param& param)
+{
+    return param.sim.modelname + ".seismic_moment_magnitude.txt";
+}
+
 void update_earthquake_tracking(const Param& param, const Variables& var)
 {
     MARK_CALL(var);
@@ -140,9 +145,9 @@ void update_earthquake_tracking(const Param& param, const Variables& var)
             std::fill(state.cumulative_moment_by_mat.begin(),
                       state.cumulative_moment_by_mat.end(),
                       0.0);
-            std::ofstream ofs("seismic_moment_magnitude.txt", std::ios_base::app);
+            std::ofstream ofs(moment_filename(param), std::ios_base::app);
             if (ofs) ofs << "Earthquake event started at time: " << var.time << " s\n";
-            else std::cerr << "Cannot open seismic_moment_magnitude.txt (start)\n";
+            else std::cerr << "Cannot open " << moment_filename(param) << " (start)\n";
         }
     } else if (state.in_earthquake_mode && earthquake_end) {
         state.in_earthquake_mode = false;
@@ -157,7 +162,7 @@ void update_earthquake_tracking(const Param& param, const Variables& var)
 #else
             std::cout << "M0=" << total_moment << " N m per m out of the plane\n";
 #endif
-            std::ofstream ofs("seismic_moment_magnitude.txt", std::ios_base::app);
+            std::ofstream ofs(moment_filename(param), std::ios_base::app);
             if (ofs) {
                 ofs << "Earthquake event ended at time: " << var.time << " s\n";
 #ifdef THREED
@@ -168,7 +173,7 @@ void update_earthquake_tracking(const Param& param, const Variables& var)
                 ofs << "Total seismic moment per unit length (M0, N m/m): " << total_moment << "\n";
 #endif
                 ofs << "----------------------------------------\n";
-            } else std::cerr << "Cannot open seismic_moment_magnitude.txt (end)\n";
+            } else std::cerr << "Cannot open " << moment_filename(param) << " (end)\n";
         }
     }
 

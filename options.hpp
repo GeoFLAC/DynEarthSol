@@ -436,7 +436,7 @@ public:
             }
             const detail::Entry *e = find(key);
             if (! e) {
-                defer("unrecognised option '" + key + "' (a misspelled or retired key)");
+                defer(unknown(key));
                 continue;
             }
             if (! raw.emplace(key, value).second)
@@ -499,6 +499,17 @@ public:
         const detail::Entry *e = find(name);
         if (! e) throw std::out_of_range("unknown option " + name);
         return *std::any_cast<T*>(e->ref);
+    }
+
+    // Makes the error for a key that DES does not take say what to do instead.
+    void retire(const std::string &name, const std::string &instead) { retired_[name] = instead; }
+
+    // The error for a key that is not registered.
+    std::string unknown(const std::string &name) const
+    {
+        const auto it = retired_.find(name);
+        if (it != retired_.end()) return "option '" + name + "' is retired: " + it->second;
+        return "unrecognised option '" + name + "' (a misspelled or retired key)";
     }
 
     // True if name is a registered key.
@@ -572,6 +583,7 @@ private:
     CLI::App app_{"Config file options"};
     std::map<std::string, CLI::App*> sections_;
     std::map<std::string, detail::Entry> entries_;
+    std::map<std::string, std::string> retired_;
     std::vector<std::string> order_;
     std::vector<std::unique_ptr<detail::SpecBase>> specs_;
 };

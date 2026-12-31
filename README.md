@@ -472,8 +472,8 @@ small examples and expected results for CPU MPI and multiple GPUs.
   required; `-h` or `--help` lists every parameter with its description.
 * `dynearthsol2d input.cfg --sim.max_steps=100 '--mat.rho0=[3000, 3300]'` replaces keys of the input
   file, or adds them. The cfg that each frame stores holds these values, marked `# command line`.
-* `dynearthsol2d input.cfg --output-dir=out/a` puts the frames, `.info` and `.manifest` of the run in
-  `out/a`, whatever directory `sim.modelname` has. A restart reads its parent frame where
+* `dynearthsol2d input.cfg --output-dir=out/a` puts all output of the run in `out/a`
+  (not that of GoSPL), whatever directory `sim.modelname` has. A restart reads its parent frame where
   `sim.restarting_from_modelname` says.
 * `dynearthsol2d input.cfg --validate` checks the input. `--dry-run` also builds the mesh and the
   initial fields, or reads the frame of a restart, and prints the number of nodes and elements and

@@ -164,7 +164,7 @@ def check_failed_run(exe, out):
     assert record['runtime.end']['exit_code'] == str(EXIT_IO_RW), record
     assert 'Writing' in record['runtime.end']['message'], record
 
-    blocked = folder / 'monitor_point_0.csv'
+    blocked = folder / 'run.monitor_point_0.csv'
     blocked.mkdir()
     run(exe, folder, EXIT_IO_OPEN, monitor__enabled='yes', monitor__num_points=1,
         monitor__points_x='[0.5]', monitor__points_z='[-0.5]')

@@ -50,7 +50,7 @@ weakening EP-RSF, respectively. If estimating band dips, use that same depth
 interval in each model. The Arthur angle for the initial friction and dilation
 angles is 52.5 degrees.
 
-The monitor CSVs provide coordinates, velocity, stress, friction, and state
+The monitor CSVs (`output/<case>.monitor_point_N.csv`) provide coordinates, velocity, stress, friction, and state
 outputs. Seed displacement is the magnitude of the monitored seed node's change
 in position from its initial location. The second invariant of deviatoric stress
 in the monitored seed element is

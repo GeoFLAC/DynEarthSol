@@ -217,7 +217,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Earthquake end threshold factor: vmax < factor * max_vbc_val.")
         ("sim.seismic_moment_calculate_output", opt::value<bool>(&p.sim.seismic_moment_calculate_output)->default_value(false),
          "If true, the seismic moment, sum of 2 G V times the plastic-strain increment over\n"
-         "all elements, is accumulated during earthquake mode and written with Mw at its end.\n"
+         "all elements, is accumulated during earthquake mode and written with Mw at its end to\n"
+         "<sim.modelname>.seismic_moment_magnitude.txt.\n"
          "In 2D V is the element area and M0 is per unit length out of the plane, without Mw.")
         ("sim.hdf5_compression_level", opt::value<int>(&p.sim.hdf5_compression_level)->default_value(4),
             "Compression level of the output files (0-9). 0: stored in the same gzip format,\n"
@@ -246,8 +247,6 @@ static void declare_parameters(opt::Registry &cfg,
          "Rows at a remesh, marked in the last CSV column, row. before: the state before each remesh "
          "(row 1) unless that step already has a regular row (row 0); both: also the remapped state "
          "after it (row 2).")
-        ("monitor.output_prefix", opt::value<std::string>(&p.monitor.output_prefix)->default_value("monitor"),
-         "Prefix of monitoring output files.")
         ("monitor.write_header", opt::value<bool>(&p.monitor.write_header)->default_value(true),
          "Write CSV header row for monitoring outputs?")
         ("monitor.output_coord", opt::value<bool>(&p.monitor.output_coord)->default_value(true),
@@ -1860,6 +1859,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("debug.dt", opt::value<bool>(&p.debug.dt)->default_value(false),
          "Print all dt criteria")
         ;
+
+    cfg.retire("monitor.output_prefix", "the files are <sim.modelname>.monitor_point_N.csv; remove the key");
 }
 
 namespace {
@@ -1963,7 +1964,7 @@ std::string apply_overrides(const std::string& text, const std::vector<std::stri
         if (eq == std::string::npos || !opt::detail::is_option_name(key))
             throw opt::ConfigError(arg + ": no argument of DES; a key has the form --section.key=value", false);
         if (!registry.knows(key))
-            throw opt::ConfigError(arg + ": unrecognised option (a misspelled or retired key)", true);
+            throw opt::ConfigError(arg + ": " + registry.unknown(key), true);
         if (!given.insert(key).second)
             throw opt::ConfigError(arg + ": given more than once", true);
         const std::string value = opt::detail::trim(arg.substr(eq + 1));
@@ -4635,9 +4636,9 @@ void print_usage(std::ostream& out, const std::string& program)
            "       " << program << " --list-fields\n"
            "Arguments, in any order:\n"
            "  --section.key=value   replace this key of the file, or add it\n"
-           "  --output-dir=dir      put the frames, .info and .manifest in dir, which takes the place of the\n"
-           "                        directory in sim.modelname; a run coupled with GoSPL still needs a\n"
-           "                        working directory of its own\n"
+           "  --output-dir=dir      put all output in dir, which takes the place of the directory in\n"
+           "                        sim.modelname; a run coupled with GoSPL still needs a working\n"
+           "                        directory of its own\n"
            "  --validate            check the input and stop; does not look for a mesh file or a restart frame,\n"
            "                        and writes no file\n"
            "  --dry-run             also set up the model, print its size and dt, and stop; writes no file\n";

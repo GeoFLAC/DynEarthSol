@@ -169,7 +169,7 @@ def analytical_state_ratio(
 
 
 def load_monitor_case(case_dir: Path) -> MonitorData:
-    paths = sorted(case_dir.glob("monitor_point_*.csv"))
+    paths = sorted(case_dir.glob("*.monitor_point_*.csv"))
     if len(paths) != 2:
         raise FileNotFoundError(f"Expected two monitor CSVs in {case_dir}")
 

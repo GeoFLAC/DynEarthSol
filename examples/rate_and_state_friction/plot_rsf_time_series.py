@@ -63,20 +63,20 @@ def main() -> None:
     parser.add_argument(
         "--creep",
         type=Path,
-        default=script_dir / "ep_rsf_creep" / "monitor_point_0.csv",
+        default=script_dir / "ep_rsf_creep" / "ep_rsf_creep.monitor_point_0.csv",
         help="Monitor CSV for creep case.",
     )
     parser.add_argument(
         "--eq",
         type=Path,
-        default=script_dir / "ep_rsf_eq" / "monitor_point_0.csv",
+        default=script_dir / "ep_rsf_eq" / "ep_rsf_eq.monitor_point_0.csv",
         help="Monitor CSV for earthquake-cycle case.",
     )
     parser.add_argument(
         "--creep-large",
         dest="creep_large",
         type=Path,
-        default=script_dir / "ep_rsf_creep_largeDc" / "monitor_point_0.csv",
+        default=script_dir / "ep_rsf_creep_largeDc" / "ep_rsf_creep_largeDc.monitor_point_0.csv",
         help="Monitor CSV for large-Dc creep case.",
     )
     parser.add_argument(

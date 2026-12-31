@@ -31,6 +31,9 @@ the submodules.
   and what their digits mean; a new code goes there.
 * A command-line flag is an alias of a cfg key, or a mode that ends before the
   run starts, and it does what its name says. Any other setting is a key.
+* The name of every output file starts with `sim.modelname`, so `--output-dir`
+  moves all of them and two models can run in one folder. Only the files of
+  GoSPL have names of their own.
 
 ## Source files and classes
 

@@ -282,7 +282,7 @@ def material(exe,out,dim):
     axes=('x','y','z') if dim==3 else ('x','z')
     tracked={}
     for i in range(3):
-        with (folder/f'monitor_point_{i}.csv').open() as stream:
+        with (folder/f'fresh.monitor_point_{i}.csv').open() as stream:
             for row in csv.DictReader(stream):
                 if int(row['row'])==0:
                     tracked[i,int(row['step'])]=np.array([float(row['query_'+a]) for a in axes])
