@@ -193,10 +193,12 @@ for SIGTERM). After a stop in the adjustment the manifest says `adjust = failed`
 * Send a signal to the process that `pid` names, on its host: `kill -USR1 <pid>`. A launcher or a
   wrapper script may not pass a signal on; see [mpi.md](mpi.md#stopping-a-run).
 * A Slurm script that restarts until the model is done. `restart.cfg` holds the four keys of a
-  [restart from the stored cfg](#a-restart-from-the-stored-cfg); the script fills in the frame:
+  [restart from the stored cfg](#a-restart-from-the-stored-cfg); the script fills in the frame.
+  Without a `restart_frame` (the first job was killed, failed or ended with 71) it starts `run.cfg`
+  over, and that replaces the frames of that job:
 
 ```bash
-[ -f result.manifest ] && cfg=restart.cfg || cfg=run.cfg
+grep -qs '^restart_frame = ' result.manifest && cfg=restart.cfg || cfg=run.cfg
 ./dynearthsol2d $cfg
 code=$?
 if [ $code -eq 70 ]; then
