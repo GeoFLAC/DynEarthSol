@@ -62,7 +62,7 @@ struct Fixture {
     tensor_t stress;
     elem_cache tmp_result;
     double_vec volume;
-    double_vec temperature, pressure, pressure_increment, porosity, lookup;
+    double_vec temperature, pressure, pressure_increment, porosity;
     double_vec thermal_mass, heat_source, old_temperature, hydraulic_mass;
     double_vec volume_rate, balance, matrix_pressure;
     uint_vec boundary_flags;
@@ -170,8 +170,7 @@ static void build_mesh(Fixture& m) {
 }
 
 // Uniform temperature, pore pressure and pending pressure increment on the
-// fixture's nodes, one marker of material 0 per element, and var bound to them
-// and to the lookup tables.
+// fixture's nodes, one marker of material 0 per element, and var bound to them.
 static void bind_fields(Fixture& m, double temperature, double pressure = 0,
                         double pressure_increment = 0) {
     m.temperature.assign(m.var.nnode, temperature);
@@ -182,7 +181,6 @@ static void bind_fields(Fixture& m, double temperature, double pressure = 0,
     m.var.ppressure = &m.pressure;
     m.var.pending_pressure_drop = &m.pressure_increment;
     m.var.elemmarkers = &m.markers;
-    m.var.log_table = m.var.tan_table = m.var.sin_table = &m.lookup;
 }
 
 // Rebuild the fixture's material and seed its element pore fractions.
@@ -3894,6 +3892,79 @@ static void test_activation_volume() {
     }
 }
 
+const int portable_functions = 17, portable_samples = 3000;
+
+// Function number f of portable_math.hpp for the arguments x and y; the last one is an eigenvalue from 3x3-C.
+#pragma acc routine seq
+static double portable_sample(int f, double x, double y)
+{
+    const double size = std::fabs(x), part = x/(1 + size);
+    switch (f) {
+    case 0: return portable::exp(x);
+    case 1: return portable::expm1(x);
+    case 2: return portable::log(size);
+    case 3: return portable::log1p(size);
+    case 4: return portable::log10(size);
+    case 5: return portable::asinh(x);
+    case 6: return portable::pow(size, y/100);
+    case 7: return portable::cbrt(x);
+    case 8: return portable::sin(x);
+    case 9: return portable::cos(x);
+    case 10: return portable::tan(x);
+    case 11: return portable::atan(x);
+    case 12: return portable::atan2(y, x);
+    case 13: return portable::acos(part);
+    case 14: return portable::erf(x);
+    case 15: return portable::hypot(x, y, part);
+    default: {
+        double a[3][3] = {{x, y, part}, {y, y-x, size}, {part, size, 3*y}}, vectors[3][3], values[3];
+        dsyevh3(a, vectors, values);
+        return values[1] + vectors[0][2];
+    }
+    }
+}
+
+// The bits of these results are the same with every compiler, on a CPU and on a GPU.
+static void test_portable_math() {
+    std::printf("[elementary functions with the same bits everywhere]\n");
+    const char* const names[portable_functions] = {"exp", "expm1", "log", "log1p", "log10", "asinh", "pow",
+        "cbrt", "sin", "cos", "tan", "atan", "atan2", "acos", "erf", "hypot",
+        "eigenvalues of 3x3-C"};
+    const std::uint64_t expected[portable_functions] = {
+        0x49c2f6f45b90c2eaULL, 0x7f7e9d3ac69c5d3eULL, 0x4a896af0341af96cULL, 0xb26ba8820657eee8ULL,
+        0x9702b384c3ac09abULL, 0x5144f6e105c391f6ULL, 0x5d5104cddd770bf5ULL, 0x8f0f5d9c9833641fULL,
+        0xda0d0b4cc8326512ULL, 0x66f538d563051521ULL, 0x4f8f1e22576c3d4eULL, 0xdc9425d8ce382bdbULL,
+        0xdd72b8d4942dfe08ULL, 0x98ff72b897205779ULL, 0x42862447cf736b40ULL, 0x8ff399be975daca6ULL,
+        0x374d55acc7fc063cULL,
+    };
+    const int count = portable_functions*portable_samples;
+    double_vec x(count), y(count), results(count);
+    for (int i=0; i<count; ++i) {
+        x[i] = std::ldexp((i%2 ? -1 : 1)*(1 + i*0.618033988749895 - int(i*0.618033988749895)), i%20 - 11);
+        y[i] = std::ldexp((i%3 ? 1 : -1)*(1 + i*0.414213562373095 - int(i*0.414213562373095)), i%17 - 8);
+    }
+    const double* const px = x.data();
+    const double* const py = y.data();
+    double* const values = results.data();
+    for (bool kernel : {false, true}) {
+#ifndef ACC
+        #pragma omp parallel for if(kernel) default(none) firstprivate(px, py, values, count)
+#endif
+        #pragma acc parallel loop if(kernel) gang vector deviceptr(px, py, values)
+        for (int i=0; i<count; ++i)
+            values[i] = portable_sample(i/portable_samples, px[i], py[i]);
+        for (int f=0; f<portable_functions; ++f) {
+            std::uint64_t hash = 14695981039346656037ULL;
+            for (int i=f*portable_samples; i<(f+1)*portable_samples; ++i)
+                hash = (hash ^ portable::to_bits(values[i]))*1099511628211ULL;
+            if (hash != expected[f])
+                std::printf("%s %s: 0x%016llxULL\n", names[f], kernel ? "in a kernel" : "on the host",
+                            static_cast<unsigned long long>(hash));
+            check(names[f], hash == expected[f], 1);
+        }
+    }
+}
+
 static void test_directional_transport()
 {
     std::printf("[rotated Darcy and Fourier transport]\n");
@@ -4330,6 +4401,7 @@ int main(int argc, char** argv) {
     test_mixture_energy();
     test_mixed_opening_tangent();
     test_activation_volume();
+    test_portable_math();
     test_directional_transport();
 #ifndef ACC
     test_transverse_isotropy();

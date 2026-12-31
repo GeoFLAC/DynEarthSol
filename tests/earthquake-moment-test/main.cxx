@@ -18,7 +18,7 @@ int main()
     array_t coordinate(nodes,0.0), velocity(nodes,0.0);
     conn_t connectivity(elements);
     tensor_t stress(elements,0.0), strain_rate(elements,0.0);
-    double_vec temperature(nodes,273.0), pressure(nodes,0.0), lookup;
+    double_vec temperature(nodes,273.0), pressure(nodes,0.0);
     // In 2D these are fault lengths and element areas per unit thickness.
     const double fault_area[elements] = {2.0,3.0};
     const double thickness[elements] = {0.25,0.5};
@@ -34,7 +34,6 @@ int main()
     var.coord=&coordinate; var.vel=&velocity; var.connectivity=&connectivity;
     var.stress=&stress; var.strain_rate=&strain_rate; var.temperature=&temperature;
     var.ppressure=&pressure; var.pending_pressure_drop=&pressure;
-    var.log_table=var.tan_table=var.sin_table=&lookup;
     var.volume=&volume; var.delta_plstrain=&plastic_increment; var.elemmarkers=&markers;
     var.max_vbc_val=1e-9; var.steps=1; var.time=0;
     auto& mat=param.mat;

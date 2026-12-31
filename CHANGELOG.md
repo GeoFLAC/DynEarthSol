@@ -17,6 +17,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `compare.py --all` and `make cmp FRAME=--all` in `benchmarks-cores/` compare
+  every number of every output file of two runs, and any difference is a
+  failure. `doc/cpu-gpu-comparison.md` shows how to compare a CPU and a GPU
+  build ([#282]).
 - An optional agent skill, `skills/des-guided-setup`, for students and new
   users: the user builds a case in stages and predicts what each cfg value
   does, and the agent questions and checks the predictions against the run.
@@ -486,6 +490,14 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- `make nofma=1` is now a debug build that gives the same bits on the CPU and the
+  GPU. It also works with g++ and clang++, is slower than before, and refuses
+  `opt=3`. Before, it only turned off fused multiply-add in nvc++ builds
+  ([#282]).
+- `make nprof=1` and `nprof=2` builds take `log()`, `pow()`, `sin()` and `tan()`
+  from the math library and no longer from tables, so they compute and time the
+  same as other builds. Their results change in the digits that the tables had
+  rounded ([#282]).
 - `gospl_driver/README.md` explains how to give GoSPL its own thread count with
   `OPENBLAS_NUM_THREADS`: GoSPL's only threads are OpenBLAS's, which by default
   start as many as `OMP_NUM_THREADS`, and on the GoSPL example one BLAS thread
@@ -875,6 +887,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- In runs with created pores, a remesh no longer leaves an element a trace of
+  a rock that it only touches. Runs with a conservative remap change by
+  round-off ([#276]).
 - A background job that ignores Ctrl-C no longer dies of it after its first mesh
   from MMG ([#280]).
 - A kill or a full disk during the write of a frame no longer leaves a broken
@@ -885,9 +900,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Small tetrahedra inside larger donors no longer trigger a false excess-volume
   error from face tolerances during conservative remapping. Overlapping donors
   still produce an error with the coordinates of the affected cells.
+- OpenACC builds run finite-density water (`control.fluid_mass_option = 1`)
+  instead of stopping with exit 1 in the first step ([#282]).
 - After remeshing, DES checks unresolved markers and nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
-
 - With `ic.temperature_option = 3`, a fixed adiabatic boundary
   (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
   where the initial geotherm placed it. The start temperature changes at a

@@ -26,6 +26,9 @@
 ##  - useexo = 1 : enable ExodusII import support (3D only; requires seacas/exodus libs).
 ##  - snapshot_diff = 1 : embed uncommitted code changes in the executable.
 ##  - fieldcheck = 1 : stop a run that does not match field_table.hpp, as CI does.
+##  - nofma = 1 : slower debugging build whose results have the same bits on the CPU and
+##       the GPU: no fused multiply-add (FMA), strict division and sums, and exp() and
+##       the like from portable_math.hpp. Not with opt = 3.
 ## MMG (the mmg submodule) is always built, which needs cmake. HDF5 is required.
 ## HDF5 and, on macOS, the OpenMP runtime are found automatically -- see
 ## the "Optional paths" block below for the HDF5 and NVHPC overrides; every
@@ -43,7 +46,7 @@ usegospl = 0
 usegwb = 0
 snapshot_diff = 0
 fieldcheck = 0
-nofma = 0   # disable FMA instructions when using nvc++, may help if using mixed precision
+nofma = 0
 ## Every knob above but ndims and opt; the build.snapshot records those not at 0, in this
 ## order. The check below accepts only listed knobs, so a new one cannot be missed here.
 KNOB_VARS = openmp openacc usempi useexo usegospl usegwb nprof gprof nofma snapshot_diff fieldcheck
@@ -65,6 +68,9 @@ CMDLINE_VARS = $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v
 UNKNOWN_VARS = $(filter-out $(KNOWN_VARS),$(CMDLINE_VARS))
 ifneq ($(UNKNOWN_VARS),)
 $(error unknown make variable(s): $(UNKNOWN_VARS). Known: $(KNOWN_VARS))
+endif
+ifeq ($(strip $(opt))$(strip $(nofma)),31)
+$(error nofma=1 needs opt=0, 1 or 2: opt=3 compiles with -ffast-math)
 endif
 
 OSNAME := $(shell uname -s)
@@ -371,13 +377,16 @@ endif
 ## The suppressions cover file-static helpers used by only some translation units.
 WARNFLAGS = -Wall -Werror=vla -Wno-unused-variable -Wno-unused-function
 
+## For g++ and clang++
+EXACT_FLAGS = $(if $(filter 1,$(nofma)),-ffp-contract=off -DPORTABLE_MATH)
+
 ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 	CXX_SUPPORTED = yes
 	## -Wno-unused-private-field is the member-field half of the WARNFLAGS suppressions
 	## and has no g++ spelling. It fires on members a sibling configuration uses -- the
 	## THREED-only axis, the ACC-only knn state -- which is the same deliberate pattern,
 	## not a finding.
-	CXXFLAGS = -g -std=c++17 -DGPP1X $(WARNFLAGS) -Wno-unused-private-field
+	CXXFLAGS = -g -std=c++17 $(EXACT_FLAGS) -DGPP1X $(WARNFLAGS) -Wno-unused-private-field
 	## Everything but opt=0 and opt=-1; those two are the builds that report acc pragmas.
 	ifeq (,$(filter 0 -1,$(opt)))
 		CXXFLAGS += -Wno-unknown-pragmas
@@ -485,7 +494,7 @@ ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 
 else ifneq (, $(findstring g++, $(CXX_BACKEND))) # if using any version of g++
 	CXX_SUPPORTED = yes
-	CXXFLAGS = -g -std=c++17 $(WARNFLAGS) -Wno-unknown-pragmas
+	CXXFLAGS = -g -std=c++17 $(EXACT_FLAGS) $(WARNFLAGS) -Wno-unknown-pragmas
 	LDFLAGS = -lm
 	TETGENFLAG = -Wno-unused-but-set-variable -Wno-int-to-pointer-cast
 
@@ -541,7 +550,9 @@ else ifneq (, $(findstring nvc++, $(CXX_BACKEND)))
 	endif
 
 	ifeq ($(nofma), 1)
-		CXXFLAGS += -mno-fma
+		## -Kieee alone does not keep sums in the order of the source.
+		## Not -mno-fma: nvc++ then fails for AVX-512 hosts, and does not know it on ARM.
+		CXXFLAGS += -Mnofma -Kieee -Mvect=noassoc -DPORTABLE_MATH
 	endif
 
 	ifeq ($(openacc), 1)
@@ -715,6 +726,7 @@ INCS =	\
 	runtime_info.hpp \
 	sortindex.hpp \
 	unsaturated.hpp \
+	portable_math.hpp \
 	utils.hpp
 
 ifeq ($(usegospl), 1)
@@ -802,6 +814,11 @@ endif
 ifeq ($(openacc), 1)
 	C3X3_SUBMAKE = CC=$(NVHPC_CXX) GPU_CC=$(GPU_CC)
 endif
+## With nofma=1, INCFLAGS follows the CFLAGS of the sub-make: strict arithmetic whatever opt is, and
+## sin(), cos() and atan2() as in our own files. The sub-make takes nvc++ for openacc=1 and nprof=1, else g++.
+C3X3_FLAGS = $(if $(filter 1,$(openacc) $(nprof)),-Kieee -Mvect=noassoc,-fno-fast-math -ffp-contract=off -Wno-unknown-pragmas) \
+	-include ../portable_math.hpp -DPORTABLE_MATH -DPORTABLE_MATH_FOR_C
+C3X3_HEADERS = $(notdir $(wildcard $(C3X3_DIR)/*.h)) ../portable_math.hpp
 
 ANN_DIR = nanoflann
 CXXFLAGS += -I$(ANN_DIR)/include
@@ -1327,6 +1344,7 @@ tetgen/tetgen: tetgen/predicates.cxx tetgen/tetgen.cxx
 $(C3X3_DIR)/lib$(C3X3_LIBNAME).a: FORCE
 	@# CUDA_DIR only with an NVHPC_DIR, else the sub-make got a literal "/cuda".
 	@+$(MAKE) -C $(C3X3_DIR) openacc=$(openacc) nofma=$(nofma) $(C3X3_SUBMAKE) \
+		$(if $(filter 1,$(nofma)),INCFLAGS="$(C3X3_FLAGS)" HEADER="$(C3X3_HEADERS)") \
 		NVHPC_HOST_TARGET=$(strip $(NVHPC_HOST_TARGET)) \
 		$(if $(strip $(NVHPC_DIR)),CUDA_DIR=$(NVHPC_DIR)/cuda)
 
