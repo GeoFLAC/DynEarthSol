@@ -851,7 +851,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   error from face tolerances during conservative remapping. Overlapping donors
   still produce an error with the coordinates of the affected cells.
 
-- After remeshing, DES checks unresolved markers and interior nodes against the
+- After remeshing, DES checks unresolved markers and nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 
 - **Breaking change** ([#277](https://github.com/GeoFLAC/DynEarthSol/issues/277)).
