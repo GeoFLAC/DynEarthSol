@@ -77,9 +77,13 @@ void metis_partition(const Variables& var, int ranks, int_vec& owner) {
     options[METIS_OPTION_SEED] = 0;
     options[METIS_OPTION_OBJTYPE] = METIS_OBJTYPE_VOL;
     options[METIS_OPTION_UFACTOR] = 30; // allow 3% element-count imbalance
-    const int status = METIS_PartGraphKway(&vertices, &constraints, offsets.data(), adjacency.data(),
-                                           nullptr, nullptr, nullptr, &parts, nullptr, nullptr,
-                                           options, &objective, element_part.data());
+    int status;
+    {
+        const KeepStopSignals keep;
+        status = METIS_PartGraphKway(&vertices, &constraints, offsets.data(), adjacency.data(),
+                                     nullptr, nullptr, nullptr, &parts, nullptr, nullptr,
+                                     options, &objective, element_part.data());
+    }
     if (status != METIS_OK) die(EXIT_MESH_QUALITY, "METIS_PartGraphKway failed");
     for (int e=0; e<var.nelem; ++e) {
         if (element_part[e] < 0 || element_part[e] >= ranks) die(EXIT_INTERNAL_ASSERT, "invalid METIS owner");
