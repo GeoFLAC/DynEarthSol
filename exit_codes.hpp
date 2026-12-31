@@ -2,7 +2,8 @@
 #define DES_EXIT_CODES_HPP
 
 // Process exit codes: first digit the category, second the cause, so a bare status
-// says where to look -- 1x the user to fix, 2x the environment, 3x-6x ours.
+// says where to look -- 1x the user to fix, 2x the environment, 3x-6x ours, 7x no error: the run
+// stopped before its end.
 // Nothing above 99; the shell reserves 126+.
 enum ExitCode {
     EXIT_OK                   =  0,
@@ -29,7 +30,10 @@ enum ExitCode {
     EXIT_RUNTIME_NONCONVERGENCE = 54, // mechanical solve did not converge
 
     EXIT_INTERNAL_ASSERT      = 60,  // assertion / invariant violated
-    EXIT_INTERNAL_UNREACHABLE = 61   // unreachable branch
+    EXIT_INTERNAL_UNREACHABLE = 61,  // unreachable branch
+
+    EXIT_STOPPED_EARLY        = 70,  // sim.max_walltime or a signal; restart from the last frame
+    EXIT_STOPPED_NO_RESTART   = 71   // the same, but no restart with the cfg as it is
 };
 
 #endif

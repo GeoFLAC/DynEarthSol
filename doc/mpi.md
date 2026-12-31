@@ -25,6 +25,20 @@ backend as multi-GPU runs. NVHPC profiling cannot currently be combined with
 rejects `usempi=1 usegospl=1`. Serial/OpenMP and non-MPI OpenACC executables
 remain separate.
 
+## Stopping a run
+
+Rank zero runs the time loop and stops the other ranks, so a signal that ends a run cleanly
+([provenance.md](provenance.md#a-run-that-stops-early)) must reach rank zero; the others ignore it.
+The manifest names its process:
+
+```bash
+kill -USR1 "$(sed -n 's/^pid = //p' model.manifest | tail -1)"   # on the host of rank zero
+```
+
+Do not signal the launcher. Open MPI's `mpirun` passes SIGUSR1 on, but ends the job on SIGTERM and
+SIGINT before the last frame is complete. A script that starts the launcher, as `ibrun` on TACC does,
+passes nothing on. `sim.max_walltime` needs no signal.
+
 ## NVIDIA GPU MPI
 
 Build with an NVHPC-backed MPI wrapper and its compatible runtime. Submit
