@@ -2737,6 +2737,23 @@ static Bounds simplex_bounds(ConstArrayIndirectAccessor coordinate)
     return bounds;
 }
 
+// Bound on the overlap of two cells that only touch, from their boxes, which must overlap. A face whose
+// vertices are off by shift along each axis sweeps at most the section of the common box across that axis.
+static double touching_volume(const Bounds &a, const Bounds &b, double shift)
+{
+    double width[NDIMS];
+    for (int d = 0; d < NDIMS; ++d)
+        width[d] = std::min(a.upper[d], b.upper[d]) - std::max(a.lower[d], b.lower[d]) + shift;
+    double sum = 0;
+    for (int d = 0; d < NDIMS; ++d) {
+        double strip = shift;
+        for (int k = 0; k < NDIMS; ++k)
+            if (k != d) strip *= width[k];
+        sum += strip;
+    }
+    return sum;
+}
+
 static bool disjoint(const Bounds &a, const Bounds &b)
 {
     for (int d = 0; d < NDIMS; ++d)
@@ -3260,6 +3277,12 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
             for (int d = 0; d < NDIMS; ++d) group.points[i][d] = centers[group.elements[i]][d];
         group.tree = std::make_unique<NANOKDTree>(NDIMS,group.cloud);
     }
+    // A remesh can return a shared vertex a few ulp off. MMG scales the mesh to a unit box and back, so
+    // these are ulp of the extent of the mesh. The factor is that of match_simplex_vertices().
+    double vertex_shift = 0;
+    for (std::size_t n = 0; n < old_coordinate.size(); ++n)
+        for (int d = 0; d < NDIMS; ++d) vertex_shift = std::max(vertex_shift, std::fabs(old_coordinate[n][d]));
+    vertex_shift *= 16 * std::numeric_limits<double>::epsilon();
     using Candidate = nanoflann::ResultItem<std::uint32_t,double>;
     std::vector<Candidate> candidates, nearby;
     // The threads find the overlaps of a block of cells. The visits follow one by one in the order
@@ -3274,7 +3297,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
         int end = std::min(begin + block_size, cell_count);
         int degenerate = 0;
         #pragma omp parallel for default(none) schedule(dynamic, 8) reduction(|:degenerate) \
-            firstprivate(begin, end, candidates, nearby) \
+            firstprivate(begin, end, vertex_shift, candidates, nearby) \
             shared(old_coordinate, old_connectivity, new_coordinate, new_connectivity, integrate_shape_products, \
                    integrate_first_moments, enclose, radii, bounds, groups, overlaps, covered_volume)
         for (int e = begin; e < end; ++e) {
@@ -3300,15 +3323,21 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
 
             auto &found = overlaps[e-begin];
             found.clear();
+            const double cell_volume = std::fabs(compute_volume(coordinate));
             double covered = 0;
             for (const auto &candidate : candidates) {
                 const int old = candidate.first;
-                const auto intersection = overlap::intersect(old_coordinate.view_const(old_connectivity[old]),
-                                                             coordinate, bounds[old], target_bounds, nullptr, 0,
+                const auto source = old_coordinate.view_const(old_connectivity[old]);
+                const auto intersection = overlap::intersect(source, coordinate, bounds[old], target_bounds, nullptr, 0,
                                                              integrate_shape_products, integrate_first_moments);
+                // A strip between cells that only touch must not seed a trace of the old cell's material or
+                // pores. In thin cells the bound on the strip can exceed the cell, so an overlap above 1e-6
+                // of the smaller cell always counts. The 1e-6 is untuned: strips reached 3e-8 of cells 1e4
+                // times thinner than long. Thinner cells can keep a strip.
                 if (!intersection) {
                     degenerate = 1;
-                } else if (intersection->volume > 0) {
+                } else if (intersection->volume > std::min(overlap::touching_volume(bounds[old], target_bounds, vertex_shift),
+                               1e-6 * std::min(cell_volume, std::fabs(compute_volume(source))))) {
                     found.push_back({old, *intersection});
                     covered += intersection->volume;
                 }

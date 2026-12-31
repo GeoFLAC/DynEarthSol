@@ -46,7 +46,7 @@ static void check_owners(const array_t &donor, const array_t &points)
 int main(int argc, char **argv)
 {
     const std::string_view mode = argc > 1 ? argv[1] : "";
-    const bool first_moments = mode == "--first-moments" || mode == "--both";
+    const bool first_moments = mode == "--first-moments" || mode == "--both" || mode == "--visit";
     const bool products = mode != "--first-moments";
     array_t old(NODES_PER_ELEM), current(NODES_PER_ELEM);
     int nodes[NODES_PER_ELEM];
@@ -89,8 +89,23 @@ int main(int argc, char **argv)
             std::puts("");
             continue;
         }
-        const SimplexOverlap result = simplex_overlap(old.view_const(nodes), current.view_const(nodes),
-                                                      products, first_moments);
+        SimplexOverlap result;
+        if (mode == "--visit") {
+            conn_t cell(1);
+            array_t mesh(NODES_PER_ELEM+1);
+            for (int j=0; j<NODES_PER_ELEM; ++j) {
+                cell[0][j] = j;
+                for (int d=0; d<NDIMS; ++d) mesh[j][d] = old[j][d];
+            }
+            // A node of no cell sets the extent of the old mesh.
+            for (int d=0; d<NDIMS; ++d) mesh[NODES_PER_ELEM][d] = argc > 2 ? std::atof(argv[2]) : old[0][d];
+            visit_cell_overlaps(mesh,cell,current,cell,products,first_moments,
+                [&](int, const std::vector<CellOverlap> &rows, double) {
+                    if (!rows.empty()) result = rows.front().intersection;
+                });
+        } else {
+            result = simplex_overlap(old.view_const(nodes),current.view_const(nodes),products,first_moments);
+        }
         std::printf("%.17g",result.volume);
         if (products)
             for (int i = 0; i < NODES_PER_ELEM; ++i)
