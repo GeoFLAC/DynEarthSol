@@ -1965,7 +1965,7 @@ int main(int argc, const char* argv[])
             die_error(EXIT_RUNTIME_GOSPL, "failed to initialize the GoSPL driver with config ",
                       param.control.surface_process_gospl_config_file);
         }
-        catch_stop_signals();   // init_python() resets SIGINT
+        catch_stop_signals();   // GoSPL starts PETSc, which with MPICH takes SIGTERM
     }
 #endif
 
