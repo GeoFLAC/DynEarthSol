@@ -42,14 +42,15 @@ The manifest uses the cfg format, with these sections in this order:
 
 | Section | What it holds |
 |---|---|
-| `[runtime.model]` | the model name, the start time, and on a restart the model and frame it read |
+| `[runtime.model]` | the model name, the start time, the process ID (`pid`, of rank zero under MPI), and on a restart the model and frame it read |
 | `[runtime.host]` | the OS, the user@host running it, the CPU and its cores, the memory |
 | `[runtime.device]` | `kernel` (`CPU` or `GPU`) and `knn` (`kdtree` or `lbvh`), the neighbour search of the remesh; on a GPU run, the device, its driver and memory |
 | `[runtime.threads]` | whether OpenMP is on, the team size, and the wait policy |
 | `[runtime.mpi]` | MPI builds only: ranks, nodes, ranks per node, threads per rank, the MPI thread level and the MPI library |
-| `[runtime.env]` | the thread and device variables that are set, DES's own macOS default included |
+| `[runtime.env]` | the thread and device variables that are set, DES's own macOS default included, and the job ID of Slurm or PBS |
 | `[build.*]` | the executable's `build.snapshot` block, and `exe_mtime`, the file's own mtime |
 | `build.code-changes` | under `snapshot_diff=1` the diff, else a line saying it was not embedded |
+| `[runtime.stages]` | which stages the run completed; see below |
 | `[runtime.end]` | how the run ended; see below |
 
 * `omp_threads` is the team size as measured, not read from `OMP_NUM_THREADS`. `OMP_NUM_THREADS`
@@ -61,29 +62,87 @@ The manifest uses the cfg format, with these sections in this order:
 
 ### When it is written
 
-The record is written with the first frame, together with the first `.info` row.
+The record is written when the real run starts: after the input is checked and the mesh and the
+initial fields are built (or the restart frame is read), and before the adjustment and the first
+frame. A run that fails before that point, or a GPU build that finds no device, writes no file: the
+message on stderr and the exit code are its record.
 
 * A fresh run starts the file over.
 * A restart appends its record, after a `# ---- restart: another record follows ----` line.
-* A run that dies before its first frame leaves the file as it was.
-* A GPU build that finds no device appends its record at once, after a
-  `# ---- a run that could not start follows ----` line.
-* A manifest deleted or emptied during the run gets its start record back at the end, after a
-  `# ----` line saying so.
+* A manifest deleted or emptied during the run gets its start record back at the end of the next
+  stage, after a `# ----` line saying so.
+
+### How far the run came: `[runtime.stages]`
+
+A checklist. Each stage gets its line when it ends, never before:
+
+```
+[runtime.stages]
+input = passed
+setup = passed
+setup_time_sec = 0.160
+adjust = passed
+adjust_time_sec = 62.004
+first_frame = passed
+time_loop = passed
+time_loop_time_sec = 700.310
+```
+
+| Stage | What it does |
+|---|---|
+| `input` | reads and checks the input, and starts MPI and the GPU |
+| `setup` | builds the mesh and the initial fields, or reads the restart frame |
+| `adjust` | the isostasy adjustment, the initial equilibrium, and the start of GoSPL and the monitors |
+| `first_frame` | writes the first frame and its `.info` row |
+| `time_loop` | all steps, the last frame included |
+
+* `passed`: the stage is complete. `failed`: an error ended the run in it. `skipped`: only `adjust`,
+  in a run without an isostasy adjustment or initial equilibrium.
+* A stage without a line did not end: the run was killed or crashed in it, or is still in it.
+* `input` and `setup` are `passed` in every record, as the record starts after them.
+* `setup`, `adjust` and `time_loop` have a time; a skipped `adjust` has none.
+* `setup` and `adjust` are the `init_time` of `[runtime.end]`, almost to the millisecond. With a skipped
+  `adjust`, `init_time` also holds the start of GoSPL, which no stage then shows.
+  `time_loop` holds more than `compute_time`: also the remeshing, the output, the phase changes and
+  the surface processes. `wall_time` starts after `input`.
+
+What a failure in each stage leaves, and what to do:
+
+| Failed stage | Record | Files of an earlier run of that name | Action |
+|---|---|---|---|
+| `input` | none; stderr and the exit code only | unchanged | fix the cfg, or for a GPU build find a device, start again |
+| `setup` | none; stderr and the exit code only | unchanged | fix the mesh, the data file, the restart frame or the output directory, start again |
+| `adjust` | `adjust = failed` | a fresh run has replaced `.manifest`, and can have replaced the monitor files and `gospl_mesh.npz` | fix the cause, start again |
+| `first_frame` | `first_frame = failed` | a fresh run has replaced `.manifest`, the monitor files and `gospl_mesh.npz`; the old frames stay | check the disk space and the permissions, start again |
+| `time_loop` | `time_loop = failed` | replaced frame by frame | fix the cause, restart from the last good frame |
+
+* A NaN velocity or `dt <= 0` in `adjust` or `time_loop` also writes an error frame. It shows the bad
+  field, and no run can restart from it. In `adjust` it replaces frame 0 and `.info`.
+* After a NaN, the frames just before the stop can hold NaN too, as DES does not check every frame.
+* A restart that fails in `adjust` or `first_frame` leaves the frame that it read: start the same
+  restart again.
+* Once GoSPL has coupled, a restart needs `control.gospl_allow_inexact_restart = yes` and does not
+  continue the run exactly (`gospl_driver/README.md`, "Known Limitations").
 
 ### How the run ended: `[runtime.end]`
 
-When the time loop ends, `[runtime.end]` closes the record. A record without it died, was killed,
-or is still running.
+`[runtime.end]` closes the record when the time loop ends or an error stops the run. The run of
+a record without it was killed, crashed or is still running. An error on an MPI rank other than zero
+also leaves none. `kill -0 <pid>` on the host of `runner` tells whether the process still exists; a
+system can give the `pid` of a dead run to another process. In a job, `sacct -j <SLURM_JOB_ID>` or
+`qstat -xf <PBS_JOBID>` tells how the job ended.
 
-Its first three fields are `end_time`, `stopped_by` (`max_steps` or `max_time_in_yr`) and
+Its first three fields are `end_time`, `stopped_by` (`max_steps`, `max_time_in_yr` or `error`) and
 `wall_time`, so this shows how every run of a sweep ended and how long it took:
 
 ```bash
 grep -A3 '^\[runtime.end\]' */*.manifest
 ```
 
-The other fields:
+After an error, the others are `exit_code`, `exit_category`, `message` (if the error has one) and
+`last_step`. The message is one line: the text that the error printed, or a short form of it.
+
+After a normal end, the others are:
 
 | Fields | What they say |
 |---|---|
