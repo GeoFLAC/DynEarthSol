@@ -505,6 +505,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- `gospl_driver/README.md` explains how to give GoSPL its own thread count with
+  `OPENBLAS_NUM_THREADS`: GoSPL's only threads are OpenBLAS's, which by default
+  start as many as `OMP_NUM_THREADS`, and on the GoSPL example one BLAS thread
+  was as fast as four ([#199]).
 - Conservative remapping spends less time intersecting disjoint cells and
   searching for unchanged donors during dry heat and stress transfer.
 - Single-GPU remeshing reduces the cost of locating samples in the old mesh.
@@ -1691,6 +1695,7 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#196]: https://github.com/GeoFLAC/DynEarthSol/pull/196
 [#197]: https://github.com/GeoFLAC/DynEarthSol/pull/197
 [#198]: https://github.com/GeoFLAC/DynEarthSol/pull/198
+[#199]: https://github.com/GeoFLAC/DynEarthSol/pull/199
 [#200]: https://github.com/GeoFLAC/DynEarthSol/pull/200
 [#202]: https://github.com/GeoFLAC/DynEarthSol/pull/202
 [#207]: https://github.com/GeoFLAC/DynEarthSol/pull/207
