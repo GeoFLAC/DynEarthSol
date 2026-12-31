@@ -1004,18 +1004,26 @@ Fields begin_end(const char* stopped_by, int64_t wall_ns)
     return end;
 }
 
-void record_failed_run(RunManifest& run, ExitCode code, const std::string& msg)
+void add_exit(Fields& end, ExitCode code, const std::string& msg)
 {
-    if (!run.stage.empty()) append_stage(run, "failed");
-    Fields end = begin_end("error", get_nanoseconds() - run.var->func_time.start_time);
-    add(end, "exit_code", std::to_string(int(code)));
-    add(end, "exit_category", exit_category(code));
+    if (code != EXIT_OK) {
+        add(end, "exit_code", std::to_string(int(code)));
+        add(end, "exit_category", exit_category(code));
+    }
     if (!msg.empty()) {
         std::string line;   // msg on one line, each run of white space as one blank
         std::istringstream words(msg);
         for (std::string word; words >> word; ) line += (line.empty() ? "" : " ") + word;
         add(end, "message", line);
     }
+}
+
+// The end of a run that did not complete its stage.
+void record_failed_run(RunManifest& run, const char* stopped_by, ExitCode code, const std::string& msg)
+{
+    if (!run.stage.empty()) append_stage(run, "failed");
+    Fields end = begin_end(stopped_by, get_nanoseconds() - run.var->func_time.start_time);
+    add_exit(end, code, msg);
     add(end, "last_step", std::to_string(run.var->steps));
     append_end(run, end);
 }
@@ -1033,7 +1041,9 @@ void start_manifest(RunManifest& run, const Param& param, const Manifest& manife
     add(run.stages, "setup", "passed");
     add_stage_time(run.stages, "setup", run.stage_start - var.func_time.start_time);
     run.stage = "adjust";
-    set_failure_recorder([&run](ExitCode code, const std::string& msg) { record_failed_run(run, code, msg); });
+    set_failure_recorder([&run](ExitCode code, const std::string& msg) {
+        record_failed_run(run, "error", code, msg);
+    });
 
     // A fresh run starts the file over; a restart appends, as earlier frames stay.
     std::FILE* f = open_manifest(run.filename, param.sim.is_restarting ? "a" : "w", "run provenance");
@@ -1057,7 +1067,13 @@ void skip_stage(RunManifest& run, const char* next)
     run.stage = next;
 }
 
-void write_manifest_end(RunManifest& run, const Param& param,
+void write_manifest_stop(RunManifest& run, const EarlyStop& stop)
+{
+    set_failure_recorder(nullptr);
+    record_failed_run(run, stop.stopped_by.c_str(), stop.code, stop.message);
+}
+
+void write_manifest_end(RunManifest& run, const Param& param, const EarlyStop& stop,
                         int steps_this_run, int64_t wall_ns, int64_t init_ns,
                         int64_t compute_ns, double peak_rss_gib)
 {
@@ -1065,8 +1081,11 @@ void write_manifest_end(RunManifest& run, const Param& param,
     set_failure_recorder(nullptr);
     // What a reader asks first leads: did it finish and why, how long, how far, what it
     // cost; then where the time went, each phase as time, count and average.
-    // stopped_by: which of the time loop's two exits fired; max_steps when both did.
-    Fields end = begin_end(var.steps >= param.sim.max_steps ? "max_steps" : "max_time_in_yr", wall_ns);
+    // stopped_by: what ended the time loop; max_steps when both limits did.
+    Fields end = begin_end(!stop.stopped_by.empty() ? stop.stopped_by.c_str() :
+                           var.steps >= param.sim.max_steps ? "max_steps" : "max_time_in_yr", wall_ns);
+    add_exit(end, stop.code, stop.message);
+    if (stop.restart_frame >= 0) add(end, "restart_frame", std::to_string(stop.restart_frame));
     add(end, "last_step", std::to_string(var.steps));
     // Below last_step only on a restart, which resumes the step count.
     add(end, "steps_this_run", std::to_string(steps_this_run));
