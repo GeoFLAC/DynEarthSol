@@ -1,3 +1,4 @@
+#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #ifdef USEMPI
@@ -73,6 +74,15 @@ void die(ExitCode code, const char* msg)
     std::cerr << "[DES exit " << int(code) << "] " << exit_category(code)
               << ": " << msg << '\n';
     record_and_exit(code, msg);
+}
+
+void hold_stop_signals(bool on)
+{
+    sigset_t held;
+    sigemptyset(&held);
+    sigaddset(&held, SIGTERM);
+    sigaddset(&held, SIGINT);
+    pthread_sigmask(on ? SIG_BLOCK : SIG_UNBLOCK, &held, nullptr);
 }
 
 void die_together(ExitCode code, const char* msg)

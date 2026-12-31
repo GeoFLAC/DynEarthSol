@@ -63,6 +63,10 @@ template <typename... Args>
 [[noreturn]] void die_together(ExitCode code, const char* msg = nullptr);
 
 
+// Holds SIGTERM and SIGINT back from the calling thread, or lets them and those that waited
+// through. A new thread inherits this from the thread that starts it.
+void hold_stop_signals(bool on);
+
 // Replace the object that p points to by a new T(args...), for example
 //   renew(var.mass, var.nnode);
 // The new object is built before the old one is deleted, so if the allocation throws, p still

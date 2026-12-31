@@ -1655,6 +1655,9 @@ int main(int argc, const char* argv[])
         return -1;
     }
 
+    // The threads that MPI and the GPU start inherit this: only those of DES may get the signals,
+    // as mmg_adapt() must hold them back from every thread.
+    hold_stop_signals(true);
 #if defined(USEMPI) && defined(ACC)
     mpi_select_device();
 #endif
@@ -1693,6 +1696,7 @@ int main(int argc, const char* argv[])
     const CpuInfo cpu = probe_cpu_info(wait_policy_from_des);
     // Selects the offload device, so it must precede any compute.
     const DeviceInfo dev = init_offload_device();
+    hold_stop_signals(false);
 #ifdef USEMPI
     const Manifest manifest = compose_manifest(param, build, cpu, dev, &mpi->runtime_fields());
 #else
