@@ -55,21 +55,33 @@ int main()
     }
     support.rebind();
 
-    array_t query(1);
-    query[0][0] = 10;
-    query[0][1] = .1;
-    var.nnode = 1;
+    // The same point can be an interior or boundary node on the new mesh.
+    // Only the third point is outside the old mesh.
+    uint_vec flags{0, BOUNDZ0, BOUNDZ0};
+    var.nnode = flags.size();
+    array_t query(var.nnode);
+    for (int i=0; i<var.nnode; ++i) {
+        query[i][0] = 10;
+        query[i][1] = i == 2 ? -3. : .1;
+    }
     var.coord = &query;
-    uint_vec flags(1,0);
     var.bcflag = &flags;
-    brc_t weights(1);
-    int_vec owner(1);
-    bool outside = false;
+    brc_t weights(var.nnode);
+    int_vec owner(var.nnode), outside(var.nnode);
     prepare_interpolation(var,bary,x,cells,support,weights,owner,nullptr,
-                          [&](int, int, int) { outside = true; });
-    double_vec field(x.size()), value(1);
+                          [&](int i, int, int) { outside[i] = 1; });
+    double_vec field(x.size()), value(var.nnode);
     for (int i=0; i<x.size(); ++i) field[i] = x[i][1];
-    interpolate_field(weights,owner,cells,field,value,1);
+    interpolate_field(weights,owner,cells,field,value,var.nnode);
+#ifdef _OPENACC
+    #pragma acc wait
+#endif
+    for (int i=0; i<var.nnode; ++i) {
+        std::printf("node=%d outside=%d owner=%d value=%.12g\n", i,outside[i],owner[i],value[i]);
+        const double expected = i == 2 ? -2. : .1;
+        if (outside[i] != (i == 2) || (i != 2 && owner[i] != 0) ||
+            !(std::abs(value[i]-expected) < 1.e-12)) return 1;
+    }
 
     Param param{};
     param.mat.nmat = 1;
@@ -91,9 +103,6 @@ int main()
     NANOKDTree tree(NDIMS,cloud);
     KNN knn(centers,tree);
     find_markers_in_element(param,var,markers,counts,lists,knn,bary,centers,x,cells);
-    std::printf("outside=%d owner=%d value=%.12g markers=%d\n",
-                outside,owner[0],value[0],markers.get_nmarkers());
-    return outside || owner[0]!=0 || std::abs(value[0]-.1)>1.e-12 ||
-           markers.get_nmarkers()!=1 || markers.get_elem(0)!=0 || counts[0][0]!=1 ||
+    return markers.get_nmarkers()!=1 || markers.get_elem(0)!=0 || counts[0][0]!=1 ||
            lists[0]!=int_vec{0} || std::abs(markers.get_eta(0)[2]-.1)>1.e-12;
 }
