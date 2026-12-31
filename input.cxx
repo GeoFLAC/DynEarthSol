@@ -106,7 +106,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Injection with no temperature supplied and all extraction use the local fluid temperature.")
         ;
     cfg.add_options()
-        ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
+        ("sim.modelname", opt::value<std::string>(&p.sim.modelname)->required(),
          "Prefix for the output files. The run creates a missing directory in it.")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),

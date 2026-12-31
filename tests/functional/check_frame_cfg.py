@@ -383,6 +383,8 @@ def check_inherit(exe, out):
     refused('no-restart', '[sim]\nis_inheriting_frame_cfg = yes\n', 10, 'needs sim.is_restarting = yes')
     refused('no-source', '[sim]\nis_restarting = yes\nis_inheriting_frame_cfg = yes\n', 10,
             'must set sim.restarting_from_modelname and sim.restarting_from_frame itself')
+    refused('no-name', cfg_text('no-name').replace('modelname = no-name\n', ''), 10,
+            "the option 'sim.modelname' is required but missing")
     refused('from-old-cfg', four_line('x', 'old', 1), 22, 'holds no cfg')
     refused('from-missing', four_line('z', 'small', 9), 20, 'cannot open the frame')
     refused('from-aged', four_line('y', 'aged', 1), 11, 'utils/recreate_cfg.py')
