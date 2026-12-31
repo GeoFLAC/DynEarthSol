@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -7,10 +8,13 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <optional>
 #include <random>    // For std::random_device
 #include <set>
 #include <sstream>
 #include <utility>   // For std::declval
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "constants.hpp"
 #include "parameters.hpp"
@@ -63,8 +67,20 @@ void write_material_points(HDF5Output &bin, const std::string &prefix, const int
 
 }
 
+void create_output_directory(const std::string& modelname)
+{
+    const std::size_t slash = modelname.rfind('/');
+    const std::string dir = slash == std::string::npos ? "./" : modelname.substr(0, slash + 1);
+    int error = 0;
+    for (std::size_t i = dir.find('/', 1); i != std::string::npos; i = dir.find('/', i + 1))
+        if (mkdir(dir.substr(0, i).c_str(), 0777) != 0 && errno != EEXIST) error = errno;
+    if (access(dir.c_str(), W_OK | X_OK) != 0)
+        die_error(EXIT_IO_OPEN, "cannot create or write to the directory '", dir,
+                  "' of sim.modelname: ", std::strerror(error ? error : errno), ".");
+}
+
 Output::Output(const Param& param, const RunRecords& records, const BuildInfo& build, const CpuInfo& cpu,
-               const DeviceInfo& dev, const Manifest& manifest, int64_t start_time,
+               const DeviceInfo& dev, int64_t start_time,
                int start_frame) :
     modelname(param.sim.modelname),
     param_(param),
@@ -76,7 +92,6 @@ Output::Output(const Param& param, const RunRecords& records, const BuildInfo& b
     build(build),
     cpu(cpu),
     dev(dev),
-    manifest(manifest),
     peak_rss_gib(0),
     start_time(start_time),
     average_interval(param.mesh.quality_check_step_interval),
@@ -116,10 +131,6 @@ void Output::write_info(const Variables& var, double dt)
 
     std::string filename(modelname + ".info");
 
-    // The record goes out with the first .info row, so .manifest and .info change together.
-    if (frame == start_frame_)
-        write_manifest(param_, manifest);
-
     // On the first output of a restart, back up the old .info and rewrite
     // it with only the rows for frames before start_frame_, so there are no
     // duplicate or stale entries when the new frame row is appended.
@@ -154,10 +165,7 @@ void Output::write_info(const Variables& var, double dt)
     }
 
     if (std::fputs(buffer, f) == EOF) {
-        std::cerr << "Error: failed writing to file '" << filename << "'\n";
-        std::cerr << "\tbuffer written:\n";
-        std::cerr << buffer << '\n';
-        die(EXIT_IO_RW);
+        die_error(EXIT_IO_RW, "failed writing to file '", filename, "'\n\tbuffer written:\n", buffer);
     }
 
     // The row is smaller than the buffer, so a full disk shows only here.
@@ -1064,8 +1072,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
                                 param_.sim.is_outputting_averaged_fields && average_interval > 1;
 
     const std::string filename = frame_filename(modelname, "save", frame);
-    HDF5Output bin(filename.c_str(), hdf5_compression_level,
-                   may_overwrite_ && (frame == start_frame_));
+    const bool backup = may_overwrite_ && (frame == start_frame_);
+    HDF5Output bin(filename.c_str(), hdf5_compression_level, backup);
 
     // The frame's metadata, written alike into the frame and its marker file.
     const std::uint64_t id = new_frame_id();
@@ -1190,13 +1198,8 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         write_checkpoint_arrays(bin, var, stage);
     std::set<std::string> names;
 
-    const bool backup = may_overwrite_ && (frame == start_frame_);
     const std::string marker_filename = frame_filename(modelname, "marker", frame);
-    if (!(has_marker_output && param_.sim.has_separate_marker_file)) {
-        // A marker file that an earlier run left under this name is not of this frame.
-        if (backup) rename_to_old_backup(marker_filename.c_str());
-        else std::remove(marker_filename.c_str());
-    }
+    std::optional<HDF5Output> marker_bin;
     if (has_marker_output) {
         const auto write_markers = [&var](HDF5Output& out) {
             for (auto ms=var.markersets.begin(); ms!=var.markersets.end(); ++ms) {
@@ -1205,13 +1208,13 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
             }
         };
         if (param_.sim.has_separate_marker_file) {
-            HDF5Output marker_bin(marker_filename.c_str(), hdf5_compression_level, backup);
-            write_markers(marker_bin);
-            if (is_checkpoint) marker_bin.add_names(names);
+            marker_bin.emplace(marker_filename.c_str(), hdf5_compression_level, backup);
+            write_markers(*marker_bin);
+            if (is_checkpoint) marker_bin->add_names(names);
             // The grid's sizes, of the type the frame's grid block holds them in.
-            marker_bin.write_fieldData(long(var.nnode), "nnode");
-            marker_bin.write_fieldData(long(var.nelem), "nelem");
-            write_frame_metadata(marker_bin);
+            marker_bin->write_fieldData(long(var.nnode), "nnode");
+            marker_bin->write_fieldData(long(var.nelem), "nelem");
+            write_frame_metadata(*marker_bin);
         } else {
             write_markers(bin);
         }
@@ -1223,7 +1226,18 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         check_frame(var, names, checkpoint_names);
     }
 
-    bin.close();   // .info lists only frames that are written completely
+    // Both files are complete before either gets its name, so that a full disk leaves the frame and
+    // the marker file of an earlier run as a pair.
+    if (marker_bin) marker_bin->close();
+    bin.close();
+    if (marker_bin) {
+        marker_bin->publish();
+    } else {
+        // A marker file that an earlier run left under this name is not of this frame.
+        if (backup) rename_to_old_backup(marker_filename.c_str());
+        else std::remove(marker_filename.c_str());
+    }
+    bin.publish();   // .info lists only frames that are written completely
     write_info(var, dt);
 
     if(dt / YEAR2SEC > 0.001)
@@ -1277,7 +1291,7 @@ void Output::write_exact(Variables& var, CheckpointStage stage)
 
 void Output::write_exact_error(const Variables& var)
 {
-    _write(var, false, true);
+    if (run_started_) _write(var, false, true);
     // check for NaN in var
     check_nan(var);
     (var.markersets)[0]->check_marker_elem_consistency(var);

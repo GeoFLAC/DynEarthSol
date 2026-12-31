@@ -343,7 +343,7 @@ void create_boundary_normals(const Param &param, const Variables &var, array_t &
 #ifdef THREED
                     std::cerr << bnormals[i][2] << " - " << normal[2] << '\n';
 #endif
-                    die(EXIT_MESH_QUALITY);
+                    die_printed(EXIT_MESH_QUALITY, "boundary " + std::to_string(i) + " is curved.");
                 }
             }
         }
