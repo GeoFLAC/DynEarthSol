@@ -17,7 +17,7 @@ void KNN::print_search(const char* stage, long nquery, int k_neig,
     printf("%sknn: %10s pts for %11s q w/ %2d k", stage,
             format_with_commas((unsigned long)numPoints).c_str(),
             format_with_commas((unsigned long)nquery).c_str(), k_neig);
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
     // d_queries + d_results of one batch
     const size_t bytes = (size_t)batch_queries * (3 * sizeof(float) + (size_t)k_neig * sizeof(neighbor));
     printf(", %6.1f MB", bytes / 1048576.0);
@@ -32,7 +32,7 @@ KNN::KNN(const array_t& points_vec_, NANOKDTree& nano_kdtree_, [[maybe_unused]] 
     h_results = nullptr;
     h_results_capacity = 0;
 
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
     m_bvh_state = nullptr;
 
     std::vector<float3> h_points(numPoints);
@@ -46,8 +46,6 @@ KNN::KNN(const array_t& points_vec_, NANOKDTree& nano_kdtree_, [[maybe_unused]] 
     }
 
 #else
-    // Mesh management in GPU MPI uses the same double-precision search as the
-    // CPU solver. Float BVH coordinates can change marker and remap identities.
     #pragma acc wait
     nano_kdtree.buildIndex();
 #endif
@@ -59,14 +57,14 @@ KNN::~KNN()
         delete[] h_results;
         h_results = nullptr;
     }
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
     knn_bvh_destroy(static_cast<KNNBVHState*>(m_bvh_state));
 #endif
 }
 
 int KNN::max_batch_size([[maybe_unused]] int k_neig) const
 {
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
     int batch_size = knn_bvh_max_batch(static_cast<KNNBVHState*>(m_bvh_state), k_neig);
     if (batch_size <= 0) {
         throw std::runtime_error("Insufficient GPU memory to process even a single query batch.");
@@ -84,7 +82,7 @@ neighbor* KNN::search(const array_t& queries, int nquery, int k_neig,
 
     const size_t required_size = (size_t)nquery * k_neig;
 
-#if defined(ACC) && !defined(USEMPI)
+#ifdef KNN_ON_GPU
     if (is_sync_to_host && required_size > h_results_capacity) {
         if (h_results) delete[] h_results;
         h_results = new neighbor[required_size];

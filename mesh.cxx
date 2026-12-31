@@ -101,7 +101,7 @@ void set_volume_str(std::string &vol, double max_volume)
     vol.clear();
     if (max_volume > 0) {
         int decimals = 6;
-        if (max_volume < 0.1) decimals = 5 - static_cast<int>(std::floor(std::log10(max_volume)));
+        if (max_volume < 0.1) decimals = 5 - static_cast<int>(std::floor(portable::log10(max_volume)));
         std::ostringstream s;
         s << 'a' << std::fixed << std::setprecision(decimals) << (long double)max_volume;
         vol += s.str();
@@ -889,7 +889,7 @@ static void compute_init_metric(
     if (max_elem_size > 0) {
         // Uniform target: convert volume constraint to edge length
         // Convention in DES: max_elem_size ≈ sizefactor * resolution^NDIMS
-        double target = std::pow(max_elem_size / sizefactor, 1.0 / NDIMS);
+        double target = portable::pow(max_elem_size / sizefactor, 1.0 / NDIMS);
         std::fill(metric.begin(), metric.end(), target);
     }
     else {
@@ -910,8 +910,8 @@ static void compute_init_metric(
             // size, as a plain Triangle/TetGen initial mesh does (a mesh.resolution fallback would
             // refine the region).
             double target = (vol > 0)
-                ? std::pow(vol / sizefactor, 1.0 / NDIMS)
-                : std::pow(elem_measure(coord, conn, e) / sizefactor, 1.0 / NDIMS);
+                ? portable::pow(vol / sizefactor, 1.0 / NDIMS)
+                : portable::pow(elem_measure(coord, conn, e) / sizefactor, 1.0 / NDIMS);
 
             for (int k = 0; k < NODES_PER_ELEM; ++k) {
                 int ni = conn[e * NODES_PER_ELEM + k];
@@ -983,7 +983,7 @@ static void mmg_refine_init_mesh_3d(
                                 n_regions, regattr, max_elem_size, mesh.resolution, *fine_init_metric_n);
         } else {
             // Uniform case: exact constant metric
-            const double target = std::pow(max_elem_size / sizefactor, 1.0 / NDIMS);
+            const double target = portable::pow(max_elem_size / sizefactor, 1.0 / NDIMS);
             fine_init_metric_n->assign(nnode, target);
         }
     }
@@ -1112,7 +1112,7 @@ static void mmg_refine_init_mesh_2d(
             compute_init_metric(nnode, nelem, pcoord, pconn, fine_region_idx.data(),
                                 n_regions, regattr, 0.0, mesh.resolution, *fine_init_metric_n);
         } else {
-            const double target = std::pow(max_elem_size / sizefactor, 1.0 / NDIMS);
+            const double target = portable::pow(max_elem_size / sizefactor, 1.0 / NDIMS);
             fine_init_metric_n->assign(nnode, target);
         }
     }
@@ -1144,7 +1144,7 @@ static void measured_size_n(int nnode, int nelem, const double *pcoord, const in
     for (int e = 0; e < nelem; ++e) {
         const int *c = pconn + e*NODES_PER_ELEM;
         const double measure = elem_measure(pcoord, pconn, e);
-        esize[e] = std::pow(measure / sizefactor, 1.0 / NDIMS);
+        esize[e] = portable::pow(measure / sizefactor, 1.0 / NDIMS);
         for (int k = 0; k < NODES_PER_ELEM; ++k) {
             size_n[c[k]] += esize[e] * measure;
             wsum [c[k]] += measure;
@@ -1402,7 +1402,7 @@ static void refine_initial_weak_zone(const Param &param, Variables &var,
             }
         delete pls;
         for (int n = 0; n < nnode; ++n)
-            metric[n] = std::max(hint[n] * std::pow(metric[n] / vol_n[n], 1.0 / NDIMS), floor);
+            metric[n] = std::max(hint[n] * portable::pow(metric[n] / vol_n[n], 1.0 / NDIMS), floor);
 
         uint pinned = BOUNDZ0 | BOUNDZ1;
         if (param.mesh.remeshing_option == 13)
@@ -1768,7 +1768,7 @@ void points_to_mesh(const Param &param, Variables &var,
         // Step 1: scale volume for coarse TetGen mesh
         if (max_elem_size > 0) {
             coarse_max_elem_size = max_elem_size *
-                std::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
+                portable::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
         } else {
             // per-region: encode region index as temporary mattype so TetGen -A
             // stamps coarse elements with their zone index (0, 1, ...).
@@ -1789,7 +1789,7 @@ void points_to_mesh(const Param &param, Variables &var,
                 coarse_regattr_vec[r * stride + NDIMS] = (double)r;  // temporary: region index as mattype
                 double &vol = coarse_regattr_vec[r * stride + NDIMS + 1];
                 // Only coarsen non-fine zones; fine zone stays at target density.
-                if (vol > 0 && vol > min_vol) vol *= std::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
+                if (vol > 0 && vol > min_vol) vol *= portable::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
             }
             coarse_regattr_ptr = coarse_regattr_vec.data();
         }
@@ -2243,7 +2243,7 @@ void new_mesh_refined_zone(const Param& param, Variables& var)
 #endif
     // Coarse-region max area in largest_size's relative-volume convention (that of smallest_size,
     // RefineFloors); area1 above keeps its own fixed factor.
-    const double area0 = m.largest_size * sizefactor * std::pow(d, NDIMS);
+    const double area0 = m.largest_size * sizefactor * portable::pow(d, NDIMS);
     int pos = 0;
     region0[pos] = +d/2;  region1[pos++] = +x0*Lx+d/2; // x
 #if THREED
@@ -2556,7 +2556,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
 
         if (max_elem_size > 0) {
             coarse_max_elem_size = max_elem_size *
-                std::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
+                portable::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
         } else {
             // per-region: encode region index as temporary mattype so TetGen -A
             // stamps coarse elements with their zone index (0, 1, ...).
@@ -2567,7 +2567,7 @@ void new_mesh_from_polyfile(const Param& param, Variables& var)
             for (int r = 0; r < nregions; ++r) {
                 coarse_regattr_vec[r * stride + NDIMS] = (double)r;  // temporary: region index as mattype
                 double &vol = coarse_regattr_vec[r * stride + NDIMS + 1];
-                if (vol > 0) vol *= std::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
+                if (vol > 0) vol *= portable::pow(param.mesh.mmg_init_coarsening_factor, NDIMS);
             }
             coarse_regattr_ptr = coarse_regattr_vec.data();
         }
