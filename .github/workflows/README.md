@@ -6,7 +6,7 @@ workflow in this folder.
 | Workflow | Question | Configurations | Pull request starts it on |
 |---|---|---|---|
 | Compile | Does each compiler accept the code? | g++ 8, 9 and 15, and clang 18; 2D and 3D, `opt=2`. g++ 15 and clang also parse it as C++20, g++ 15 also the OpenACC code. Weekly: g++ 10 to 14 | sources |
-| Features | Do the debug build and the optional parts work? | `opt=0 openmp=0` in 2D and 3D; with `fieldcheck=1`, `usegwb=1` in 2D and `useexo=1 usegospl=1 usegwb=1` in 3D | any file but documentation |
+| Features | Do the debug build and the optional parts work? | `opt=0 openmp=0` in 2D and 3D; with `fieldcheck=1`, `usegwb=1` in 2D and `useexo=1 usegospl=1 usegwb=1` in 3D; these two also check the cfg files of the examples | any file but documentation |
 | Functional tests | Are the results right? | g++ 13, `fieldcheck=1`, 2D and 3D, `opt=2`; 3D also `opt=-1` | any file but documentation |
 | MPI tests | Does MPI give the serial results? | `fieldcheck=1`, 2D and 3D, serial and `usempi=1`; the MPI code parsed as C++20 | sources and its tests |
 | Backward compatibility | Does earlier output still read? | the output of the last five merges, read by the current code without `fieldcheck=1`, as users build it | any file but documentation |

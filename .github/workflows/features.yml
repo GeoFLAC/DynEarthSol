@@ -104,6 +104,10 @@ jobs:
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
           --exe ../../dynearthsol2d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-2d.cfg
 
+    - name: check the 2d cfg files of the examples, those of the optional parts too
+      if: ${{ !cancelled() && steps.gwb-2d.outcome == 'success' }}
+      run: python3 tests/functional/check_example_cfgs.py dynearthsol2d
+
     - name: make 3d with exodus, gospl and gwb
       id: all-3d
       if: ${{ !cancelled() }}
@@ -133,3 +137,7 @@ jobs:
       run: |
         LD_LIBRARY_PATH="$HOME/gwb/bin" python3 gwb/check_gwb.py \
           --exe ../../dynearthsol3d --gwb-dat "$HOME/gwb/bin/gwb-dat" gwb/gwb-3d.cfg
+
+    - name: check the 3d cfg files of the examples, those of the optional parts too
+      if: ${{ !cancelled() && steps.all-3d.outcome == 'success' }}
+      run: python3 tests/functional/check_example_cfgs.py dynearthsol3d
