@@ -255,6 +255,49 @@ scheme.
    DES then sets   z_surface ← z_surface + Δh
 ```
 
+### Performance note: GoSPL's threads
+
+DES and GoSPL never run at the same time. `use_gospl()` is one blocking call from
+DES's main loop, so the two take turns on the same cores.
+
+GoSPL's own Python and Fortran code runs on one thread. The only part of a GoSPL
+step that uses more threads is the BLAS library underneath numpy and PETSc. In the
+conda-forge gospl environment that library is OpenBLAS, built with its own thread
+pool (the `pthreads` build string in `conda list -n gospl openblas`). It is not
+OpenMP, so DES's OpenMP settings inside a run do not reach it. When OpenBLAS loads,
+it takes its thread count from `OPENBLAS_NUM_THREADS`, or from `OMP_NUM_THREADS`
+if that is not set. So by default GoSPL's BLAS starts as many threads as DES's
+OpenMP loops use.
+
+For the `gaussian-weakzone-3d-with-gospl.cfg` example (`gospl_mesh_resolution = 500`),
+those extra threads made GoSPL's step no faster. These are five coupling steps on a
+4-core machine with `OMP_NUM_THREADS=4`. "CPU / wall" is the CPU time of all threads
+during the GoSPL call divided by its real time, about how many cores were busy:
+
+| Launch | GoSPL step, real time | CPU / wall |
+|---|---|---|
+| `OMP_NUM_THREADS=4` | 1.27–1.54 s | 3.6 |
+| `OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=1` | 1.07–1.36 s | 1.00 |
+
+With one BLAS thread the step was a little faster, not slower, and it used a
+quarter of the CPU time. An earlier test on a 64-core machine found the same: the
+step took about 1.03 s with 4 threads and with 16, while the CPU time grew from
+about 4 s to 17 s.
+
+To give GoSPL its own thread count, set `OPENBLAS_NUM_THREADS` when launching DES.
+DES itself does not call BLAS, so this changes only GoSPL's step, and
+`OMP_NUM_THREADS` still sets the threads of DES's own loops:
+
+```bash
+OMP_NUM_THREADS=16 OPENBLAS_NUM_THREADS=1 ./dynearthsol-gospl my-case.cfg
+```
+
+If the environment uses another BLAS, its own variable plays the same role:
+`MKL_NUM_THREADS` for MKL, `BLIS_NUM_THREADS` for BLIS. One BLAS thread was best
+for this example's GoSPL mesh. A much finer `gospl_mesh_resolution` gives the BLAS
+calls more work and might benefit from a few threads; the CPU / wall ratio above
+is a quick way to check.
+
 ### Known Limitations
 
 - **Coupling interval is a trigger, not a clamp.** In `gospl_coupling_mode = time`, `gospl_coupling_interval_in_yr` only gates *when* coupling fires (the time since the last coupling reaches it); the `dt` actually passed to GoSPL is that time itself. If DES's adaptive `dt` exceeds the configured interval, coupling fires every DES step and GoSPL's Δt silently becomes DES's `dt` instead of the configured value — there is no sub-stepping or truncation back to the nominal interval.
