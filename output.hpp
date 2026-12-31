@@ -125,6 +125,8 @@ public:
     // Whether this mesh check ends a full window, past a restart between mesh checks.
     bool has_full_window() const { return !awaits_window_; }
     int last_frame_step() const { return last_frame_step_; }
+    // The number of the last frame written.
+    int last_frame() const { return frame - 1; }
     // The held averages of step, which a remesh carries to its new mesh; null if none.
     AveragedFields* held_averages(int step) { return held_step_ == step ? &held_ : nullptr; }
     // After a remesh that does not carry them: the held averages are of the old mesh.
