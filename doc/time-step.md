@@ -21,7 +21,8 @@ performs, in this order:
    2.8), and the next time step where it is chosen every step (section 2.1.3). On a fixed mesh,
    only the nodal masses, where the pores, the temperature or the velocity scale changes them,
    and that time step. On a moving mesh, the reference volume of the drift penalty then relaxes in
-   viscous rock, the nodal averages of the drift are renewed (section 2.2.3);
+   viscous rock, the nodal averages of the drift are renewed and, every 10 steps or in each
+   pseudo-transient step, the work of the penalty is summed (section 2.2.3);
 6. the objective rotation of stress and strain, for rheologies with an elastic part
    (section 2.3.6);
 7. monitor and frame output;
@@ -335,6 +336,14 @@ with twelve elements, against about 4 MPa by the estimate of Davis (1968) for a 
 friction angle. After 48 kyr of the core complex with a dilation angle of 10°, the fault has slipped about
 15 % less and the mean horizontal tension of the box is 5 % larger. The elements of the band have then
 swelled by 1.3 to 1.6 times the volume strain of the flow rule; without the penalty, by 1.5 to 1.7 times.
+
+At each frame the log prints the work of the penalty over all internal work since the start of the run, or
+since its restart. This ratio tells how much a run leans on the penalty: about 1 % after 50 kyr of
+`examples/core-complex.cfg`, 4 to 6 % with a fault of 0.2 MPa or a dilation angle of 10°, and below 0.1 %
+in rifting, subduction and convection. Both sums add the absolute work of the elements on each mesh,
+sampled at every tenth step (`accumulate_drift_work()`), and each sample stands for its ten steps: where
+the timestep changes much within them, the ratio is rough. The ratio is one number for the whole box, so a
+small fault in a large box hardly shows in it; `volume drift stress` shows where the penalty acts.
 
 In viscous rock the reference volume of the penalty relaxes with the Maxwell time $\eta_e/G_e$ of the
 element. The stored stress, and with it the elastic bulk response of every rheology, is not affected: only

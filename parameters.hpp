@@ -1248,6 +1248,11 @@ struct Variables {
     // and after a remesh. A mesh move other than by the velocity must scale volume_ref as it scales the
     // volume. Both null on a fixed mesh, and until start_volume_drift().
     double_vec *volume_ref = nullptr, *volume_growth_n = nullptr;
+    // Work since the last remesh in each element (J; J/m in 2D): of the penalty, and of the stored stress and
+    // the penalty together (accumulate_drift_work()). The two sums hold that of the earlier meshes.
+    // They serve the log alone: no frame holds them, so they start again at a restart.
+    double_vec *penalty_work = nullptr, *internal_work = nullptr;
+    double penalty_work_before = 0, internal_work_before = 0;
     double_vec *stressyy = nullptr, *dpressure = nullptr, *viscosity = nullptr;
     double_vec *old_mean_stress = nullptr;
     double_vec *ntmp = nullptr;

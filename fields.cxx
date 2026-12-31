@@ -187,6 +187,8 @@ void reallocate_variables(const Param& param, Variables& var)
   
     renew(var.edvoldt, e);
     var.volume_growth_n->assign(n, 0.0);
+    var.penalty_work->assign(e, 0.0);
+    var.internal_work->assign(e, 0.0);
     if (var.pore_closure_strain) var.pore_closure_strain->assign(e, 0.0);
 
 

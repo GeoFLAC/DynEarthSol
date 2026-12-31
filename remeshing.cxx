@@ -7450,6 +7450,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         std::fill(var.pending_pressure_drop->begin(),var.pending_pressure_drop->end(),0.0);
         var.fluid_pressure_consumed = false;
     }
+    const DriftWork work = drift_work(var);   // the new mesh starts at zero
+    var.penalty_work_before = work.penalty;
+    var.internal_work_before = work.internal;
     ContentRemap fluid_remap(param,var);
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1

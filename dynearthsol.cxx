@@ -665,6 +665,8 @@ static void start_volume_drift(Variables& var)
     #pragma acc wait
     var.volume_ref = new double_vec(*var.volume);
     var.volume_growth_n = new double_vec(var.nnode, 0.);
+    var.penalty_work = new double_vec(var.nelem, 0.);
+    var.internal_work = new double_vec(var.nelem, 0.);
 }
 
 
@@ -2178,6 +2180,9 @@ int main(int argc, const char* argv[])
                 relax_volume_drift(var, var.last_step_dt);
             }
             update_volume_growth(var);
+            // An explicit step stands for all since the last sample: a sum over every step costs 8-10 % more time.
+            if (slow_step || param.control.has_PT)
+                accumulate_drift_work(var, var.last_step_dt * (param.control.has_PT ? 1 : slow_updates_interval));
         }
 
         // Rebuild the serpentinization grid at each quality check. Markers of

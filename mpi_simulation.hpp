@@ -28,7 +28,7 @@ void mpi_select_device();
 int mpi_launcher_rank();
 enum class MpiOp {
     State, Temperature, PorePressure, PoreStart, Porosity, FluidStep, SurfaceExchange, FluidContent, ShearHeat, StrainRate, Stress, Force, Velocity,
-    Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, VolumeGrowth, VolumeRelax, Mass, MassFixedHydraulics, TimeStep,
+    Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, VolumeGrowth, VolumeRelax, DriftWork, Mass, MassFixedHydraulics, TimeStep,
     OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceTopography,
     Remesh, PhaseChange, PrescribedSlip, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
 };

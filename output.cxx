@@ -1272,6 +1272,13 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         std::cout << "\n";
     }
 
+    if (var.volume_ref) {
+        const DriftWork work = drift_work(var);
+        if (work.internal > 0)
+            std::printf("    Volume drift penalty: %.3g %% of the internal work%s\n", 100 * work.penalty / work.internal,
+                        param_.sim.is_restarting ? " since the restart" : "");
+    }
+
     frame ++;
     last_frame_step_ = var.steps;
 }

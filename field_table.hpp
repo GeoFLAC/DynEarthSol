@@ -225,6 +225,8 @@ constexpr int slow_updates_interval = 10;
                                                                                                                      ALWAYS,                                     "") \
  F(volume_old,                       state(STEP, "surface_processes, update_element_volumes", CHKPT, NEAREST),       ALWAYS,                                     "volume_old") \
  F(volume_ref,                       state(STEP, "surface_processes, relax_volume_drift", CHKPT, NEAREST),           var.volume_ref,                             "volume_ref") \
+ F(penalty_work,                     output(STEP, "accumulate_drift_work", NONE, RESET),                             var.volume_ref,                             "") \
+ F(internal_work,                    output(STEP, "accumulate_drift_work", NONE, RESET),                             var.volume_ref,                             "") \
  F(edvoldt,                          scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
  F(plstrain,                         state(STEP, "run_physical_step_pt, update_stress, surface_processes", FRAME, NEAREST), \
                                                                                                                      ALWAYS,                                     "plastic strain") \
@@ -378,6 +380,8 @@ constexpr int slow_updates_interval = 10;
  F(segment,                      state(INIT|REMESH, CHKPT, MESHED),                                   ALWAYS,                           "segment") \
  F(segflag,                      state(INIT|REMESH, CHKPT, MESHED),                                   ALWAYS,                           "segflag") \
  F(ref_pressure_e,               derived("update_ref_pressure_e", WRITE, REBUILT),                    ALWAYS,                           "") \
+ F(penalty_work_before,          output(REMESH, NONE, KEPT),                                          var.volume_ref,                   "") \
+ F(internal_work_before,         output(REMESH, NONE, KEPT),                                          var.volume_ref,                   "") \
  F(side_profile,                 state(REMESH|SURFACE, "main", CHKPT, KEPT),                          has_side_profiles(var),           "side_prof_sizes, side_prof_wall_shift, side_prof_top_rise, " \
                                                                                                                                         "side_prof_*") \
  F(well_pieces,                  state(INIT|REMESH, CHKPT, RELOCATED),                                !var.well_pieces.element.empty(), "well piece count, well piece wells, well piece elements, " \
@@ -704,6 +708,8 @@ constexpr bool names_members(const FieldList& list)
  F(update_volume_growth,       STEP,           var.volume_ref && (param.mat.rheol_type & MatProps::rh_viscous)) \
  F(relax_volume_drift,         STEP,           var.volume_ref && (param.mat.rheol_type & MatProps::rh_viscous)) \
  F(update_volume_growth,       STEP,           var.volume_ref) \
+ F(accumulate_drift_work,      STEP,           var.volume_ref && param.control.has_PT) \
+ F(accumulate_drift_work,      SLOW,           var.volume_ref && !param.control.has_PT) \
  F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
  F(compute_dt,                 SLOW,           !chooses_dt_every_step(param)) \
  F(compute_dt,                 EVENT,          sediment_limits_dt(param)) \

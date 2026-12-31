@@ -394,6 +394,68 @@ void relax_volume_drift(const Variables &var, double dt)
 }
 
 
+// Adds the work over the time dt at the present velocity and stresses to each element. A diagnostic: dt stands
+// for ten steps of an explicit run, whose steps can differ, and with finite-density water the velocity is
+// already that of the next step. Call it once the nodal averages are renewed: with old ones a large
+// pseudo-transient step looks like a drift.
+void accumulate_drift_work(const Variables &var, double dt)
+{
+    MARK_CALL(var);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::DriftWork, var, dt)) return;
+#endif
+    const int mpi_ee = mpi_element_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(mpi_ee,dt)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee,dt)
+    for (int e=0; e<mpi_ee; ++e) {
+        ConstConnAccessor conn = (*var.connectivity)[e];
+        TensorAccessor s = (*var.stress)[e];
+        double growth = 0, power = 0;   // the volumetric strain rate, and stress times strain rate
+#ifdef THREED
+        double shpdx[NODES_PER_ELEM], shpdy[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+        get_local_shape_fn(var, e, shpdx, shpdy, shpdz);
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            const double x = shpdx[i], y = shpdy[i], z = shpdz[i];
+            const double u = (*var.vel)[conn[i]][0], v = (*var.vel)[conn[i]][1], w = (*var.vel)[conn[i]][2];
+            growth += u*x + v*y + w*z;
+            power += u*(s[0]*x + s[3]*y + s[4]*z) + v*(s[3]*x + s[1]*y + s[5]*z) + w*(s[4]*x + s[5]*y + s[2]*z);
+        }
+#else
+        double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
+        get_local_shape_fn(var, e, shpdx, shpdz);
+        for (int i=0; i<NODES_PER_ELEM; ++i) {
+            const double x = shpdx[i], z = shpdz[i];
+            const double u = (*var.vel)[conn[i]][0], w = (*var.vel)[conn[i]][1];
+            growth += u*x + w*z;
+            power += u*(s[0]*x + s[2]*z) + w*(s[2]*x + s[1]*z);
+        }
+#endif
+        const double penalty = volume_drift_stress(var, e) * growth, scale = (*var.volume)[e] * dt;
+        (*var.penalty_work)[e] += penalty * scale;
+        (*var.internal_work)[e] += (power + penalty) * scale;
+    }
+}
+
+
+// The work since the start of the run or its restart, as the sum of the absolute work of the elements on
+// each mesh: with their signs, elements that take and give work would cancel. In element order, so that
+// every number of threads gives the same bits.
+DriftWork drift_work(const Variables &var)
+{
+    #pragma acc wait
+    DriftWork work = {var.penalty_work_before, var.internal_work_before};
+    for (int e=0; e<var.nelem; ++e) {
+        work.penalty += std::fabs((*var.penalty_work)[e]);
+        work.internal += std::fabs((*var.internal_work)[e]);
+    }
+    return work;
+}
+
+
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
                 double_vec *stressyy)
 {

@@ -141,6 +141,11 @@ inline double volume_drift_stress(const Variables &var, int e)
     return var.mat->bulkm(e) * drift * (drift_penalty_soft + dilating);
 }
 
+void accumulate_drift_work(const Variables &var, double dt);
+
+struct DriftWork { double penalty, internal; };   // J; J/m in 2D
+DriftWork drift_work(const Variables &var);
+
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
                 double_vec &etmp, double_vec *stressyy = nullptr);
 

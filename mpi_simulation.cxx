@@ -554,6 +554,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Nmd);
         OP_NAME(VolumeGrowth);
         OP_NAME(VolumeRelax);
+        OP_NAME(DriftWork);
         OP_NAME(Mass);
         OP_NAME(MassFixedHydraulics);
         OP_NAME(TimeStep);
@@ -1402,6 +1403,9 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::VolumeGrowth:
             update_volume_growth(var);
+            break;
+        case MpiOp::DriftWork:
+            accumulate_drift_work(var, arg);
             break;
         case MpiOp::VolumeRelax:
             relax_volume_drift(var, arg);
