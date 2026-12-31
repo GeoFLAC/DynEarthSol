@@ -19,7 +19,7 @@ CPPFLAGS += -DTHREED
 endif
 include ../build_flags.mk
 # -pthread: nanoflann starts threads, and glibc before 2.34 keeps them in a library of its own.
-CXXFLAGS += -std=c++17 -O0 -g -ffunction-sections -fdata-sections -pthread
+CXXFLAGS += -std=c++17 -O0 -g $(FP_CXXFLAGS) -ffunction-sections -fdata-sections -pthread
 LDFLAGS += $(GC_LDFLAGS)
 ifeq ($(backend),omp)
 CXXFLAGS += $(OMP_CXXFLAGS)
@@ -41,11 +41,13 @@ ifeq ($(backend),acc)
 # NVHPC retains device registrations even for otherwise unused functions.
 # Reuse the production dependency graph instead of substituting test stubs.
 check:
-	env -u MAKEFLAGS -u MFLAGS mode=$(mode) $(MAKE) -C $(ROOT) -f Makefile -f tests/residual-assembly-test/acc.mk ndims=$(ndims) openacc=1 GPU_CC=$(GPU_CC) residual-assembly-check
+	env -u MAKEFLAGS -u MFLAGS mode=$(mode) $(MAKE) -C $(ROOT) -f Makefile -f tests/residual-assembly-test/acc.mk ndims=$(ndims) openacc=1 nofma=1 GPU_CC=$(GPU_CC) residual-assembly-check
 else
 .DEFAULT_GOAL := $(TARGET)
-$(ROOT)/3x3-C/lib3x3.a: $(wildcard $(ROOT)/3x3-C/*.c $(ROOT)/3x3-C/*.h)
-	$(MAKE) -C $(ROOT)/3x3-C openacc=0
+# Always: the library of another build can lie there. The root Makefile rebuilds it only if its flags differ.
+.PHONY: FORCE
+$(ROOT)/3x3-C/lib3x3.a: FORCE
+	env -u MAKEFLAGS -u MFLAGS $(MAKE) -C $(ROOT) nofma=1 3x3-C/lib3x3.a
 $(TARGET): $(SOURCES) $(HEADERS) $(ROOT)/3x3-C/lib3x3.a
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(SOURCES) $(LDFLAGS) $(ROOT)/3x3-C/lib3x3.a -o $@
 check: $(TARGET)

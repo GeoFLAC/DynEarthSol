@@ -56,11 +56,14 @@ struct PressureStencil {
 int max_pressure_power_iterations(double diagonal, double remaining, int degree, int visits);
 bool separate_pressure_modes(const PressureStencil &stencil, int visits, bool device, int &degree, double &bound,
                             PressureModes &modes, double_vec &current, double_vec &older);
+// log2(x) of a positive x, rounded up. It takes the exponent, as std::log2() rounds differently on each host.
+inline int ceil_log2(double x) { return std::ilogb(std::nextafter(x,0.))+1; }
+
 // A doubling uses three triangular products except for the last two.
 inline double pressure_doubling_work(double n, double bound)
 {
     if (!(bound > .5)) return 0;
-    const double folds = std::ceil(std::log2(2*bound));
+    const double folds = ceil_log2(2*bound);
     return .5*n*n*(n+1)*(folds == 1 ? 1 : 3*(folds-1));
 }
 

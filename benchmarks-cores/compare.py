@@ -6,17 +6,22 @@ Usage
 ::
 
     python compare.py <path/to/old-modelname> <path/to/new-modelname> <frame>
+    python compare.py <path/to/old-modelname> <path/to/new-modelname> --all
 
     <path/to/old-modelname>  path including the model name prefix for the reference run
                              (e.g. orig-test-3d-equ-tiny.cfg/result)
     <path/to/new-modelname>  path including the model name prefix for the new run
                              (e.g. result  or  ~/data/jobs/test/result)
     <frame>                  output frame index to compare (integer, e.g. 4)
+    --all                    every number of every frame, checkpoint and marker file, not only the
+                             fields that a frame index compares; it names each file that differs, and
+                             all datasets that differ in the first one
 
 Exit codes
 ----------
 0  no serious differences (bit-exact or round-off only)
-1  at least one field has relative difference >= 1e-8, or a NaN/Inf was found
+1  at least one field has relative difference >= 1e-8, or a NaN/Inf was found;
+   with --all, any difference or NaN/Inf, also the same one in both runs
 
 Restart troubleshooting
 -----------------------
@@ -36,9 +41,9 @@ debugging.
 """
 
 from __future__ import print_function
-import sys, os
+import glob, sys, os
 import numpy as np
-sys.path.append('../')
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 from Dynearthsol import Dynearthsol
 
 def first_invariant(t):
@@ -175,13 +180,83 @@ def compare(old, new):
     return n_fail, n_nonzero
 
 
-if len(sys.argv) == 4:
+def read_numbers(filename):
+    """All numeric datasets of a file by path, but the two that no two runs share."""
+    import h5py
+    data = {}
+    def visit(name, item):
+        if isinstance(item, h5py.Dataset) and item.dtype.kind in 'fiu' and \
+           os.path.basename(name) not in ('walltime_sec', 'frame id'):
+            data[name] = item[()]
+    with h5py.File(filename, 'r') as f:
+        f.visititems(visit)
+    return data
+
+
+def difference(a, b):
+    """None if a and b have the same bytes and no NaN/Inf, else the largest relative difference and a text."""
+    corrupt = [name for name, x in (('old', a), ('new', b)) if not np.isfinite(x).all()]
+    if corrupt:
+        return np.inf, 'NaN/Inf in ' + ' and '.join(corrupt)
+    if a.shape != b.shape or a.dtype != b.dtype:
+        return np.inf, '%s %s -> %s %s' % (a.dtype, a.shape, b.dtype, b.shape)
+    if a.tobytes() == b.tobytes():
+        return None
+    a, b = np.ravel(a).astype(float), np.ravel(b).astype(float)
+    diff, size = np.abs(b - a).max(), np.abs(a).max()
+    if diff == 0:
+        return 0., 'less than a double shows, such as the sign of a zero'
+    return (diff/size if size > 0 else np.inf), '%.1e of %.1e, %d of %d entries' % \
+        (diff, size, np.count_nonzero(a != b), a.size)
+
+
+def compare_all(oldmodelname, modelname):
+    """Compare every number of the two runs; return the exit code."""
+    names = [{f[len(m):] for f in glob.glob(glob.escape(m) + '.*.vtkhdf')} for m in (oldmodelname, modelname)]
+    for m, found in zip((oldmodelname, modelname), names):
+        if not found:
+            print('Error: no output files of', m)
+            return 1
+    count = n_different = 0
+    listed = False
+    # In the order of time: .save.000002.vtkhdf sorts by 000002
+    for name in sorted(names[0] | names[1], key=lambda f: (f.split('.')[-2], f)):
+        if name not in names[0] or name not in names[1]:
+            print('  *%s: in one run only' % name)
+            n_different += 1
+            continue
+        old, new = read_numbers(oldmodelname + name), read_numbers(modelname + name)
+        found = [(np.inf, path, 'in one run only') for path in old.keys() ^ new.keys()]
+        for path in old.keys() & new.keys():
+            result = difference(old[path], new[path])
+            if result:
+                found.append((result[0], path, result[1]))
+        count += len(old)
+        if not found:
+            continue
+        found.sort(key=lambda f: (-f[0], f[1]))
+        print('  *%s: %d of %d datasets differ or have NaN/Inf, by up to %.3e in %s' % (name, len(found), len(old), found[0][0], found[0][1]))
+        if not listed:    # in full for the first file
+            listed = True
+            for relative, path, text in found:
+                print('    %s:\t%.3e (%s)' % (path, relative, text))
+        n_different += 1
+    if n_different:
+        print('  Status: DIFFERENT OR NaN/Inf (%d of %d files)' % (n_different, len(names[0] | names[1])))
+        return 1
+    print('  Status: BIT-EXACT (%d datasets in %d files)' % (count, len(names[0])))
+    return 0
+
+
+if len(sys.argv) == 4 and sys.argv[3] == '--all':
+    sys.exit(compare_all(sys.argv[1], sys.argv[2]))
+elif len(sys.argv) == 4:
     oldmodelname = sys.argv[1]
     modelname = sys.argv[2]
     frame = int(sys.argv[3])
 else:
     print("Usage:")
-    print("  python compare.py <path/to/old-modelname> <path/to/new-modelname> <frame>")
+    print("  python compare.py <path/to/old-modelname> <path/to/new-modelname> <frame>|--all")
     sys.exit(1)
 
 markersetname = 'markerset'

@@ -108,7 +108,9 @@ TESTS = [
     *(('23', f'stress remapping: {case}', 'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case ' + case)
       for case in ('yield-affine', 'fully-prescribed', 'platen', 'column')),
     ('23', 'stress remapping: hydraulic yield limit',
-     'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case hydraulic-yield --steps 1'),
+     'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case hydraulic-yield --steps 9'),
+    ('23', 'stress remapping: hydraulic yield without stress averaging',
+     'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case hydraulic-yield-unmixed --steps 9'),
     ('2', 'stress remapping: startup-boundary',
      'python3 check_stress_remap.py {exe} {exe} {out} --ndims 2 --case startup-boundary'),
     ('3', 'stress remapping: hinge modes',
@@ -163,6 +165,7 @@ TESTS = [
     ('2', 'runs that a signal or the wall time stops',
      'python3 check_early_stop.py {exe} {out} --jobs {two}'),
     ('2', 'files of failed, killed and finished runs', 'python3 check_run_files.py {exe} {out}'),
+    ('2', 'compare.py refuses NaN and Inf in both runs', 'python3 check_compare_nan.py {exe} {out}'),
     ('2', 'bad config files are rejected', 'python3 bad_input/check_bad_input.py --exe {exe}'),
     ('3', 'bad mesh settings are rejected', 'python3 bad_input/check_bad_input.py --only-3d --exe3d {exe}'),
     ('2', 'a build without gwb refuses option 936', 'python3 gwb/check_gwb.py --exe {exe} --unsupported gwb/gwb-2d.cfg'),
