@@ -632,12 +632,10 @@ void place_well_screens(const Param &param, Variables &var, const double_vec *en
         }
         if (covered >= (1 - 1e-9) * (zt - zb)) continue;
         if (!ends) {
-            std::cerr << "Error: the screen of well " << w << " is not entirely inside porous elements of the mesh.\n";
-            die(EXIT_CONFIG_VALUE);
+            die_error(EXIT_CONFIG_VALUE, "the screen of well ", w, " is not entirely inside porous elements of the mesh.");
         }
         if (!(covered > 0)) {
-            std::cerr << "Error: the screen of well " << w << " has no length inside the remeshed domain.\n";
-            die(EXIT_RUNTIME_LOOKUP);
+            die_error(EXIT_RUNTIME_LOOKUP, "the screen of well ", w, " has no length inside the remeshed domain.");
         }
         if (mpi_reports(var))
             std::cout << "Well " << w << ": prescribed rate redistributed over "
