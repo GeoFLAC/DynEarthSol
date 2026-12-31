@@ -155,6 +155,7 @@ enum DerivedField : unsigned {
 
 struct Sim {
     double max_time_in_yr;
+    int64_t max_walltime_sec;   // of sim.max_walltime; 0: no limit
     double output_time_interval_in_yr;
     int max_steps;
     int output_step_interval;
@@ -177,6 +178,7 @@ struct Sim {
     double earthquake_end_factor;
 
     std::string modelname;
+    std::string max_walltime;
     std::string restarting_from_modelname;
 };
 
