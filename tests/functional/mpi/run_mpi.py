@@ -1218,9 +1218,9 @@ def main():
 
     # Fail after MPI initialization while the worker waits for work; failure must terminate it.
     cfg = configure(2, False, 1000)
-    cfg["sim"]["modelname"] = "missing-directory/result"
     directory = work / "root-io-failure"
-    directory.mkdir()
+    # A folder under the name that the first frame is written to.
+    (directory / f"{cfg['sim']['modelname']}.save.000000.vtkhdf.part").mkdir(parents=True)
     with (directory / "model.cfg").open("w") as f:
         cfg.write(f)
     log, _ = execute(launcher + ["-n", "2", str(executables["mpi"]), "model.cfg"],

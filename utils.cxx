@@ -19,6 +19,25 @@ void abort_parallel_run(ExitCode code)
 #endif
 }
 
+// Global, as die() is called all over the code without the state of the run.
+FailureRecorder failure_recorder;
+
+// Threads can fail together: the first one records, and the others wait until the record is
+// complete, as their exit would cut it short.
+[[noreturn]] void record_and_exit(ExitCode code, const std::string& msg)
+{
+    #pragma omp critical(des_record_failure)
+    {
+        FailureRecorder recorder;
+        recorder.swap(failure_recorder);
+        if (recorder) recorder(code, msg);
+    }
+    abort_parallel_run(code);
+    std::exit(code);
+}
+
+} // namespace
+
 const char* exit_category(int code)
 {
     switch (code / 10) {
@@ -33,21 +52,27 @@ const char* exit_category(int code)
     }
 }
 
-} // namespace
+void set_failure_recorder(FailureRecorder recorder)
+{
+    failure_recorder = std::move(recorder);
+}
 
 void die(ExitCode code)
 {
+    die_printed(code, "");
+}
+
+void die_printed(ExitCode code, const std::string& msg)
+{
     std::cerr << "[DES exit " << int(code) << "] " << exit_category(code) << '\n';
-    abort_parallel_run(code);
-    std::exit(code);
+    record_and_exit(code, msg);
 }
 
 void die(ExitCode code, const char* msg)
 {
     std::cerr << "[DES exit " << int(code) << "] " << exit_category(code)
               << ": " << msg << '\n';
-    abort_parallel_run(code);
-    std::exit(code);
+    record_and_exit(code, msg);
 }
 
 void die_together(ExitCode code, const char* msg)

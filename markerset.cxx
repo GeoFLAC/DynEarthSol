@@ -355,7 +355,7 @@ void MarkerSet::set_surface_marker(const Param& param, const Variables& var, con
                 printf("  eta:");
                 for (int j=0; j<NDIMS; j++) printf(" %f", eta0[j]);
                 printf("\n");
-                die(EXIT_RUNTIME_LOOKUP);
+                die_printed(EXIT_RUNTIME_LOOKUP, "a deposited marker could not be located near element " + std::to_string(e));
             }
         }
 
@@ -1573,7 +1573,7 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
     if (_nmarkers != ncount) {
         die_error(EXIT_INTERNAL_ASSERT, "markers count mismatch: ", _nmarkers, " vs ", ncount);
     } else if (is_error > 0) {
-        die(EXIT_INTERNAL_ASSERT);
+        die_printed(EXIT_INTERNAL_ASSERT, std::to_string(is_error) + " markers are not in their element");
     }
 
 }
