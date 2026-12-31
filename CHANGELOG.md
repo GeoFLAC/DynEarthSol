@@ -849,6 +849,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- After remeshing, DES checks unresolved markers and nodes against the
+  mesh before dropping markers or copying a nearby node in stretched cells.
+
 - With `ic.temperature_option = 3`, a fixed adiabatic boundary
   (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
   where the initial geotherm placed it. The start temperature changes at a

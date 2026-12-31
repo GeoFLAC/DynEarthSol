@@ -79,23 +79,25 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, const std::string& name
                   << " marker(s) of its initial material.\n";
 }
 
-// Build lists in marker-index order, reserving each row from the material counts.
-// During remapping, markers without a new owner are removed after indexing.
-static void index_markers(const MarkerSet &ms, int_vec2D &counts, int_vec2D &lists,
-                          int_vec *removed = nullptr)
+static void count_markers_by_element(const MarkerSet &ms, int_vec2D &counts, int_vec *unassigned = nullptr)
 {
     for (int i=0; i<ms.get_nmarkers(); ++i) {
         const int e = ms.get_elem(i);
-        if (e < 0 && removed) {
-            removed->push_back(i);
+        if (e < 0 && unassigned) {
+            unassigned->push_back(i);
             continue;
         }
         const int mt = ms.get_mattype(i);
         if (e < 0 || e >= int(counts.size()) || mt < 0 || mt >= int(counts[e].size()))
-            die_error(removed ? EXIT_INTERNAL_ASSERT : EXIT_IO_RESTART,
+            die_error(unassigned ? EXIT_INTERNAL_ASSERT : EXIT_IO_RESTART,
                       "Invalid element or material for marker ", i);
         ++counts[e][mt];
     }
+}
+
+// Reserve from the final material counts and keep marker-index order.
+static void build_element_marker_lists(const MarkerSet &ms, const int_vec2D &counts, int_vec2D &lists)
+{
     for (std::size_t e=0; e<counts.size(); ++e)
         lists[e].reserve(std::accumulate(counts[e].begin(), counts[e].end(), 0));
     for (int i=0; i<ms.get_nmarkers(); ++i) {
@@ -114,7 +116,8 @@ MarkerSet::MarkerSet(const Param& param, Variables& var, T& bin, const std::stri
 {
     // init from a frame file
     read_save_file(var, bin);
-    index_markers(*this, *var.elemmarkers, *var.markers_in_elem);
+    count_markers_by_element(*this, *var.elemmarkers);
+    build_element_marker_lists(*this, *var.elemmarkers, *var.markers_in_elem);
 }
 
 
@@ -930,13 +933,54 @@ void MarkerSet::calculate_marker_coord(const Variables &var, array_t &points) co
 
 namespace {
 
+    #pragma acc routine seq
+    void marker_position(const MarkerSet &ms, int i, int e, const array_t &coord,
+                         const conn_t &connectivity, ArrayAccessor point)
+    {
+        const auto nodes = connectivity[e];
+        const auto eta = ms.get_eta(i);
+        for (int d=0; d<NDIMS; ++d) {
+            double x = 0.;
+            for (int j=0; j<NODES_PER_ELEM; ++j) x += eta[j]*coord[nodes[j]][d];
+            point[d] = x;
+        }
+    }
+
+    // A fixed number of nearby centroids cannot exclude a long, thin cell.
+    // Index only the remaining points and visit cells in element order so
+    // a shared face has a deterministic owner even on the last search.
+    void locate_unassigned_markers(const Variables &var, MarkerSet &ms, int_vec2D &counts,
+                                   const Barycentric_transformation &bary, const array_t &centers,
+                                   const array_t &old_coord, const conn_t &old_connectivity,
+                                   int_vec &unassigned)
+    {
+        if (unassigned.empty()) return;
+        array_t points(unassigned.size());
+        for (std::size_t k=0; k<unassigned.size(); ++k) {
+            const int i = unassigned[k];
+            marker_position(ms, i, -1-ms.get_elem(i), old_coord, old_connectivity, points[k]);
+        }
+        const auto owner = bary.find_containing_elements(points,*var.coord,*var.connectivity,&centers);
+        for (std::size_t k=0; k<unassigned.size(); ++k) {
+            const int i = unassigned[k], e = owner[k];
+            if (e < 0) continue;
+            double r[NDIMS];
+            bary.transform(points[k],e,r);
+            ms.set_elem(i,e);
+            ms.set_eta(i,r);
+            ++counts[e][ms.get_mattype(i)];
+        }
+        unassigned.erase(std::remove_if(unassigned.begin(), unassigned.end(),
+                         [&](int i) { return ms.get_elem(i) >= 0; }), unassigned.end());
+    }
+
     void find_markers_in_element(const Param &param, const Variables& var, MarkerSet& ms,
                                  int_vec2D& elemmarkers, int_vec2D& markers_in_elem,
                                  KNN& kdtree, const Barycentric_transformation &bary,
-                                 const array_t& old_coord, const conn_t &old_connectivity)
+                                 const array_t &centers, const array_t& old_coord, const conn_t &old_connectivity)
     {
         PROFILE_RANGE_DETAIL(__FUNCTION__);
-        const int k_neig = std::min((std::size_t) 20, old_connectivity.size());  // how many nearest neighbors to search?
+        const int k_neig = std::min(20, var.nelem);
 
         int nmarkers = ms.get_nmarkers();
         // An empty set has nothing to find, and its block size below would be zero.
@@ -976,15 +1020,7 @@ namespace {
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i = start; i < end; i++) {
                 int idx_q = i - start;
-                // 1. Get physical coordinates, x, of an old marker.
-                ConstConnAccessor conn = old_connectivity[ms.get_elem(i)];
-                ConstShapefnAccessor eta = ms.get_eta(i);
-                for (int j = 0; j < NDIMS; j++) {
-                    queries[idx_q][j] = 0.;
-                    for (int l = 0; l < NODES_PER_ELEM; l++) {
-                        queries[idx_q][j] += eta[l] * old_coord[ conn[l] ][j];
-                    }
-                }
+                marker_position(ms, i, ms.get_elem(i), old_coord, old_connectivity, queries[idx_q]);
             }
 
             // 2. Look for the new element that holds it.
@@ -996,8 +1032,12 @@ namespace {
             #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector
             for (int i = start; i < end; i++) {
                 const int e = marker_elem[i - start][0];
-                ms.set_elem(i, e); // -1, no element holds it: marks this marker for removal
-                if (e < 0) continue;
+                if (e < 0) {
+                    // The geometric search needs the donor and its weights.
+                    ms.set_elem(i, -1-ms.get_elem(i));
+                    continue;
+                }
+                ms.set_elem(i, e);
 
                 double r[NDIMS];
                 bary.transform(queries[i - start], e, r);
@@ -1009,7 +1049,10 @@ namespace {
 
         #pragma acc wait
         int_vec removed_markers;
-        index_markers(ms, elemmarkers, markers_in_elem, &removed_markers);
+        count_markers_by_element(ms, elemmarkers, &removed_markers);
+        locate_unassigned_markers(var, ms, elemmarkers, bary, centers, old_coord,
+                                  old_connectivity, removed_markers);
+        build_element_marker_lists(ms, elemmarkers, markers_in_elem);
         ms.remove_markers(param, var, removed_markers, markers_in_elem);
 
     }
@@ -1866,7 +1909,7 @@ void remap_markers(const Param& param, Variables &var, const array_t &old_coord,
 #endif
 
         find_markers_in_element(param, var, *var.markersets[0], *var.elemmarkers, *var.markers_in_elem,
-                                kdtree, bary, old_coord, old_connectivity);
+                                kdtree, bary, points, old_coord, old_connectivity);
 
         #pragma acc wait
     }

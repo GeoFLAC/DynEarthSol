@@ -43,21 +43,51 @@ def reference_volume(a, b):
     return ConvexHull(vertices).volume
 
 
-def build_driver(output, dimension):
-    exe = output/f'overlap{dimension}d'
+def build_driver(output, dimension, driver="overlap"):
+    exe = output/f'{driver}{dimension}d'
     # -pthread: nanoflann starts threads, and glibc before 2.34 keeps them in a library of its own.
     command = [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2', '-pthread',
                '-ffunction-sections', '-fdata-sections', '-Wno-unknown-pragmas',
                '-DGPP1X', '-DSOA', '-I'+str(ROOT), '-I'+str(ROOT/'nanoflann/include')]
     if dimension == 3:
         command.append('-DTHREED')
-    command.extend([str(ROOT/'tests/functional/hydromechanics/overlap_driver.cxx'),
-                    str(ROOT/'geometry.cxx'), str(ROOT/'utils.cxx'),
+    if driver == 'remap':
+        # MarkerSet reads HDF5 checkpoints. Use the solver's header location.
+        config = subprocess.check_output(['make', '-s', 'config'], cwd=ROOT, text=True)
+        include = next(line.split(None, 2)[2] for line in config.splitlines()
+                       if line.startswith('hdf5 include'))
+        command.extend(['-I'+include, str(ROOT/'knn.cxx'), str(ROOT/'nn-interpolation.cxx')])
+    command.extend([str(Path(__file__).with_name(driver+'_driver.cxx')),
+                    str(ROOT/'barycentric-fn.cxx'), str(ROOT/'geometry.cxx'), str(ROOT/'utils.cxx'),
                     # Unused sections, which refer to the rest of DES, are dropped.
                     '-Wl,-dead_strip' if platform.system() == 'Darwin' else '-Wl,--gc-sections',
                     '-o', str(exe)])
-    run_solver(command, log=output / f'build-{dimension}d.log', check=True, timeout=120)
+    run_solver(command, log=output / f'build-{driver}-{dimension}d.log', check=True, timeout=120)
     return exe
+
+
+def check_containing_cells(exe, unit):
+    # Long, thin simplices, a shared face, a vertex, and a real outflow.
+    for scale in (1., 1.e6):
+        cell = unit*scale
+        cell[:, -1] *= 1.e-4
+        points = .25*cell
+        points[0] = .5*cell[1]
+        points[1] = .75*cell[1]
+        points[2] = -cell[2]
+        expected = np.zeros(len(cell), dtype=int)
+        expected[1:3] = [1, -1]
+        # In parent barycentric coordinates the bisector is w0 = w1.
+        # This oracle is independent of both the search tree and the C++ transform.
+        n, dim = cell.shape
+        weights = np.random.default_rng(42).dirichlet(np.ones(n), (32, n))
+        queries = np.concatenate(([points, cell], weights @ cell))
+        owners = np.concatenate(([expected, np.arange(n) == 1], weights[:, :, 1] > weights[:, :, 0]))
+        result = overlap_output(exe, [(cell, q) for q in queries], '--owners').reshape(-1, n, dim+2)
+        np.testing.assert_array_equal(result[:, :, 0], owners)
+        np.testing.assert_array_equal(result[:, :, 1], owners)
+        inside = owners >= 0
+        np.testing.assert_allclose(result[:, :, 2:][inside], queries[inside], atol=2.e-15*scale, rtol=0.)
 
 
 def check_corner_volumes(dimension, exe, unit):
@@ -259,12 +289,15 @@ def main():
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
+    remap = build_driver(output, 2, 'remap')
+    run_solver([str(remap)], log=output/'remap.log', check=True, timeout=30)
     rng = np.random.default_rng(20261109)
     records = []
     for dimension in (2, 3):
         exe = build_driver(output, dimension)
         check_shared_edge(dimension, exe)
         unit, pairs, expected = overlap_cases(rng, dimension)
+        check_containing_cells(exe, unit)
         check_corner_volumes(dimension, exe, unit)
         volume = check_overlap_moments(dimension, exe, unit, pairs, expected)
         records.append(dict(dimension=dimension, pairs=len(pairs),
