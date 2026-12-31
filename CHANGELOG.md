@@ -492,6 +492,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   the process and the Slurm or PBS job. `doc/provenance.md` says what to do after
   a failure in each stage ([#278]).
 - A run creates a missing directory of `sim.modelname` ([#278]).
+- `sim.max_walltime = [D-]HH:MM:SS` (default: no limit) ends a run before the
+  limit of its batch job, with a frame of its last step. A restart from it goes
+  on bit for bit as a run that never stopped, except the averages of the output
+  window that the stop cut. `doc/provenance.md` has a Slurm script that restarts
+  until the model is done ([#280]).
 
 ### Changed
 
@@ -876,9 +881,17 @@ For a release, the full auto-generated list of merged pull requests is in its
   GoSPL config file exit 20. That error, an output directory that cannot be
   written and an invalid rigid top plate stop the run before the isostasy
   adjustment ([#278]).
+- **Breaking.** SIGTERM, SIGINT (Ctrl-C) and SIGUSR1 end a run after the step
+  with a frame, as `sim.max_walltime` does, and no longer at once. A second one
+  of the same kind, more than a second later, kills it ([#280]).
+- **Breaking.** A run that stops early exits with the new code 70, or with 71 if
+  a restart with its cfg as it is does not work; `.manifest` names the frame to
+  restart from, or the reason ([#280]).
 
 ### Fixed
 
+- A background job that ignores Ctrl-C no longer dies of it after its first mesh
+  from MMG ([#280]).
 - A kill or a full disk during the write of a frame no longer leaves a broken
   frame or destroys that of an earlier run: DES writes `<frame>.part` and renames
   it when it is complete ([#278]).
