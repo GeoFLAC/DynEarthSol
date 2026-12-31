@@ -117,15 +117,13 @@ struct ElementSearch {
     }
 };
 
-// The old element that encloses new node i at q, with q's barycentric coordinates in r: one
-// around q's nearest old node nn (at squared distance dd), then a capped search outward, else
-// defer interior misses for a geometric search. Exterior points use the nearest node.
-template<class OutsideNode>
-int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool interior,
+// Search the nearest node's patch and its neighbors. Return -1 to defer
+// unresolved points to the full search, including nodes on the new boundary.
+int enclosing_old_element(ConstArrayAccessor q, int nn, double dd,
                           const Barycentric_transformation &bary,
                           const array_t &old_coord, const conn_t &old_connectivity,
                           const Support &old_support,
-                          const OutsideNode &outside_node, double r[NDIMS], ElementSearch &search)
+                          double r[NDIMS], ElementSearch &search)
 {
     int e;
     // elements surrounding nn
@@ -200,11 +198,7 @@ int enclosing_old_element(int i, ConstArrayAccessor q, int nn, double dd, bool i
             return e;
         }
     }
-    if (interior) return -1;
-    e = nn_elem[0];
-    bary.transform(old_coord[nn], e, r);
-    outside_node(i, nn, e);
-    return e;
+    return -1;
 }
 
 
@@ -219,7 +213,7 @@ void store_barycentric_weights(brc_t &brc, int i, const double *r)
 }
 
 template<class OutsideNode>
-void locate_interior_nodes(const int_vec &missing, const array_t &coord,
+void locate_unresolved_nodes(const int_vec &missing, const Variables &var,
                            const Barycentric_transformation &bary, const array_t &old_coord,
                            const conn_t &old_conn, const Support &old_support, brc_t &brc, int_vec &el,
                            const std::vector<char> *affected, const OutsideNode &outside_node)
@@ -227,7 +221,7 @@ void locate_interior_nodes(const int_vec &missing, const array_t &coord,
     array_t points(missing.size());
     for (std::size_t k=0; k<missing.size(); ++k)
         for (int d=0; d<NDIMS; ++d)
-            points[k][d] = coord[missing[k]][d];
+            points[k][d] = (*var.coord)[missing[k]][d];
     const auto owner = bary.find_containing_elements(points,old_coord,old_conn);
     for (std::size_t k=0; k<missing.size(); ++k) {
         const int i = missing[k];
@@ -239,7 +233,8 @@ void locate_interior_nodes(const int_vec &missing, const array_t &coord,
             const int nn = -1 - el[i];
             el[i] = old_support.patch(nn)[0];
             bary.transform(old_coord[nn],el[i],r);
-            if (!affected || nn >= (int)affected->size() || !(*affected)[nn])
+            if ((*var.bcflag)[i] == 0 &&
+                (!affected || nn >= (int)affected->size() || !(*affected)[nn]))
                 std::printf("Warning: prepare_interpolation: interior node %d outside the old mesh, "
                             "nearest old node %d at distance %.6g m.\n", i, nn,
                             std::sqrt(dist2<ConstArrayAccessor>(points[k], old_coord[nn])));
@@ -330,7 +325,7 @@ void prepare_interpolation(const Variables &var,
 
         #pragma omp parallel for default(none) schedule(guided) \
             shared(var, bary, old_coord, old_connectivity, old_support, el, brc, neighbors, start, end, \
-                   outside_node, searches) reduction(+:unresolved)
+                   searches) reduction(+:unresolved)
         for (int i = start; i < end; i++) {
             
 #ifdef _OPENMP
@@ -350,8 +345,8 @@ void prepare_interpolation(const Variables &var,
 #endif
 
             double r[NDIMS];
-            const int e = enclosing_old_element(i, q, nn, dd, (*var.bcflag)[i] == 0, bary, old_coord,
-                                                old_connectivity, old_support, outside_node, r, search);
+            const int e = enclosing_old_element(q, nn, dd, bary, old_coord,
+                                                old_connectivity, old_support, r, search);
             if (e < 0) {
                 // Save the nearest node before the next KNN batch reuses the buffer.
                 el[i] = -1 - nn;
@@ -369,7 +364,7 @@ void prepare_interpolation(const Variables &var,
         missing.reserve(unresolved);
         for (int i=0; i<var.nnode; ++i)
             if (el[i] < 0) missing.push_back(i);
-        locate_interior_nodes(missing,*var.coord,bary,old_coord,old_connectivity,old_support,
+        locate_unresolved_nodes(missing,var,bary,old_coord,old_connectivity,old_support,
                               brc,el,affected_old_node,outside_node);
     }
 }
