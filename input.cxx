@@ -107,7 +107,7 @@ static void declare_parameters(opt::Registry &cfg,
         ;
     cfg.add_options()
         ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
-         "Prefix for the output files")
+         "Prefix for the output files. The run creates a missing directory in it.")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),
          "Max. number of time steps. The run ends on this step and writes a frame of its last step "
@@ -4253,6 +4253,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             if (s == 11)
                 die(EXIT_UNSUPPORTED_LIB, "control.surface_process_option = 11 (GoSPL) needs a build with usegospl=1.");
 #endif
+            const std::string& gospl_config = p.control.surface_process_gospl_config_file;
+            if (s == 11 && !std::ifstream(gospl_config))
+                die_error(EXIT_IO_OPEN, "cannot open control.surface_process_gospl_config_file '", gospl_config, "'.");
 #ifdef THREED
             if (s == 102)
                 die(EXIT_UNSUPPORTED_DIM, "control.surface_process_option = 102 is not available in 3D.");
