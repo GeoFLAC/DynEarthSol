@@ -21,7 +21,7 @@ DT = 4e-4
 CONTACT = -.43
 CASES = ('lithostat', 'elastic-contact', 'maxwell-contact', 'yield-affine', 'accelerating',
          'free-surface', 'elastic-high', 'all-free', 'fully-prescribed', 'uniform-pressure', 'platen',
-         'hydraulic-yield')
+         'hydraulic-yield', 'hydraulic-yield-unmixed')
 ELASTIC_SHEAR = 80000.
 COHESION = 17000.  # yield cases: zero friction angle, so the yield limit is a Mohr radius
 YIELD_TOLERANCE = 1e-6  # the remapped stress's yield excess, a fraction of the shear strength
@@ -271,8 +271,33 @@ def measures(fields, samples=None, gravity=GRAVITY):
     return values, mass, force, mask
 
 
+def check_yield_transfer(model, before, old, new, dim, shear, tension, tolerance, step, held, unmixed):
+    """Check rebuilt cells against yield and untouched cells against their incoming state."""
+    if step == 1:
+        # The seeded overload must reach shear yield. Later steps can unload.
+        assert abs(shear).min() <= tolerance, (step, abs(shear).min())
+    elif held:
+        assert np.minimum(abs(shear), abs(tension)).min() <= tolerance, (step, held)
+    if not unmixed and step > 1:
+        # Mixed stress averaging follows return mapping. Only a retained,
+        # unchanged stress may carry an excess into the next step.
+        prior_shear, prior_tension, _ = hydraulic_yield_margins(model, before, dim)
+        donors = {key: i for i, key in enumerate(cell_keys(*old[:2]))}
+        donor = np.array([donors.get(key, -1) for key in cell_keys(*new[:2])])
+        unchanged = (donor >= 0) & np.all(abs(new[3] - old[3][donor]) <= tolerance, axis=1)
+        shear = shear - np.where(unchanged, np.minimum(prior_shear[donor], 0.), 0.)
+        tension = tension - np.where(unchanged, np.maximum(prior_tension[donor], 0.), 0.)
+    assert shear.min() >= -tolerance, (step, shear.min(), tolerance)
+    assert tension.max() <= tolerance, (step, tension.max(), tolerance)
+
+
 def compare(exe, reference, folder, dim, case, resolution, steps):
+    unmixed = case == 'hydraulic-yield-unmixed'
+    if unmixed:
+        case = 'hydraulic-yield'
     cfg = seed_config(case, resolution)
+    if case == 'hydraulic-yield':
+        cfg['control']['is_using_mixed_stress'] = 'false' if unmixed else 'true'
     gravity = float(cfg['control']['gravity'])
     run_des(reference, folder, 'seed', cfg)
     seed = Dynearthsol(str(folder/'seed'))
@@ -362,9 +387,8 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
                     shear, tension, pressure = hydraulic_yield_margins(model, after, dim)
                     tolerance = 1e-6*max(2*COHESION*np.sqrt(3), float(np.max(np.abs(pressure))), 1.)
                     assert np.min(pressure) > 0., float(np.min(pressure))
-                    assert np.min(shear) >= -tolerance, (step, float(np.min(shear)), tolerance)
-                    assert np.max(tension) <= tolerance, (step, float(np.max(tension)), tolerance)
-                    assert np.min(np.abs(shear)) <= tolerance, (step, float(np.min(np.abs(shear))), tolerance)
+                    check_yield_transfer(model, before, old, new, dim, shear, tension, tolerance,
+                                         step, held, unmixed)
                     entry.update(min_hydraulic_shear_margin_pa=float(np.min(shear)),
                                  max_hydraulic_tension_margin_pa=float(np.max(tension)),
                                  min_pore_pressure_pa=float(np.min(pressure)))
