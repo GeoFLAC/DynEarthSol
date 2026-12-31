@@ -481,6 +481,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 - Optional `sim.is_inheriting_frame_cfg` (default no): a restart cfg of a few
   lines takes the cfg stored in the frame and changes only the keys it sets
   ([#273]).
+- `<modelname>.manifest` shows how far a run came and why it failed: a checklist
+  of its stages, and after an error the exit code and the message. It also names
+  the process and the Slurm or PBS job. `doc/provenance.md` says what to do after
+  a failure in each stage ([#278]).
+- A run creates a missing directory of `sim.modelname` ([#278]).
 
 ### Changed
 
@@ -857,13 +862,25 @@ For a release, the full auto-generated list of merged pull requests is in its
   With option 102 the log no longer prints a `dt_next` line each time a basin
   fills to the top, and the sedimentation report names only the first basin
   that each source fills ([#265]).
+- **Breaking.** `.manifest` is written when a run starts, after the mesh and the
+  initial fields are built, not with the first frame. So a new run that fails
+  before its first frame has replaced the file of an earlier run of that name.
+  A GPU build that finds no device writes none ([#278]).
+- **Breaking.** A GoSPL that fails to start gives exit 53, not 255, and a missing
+  GoSPL config file exit 20. That error, an output directory that cannot be
+  written and an invalid rigid top plate stop the run before the isostasy
+  adjustment ([#278]).
 
 ### Fixed
 
+- A kill or a full disk during the write of a frame no longer leaves a broken
+  frame or destroys that of an earlier run: DES writes `<frame>.part` and renames
+  it when it is complete ([#278]).
+- A run that fails while it builds the mesh or the initial fields no longer
+  replaces frame 0, `.info` and `.manifest` of an earlier run ([#278]).
 - Small tetrahedra inside larger donors no longer trigger a false excess-volume
   error from face tolerances during conservative remapping. Overlapping donors
   still produce an error with the coordinates of the affected cells.
-
 - After remeshing, DES checks unresolved markers and nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 

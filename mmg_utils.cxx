@@ -20,11 +20,23 @@
 // Die with a message if an MMG call does not return success (1).
 #define MMG_OK(call) do { \
     if ((call) != 1) { \
-        std::fprintf(stderr, "Error: MMG call failed: %s\n", #call); \
-        die(EXIT_MESH_MMG); \
+        die_error(EXIT_MESH_MMG, "MMG call failed: ", #call); \
     } } while (0)
 
 namespace {
+
+// Stops if MMG left no usable mesh, or an imperfect one that the caller does not tolerate.
+void check_mmg_end(int ier, bool tolerate_low_failure)
+{
+    if (ier == MMG5_STRONGFAILURE) {
+        std::fprintf(stderr, "    [mmg] ERROR: bad ending of MMG%dDLIB (strong failure, mesh unusable).\n", NDIMS);
+        die_printed(EXIT_MESH_MMG, "MMG left no usable mesh (strong failure)");
+    } else if (ier == MMG5_LOWFAILURE) {
+        std::fprintf(stderr, "    [mmg] ERROR: bad ending of MMG%dDLIB (low failure, mesh saved but imperfect).\n", NDIMS);
+        if (!tolerate_low_failure)
+            die_printed(EXIT_MESH_MMG, "MMG left an imperfect mesh (low failure)");
+    }
+}
 
 // Keep the boundary facets (ref != 0, a BOUND* bitmask), each once with the OR of the refs of its
 // copies. A ref=0 facet is interior: MMG2D returns an edge of a REQUIRED triangle once per
@@ -196,14 +208,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     MMG_OK(MMG3D_Set_dparameter(mmgMesh, mmgSol, MMG3D_DPARAM_hmin,  hmin));
     MMG_OK(MMG3D_Set_dparameter(mmgMesh, mmgSol, MMG3D_DPARAM_hausd, hausd));
 
-    const int ier = MMG3D_mmg3dlib(mmgMesh, mmgSol);
-    if (ier == MMG5_STRONGFAILURE) {
-        std::fprintf(stderr, "    [mmg] ERROR: bad ending of MMG3DLIB (strong failure, mesh unusable).\n");
-        die(EXIT_MESH_MMG);
-    } else if (ier == MMG5_LOWFAILURE) {
-        std::fprintf(stderr, "    [mmg] ERROR: bad ending of MMG3DLIB (low failure, mesh saved but imperfect).\n");
-        if (!in.tolerate_low_failure) die(EXIT_MESH_MMG);
-    }
+    check_mmg_end(MMG3D_mmg3dlib(mmgMesh, mmgSol), in.tolerate_low_failure);
 
     int na;
     MMG_OK(MMG3D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, nullptr, &out.nseg, nullptr, &na));
@@ -284,14 +289,7 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     MMG_OK(MMG2D_Set_dparameter(mmgMesh, mmgSol, MMG2D_DPARAM_hmin,  hmin));
     MMG_OK(MMG2D_Set_dparameter(mmgMesh, mmgSol, MMG2D_DPARAM_hausd, hausd));
 
-    const int ier = MMG2D_mmg2dlib(mmgMesh, mmgSol);
-    if (ier == MMG5_STRONGFAILURE) {
-        std::fprintf(stderr, "    [mmg] ERROR: bad ending of MMG2DLIB (strong failure, mesh unusable).\n");
-        die(EXIT_MESH_MMG);
-    } else if (ier == MMG5_LOWFAILURE) {
-        std::fprintf(stderr, "    [mmg] ERROR: bad ending of MMG2DLIB (low failure, mesh saved but imperfect).\n");
-        if (!in.tolerate_low_failure) die(EXIT_MESH_MMG);
-    }
+    check_mmg_end(MMG2D_mmg2dlib(mmgMesh, mmgSol), in.tolerate_low_failure);
 
     MMG_OK(MMG2D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, nullptr, &out.nseg));
     out.coord.resize((std::size_t)out.nnode * NDIMS);
