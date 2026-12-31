@@ -30,7 +30,6 @@ rate and adaptive aging-law state-step controls. Run from this directory with th
 executable. Each case has a distinct output prefix.
 
 ```bash
-mkdir -p output
 OMP_NUM_THREADS=8 /path/to/dynearthsol2d ep_phi30_psi0.cfg
 OMP_NUM_THREADS=8 /path/to/dynearthsol2d ep_rsf_strengthening_phi30_psi0.cfg
 OMP_NUM_THREADS=8 /path/to/dynearthsol2d ep_rsf_weakening_phi30_psi0.cfg
