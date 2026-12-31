@@ -1171,6 +1171,45 @@ def main():
             directory, env, "help.log")
     print("DES error and --help exit without hanging: passed", flush=True)
 
+    # A signal to rank zero, whose pid the manifest names, or the wall time stops every rank after a
+    # frame, which is that of a serial run to the same step. The exit code comes through the launcher.
+    # MMG sets handlers of its own for SIGTERM, and MPI has threads that DES did not start.
+    for label, signum, moving in (("signal", signal.SIGUSR1, False), ("remesh", signal.SIGTERM, True),
+                                  ("walltime", None, False)):
+        cfg = configure(2, moving, 1000)
+        cfg["sim"]["max_steps"] = "100000000"
+        if signum is None:
+            cfg["sim"]["max_walltime"] = "00:00:02"
+        directory = work / f"early-stop-{label}"
+        directory.mkdir()
+        with (directory / "model.cfg").open("w") as f:
+            cfg.write(f)
+        manifest = directory / "result.manifest"
+
+        def field(name):
+            return [line.split(" = ")[1] for line in manifest.read_text().splitlines()
+                    if line.startswith(f"{name} = ")][-1]
+        with (directory / "run.log").open("w") as stream:
+            process = subprocess.Popen(launcher + ["-n", str(max(args.ranks)), str(executables["mpi"]), "model.cfg"],
+                                       cwd=directory, env=env, stdout=stream, stderr=subprocess.STDOUT)
+            try:
+                if signum:
+                    while process.poll() is None and not (directory / "result.save.000001.vtkhdf").is_file():
+                        time.sleep(0.05)
+                    os.kill(int(field("pid")), signum)
+                returncode = process.wait(timeout=60)
+            finally:
+                process.kill()
+        reason = f"signal {signum.name}" if signum else "walltime"
+        if returncode != 70 or field("stopped_by") != reason or field("time_loop") != "passed":
+            raise RuntimeError(f"The early stop by {reason} returned {returncode}; log: {directory / 'run.log'}")
+        cfg["sim"]["max_steps"] = field("last_step")
+        cfg["sim"].pop("max_walltime", None)
+        reference, _ = run(f"early-stop-{label}-serial", cfg, executables["serial"])
+        exact = compare(reference, directory, int(field("restart_frame")), env)
+        print(f"Early stop by {reason} on {max(args.ranks)} ranks: exit 70, frame "
+              f"{'bit-exact' if exact else 'within tolerance'} with serial", flush=True)
+
     # A NaN velocity found by compute_dt inside the time-step op stops the run with
     # the serial error frame, which root writes, and one message. A NaN Winkler
     # density leaves the initial state finite; GVS checks the velocity after step 1.
