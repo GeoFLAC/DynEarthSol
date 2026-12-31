@@ -18,15 +18,21 @@ warn and go on. The former must then couple in the same step, over the same inte
 velocity over that interval. GoSPL's own surface starts again from DES's, so the surface then stays close
 to that of the run, but is not equal. One from a frame that holds only some of the coupling's records must
 stop with that setting too.
+
+Ctrl-C while GoSPL loads must stop the run after a step, with exit 70, and after a coupling with 71. A
+run that ignores Ctrl-C, as the background job of a shell script does, must go on to its own end.
 """
 import argparse
 from pathlib import Path
 import re
 import shutil
+import signal
 
 import numpy as np
 
-from des_test_utils import checkpoint_arrays, edit_checkpoint, fields, physical_differences, read_config, run_des
+from check_early_stop import STOPPED, STOPPED_NO_RESTART, signal_run
+from des_test_utils import (checkpoint_arrays, edit_checkpoint, fields, physical_differences, read_config, run_des,
+                            write_config)
 
 EXAMPLE = Path(__file__).resolve().parents[2]/'gospl_driver/examples'
 COUPLING = 50       # steps
@@ -156,6 +162,34 @@ def check_partial_record(exe, out):
     print('restart from a frame with only some of the records: stops')
 
 
+def check_interrupt(exe, out):
+    """Ctrl-C while GoSPL loads, after a coupling, and in a run that ignores it."""
+    def loading(folder):
+        return 'gospl_extensions initialized' in (folder/'run.log').read_text()
+
+    def coupled(folder):
+        return (folder/f'run.save.{COUPLING//FRAME + 1:06d}.vtkhdf').is_file()
+
+    steps = 200     # enough to go on for long after the signal
+    before = signal.getsignal(signal.SIGINT)
+    for name, action, ready, expected in (
+            ('loading', signal.default_int_handler, loading, STOPPED),
+            ('coupled', signal.default_int_handler, coupled, STOPPED_NO_RESTART),
+            ('ignored', signal.SIG_IGN, coupled, 0)):
+        folder = prepare(out, f'interrupt-{name}')
+        cfg = configuration()
+        cfg['sim'].update(modelname='run', max_steps=str(steps))
+        write_config(folder/'run.cfg', cfg)
+        # A process inherits the action only if it is to ignore the signal.
+        signal.signal(signal.SIGINT, action)
+        try:
+            code = signal_run(exe, folder, 'run', signal.SIGINT, lambda: ready(folder))
+        finally:
+            signal.signal(signal.SIGINT, before)
+        assert code == expected, (name, code, (folder/'run.log').read_text()[-500:])
+        print(f'Ctrl-C, {name}: exit {code}')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('exe', type=Path)
@@ -168,3 +202,4 @@ if __name__ == '__main__':
         check_restart(exe, out, frame)
     check_no_record(exe, out)
     check_partial_record(exe, out)
+    check_interrupt(exe, out)

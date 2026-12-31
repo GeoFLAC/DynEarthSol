@@ -721,6 +721,10 @@ marker file. With `sim.is_outputting_averaged_fields` (on by default), velocity,
 plastic strain rate and stress averaged over a check interval are written alongside the
 instantaneous fields.
 
+After the averages and before the frames, once per step, rank zero looks for a signal that stops the run
+and for the end of `sim.max_walltime`. Such a stop writes a frame and ends the loop before the remesh of
+the step, which a restart from that frame does.
+
 ## Reference
 
 Choi, E., Tan, E., Lavier, L. L., and Calo, V. M. (2013). DynEarthSol2D: An efficient

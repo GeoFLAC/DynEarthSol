@@ -5,6 +5,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <csignal>
 #include <cstdlib>
 #include <cstring>
 #include <iomanip>
@@ -1946,6 +1947,9 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
 }
 
 int MpiSimulation::worker_loop() try {
+    // Rank zero alone answers the signals that stop a run (catch_stop_signals()), and its Stop
+    // ends this loop. A launcher can send them to every rank.
+    for (const StopSignal& s : stop_signals) std::signal(s.number, SIG_IGN);
     for (;;) {
         Command command{};
         MPI_Bcast(&command, sizeof(command), MPI_BYTE, 0, MPI_COMM_WORLD);
