@@ -149,12 +149,10 @@ void flatten_bottom(const uint_vec &old_bcflag, double *qcoord,
             // A top node within hmin of (or below) the restored bottom: the domain has necked
             // through. Stop: MMG could keep tiny elements there and remesh at every quality check,
             // and within min_dist the collapse would weld the free surface onto the floor (NaN).
-            std::cerr << "Error: top-surface node " << i << " (z = "
-                      << qcoord[i*NDIMS + NDIMS-1] << ") is within " << floors.hmin
-                      << " m (smallest_size^(1/NDIMS) * resolution) of, or below, the bottom"
-                      << " boundary (z = " << bottom << ").\n       The model domain has necked "
-                      "through; the mesh can no longer represent the model. Stopping.\n";
-            die(EXIT_MESH_QUALITY);   // terminal physical state reached in the mesh-repair path
+            die_error(EXIT_MESH_QUALITY, "top-surface node ", i, " (z = ", qcoord[i*NDIMS + NDIMS-1],
+                      ") is within ", floors.hmin, " m (smallest_size^(1/NDIMS) * resolution) of, or"
+                      " below, the bottom boundary (z = ", bottom, ").\n       The model domain has"
+                      " necked through; the mesh can no longer represent the model. Stopping.");
         }
         else if (qcoord[i*NDIMS + NDIMS-1] < bottom + floors.min_dist) {
             // Delete every non-bottom node within min_dist of (or below) the bottom: an interior
@@ -2315,11 +2313,10 @@ static double majority_reference(int nelem, const Pristine &pristine, const Meas
 // element that exposed it).
 [[noreturn]] static void die_collapse_fold(const double *x)
 {
-    std::cerr << "Error: a collapse before MMG left the mesh folded at (";
-    for (int d = 0; d < NDIMS; ++d) std::cerr << (d ? ", " : "") << x[d];
-    std::cerr << "): a face exposed by a dropped flat/inverted element lies on no single"
-                 " boundary.\n";
-    die(EXIT_MESH_QUALITY);
+    std::ostringstream at;
+    for (int d = 0; d < NDIMS; ++d) at << (d ? ", " : "") << x[d];
+    die_error(EXIT_MESH_QUALITY, "a collapse before MMG left the mesh folded at (", at.str(),
+              "): a face exposed by a dropped flat/inverted element lies on no single boundary.");
 }
 
 // Rebuild a collapsed mesh's boundary segments to match its surviving elements (nconn, new ids):
@@ -3701,17 +3698,16 @@ void check_mesh_tangle(const char *when, const array_t &coord, const conn_t &con
         if (e >= 0) {
             double m, tol; elem_measure(e, m, tol);
             const auto &cn = connectivity[e];
-            std::cerr << "Error: tangled mesh (" << when << "): element #" << e
-                      << " is folded (signed measure = " << m << ", opposite the mesh's orientation). ";
-            std::cerr << "nodes";
+            std::ostringstream nodes;
             for (int k=0;k<NODES_PER_ELEM;++k) {
-                std::cerr << " (";
-                for (int dd=0; dd<NDIMS; ++dd) std::cerr << coord[cn[k]][dd] << (dd<NDIMS-1?",":"");
-                std::cerr << ")";
+                nodes << " (";
+                for (int dd=0; dd<NDIMS; ++dd) nodes << coord[cn[k]][dd] << (dd<NDIMS-1?",":"");
+                nodes << ")";
             }
-            std::cerr << "\n       The mesh has folded over itself (typically a self-collapsed free "
-                         "surface) and can no longer be repaired by remeshing. Stopping.\n";
-            die(EXIT_MESH_QUALITY);
+            die_error(EXIT_MESH_QUALITY, "tangled mesh (", when, "): element #", e,
+                      " is folded (signed measure = ", m, ", opposite the mesh's orientation). nodes",
+                      nodes.str(), "\n       The mesh has folded over itself (typically a self-collapsed"
+                      " free surface) and can no longer be repaired by remeshing. Stopping.");
         }
     }
 
