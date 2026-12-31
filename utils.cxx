@@ -1,4 +1,3 @@
-#include <csignal>
 #include <cstdlib>
 #include <iostream>
 #ifdef USEMPI
@@ -49,6 +48,7 @@ const char* exit_category(int code)
     case 4: return "mesh generation";
     case 5: return "runtime";
     case 6: return "internal error";
+    case 7: return "stopped early";
     default: return "unknown";
     }
 }

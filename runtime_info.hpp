@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "exit_codes.hpp"
 #include "parameters.hpp"
 
 // Host CPU and OpenMP thread assignment of this process. Integer counts are -1
@@ -110,8 +111,17 @@ void start_manifest(RunManifest& run, const Param& param, const Manifest& manife
 // The stage that runs passed, or had nothing to do; begins the next one, "" after the last.
 void end_stage(RunManifest& run, const char* next);
 void skip_stage(RunManifest& run, const char* next);
-// Appends [runtime.end] after a normal end.
-void write_manifest_end(RunManifest& run, const Param& param,
+// Why a run ended before its limits of steps and model time.
+struct EarlyStop {
+    std::string stopped_by;    // "walltime" or "signal SIGTERM"; empty: it did not
+    ExitCode code = EXIT_OK;   // stays EXIT_OK where the signal itself ends the process
+    std::string message;       // why no restart is possible; empty if one is
+    int restart_frame = -1;    // the frame to restart from, -1 if no restart is possible
+};
+// Ends the record of a run that stopped in the stage that runs, which counts as failed.
+void write_manifest_stop(RunManifest& run, const EarlyStop& stop);
+// Appends [runtime.end] after the time loop.
+void write_manifest_end(RunManifest& run, const Param& param, const EarlyStop& stop,
                         int steps_this_run, int64_t wall_ns, int64_t init_ns,
                         int64_t compute_ns, double peak_rss_gib);
 void report_mesh_info(const Variables& var, const char* tag);

@@ -60,7 +60,8 @@ bool GoSPLDriver::init_python() {
 
     // Py_Initialize() installs Python's SIGINT handler, which only raises
     // KeyboardInterrupt the next time bytecode runs -- never, between coupling
-    // events -- so Ctrl-C was swallowed. Restore the default so it kills the run.
+    // events -- so Ctrl-C would be swallowed. Restore the default; main() then installs its own
+    // handler again (catch_stop_signals()).
     std::signal(SIGINT, SIG_DFL);
 
     // GoSPL prints "--- step done in ..." after every runProcesses() step, which

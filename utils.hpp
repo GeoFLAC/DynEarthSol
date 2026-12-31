@@ -5,6 +5,7 @@
 #include "exit_codes.hpp"
 #include <algorithm>
 #include <cmath>
+#include <csignal>
 #include <functional>
 #include <iostream>
 #include <sstream>
@@ -62,6 +63,10 @@ template <typename... Args>
 // the same branch, or a rank that never gets here leaves the others waiting.
 [[noreturn]] void die_together(ExitCode code, const char* msg = nullptr);
 
+
+// The signals that end a run after a step.
+struct StopSignal { int number; const char* name; };
+constexpr StopSignal stop_signals[] = {{SIGTERM, "SIGTERM"}, {SIGINT, "SIGINT"}, {SIGUSR1, "SIGUSR1"}};
 
 // Holds SIGTERM and SIGINT back from the calling thread, or lets them and those that waited
 // through. A new thread inherits this from the thread that starts it.
