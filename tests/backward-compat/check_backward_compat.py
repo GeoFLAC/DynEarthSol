@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, 'utils'))
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION   # the revisions' one place
+from inspect_run import nonfinite
 SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
 MODEL = 'compat'
 CFG = os.path.join(HERE, 'compat-2d.cfg')
@@ -179,18 +180,11 @@ def main():
     # Every dataset but reference_frame_time, which is infinite without a time interval.
     with h5py.File(new, 'r') as h:
         new_step = int(h['steps'][0])
-        bad = []
-        def check(name, obj):
-            if (isinstance(obj, h5py.Dataset) and obj.dtype.kind == 'f'
-                    and name.split('/')[-1] != 'reference_frame_time'
-                    and not np.all(np.isfinite(obj[()]))):
-                bad.append(name)
-        for group in ('VTKHDF', 'Checkpoint'):
-            h[group].visititems(check)
+        bad = nonfinite(h).keys() - {'reference_frame_time'}
     if new_step != step + 100:
         fail('%s is step %d, not %d' % (new, new_step, step + 100))
     if bad:
-        fail('%s has non-finite values in %s' % (new, ', '.join(bad)))
+        fail('%s has non-finite values in %s' % (new, ', '.join(sorted(bad))))
     print('3. %s restarted from frame %d (step %d) and wrote frame %d, all fields finite'
           % (os.path.basename(exe), last, step, last + 1))
     print('   ' + check_first_frame(old, work, last, is_vtkhdf, args.yielding))
