@@ -873,6 +873,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- In runs with created pores, a remesh no longer leaves an element a trace of
+  a rock that it only touches. Runs with a conservative remap change by
+  round-off ([#276]).
 - A background job that ignores Ctrl-C no longer dies of it after its first mesh
   from MMG ([#280]).
 - A kill or a full disk during the write of a frame no longer leaves a broken
