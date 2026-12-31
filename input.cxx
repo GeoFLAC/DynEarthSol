@@ -13,6 +13,7 @@
 
 #include "options.hpp"
 #include "parameters.hpp"
+#include "input.hpp"
 #include "fields.hpp"
 #include "matprops.hpp"
 #include "binaryio.hpp"
@@ -1918,6 +1919,8 @@ struct CfgText {
     std::vector<CfgLine> body;
 };
 
+std::string section_of(const std::string& key) { return key.substr(0, key.find('.')); }
+
 CfgText split_cfg(const std::string& text)
 {
     CfgText cfg;
@@ -1943,6 +1946,63 @@ CfgText split_cfg(const std::string& text)
         cfg.body.push_back(l);
     }
     return cfg;
+}
+
+// The text of the cfg file with the "--section.key=value" overrides in it, as if the file held them:
+// each takes the line of its key, or a new line at the end of its section, and a comment that says so.
+// The file's grammar checks the values later. Throws opt::ConfigError.
+std::string apply_overrides(const std::string& text, const std::vector<std::string>& overrides,
+                            const opt::Registry& registry)
+{
+    if (overrides.empty()) return text;
+    CfgText cfg = split_cfg(text);
+    std::set<std::string> given;
+    for (const std::string& arg : overrides) {
+        const std::size_t eq = arg.find('=');
+        const std::string key = arg.compare(0, 2, "--") == 0 ? arg.substr(2, eq - 2) : "";
+        if (eq == std::string::npos || !opt::detail::is_option_name(key))
+            throw opt::ConfigError(arg + ": not of the form --section.key=value", false);
+        if (!registry.knows(key))
+            throw opt::ConfigError(arg + ": unrecognised option (a misspelled or retired key)", true);
+        if (!given.insert(key).second)
+            throw opt::ConfigError(arg + ": given more than once", true);
+        const std::string value = opt::detail::trim(arg.substr(eq + 1));
+        if (value.find_first_of("#\n\r") != std::string::npos)
+            throw opt::ConfigError(arg + ": a value cannot hold '#' or a line break", true);
+
+        CfgLine line{"", key, key.substr(key.find('.') + 1), value, "# command line"};
+        const auto set_text = [&] { line.text = line.name + " = " + value + "   " + line.comment; };
+        const auto old = std::find_if(cfg.body.begin(), cfg.body.end(),
+                                      [&](const CfgLine& l) { return l.key == key; });
+        if (old != cfg.body.end()) {
+            line.name = old->name;
+            line.comment += "; was " + old->value + (old->comment.empty() ? "" : " " + old->comment);
+            set_text();
+            *old = line;
+            continue;
+        }
+        set_text();
+        const std::string section = section_of(key);
+        const auto header = [](const CfgLine& l) {
+            const std::string t = opt::detail::trim(l.text);
+            return t.empty() || t[0] != '[' ? "" : opt::detail::trim(t.substr(1, t.find(']') - 1));
+        };
+        auto at = std::find_if(cfg.body.begin(), cfg.body.end(),
+                               [&](const CfgLine& l) { return header(l) == section; });
+        if (at == cfg.body.end()) {
+            if (!cfg.body.empty() && !opt::detail::trim(cfg.body.back().text).empty()) cfg.body.push_back(CfgLine{});
+            at = cfg.body.insert(cfg.body.end(), CfgLine{"[" + section + "]", "", "", "", ""});
+        }
+        // Below the last key of the section, or its header.
+        auto last = at;
+        for (++at; at != cfg.body.end() && header(*at).empty(); ++at)
+            if (!at->key.empty()) last = at;
+        cfg.body.insert(last + 1, line);
+    }
+    std::string result;
+    for (const std::string& line : cfg.top) result += line + "\n";
+    for (const CfgLine& line : cfg.body) result += line.text + "\n";
+    return result;
 }
 
 bool same_item(const std::string& a, const std::string& b)
@@ -1977,8 +2037,6 @@ bool is_restart_key(const std::string& key)
     return key == "sim.is_restarting" || key == "sim.restarting_from_modelname"
         || key == "sim.restarting_from_frame";
 }
-
-std::string section_of(const std::string& key) { return key.substr(0, key.find('.')); }
 
 struct MergedCfg {
     std::string text;
@@ -4542,13 +4600,14 @@ static bool cfg_flag(const std::map<std::string, std::string>& raw, const char *
 }
 
 
-bool input_inherits_frame_cfg(const char* filename)
+bool input_inherits_frame_cfg(const CommandLine& arguments)
 {
     opt::Registry cfg;
     Param p;
     declare_parameters(cfg, p);
     try {
-        std::istringstream lines(opt::Registry::load_file(filename));
+        std::istringstream lines(apply_overrides(opt::Registry::load_file(arguments.filename.c_str()),
+                                                 arguments.overrides, cfg));
         return cfg_flag(cfg.scan_lines(lines), "sim.is_inheriting_frame_cfg");
     }
     catch (const std::exception&) {
@@ -4557,16 +4616,15 @@ bool input_inherits_frame_cfg(const char* filename)
 }
 
 
-void get_input_parameters(const char* filename, Param& p, RunRecords& records, bool reads_frames,
+void get_input_parameters(const CommandLine& arguments, Param& p, RunRecords& records, bool reads_frames,
                           const std::function<std::string(const std::string&)>& share)
 {
     opt::Registry cfg;
 
     declare_parameters(cfg, p);
     // print help message
-    if (std::strncmp(filename, "-h", 3) == 0 ||
-        std::strncmp(filename, "--help", 7) == 0) {
-        std::cout << "Config file options:\n" << cfg.help();
+    if (arguments.filename == "-h" || arguments.filename == "--help") {
+        std::cout << "Config file options, also taken as --section.key=value after the file name:\n" << cfg.help();
         const char* exe =
 #ifdef THREED
             "dynearthsol3d"
@@ -4596,12 +4654,15 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
         // failures, and --help is a successful run with nothing to diagnose.
         std::exit(EXIT_OK);
     }
-    if (std::strcmp(filename, "--list-fields") == 0) {
+    if (arguments.filename == "--list-fields") {
         print_field_table(std::cout);
         std::exit(EXIT_OK);
     }
     records.defaults = cfg.defaults_text();
-    const std::string input = read_config(filename, "", [&] { return opt::Registry::load_file(filename); });
+    const std::string filename = arguments.filename + (arguments.overrides.empty() ? "" : " with the command line");
+    const std::string input = read_config(filename, "", [&] {
+        return apply_overrides(opt::Registry::load_file(arguments.filename.c_str()), arguments.overrides, cfg);
+    });
     const auto raw = read_config(filename, "", [&] {
         std::istringstream lines(input);
         return cfg.scan_lines(lines);
@@ -4637,7 +4698,7 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
         else
             merged = share("");   // rank 0 sends it once it parsed and validated it, below
         read_config("the cfg of " + raw.at("sim.restarting_from_modelname") + ":"
-                    + raw.at("sim.restarting_from_frame") + " merged with " + std::string(filename),
+                    + raw.at("sim.restarting_from_frame") + " merged with " + filename,
                     "Restore the stored cfg with utils/recreate_cfg.py, edit it, and restart with it.",
                     [&] { cfg.read_text(merged); });
         records.cfg = merged;

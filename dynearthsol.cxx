@@ -1750,8 +1750,19 @@ int main(int argc, const char* argv[])
     //
     // read command line
     //
-    if (argc != 2) {
-        std::cout << "Usage: " << argv[0] << " config_file\n";
+    CommandLine arguments;
+    int files = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const bool mode = arg == "-h" || arg == "--help" || arg == "--list-fields";
+        if (arg[0] == '-' && !mode) arguments.overrides.push_back(arg);
+        else {
+            arguments.filename = arg;
+            ++files;
+        }
+    }
+    if (files != 1) {
+        std::cout << "Usage: " << argv[0] << " config_file [--section.key=value ...]\n";
         std::cout << "       " << argv[0] << " -h or --help\n";
         std::cout << "       " << argv[0] << " --list-fields\n";
         return -1;
@@ -1771,7 +1782,7 @@ int main(int argc, const char* argv[])
     // An inheriting restart starts MPI first: rank 0 alone reads the frame
     // and sends the merged cfg to the others.
     std::optional<MpiSimulation> mpi;
-    if (input_inherits_frame_cfg(argv[1])) mpi.emplace(param);
+    if (input_inherits_frame_cfg(arguments)) mpi.emplace(param);
     const bool reads_frames = mpi ? mpi->is_root() : mpi_launcher_rank() == 0;
     std::streambuf* cout_buffer = std::cout.rdbuf();
     std::streambuf* cerr_buffer = std::cerr.rdbuf();
@@ -1779,7 +1790,7 @@ int main(int argc, const char* argv[])
         std::cout.rdbuf(nullptr);
         std::cerr.rdbuf(nullptr);
     }
-    get_input_parameters(argv[1], param, records, reads_frames,
+    get_input_parameters(arguments, param, records, reads_frames,
                          mpi ? [&](const std::string& text) { return mpi->share_text(text); }
                              : std::function<std::string(const std::string&)>());
     std::cout.rdbuf(cout_buffer);
@@ -1789,7 +1800,7 @@ int main(int argc, const char* argv[])
     if (!mpi) mpi.emplace(param);
     if (!mpi->is_root()) return mpi->worker_loop();
 #else
-    get_input_parameters(argv[1], param, records);
+    get_input_parameters(arguments, param, records);
 #endif
     RunManifest run_manifest;   // outside the try block: the catch below ends in die(), which writes to it
     try {

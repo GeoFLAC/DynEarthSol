@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Check the --section.key=value arguments, which replace keys of the cfg file.
+
+    check_command_line.py EXE OUT
+    check_command_line.py EXE OUT --mpi MPI_EXE --launcher 'mpiexec ...'   (EXE unused)
+
+- A run with overrides (a number, a negative number, a list, a string with spaces, a bool; keys that
+  the file sets, keys and a section that it does not) writes the same fields as a run whose file
+  holds these values. The order of the arguments does not matter.
+  The file can also hold its keys as section.key at its top, or end its lines as Windows does.
+- The stored cfg is the file with the changed lines marked "# command line", and a run of what
+  utils/recreate_cfg.py restores writes the same fields again. Without overrides it is the file.
+- An override wins over the file, and the file over the cfg that a restart inherits. The restart
+  itself can be asked for on the command line.
+- A refused override names itself and stops the run before it writes a file, with exit 11 for a
+  wrong key or value and 10 for an argument in another form.
+- With --mpi, on 2 ranks: the same fields as with the values in the file, also when an override
+  makes the restart inherit its cfg, and one message for a refused override.
+"""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+
+import h5py
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from des_test_utils import fields, physical_differences, read_config, write_config
+
+RECREATE = HERE.parents[1]/'utils'/'recreate_cfg.py'
+CONFIG, CONFIG_VALUE = 10, 11
+
+
+def base():
+    cfg = read_config(HERE/'pt_hydrostatic_equilibrium.cfg')
+    cfg['sim'].update(modelname='run', max_steps='2', output_step_interval='1')
+    return cfg
+
+
+def run(command, folder, *arguments):
+    folder.mkdir(parents=True, exist_ok=True)
+    return subprocess.run([*command, *arguments], cwd=folder, env=dict(os.environ, OMP_NUM_THREADS='1'),
+                          text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+
+
+def completed(command, folder, *arguments):
+    result = run(command, folder, *arguments)
+    assert result.returncode == 0, (arguments, result.returncode, result.stdout[-2000:])
+    return result
+
+
+def stored_cfg(frame):
+    with h5py.File(frame, 'r') as f:
+        return bytes(f['provenance/cfg'][()]).decode()
+
+
+def assert_same_frames(a, b, count, what):
+    for n in range(count):
+        different = physical_differences(fields(f'{a}.save.{n:06d}'), fields(f'{b}.save.{n:06d}'))
+        assert not different, (what, n, different[:8])
+
+
+# section, key, value; the last section is not in the file
+CHANGES = (('sim', 'max_steps', '3'), ('mat', 'rho0', '[3100]'), ('bc', 'vbc_val_z1', '-1e-12'),
+           ('control', 'has_moving_mesh', 'no'), ('sim', 'modelname', 'a run'),
+           ('debug', 'dt', 'yes'))
+
+
+def check_same_as_file(command, out):
+    folder = out/'values'
+    folder.mkdir(parents=True)
+    write_config(folder/'run.cfg', base())
+    edited = base()
+    for section, key, value in CHANGES:
+        if not edited.has_section(section):
+            edited.add_section(section)
+        edited[section][key] = value
+    edited['sim']['modelname'] = 'file'
+    write_config(folder/'file.cfg', edited)
+    overrides = [f'--{s}.{k}={v}' for s, k, v in CHANGES]
+    completed(command, folder, 'file.cfg')
+    completed(command, folder, *overrides[:3], 'run.cfg', *overrides[3:])
+    assert_same_frames(folder/'file', folder/'a run', 4, 'overrides')
+
+    # Each key with its section in its name, and the line ends of Windows.
+    cfg = base()
+    lines = [f'{s}.{k} = {v}' for s in cfg.sections() for k, v in cfg[s].items()]
+    (folder/'dotted.cfg').write_bytes('\r\n'.join(lines).encode())
+    completed(command, folder, 'dotted.cfg', *overrides, '--sim.output_step_interval=1')
+    assert_same_frames(folder/'file', folder/'a run', 4, 'dotted keys')
+    completed(command, folder, 'run.cfg', *overrides)       # for check_stored()
+    print('overrides give the frames of a file with the same values')
+    return folder
+
+
+def check_stored(command, folder):
+    text, stored = (folder/'run.cfg').read_text(), stored_cfg(folder/'a run.save.000000.vtkhdf')
+    lines = stored.splitlines()
+    assert [l for l in lines if '# command line' not in l and l != '[debug]'] == \
+        [l for l in text.splitlines() if not l.startswith(tuple(f'{k} = ' for _, k, _ in CHANGES))], stored
+    assert 'max_steps = 3   # command line; was 2' in lines and 'dt = yes   # command line' in lines, stored
+    restored = subprocess.run([sys.executable, str(RECREATE), str(folder/'a run.save.000000.vtkhdf')],
+                              cwd=folder, text=True, stdout=subprocess.PIPE, check=True).stdout
+    (folder/'again.cfg').write_text(restored)
+    completed(command, folder, 'again.cfg', '--sim.modelname=again')
+    assert_same_frames(folder/'file', folder/'again', 4, 'restored cfg')
+    completed(command, folder, 'run.cfg')
+    assert stored_cfg(folder/'run.save.000000.vtkhdf') == text
+    print('the stored cfg marks the overrides and repeats the run')
+
+
+def check_precedence(command, out):
+    folder = out/'restart'
+    folder.mkdir(parents=True)
+    write_config(folder/'run.cfg', base())
+    completed(command, folder, 'run.cfg')
+    (folder/'leg.cfg').write_text('[sim]\nis_restarting = yes\nrestarting_from_modelname = run\n'
+                                  'restarting_from_frame = 1\nmodelname = leg\nmax_steps = 3\n')
+    log = completed(command, folder, 'leg.cfg', '--sim.is_inheriting_frame_cfg=yes', '--sim.max_steps=4').stdout
+    assert log.count('[restart][cfg] sim.max_steps = 4  (was 2)') == 1, log[-3000:]
+    stored = stored_cfg(folder/'leg.save.000001.vtkhdf')
+    assert '# max_steps was 2 in run:1\nmax_steps = 4   # command line; was 3\n' in stored, stored
+    write_config(folder/'whole.cfg', base())
+    completed(command, folder, 'whole.cfg', '--sim.modelname=whole', '--sim.max_steps=4')
+    for n in (2, 3, 4):
+        different = physical_differences(fields(folder/f'leg.save.{n:06d}'), fields(folder/f'whole.save.{n:06d}'))
+        assert not different, (n, different[:8])
+    print('command line > file > inherited cfg')
+
+
+def check_refused(command, out):
+    folder = out/'refused'
+    folder.mkdir(parents=True)
+    write_config(folder/'run.cfg', base())
+    for arguments, code, message in (
+            (['--sim.max_step=5'], CONFIG_VALUE, "--sim.max_step=5: unrecognised option"),
+            (['--sim.max_steps=5', '--sim.max_steps=5'], CONFIG_VALUE, '--sim.max_steps=5: given more than once'),
+            (['--sim.max_steps=5 # five'], CONFIG_VALUE, "cannot hold '#'"),
+            (['--sim.max_steps=5\nmax_time_in_yr=1'], CONFIG_VALUE, 'or a line break'),
+            (['--sim.max_steps=five'], CONFIG_VALUE, '--max_steps: not a decimal integer'),
+            (['--mat.rho0=3000'], CONFIG_VALUE, 'must be a list'),
+            (['--sim.max_steps'], CONFIG, '--sim.max_steps: not of the form --section.key=value'),
+            (['--max_steps=5'], CONFIG, '--max_steps=5: not of the form'),
+            (['-n=5'], CONFIG, '-n=5: not of the form')):
+        result = run(command, folder, 'run.cfg', *arguments)
+        assert result.stdout.count(message) == 1, (arguments, result.stdout[-2000:])
+        assert result.returncode == code, (arguments, result.returncode)
+        assert sorted(p.name for p in folder.iterdir()) == ['run.cfg'], arguments
+    for arguments in ([], ['run.cfg', 'run.cfg'], ['--sim.max_steps=5'], ['run.cfg', '--sim.max_steps', '5']):
+        result = run(command, folder, *arguments)
+        assert result.returncode != 0 and 'Usage: ' in result.stdout, (arguments, result.stdout[-2000:])
+    print('refused arguments name themselves and leave no file')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('exe', type=Path)
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--mpi', type=Path)
+    parser.add_argument('--launcher', default='mpiexec')
+    args = parser.parse_args()
+    out = args.out.resolve()
+    command = [str(args.exe.resolve())]
+    if args.mpi:
+        command = [*shlex.split(args.launcher), '-n', '2', str(args.mpi.resolve())]
+    folder = check_same_as_file(command, out)
+    check_stored(command, folder)
+    check_precedence(command, out)
+    check_refused(command, out)
