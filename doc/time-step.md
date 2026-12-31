@@ -21,7 +21,7 @@ performs, in this order:
    2.8), and the next time step where it is chosen every step (section 2.1.3). On a fixed mesh,
    only the nodal masses, where the pores, the temperature or the velocity scale changes them,
    and that time step. On a moving mesh, the reference volume of the drift penalty then relaxes in
-   viscous rock, and the nodal averages of the drift are renewed (section 2.2.3);
+   viscous rock, the nodal averages of the drift are renewed (section 2.2.3);
 6. the objective rotation of stress and strain, for rheologies with an elastic part
    (section 2.3.6);
 7. monitor and frame output;
@@ -301,7 +301,8 @@ negative (`volume_drift_stress()`). This follows the stabilization of nodally av
 and Solberg (2006), a small elastic stiffness on the strain of the element less its nodal average, here on
 the volumetric part only. As in the subzonal pressures of Caramana and Shashkov (1998), the stress comes
 from volumes and not from a sum of strain increments, so it does not gather their errors. The stored
-stress does not change, so no constitutive law sees the penalty. A uniform change of
+stress does not change, so no constitutive law sees the penalty. With `volume-drift` in
+`sim.derived_fields` a frame holds it as `volume drift stress`, positive in tension. A uniform change of
 volume gives no drift; a real change that differs between neighbors does, and meets the same soft penalty.
 
 Two needs pull against each other, and each part of (8b) serves one. In strong rock that dilates, the

@@ -538,7 +538,9 @@ constexpr int slow_updates_interval = 10;
  F("conductive heat flux",                            computed(FRAME),                           param.sim.derived_fields & derived_heat_flux,  "heat flux") \
  F("Darcy flux",                                      computed(FRAME),                           param.sim.derived_fields & derived_darcy_flux, "darcy flux") \
  F("reference pressure",                              computed(FRAME),                           param.sim.derived_fields & derived_reference_pressure, \
-                                                                                                                                                "reference pressure")
+                                                                                                                                                "reference pressure") \
+ F("volume drift",                                    computed(FRAME),                           (param.sim.derived_fields & derived_volume_drift) && var.volume_ref, \
+                                                                                                                                                "volume drift, volume drift stress")
 
 // The members of Variables and SurfaceInfo, but for the ones only some builds have.
 #define MEMBER_FIELDS(F) \

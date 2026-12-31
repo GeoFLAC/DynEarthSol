@@ -151,7 +151,8 @@ enum DerivedField : unsigned {
     derived_principal_stress = 8,
     derived_heat_flux = 16,
     derived_darcy_flux = 32,
-    derived_reference_pressure = 64
+    derived_reference_pressure = 64,
+    derived_volume_drift = 128
 };
 
 struct Sim {

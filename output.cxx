@@ -320,6 +320,15 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
         update_ref_pressure_e(param, var, ref);
         bin.write_cell_array(ref, "reference pressure");
     }
+    if ((selected & derived_volume_drift) && var.volume_ref) {
+        double_vec drift(var.nelem), penalty(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) {
+            drift[e] = volume_drift(var, e);
+            penalty[e] = volume_drift_stress(var, e);
+        }
+        bin.write_cell_array(drift, "volume drift");
+        bin.write_cell_array(penalty, "volume drift stress");
+    }
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
