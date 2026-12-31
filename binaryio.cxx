@@ -91,10 +91,8 @@ void rename_to_old_backup(const char *filename) {
 
 HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
                        const bool rename_if_exists)
-    : file_name(filename), compression_level(hdf5_compression_level)
+    : file_name(filename), backs_up(rename_if_exists), compression_level(hdf5_compression_level)
 {
-    if (rename_if_exists) rename_to_old_backup(filename);
-
     hid_t fapl_id = H5Pcreate(H5P_FILE_ACCESS);
     // Locking off (use_file_locking = false) so ParaView can read a frame while the run
     // still holds it; ignore_when_disabled = true tolerates builds that already disabled
@@ -103,11 +101,11 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
 #if H5_VERSION_GE(1, 10, 7)
     H5Pset_file_locking(fapl_id, false, true);
 #endif
-    file_id = H5Fcreate(filename, H5F_ACC_TRUNC, H5P_DEFAULT, fapl_id);
+    file_id = H5Fcreate(part_name().c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, fapl_id);
     H5Pclose(fapl_id);
 
     if (file_id < 0) {
-        die_error(EXIT_IO_OPEN, "H5Fcreate failed: ", filename);
+        die_error(EXIT_IO_OPEN, "H5Fcreate failed: ", part_name());
     }
 
     write_header();
@@ -127,7 +125,8 @@ HDF5Output::HDF5Output(const char *filename, const int hdf5_compression_level,
 
 HDF5Output::~HDF5Output()
 {
-    close();
+    // Open only if an exception ends the write: the file keeps its .part name.
+    if (file_id >= 0) H5Fclose(file_id);
 }
 
 void HDF5Output::close()
@@ -139,6 +138,13 @@ void HDF5Output::close()
         if (H5Fclose(file_id) < 0 || !flushed) die_writing(file_name);
         file_id = -1;
     }
+}
+
+void HDF5Output::publish()
+{
+    if (backs_up) rename_to_old_backup(file_name.c_str());
+    if (std::rename(part_name().c_str(), file_name.c_str()) != 0)
+        die_error(EXIT_IO_RW, "cannot rename '", part_name(), "' to '", file_name, "'.");
 }
 
 // Write data to the new dataset at path and close it: HDF5 can hold data back until the close.

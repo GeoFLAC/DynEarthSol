@@ -2089,7 +2089,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         // dt. The error frame gathers every field to rank zero, and die() stops the workers.
         if (dt <= 0) {
             var.output->write_exact_error(var);
-            die(EXIT_RUNTIME_NAN);
+            die_printed(EXIT_RUNTIME_NAN, "NaN velocity or dt <= 0 on the MPI ranks");
         }
         return dt;
     }
@@ -2414,15 +2414,15 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     // universal net: compute_dt runs every slow_updates_interval steps, so a NaN that
     // reaches the markers first exits EXIT_RUNTIME_LOOKUP instead.
     if (nan_elem_count > 0) {
-        if (mpi_reports(var))
-            std::cerr << "Error: NaN velocity in " << nan_elem_count
-                      << " elements at step " << var.steps
-                      << " -- stopping before writing further frames.\n";
+        std::ostringstream msg;
+        msg << "NaN velocity in " << nan_elem_count << " elements at step " << var.steps
+            << " -- stopping before writing further frames.";
+        if (mpi_reports(var)) std::cerr << "Error: " << msg.str() << '\n';
         if (in_op) return 0;
         // write_exact_error() runs check_nan(), which dies on any NaN it finds in vel;
-        // the die() below still covers an element mean gone NaN from Inf - Inf.
+        // the stop below still covers an element mean gone NaN from Inf - Inf.
         if (var.output) var.output->write_exact_error(var);
-        die(EXIT_RUNTIME_NAN);
+        die_printed(EXIT_RUNTIME_NAN, msg.str());
     }
 
     global_max_vem = std::max(global_max_vem, var.max_vbc_val);
@@ -2532,15 +2532,15 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
                       << " sec, diffusion intervals = " << 2*hydro_bound*dt << "\n";
     }
     if (dt <= 0) {
-        if (mpi_reports(var))
-            std::cerr << "Error: dt <= 0!  " << dt_maxwell << " " << dt_rsf
-                      << " " << dt_diffusion
-                      << " " << dt_hydro_global << " " << dt_advection << " " << dt_elastic
-                      << ", hydraulic wave limit = " << dt_hydro_wave
-                      << " sec, surface diffusion limit = " << dt_surface << " sec\n";
+        std::ostringstream msg;
+        msg << "dt <= 0!  " << dt_maxwell << " " << dt_rsf << " " << dt_diffusion
+            << " " << dt_hydro_global << " " << dt_advection << " " << dt_elastic
+            << ", hydraulic wave limit = " << dt_hydro_wave
+            << " sec, surface diffusion limit = " << dt_surface << " sec";
+        if (mpi_reports(var)) std::cerr << "Error: " << msg.str() << '\n';
         if (in_op) return dt;
         if (var.output) var.output->write_exact_error(var);
-        die(EXIT_RUNTIME_NAN);
+        die_printed(EXIT_RUNTIME_NAN, msg.str());
     }
     
     if (schedule_local)
