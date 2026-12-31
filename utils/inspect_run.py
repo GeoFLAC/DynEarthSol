@@ -1,0 +1,262 @@
+#!/usr/bin/env python
+'''Say how a run ended or how far it is, whether its last frame is sound, and where to restart it.
+
+Reads <modelname>.manifest, .info and the frames, and changes nothing. The exit code is 0 when the
+inspection worked, whatever the state of the run, and 1 when no run has that name.
+doc/provenance.md describes the fields of the --json line.
+
+Usage: python utils/inspect_run.py <modelname> [--json]
+       <modelname> may include a directory prefix, no extension.
+'''
+import argparse
+from datetime import datetime
+import glob
+import json
+import math
+import os
+import sys
+import time
+
+# A run on some network file systems cannot lock its files.
+os.environ['HDF5_USE_FILE_LOCKING'] = 'FALSE'
+
+import h5py
+import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from Dynearthsol import YEAR2SEC, frames_on_disk, manifest_records, marker_filename
+from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION
+
+TIMES = ('init', 'compute', 'remesh', 'output', 'phase_change', 'surface')
+
+
+def number(text):
+    '''A value of the manifest as a number, if it is one.'''
+    for kind in (int, float):
+        try:
+            return kind(text)
+        except ValueError:
+            pass
+    return text
+
+
+def run_state(end):
+    if end is None:
+        return 'no end record'
+    if end['stopped_by'] == 'error':
+        return 'failed'
+    return 'finished' if end['stopped_by'] in ('max_steps', 'max_time_in_yr') else 'stopped'
+
+
+def first_start(records):
+    '''When the run of the last record began, before its restarts under the same name; None if the
+    manifest does not reach back to it.'''
+    for record in reversed(records):
+        run = record['runtime.model']
+        if run['restarting'] != 'yes' or \
+                os.path.normpath(run['restart_from_model']) != os.path.normpath(run['modelname']):
+            return instant(run['start_time'])
+    return None
+
+
+def instant(text):
+    '''A time of DES, such as 2026-09-26T18:53:59-05:00 CDT; None for "unknown".'''
+    return None if text == 'unknown' else datetime.fromisoformat(text.split()[0])
+
+
+def read_info(model):
+    '''The rows of .info, oldest first; without the last one if its write is not complete.'''
+    if not os.path.isfile(model + '.info'):
+        return []
+    with open(model + '.info') as f:
+        rows = [line.split() for line in f if line.endswith('\n')]
+    return [dict(frame=int(r[0]), step=int(r[1]), time_yr=float(r[2]) / YEAR2SEC, dt_sec=float(r[3]),
+                 walltime_sec=float(r[4]), nnode=int(r[5]), nelem=int(r[6])) for r in rows]
+
+
+def is_of_earlier_run(path, start):
+    '''Whether the frame was written before the run began. A fresh run keeps the .info and the frames
+    of an earlier run of its name until it writes its first frame.'''
+    try:
+        with h5py.File(path, 'r') as f:
+            written = instant(f['provenance'].attrs.get('write_time', 'unknown') if 'provenance' in f else 'unknown')
+    except OSError:
+        return False
+    return written is not None and written < start
+
+
+def nonfinite(f):
+    '''{dataset: count of NaN and Inf} of a frame or marker file, for those that hold any.'''
+    counts = {}
+    for name, data in f.items():
+        if isinstance(data, h5py.Dataset) and data.dtype.kind == 'f':
+            bad = int(np.count_nonzero(~np.isfinite(data[...])))
+            if bad:
+                counts[name] = bad
+    return counts
+
+
+def field_ranges(f):
+    '''{field: its finite extrema over all components} of the nodal and element fields of a frame.'''
+    ranges = {}
+    for group in ('PointData', 'CellData'):
+        for name in f['VTKHDF/grid/' + group]:
+            values = f[name][...]
+            values = values[np.isfinite(values)]
+            if values.size:
+                ranges[name] = dict(min=values.min().item(), max=values.max().item())
+    return ranges
+
+
+def describe_frame(frame, path):
+    try:
+        with h5py.File(path, 'r') as f:
+            ranges = field_ranges(f)
+            return dict(frame=frame, step=int(f['steps'][0]), nonfinite=nonfinite(f),
+                        min_mesh_quality=ranges.get('mesh quality', {}).get('min'), fields=ranges)
+    except OSError as e:
+        return dict(frame=frame, error=str(e))
+
+
+def conversion(layout, revision):
+    '''Whether a restart of this version needs utils/convert_checkpoint.py for the frame, as
+    check_restart_revision() in dynearthsol.cxx decides.'''
+    if layout == PAIR_REVISION:
+        return 'needed'
+    if revision > RESTART_REVISION:
+        return 'written by a later build'
+    if revision == RESTART_REVISION:
+        return 'not needed'
+    return 'maybe needed' if revision >= 1 else 'needed'    # maybe: it depends on the cfg
+
+
+def restart_from(model, frame, path):
+    '''What a restart needs to know about the frame; None if none can read it, or if it holds NaN.'''
+    try:
+        with h5py.File(path, 'r') as f:
+            layout, revision = int(f.attrs['revision']), int(f.attrs.get('restart_revision', 0))
+            has_markers = 'markerset.nmarkers' in f
+            if layout == PAIR_REVISION:
+                readable = has_markers and os.path.isfile('%s.chkpt.%06d.vtkhdf' % (model, frame))
+            else:
+                # The frame of a fatal error holds no segments.
+                readable = layout == FILE_REVISION and 'segment' in f and \
+                    (has_markers or is_marker_file(marker_filename(model, frame), f))
+            if not readable or nonfinite(f):
+                return None
+    except OSError:
+        return None
+    return dict(frame=frame, restart_revision=revision, convert=conversion(layout, revision))
+
+
+def is_marker_file(path, f):
+    '''Whether path holds the markers of the open frame f, all of them finite.'''
+    if not os.path.isfile(path):
+        return False
+    with h5py.File(path, 'r') as marker:
+        return marker['frame id'][0] == f['frame id'][0] and not nonfinite(marker)
+
+
+def inspect(model):
+    '''The report on a run, None if no run has that name.'''
+    records = manifest_records(model)
+    info = read_info(model)
+    on_disk = frames_on_disk(model)
+    if not records and not on_disk:
+        return None
+    # .info lists the frames of the run; later ones on disk are of an earlier run of its name.
+    listed = {row['frame'] for row in info}
+    frames = [(frame, path) for frame, path in on_disk if not info or frame in listed]
+    start = first_start(records)
+    has_earlier = bool(start and frames and is_of_earlier_run(frames[-1][1], start))
+    if has_earlier:
+        info, frames = [], []
+
+    record = records[-1] if records else {}
+    stages = [(name, result) for name, result in record.get('runtime.stages', {}).items()
+              if not name.endswith('_time_sec')]
+    end = record.get('runtime.end')
+    end = {key: number(value) for key, value in end.items()} if end else None
+    parts = sorted(glob.glob(glob.escape(model) + '.*.part'))
+    newest = max(os.path.getmtime(path) for path in
+                 [model + '.manifest', model + '.info'] + [path for _, path in on_disk[-1:]] + parts
+                 if os.path.exists(path))
+    shares = None
+    if end and end.get('wall_time_sec') and 'compute_time_sec' in end:
+        shares = {name: end[name + '_time_sec'] / end['wall_time_sec'] for name in TIMES if name + '_time_sec' in end}
+    median_dt = np.median([row['dt_sec'] for row in info]).item() if info else 0
+    restarts = (restart_from(model, frame, path) for frame, path in reversed(frames))
+    return dict(
+        model=model,
+        state=run_state(end) if records else 'no manifest',
+        last_stage=stages[-1][0] if stages else None,
+        stages=dict(stages),
+        runner=record.get('runtime.host', {}).get('runner'),
+        pid=number(record.get('runtime.model', {}).get('pid', '')) or None,
+        newest_file_age_sec=round(time.time() - newest, 1),
+        end=end,
+        time_shares=shares,
+        info=info[-1] if info else None,
+        dt_over_median=info[-1]['dt_sec'] / median_dt if median_dt else None,
+        frame=describe_frame(*frames[-1]) if frames else None,
+        restart=next((r for r in restarts if r), None),
+        has_files_of_earlier_run=has_earlier,
+        part_files=[os.path.basename(path) for path in parts])
+
+
+def without_nan(value):
+    '''The value with null for each NaN and Inf, which JSON does not have.'''
+    if isinstance(value, dict):
+        return {key: without_nan(item) for key, item in value.items()}
+    return None if isinstance(value, float) and not math.isfinite(value) else value
+
+
+def as_text(report):
+    end, info, frame, restart = (report[key] for key in ('end', 'info', 'frame', 'restart'))
+    lines = ['%s: %s' % (report['model'], report['state'])]
+    if report['stages']:
+        lines.append('stages:   ' + ', '.join('%s %s' % stage for stage in report['stages'].items()))
+    if end:
+        lines.append('end:      %s at %s' % (end['stopped_by'], end['end_time'])
+                     + (', exit code %s' % end['exit_code'] if 'exit_code' in end else ''))
+        if 'message' in end:
+            lines.append('message:  %s' % end['message'])
+    else:
+        lines.append('activity: newest file %.0f s old' % report['newest_file_age_sec']
+                     + ('; process %(pid)s of %(runner)s' % report if report['pid'] else ''))
+    if report['time_shares']:
+        lines.append('time:     ' + ', '.join('%s %.0f%%' % (name, 100 * share)
+                                               for name, share in report['time_shares'].items()))
+    if info:
+        lines.append('progress: frame %(frame)d, step %(step)d, %(time_yr).6g yr, dt %(dt_sec).4g s' % info
+                     + (' (%.3g of the median)' % report['dt_over_median']
+                        if report['dt_over_median'] is not None else ''))
+    if frame:
+        lines.append('frame %d:  ' % frame['frame'] + (
+            'cannot be read: ' + frame['error'] if 'error' in frame else
+            'NaN or Inf in ' + ', '.join('%s (%d)' % item for item in frame['nonfinite'].items())
+            if frame['nonfinite'] else 'no NaN or Inf')
+            + (', lowest mesh quality %.3g' % frame['min_mesh_quality']
+               if frame.get('min_mesh_quality') is not None else ''))
+    if report['has_files_of_earlier_run']:
+        lines.append('frames:   none yet; those of this name are of an earlier run')
+    lines.append('restart:  from frame %(frame)d, utils/convert_checkpoint.py: %(convert)s' % restart if restart
+                 else 'restart:  no frame to restart from')
+    if report['part_files']:
+        lines.append('partial:  ' + ', '.join(report['part_files']))
+    return '\n'.join(lines)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument('modelname', help='model output path prefix, no extension')
+    p.add_argument('--json', action='store_true', help='print one line of JSON')
+    args = p.parse_args()
+    report = inspect(args.modelname)
+    if report is None:
+        sys.exit('Error: no run %s: neither a .manifest nor a .save.NNNNNN.vtkhdf frame' % args.modelname)
+    print(json.dumps(without_nan(report), allow_nan=False) if args.json else as_text(report))
+
+
+if __name__ == '__main__':
+    main()

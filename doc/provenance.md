@@ -210,6 +210,38 @@ fi
 exit $code
 ```
 
+### The state of a run in one line
+
+`utils/inspect_run.py` (NumPy and h5py) reads the manifest, `.info` and the frames of a run, also while
+it runs, and changes nothing. `--json` prints one line of JSON for a script, no option a short text:
+
+```bash
+python utils/inspect_run.py result --json | jq -r '.state, .restart.frame'
+```
+
+| Field | What it says |
+|---|---|
+| `state` | `finished`, `stopped` (a signal or `sim.max_walltime`), `failed`, `no end record` (killed, crashed or still running) or `no manifest` |
+| `last_stage`, `stages` | the checklist of `[runtime.stages]`, without the times |
+| `runner`, `pid`, `newest_file_age_sec` | where to look whether a run without an end record still exists, and how long ago it wrote a file |
+| `end` | `[runtime.end]`, numbers as numbers |
+| `time_shares` | each time of the summary over `wall_time` |
+| `info` | the last row of `.info`: `frame`, `step`, `time_yr`, `dt_sec`, `walltime_sec`, `nnode`, `nelem` |
+| `dt_over_median` | the last `dt` over the median of the `dt` column of `.info`. A small value can mean a collapsing time step; the tool does not judge it. `null` if the median is 0 |
+| `frame` | the last frame: `nonfinite` counts the NaN and Inf of each dataset that holds any, `fields` gives the finite `min` and `max` of each field, `min_mesh_quality` the worst element |
+| `restart` | the last frame that holds all the data of a restart and no NaN or Inf, its `restart_revision`, and `convert`: whether it needs `utils/convert_checkpoint.py` (`maybe needed`: it depends on the cfg, and DES says so) |
+| `has_files_of_earlier_run` | the frames of this name are of an earlier run, and this one has none yet |
+| `part_files` | frames whose write did not end |
+
+* A field without a value is `null`, and so is a NaN.
+* The exit code is 0 when the inspection worked, whatever the state of the run, and 1 when no run has
+  that name.
+* `restart` reads the frame only. After exit code 71, `end.message` says why the cfg as it is cannot
+  restart.
+* A restart under a new name that ends before its first frame has no frame of its own, so `restart` is
+  `null`: start the same restart again.
+* An old des-binary run is not read.
+
 ### Which executable wrote it
 
 A manifest describes the executable that *wrote* it. To see whether that executable was rebuilt
