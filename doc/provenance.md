@@ -226,13 +226,14 @@ python utils/inspect_run.py result --json | jq -r '.state, .restart.frame'
 | `runner`, `pid`, `newest_file_age_sec` | where to look whether a run without an end record still exists, and how long ago it wrote a file |
 | `end` | `[runtime.end]`, numbers as numbers |
 | `time_shares` | each time of the summary over `wall_time` |
-| `info` | the last row of `.info`: `frame`, `step`, `time_yr`, `dt_sec`, `walltime_sec`, `nnode`, `nelem` |
-| `dt_over_median` | the last `dt` over the median of the `dt` column of `.info`. A small value can mean a collapsing time step; the tool does not judge it. `null` if the median is 0 |
-| `frame` | the last frame: `nonfinite` counts the NaN and Inf of each dataset that holds any, `fields` gives the finite `min` and `max` of each field, `min_mesh_quality` the worst element. Only `error` if the file cannot be read or lacks a value that it should hold |
+| `dt_over_median` | the last `dt` over the median of all frames of the run. A small value can mean a collapsing time step; the tool does not judge it. `null` if the median is 0 |
+| `frame` | the last frame: its number, `step`, `time_yr`, `dt_sec`, `walltime_sec`, `nnode` and `nelem`; `nonfinite` counts the NaN and Inf of each dataset that holds any, `fields` gives the finite `min` and `max` of each field, `min_mesh_quality` the worst element. Only `error` if the file cannot be read or lacks a value that it should hold |
 | `restart` | the last frame that holds the values that every restart reads, its markers and no NaN or Inf, its `restart_revision`, and `convert`: whether it needs `utils/convert_checkpoint.py` (`maybe needed`: it depends on the cfg, and DES says so) |
 | `has_files_of_earlier_run` | the frames of this name are of an earlier run, and this one has none yet |
 | `part_files` | frames whose write did not end |
 
+* `.info` only tells which frames belong to the run; without it, all of this name count. Every value
+  comes from the frames.
 * A field without a value is `null`, and so is a NaN.
 * The exit code is 0 when the inspection worked, whatever the state of the run, and 1 when no run has
   that name.

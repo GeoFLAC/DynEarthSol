@@ -24,7 +24,7 @@ import h5py
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from Dynearthsol import YEAR2SEC, frames_on_disk, manifest_records, marker_filename
+from Dynearthsol import frames_on_disk, manifest_records, marker_filename
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION
 
 # The single values that every restart reads, as restart() in dynearthsol.cxx does: those of every
@@ -71,14 +71,13 @@ def instant(text):
     return None if text == 'unknown' else datetime.fromisoformat(text.split()[0])
 
 
-def read_info(model):
-    '''The rows of .info, oldest first; without the last one if its write is not complete.'''
+def listed_frames(model):
+    '''The frames of the run, which are the rows of .info; empty without .info. The last row does not
+    count if its write is not complete.'''
     if not os.path.isfile(model + '.info'):
-        return []
+        return set()
     with open(model + '.info') as f:
-        rows = [line.split() for line in f if line.endswith('\n')]
-    return [dict(frame=int(r[0]), step=int(r[1]), time_yr=float(r[2]) / YEAR2SEC, dt_sec=float(r[3]),
-                 walltime_sec=float(r[4]), nnode=int(r[5]), nelem=int(r[6])) for r in rows]
+        return {int(line.split()[0]) for line in f if line.endswith('\n')}
 
 
 def is_of_earlier_run(path, start):
@@ -115,6 +114,11 @@ def field_ranges(f):
     return ranges
 
 
+def value(f, name):
+    '''A single value of a frame, None if it does not hold it.'''
+    return None if absent(f, [name]) else f[name][0].item()
+
+
 def absent(f, names):
     return [name for name in names if name not in f or not f[name].size]
 
@@ -142,11 +146,28 @@ def describe_frame(frame, path):
             if lost:
                 return dict(frame=frame, error='holds no ' + ', '.join(lost))
             ranges = field_ranges(f)
-            return dict(frame=frame, step=None if absent(f, ['steps']) else int(f['steps'][0]),
+            return dict(frame=frame, step=value(f, 'steps'),
+                        time_yr=value(f, 'time_yr'), dt_sec=value(f, 'dt_sec'),
+                        walltime_sec=value(f, 'walltime_sec'), nnode=value(f, 'nnode'), nelem=value(f, 'nelem'),
                         nonfinite=nonfinite(f),
                         min_mesh_quality=ranges.get('mesh quality', {}).get('min'), fields=ranges)
     except OSError as e:
         return dict(frame=frame, error=str(e))
+
+
+def dt_over_median(frames):
+    '''The dt of the last frame over the median of all; None if the last one has none or the median is 0.'''
+    times = []
+    for _, path in frames:
+        try:
+            with h5py.File(path, 'r') as f:
+                times.append(value(f, 'dt_sec'))
+        except OSError:
+            times.append(None)
+    if not times or times[-1] is None:
+        return None
+    median = np.median([dt for dt in times if dt is not None]).item()
+    return times[-1] / median if median else None
 
 
 def conversion(layout, revision):
@@ -194,17 +215,16 @@ def is_marker_file(path, f):
 def inspect(model):
     '''The report on a run, None if no run has that name.'''
     records = manifest_records(model)
-    info = read_info(model)
+    listed = listed_frames(model)
     on_disk = frames_on_disk(model)
     if not records and not on_disk:
         return None
-    # .info lists the frames of the run; later ones on disk are of an earlier run of its name.
-    listed = {row['frame'] for row in info}
-    frames = [(frame, path) for frame, path in on_disk if not info or frame in listed]
+    # Later frames on disk are of an earlier run of its name.
+    frames = [(frame, path) for frame, path in on_disk if not listed or frame in listed]
     start = first_start(records)
     has_earlier = bool(start and frames and is_of_earlier_run(frames[-1][1], start))
     if has_earlier:
-        info, frames = [], []
+        frames = []
 
     record = records[-1] if records else {}
     stages = [(name, result) for name, result in record.get('runtime.stages', {}).items()
@@ -218,7 +238,6 @@ def inspect(model):
     shares = None
     if end and end.get('wall_time_sec') and 'compute_time_sec' in end:
         shares = {name: end[name + '_time_sec'] / end['wall_time_sec'] for name in TIMES if name + '_time_sec' in end}
-    median_dt = np.median([row['dt_sec'] for row in info]).item() if info else 0
     restarts = (restart_from(model, frame, path) for frame, path in reversed(frames))
     return dict(
         model=model,
@@ -230,8 +249,7 @@ def inspect(model):
         newest_file_age_sec=round(time.time() - newest, 1),
         end=end,
         time_shares=shares,
-        info=info[-1] if info else None,
-        dt_over_median=info[-1]['dt_sec'] / median_dt if median_dt else None,
+        dt_over_median=dt_over_median(frames),
         frame=describe_frame(*frames[-1]) if frames else None,
         restart=next((r for r in restarts if r), None),
         has_files_of_earlier_run=has_earlier,
@@ -246,7 +264,7 @@ def without_nan(value):
 
 
 def as_text(report):
-    end, info, frame, restart = (report[key] for key in ('end', 'info', 'frame', 'restart'))
+    end, frame, restart = (report[key] for key in ('end', 'frame', 'restart'))
     lines = ['%s: %s' % (report['model'], report['state'])]
     if report['stages']:
         lines.append('stages:   ' + ', '.join('%s %s' % stage for stage in report['stages'].items()))
@@ -261,8 +279,9 @@ def as_text(report):
     if report['time_shares']:
         lines.append('time:     ' + ', '.join('%s %.0f%%' % (name, 100 * share)
                                                for name, share in report['time_shares'].items()))
-    if info:
-        lines.append('progress: frame %(frame)d, step %(step)d, %(time_yr).6g yr, dt %(dt_sec).4g s' % info
+    if frame and None not in (frame.get('step'), frame.get('time_yr')):
+        lines.append('progress: frame %(frame)d, step %(step)d, %(time_yr).6g yr' % frame
+                     + (', dt %.4g s' % frame['dt_sec'] if frame['dt_sec'] is not None else '')
                      + (' (%.3g of the median)' % report['dt_over_median']
                         if report['dt_over_median'] is not None else ''))
     if frame:

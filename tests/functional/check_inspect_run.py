@@ -50,8 +50,8 @@ def check_finished(exe, out):
     report = inspect(folder / 'run')
     assert (report['state'], report['last_stage']) == ('finished', 'time_loop'), report
     assert report['end']['stopped_by'] == 'max_steps' and report['end']['last_step'] == 2, report
-    assert report['info']['frame'] == report['frame']['frame'] == report['restart']['frame'] == 1, report
-    assert report['info']['step'] == 2 and report['dt_over_median'] == 1, report
+    assert report['frame']['frame'] == report['restart']['frame'] == 1, report
+    assert report['frame']['step'] == 2 and report['dt_over_median'] == 1, report
     assert report['frame']['nonfinite'] == {} and 0 < report['frame']['min_mesh_quality'] <= 1, report
     assert report['frame']['fields']['temperature']['min'] > 0, report
     assert report['restart']['convert'] == 'not needed' and report['part_files'] == [], report
@@ -60,20 +60,30 @@ def check_finished(exe, out):
     assert abs(sum(report['time_shares'].values()) - 1) * wall < 0.005, report
 
     # A failed run can have a dt of 0, and a time that DES could not read is "unknown".
-    info, manifest = folder / 'run.info', folder / 'run.manifest'
-    rows, record = info.read_text(), manifest.read_text()
-    info.write_text(rows.replace('1.0000e+00', '0.0000e+00'))
+    manifest = folder / 'run.manifest'
+    record = manifest.read_text()
+    for frame in 0, 1:
+        edit_checkpoint(folder / f'run.save.{frame:06d}', replace={'dt_sec': 0})
     start = next(line for line in record.splitlines() if line.startswith('start_time'))
     for other in ('start_utc = 2026-09-26T23:53:59Z', 'start_time = unknown'):
         manifest.write_text(record.replace(start, other))
         report = inspect(folder / 'run')
-    assert report['info']['dt_sec'] == 0 and report['dt_over_median'] is None, report
+    assert report['frame']['dt_sec'] == 0 and report['dt_over_median'] is None, report
     assert report['restart']['frame'] == 1 and not report['has_files_of_earlier_run'], report
 
-    # Without .info, the frames on disk.
-    (folder / 'run.info').unlink()
-    report = inspect(folder / 'run')
-    assert report['info'] is None and report['frame']['frame'] == 1, report
+    # .info only lists the frames of the run; without it, those on disk count.
+    info = folder / 'run.info'
+    rows = info.read_text().splitlines()
+    info.write_text(''.join(row.split()[0] + ' 7' * (len(row.split()) - 1) + '\n' for row in rows))
+    assert without_age(inspect(folder / 'run')) == without_age(report)
+    info.write_text(rows[0] + '\n')
+    assert inspect(folder / 'run')['frame']['frame'] == 0
+    info.unlink()
+    assert without_age(inspect(folder / 'run')) == without_age(report)
+
+
+def without_age(report):
+    return {key: value for key, value in report.items() if key != 'newest_file_age_sec'}
 
 
 def check_frames(exe, out):
@@ -197,7 +207,7 @@ def check_name_used_again(exe, out):
     blocked.rmdir()
     report = inspect(folder / 'run')
     assert (report['state'], report['last_stage']) == ('failed', 'first_frame'), report
-    assert report['info'] is report['frame'] is report['restart'] is None, report
+    assert report['frame'] is report['restart'] is None, report
     assert report['has_files_of_earlier_run'], report
 
     # A restart that fails there continues the run whose frames it keeps.
@@ -224,7 +234,7 @@ def check_interrupted(exe, out):
             assert code == STOPPED and report['state'] == 'stopped', report
             assert report['end']['restart_frame'] == report['restart']['frame'], report
             restart = dict(RESTART, sim__restarting_from_frame=report['restart']['frame'])
-            run(exe, folder, 0, **restart, sim__max_steps=report['info']['step'] + 1)
+            run(exe, folder, 0, **restart, sim__max_steps=report['frame']['step'] + 1)
         else:
             assert (report['state'], report['last_stage']) == ('no end record', 'first_frame'), report
             assert report['end'] is report['time_shares'] is None and report['pid'] > 0, report
