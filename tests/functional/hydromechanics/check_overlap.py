@@ -192,6 +192,65 @@ def check_shared_edge(dimension, exe):
         np.testing.assert_allclose(m.sum(axis=(1, 2)), v, rtol=1e-12, atol=0)
 
 
+def check_touching_cells(dimension, exe, unit):
+    # Cells on both sides of a face whose vertices a remesh returned up to three ulp off, also cells
+    # up to 1e4 times thinner than long. The remap must not see the strip between them.
+    rng = np.random.default_rng(7)
+    touching = []
+    for size, origin in ((1., 0.), (100., 4e5), (1e3, 4e5), (6e3, -6e5)):
+        for k in range(200):
+            turn = np.linalg.qr(rng.normal(size=(dimension, dimension)))[0]
+            cell = unit.copy()
+            if k % 2:
+                cell[:, k//2 % dimension] *= 10.**-rng.uniform(1, 4)
+            mirrored = cell*np.r_[-1., np.ones(dimension-1)]
+            a, b = (x @ turn.T*size+origin for x in (cell, mirrored))
+            touching.append((a, b + rng.integers(-3, 4, size=b.shape)*np.spacing(np.abs(b))))
+    raw = overlap_output(exe, touching)[:, 0]
+    assert (raw > 0).sum() > 200     # the strips are there
+    np.testing.assert_array_equal(overlap_output(exe, touching, '--visit'), 0.)
+
+    # MMG scales the mesh to a unit box and back, which moves a vertex by rounding of the extent of
+    # the domain, also where a coordinate is near zero.
+    extent, size = 4e5, 200.
+    for x, left in ((2e5, 0.), (0., -2e5)):
+        origin, corner = (np.r_[[v]*(dimension-1), z] for v, z in ((x, -300.), (left, -1.5e5)))
+        touching = []
+        for _ in range(200):
+            cell = unit*size + origin + rng.uniform(-size, size, size=dimension)
+            a, b = cell, cell.copy()
+            b[-1, -1] = 2*cell[0, -1]-cell[-1, -1]     # mirrored at a horizontal face
+            touching.append((a, 1/extent*(b-corner)*extent+corner))
+        assert (overlap_output(exe, touching)[:, 0] > 0).sum() > 20
+        np.testing.assert_array_equal(overlap_output(exe, touching, '--visit', str(np.abs(corner).max())), 0.)
+
+
+def check_kept_overlaps(dimension, exe, unit):
+    # The visitor must keep a real overlap, however thin the cell and far the origin.
+    rng = np.random.default_rng(8)
+    slivers = []
+    for _ in range(300):
+        turn = np.linalg.qr(rng.normal(size=(dimension, dimension)))[0]
+        cell = unit*np.r_[10.**-rng.uniform(1, 9), np.ones(dimension-1)] @ turn.T
+        cell[:, -1] -= 10.**rng.uniform(0, 6)
+        slivers.append((cell, cell))
+        cell = unit*np.r_[1e-9, np.ones(dimension-1)] @ turn.T
+        cell[:, -1] -= 1e6
+        slivers.append((cell, cell))
+    assert (overlap_output(exe, slivers, '--visit')[:, 0] > 0).all()
+
+    thin = unit*np.r_[1e-9, np.ones(dimension-1)]
+    pairs = [(thin+shift, thin+shift) for shift in (0., np.r_[np.zeros(dimension-1), -1e6])]
+    for size, origin in ((1., 0.), (100., 4e5), (1e3, 4e5), (6e3, -6e5)):
+        turn = np.linalg.qr(rng.normal(size=(dimension, dimension)))[0]
+        a, b = (x @ turn.T*size+origin for x in (unit, unit*np.r_[-1., np.ones(dimension-1)]))
+        pairs.append((a, b+1e-9*size*turn[:, 0]))     # 1e-9 of the cell
+    both = overlap_output(exe, pairs, '--both')
+    volume = 1e-9/math.factorial(dimension)
+    np.testing.assert_allclose(both[:2, 0], volume, rtol=1e-12, atol=0)
+    np.testing.assert_allclose(overlap_output(exe, pairs, '--visit'), both, rtol=2e-10, atol=0)
+
+
 def overlap_cases(rng, dimension):
     unit = np.r_[np.zeros((1, dimension)), np.eye(dimension)]
     pairs = [(unit, unit), (unit, unit+2), (unit, unit*.5),
@@ -333,6 +392,8 @@ def main():
             check_small_receivers(exe, unit)
         check_containing_cells(exe, unit)
         check_corner_volumes(dimension, exe, unit)
+        check_touching_cells(dimension, exe, unit)
+        check_kept_overlaps(dimension, exe, unit)
         volume = check_overlap_moments(dimension, exe, unit, pairs, expected)
         records.append(dict(dimension=dimension, pairs=len(pairs),
                             max_volume_error=float(np.max(np.abs(volume-expected))),
