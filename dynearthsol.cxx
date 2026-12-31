@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <atomic>
+#include <csignal>
+#include <ctime>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -1486,14 +1489,127 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
 }
 
 
-void isostasy_adjustment(const Param &param, Variables &var)
+// Both are atomic because threads can run the handler at the same time, and while the main thread
+// reads stop_signal.
+//
+// The last signal that asked the run to stop, 0 for none.
+static std::atomic<int> stop_signal{0};
+// When the first signal of each kind in stop_signals came, in ms; 0 before it.
+static std::atomic<int64_t> first_signal_ms[std::size(stop_signals)];
+static_assert(std::atomic<int>::is_always_lock_free && std::atomic<int64_t>::is_always_lock_free,
+              "a signal handler must not wait for a lock");
+
+// A second signal of the same kind kills the run, but not within a second of the first: GNU timeout
+// sends its signal twice at once. It calls only what is safe in a handler.
+extern "C" {
+static void on_stop_signal(int signal)
+{
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const int64_t now_ms = int64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+    std::size_t kind = 0;
+    while (stop_signals[kind].number != signal) ++kind;
+    int64_t first_ms = 0;
+    if (first_signal_ms[kind].compare_exchange_strong(first_ms, now_ms))
+        stop_signal.store(signal, std::memory_order_relaxed);
+    else if (now_ms - first_ms > 1000) {
+        std::signal(signal, SIG_DFL);
+        std::raise(signal);
+    }
+}
+}
+
+// From here on the stop_signals end the run after a step (check_early_stop()).
+static void catch_stop_signals()
+{
+    struct sigaction action = {};
+    action.sa_handler = on_stop_signal;
+    action.sa_flags = SA_RESTART;
+    for (const StopSignal& s : stop_signals) {
+        struct sigaction old;
+        sigaction(s.number, nullptr, &old);
+        // A shell makes a background job ignore the Ctrl-C of its terminal: keep that.
+        if (s.number == SIGINT && old.sa_handler == SIG_IGN) continue;
+        sigaction(s.number, &action, nullptr);
+    }
+}
+
+// The times that tell when sim.max_walltime is near, in ns.
+struct StepClock {
+    int64_t last_check, last_output_time;
+    int64_t longest_step, longest_frame;
+};
+
+// Before a loop of steps. The frame written before it counts, and the remesh that completes the
+// step of a restart.
+static StepClock start_step_clock(const Variables &var)
+{
+    return {get_nanoseconds(), var.func_time.output_time, var.func_time.remesh_time, var.func_time.output_time};
+}
+
+// Once per step, so that each step has one answer: fills stop if a signal came, or if the run may
+// not end one more step and a frame before sim.max_walltime. Both can take twice as long as the
+// longest so far (untuned).
+static void check_early_stop(const Param &param, const Variables &var, StepClock &clock, EarlyStop &stop)
+{
+    const int64_t now = get_nanoseconds();
+    const int64_t frame = var.func_time.output_time - clock.last_output_time;
+    clock.longest_frame = std::max(clock.longest_frame, frame);
+    clock.longest_step = std::max(clock.longest_step, now - clock.last_check - frame);
+    clock.last_check = now;
+    clock.last_output_time = var.func_time.output_time;
+
+    stop.signal = stop_signal.load(std::memory_order_relaxed);
+    if (stop.signal != 0) {
+        for (const StopSignal& s : stop_signals)
+            if (s.number == stop.signal) stop.stopped_by = std::string("signal ") + s.name;
+    }
+    else if (param.sim.max_walltime_sec > 0 &&
+             (now - var.func_time.start_time + 2 * (clock.longest_step + clock.longest_frame)) * 1e-9 >=
+                 param.sim.max_walltime_sec)
+        stop.stopped_by = "walltime";
+}
+
+// Why the run cannot restart from its last frame with its cfg as it is; empty if it can.
+static std::string restart_obstacle(const Param &param, const Variables &var)
+{
+    if (!param.sim.has_marker_output)
+        return "sim.has_marker_output = no, so no frame holds the markers that a restart needs.";
+    if (var.gospl_coupling && !var.gospl_coupling->surface.empty() && !param.control.gospl_allow_inexact_restart)
+        return "GoSPL has coupled, and its own state is not saved. To go on, though not exactly, restart with "
+               "control.gospl_allow_inexact_restart = yes.";
+    return "";
+}
+
+// Ends a run that stopped in the isostasy adjustment. No frame exists, so nothing can restart: a
+// signal ends the process as if it had not been caught.
+[[noreturn]] static void end_in_adjustment(RunManifest &run_manifest, EarlyStop &stop)
+{
+    if (stop.stopped_by == "walltime") {
+        stop.code = EXIT_STOPPED_NO_RESTART;
+        stop.message = "sim.max_walltime ended in the isostasy adjustment, before the first frame.";
+        write_manifest_stop(run_manifest, stop);
+        die(stop.code, stop.message.c_str());
+    }
+    write_manifest_stop(run_manifest, stop);
+    std::cerr << "Stopped in the isostasy adjustment, before the first frame: " << stop.stopped_by << ".\n";
+    std::signal(stop.signal, SIG_DFL);
+    std::raise(stop.signal);
+    std::abort();   // not reached: the default action of these signals ends the process
+}
+
+// Stops between two steps if stop gets filled.
+void isostasy_adjustment(const Param &param, Variables &var, EarlyStop &stop)
 {
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     std::cout << "Adjusting isostasy for " << param.ic.isostasy_adjustment_time_in_yr << " yrs...\n";
 
     const int iso_steps = param.ic.isostasy_adjustment_time_in_yr*YEAR2SEC / var.dt;
 
+    StepClock clock = start_step_clock(var);
     for (int n=0; n<iso_steps; n++) {
+        check_early_stop(param, var, clock, stop);
+        if (!stop.stopped_by.empty()) return;
         mark_due(field_table::ISOSTASY, param, var);
         update_strain_rate(var, *var.strain_rate);
         compute_dvoldt(var, *var.ntmp, *var.etmp);
@@ -1655,6 +1771,9 @@ int main(int argc, const char* argv[])
         return -1;
     }
 
+    // The threads that MPI and the GPU start inherit this: only those of DES may get the signals,
+    // as mmg_adapt() must hold them back from every thread.
+    hold_stop_signals(true);
 #if defined(USEMPI) && defined(ACC)
     mpi_select_device();
 #endif
@@ -1693,6 +1812,7 @@ int main(int argc, const char* argv[])
     const CpuInfo cpu = probe_cpu_info(wait_policy_from_des);
     // Selects the offload device, so it must precede any compute.
     const DeviceInfo dev = init_offload_device();
+    hold_stop_signals(false);
 #ifdef USEMPI
     const Manifest manifest = compose_manifest(param, build, cpu, dev, &mpi->runtime_fields());
 #else
@@ -1746,11 +1866,14 @@ int main(int argc, const char* argv[])
     create_output_directory(param.sim.modelname);
     start_manifest(run_manifest, param, manifest, var);
     var.output->start_run();
+    catch_stop_signals();
+    EarlyStop stop;
 
     bool adjusted = false;
     if (! param.sim.is_restarting) {
         if (param.ic.isostasy_adjustment_time_in_yr > 0) {
-            isostasy_adjustment(param, var);
+            isostasy_adjustment(param, var, stop);
+            if (!stop.stopped_by.empty()) end_in_adjustment(run_manifest, stop);
             adjusted = true;
         }
 
@@ -1842,6 +1965,7 @@ int main(int argc, const char* argv[])
             die_error(EXIT_RUNTIME_GOSPL, "failed to initialize the GoSPL driver with config ",
                       param.control.surface_process_gospl_config_file);
         }
+        catch_stop_signals();   // GoSPL starts PETSc, which with MPICH takes SIGTERM
     }
 #endif
 
@@ -1917,12 +2041,14 @@ int main(int argc, const char* argv[])
 
     // A run ends at sim.max_steps or on the first step past sim.max_time_in_yr; with
     // sim.is_waiting_for_full_window, on the first step from there on where a frame may come.
-    // A restart from a run's last frame runs no step.
-    const auto continues = [&param]() {
+    // A restart from a run's last frame runs no step. An early stop comes before all of them.
+    const auto continues = [&param, &stop]() {
+        if (!stop.stopped_by.empty()) return false;
         const bool within = var.steps < param.sim.max_steps &&
                             var.time <= param.sim.max_time_in_yr * YEAR2SEC;
         return within || (param.sim.is_waiting_for_full_window && !output_allowed(param, var));
     };
+    StepClock clock = start_step_clock(var);
     while (continues()) {
         PROFILE_RANGE_DETAIL("dynearthsol");
 #ifdef NPROF_DETAIL
@@ -2070,6 +2196,9 @@ int main(int argc, const char* argv[])
 
         if (var.earthquake) update_earthquake_tracking(param, var);
 
+        // Not on a run's own last step, which ends it as planned.
+        if (continues()) check_early_stop(param, var, clock, stop);
+
         if (param.control.use_global_velocity_scaling) {
             handle_ats_output(param, var, *var.output, next_regular_frame);
         } else {
@@ -2092,6 +2221,8 @@ int main(int argc, const char* argv[])
         // stays due for a restart with larger limits.
         if (!continues() && var.output->last_frame_step() != var.steps)
             var.output->write(var);
+        // A restart from this frame does the remesh of the step.
+        if (!stop.stopped_by.empty()) break;
 
         if (var.steps % param.mesh.quality_check_step_interval == 0) {
             double min_quality = remesh_if_needed(param, var);
@@ -2121,6 +2252,11 @@ int main(int argc, const char* argv[])
     }
 
     end_stage(run_manifest, "");
+    if (!stop.stopped_by.empty()) {
+        stop.message = restart_obstacle(param, var);
+        stop.code = stop.message.empty() ? EXIT_STOPPED_EARLY : EXIT_STOPPED_NO_RESTART;
+        if (stop.code == EXIT_STOPPED_EARLY) stop.restart_frame = var.output->last_frame();
+    }
     heat_report.warn(var.steps);
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
@@ -2203,12 +2339,19 @@ int main(int argc, const char* argv[])
 #endif
     }
 
-    write_manifest_end(run_manifest, param, steps_taken,
+    write_manifest_end(run_manifest, param, stop, steps_taken,
                        duration_ns, init_time, computation_time, peak_rss_gib);
 #ifdef USEMPI
     mpi->report();
 #endif
-    return 0;
+    if (stop.code != EXIT_OK) {
+        std::cout << std::flush;
+        std::cerr << "[DES exit " << int(stop.code) << "] " << exit_category(stop.code) << ": " << stop.stopped_by
+                  << ". ";
+        if (stop.restart_frame >= 0) std::cerr << "Restart from frame " << stop.restart_frame << " to go on.\n";
+        else std::cerr << stop.message << '\n';
+    }
+    return stop.code;
     } catch (const std::bad_alloc&) {
 #ifdef USEMPI
         die(EXIT_RUNTIME_RESOURCE, "allocation failed on MPI rank zero");

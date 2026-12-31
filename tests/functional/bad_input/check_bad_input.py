@@ -116,6 +116,10 @@ REJECTED = [
      replace("[mesh]\n", "[mesh]\nbogus_key = [3]\n"), EXIT_CONFIG_VALUE, "misspelled or retired"),
     ("unknown key whose value opens with three quotes",
      replace("[mesh]\n", '[mesh]\nbogus_key = """x\n'), EXIT_CONFIG_VALUE, "misspelled or retired"),
+    *((f"wall time limit '{text}'",
+       replace("max_steps = 2", f"max_steps = 2\nmax_walltime = {text}"), EXIT_CONFIG_VALUE, "[D-]HH:MM:SS")
+      for text in ("90", "12:30", "1-12", "00:75:00", "00:00:75", "-1", "00:00:00", "1-24:00:00", "1:2:3",
+                   "00:30:00:", "00:30:00 h", "1e2:00:00")),
     ("text for a number",
      replace("resolution = 0.25", "resolution = abc"), EXIT_CONFIG_VALUE, "decimal number"),
     ("empty number",
@@ -365,6 +369,8 @@ REJECTED.append(("mesh.is_restoring_bottom_every_step with one layer of elements
 ACCEPTED = [
     ("mesh.is_restoring_bottom_every_step", bottom_restore(), None),
     ("unchanged config", lambda t: t, None),
+    *((f"wall time limit '{text}'", replace("max_steps = 2", f"max_steps = 2\nmax_walltime = {text}"), None)
+      for text in ("1-12:00:00", "36:00:00", "00:30:00", "0:30:00", "0-23:59:59")),
     ("mesh.smallest_size = 0 on a fixed Triangle mesh", mesh_options(smallest_size="0"), None),
     ("comment after a value and after a list",
      replace("rho0 = [1]", "rho0 = [1]   # density"), None),
