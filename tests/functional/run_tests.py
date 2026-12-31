@@ -74,6 +74,13 @@ TESTS = [
         --jobs 1 --restarts-only
         --set control.has_highpass_damping=yes --set control.highpass_averaging_time=1e9
         --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99'''),
+    # The penalty on the volume drift keeps a reference volume, which relaxes in viscous rock, and its
+    # nodal averages in each checkpoint and carries the volume through remeshing. The averages are
+    # renewed every 10 steps, so the frames lie between two renewals. A restart must continue bit-exactly.
+    ('2', 'restart from every frame with a relaxing volume drift', RESTART_2D + '''
+        --jobs 1 --restarts-only --set sim.output_step_interval=9997
+        --set mat.rheology_type=elasto-visco-plastic --set mat.min_viscosity=1e20 --set mat.max_viscosity=1e20
+        --set mesh.quality_check_step_interval=10000 --set mesh.min_quality=0.99'''),
     # The ridge's diffusion moves the top at about 1e-7 m/s, 37-72 times the side walls' 1e-9 after
     # the halving in compute_dt, so compute_dt takes the surface speed. A restart from a frame at a
     # quality check runs that remesh's compute_dt before a surface step: the frame after the remesh
@@ -138,6 +145,7 @@ TESTS = [
      'python3 plane_strain_elastic/run_plane_strain_phase_pressure.py {exe}'),
     ('23', 'dynamic step capped by the stiffest P-wave',
      'python3 check_dynamic_dt_cap.py {exe} {out} --ndims {nd}'),
+    ('2', 'penalty on the volume drift', 'python3 check_nmd_penalty.py {exe} {out}'),
     ('2', 'stress of surface elements follows their volume change and growth',
      'python3 surface_volume/check_surface_volume.py {exe}'),
     ('2', 'markers after a restart with another mesh check interval',
