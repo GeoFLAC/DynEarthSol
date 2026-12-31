@@ -65,7 +65,8 @@ The manifest uses the cfg format, with these sections in this order:
 The record is written when the real run starts: after the input is checked and the mesh and the
 initial fields are built (or the restart frame is read), and before the adjustment and the first
 frame. A run that fails before that point, or a GPU build that finds no device, writes no file: the
-message on stderr and the exit code are its record.
+message on stderr and the exit code are its record. `--validate` and `--dry-run` stop before the real
+run, so they write no `.manifest` and leave that of an earlier run as it is.
 
 * A fresh run starts the file over.
 * A restart appends its record, after a `# ---- restart: another record follows ----` line.

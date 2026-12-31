@@ -1750,23 +1750,12 @@ int main(int argc, const char* argv[])
     //
     // read command line
     //
-    CommandLine arguments;
-    int files = 0;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        const bool mode = arg == "-h" || arg == "--help" || arg == "--list-fields";
-        if (arg[0] == '-' && !mode) arguments.overrides.push_back(arg);
-        else {
-            arguments.filename = arg;
-            ++files;
-        }
-    }
-    if (files != 1) {
-        std::cout << "Usage: " << argv[0] << " config_file [--section.key=value ...]\n";
-        std::cout << "       " << argv[0] << " -h or --help\n";
-        std::cout << "       " << argv[0] << " --list-fields\n";
+    const std::optional<CommandLine> parsed = parse_command_line(argc, argv);
+    if (!parsed) {
+        print_usage(std::cout, argv[0]);
         return -1;
     }
+    const CommandLine& arguments = *parsed;
 
     // The threads that MPI and the GPU start inherit this: only those of DES may get the signals,
     // as KeepStopSignals must hold them back from every thread.
@@ -1802,6 +1791,10 @@ int main(int argc, const char* argv[])
 #else
     get_input_parameters(arguments, param, records);
 #endif
+    if (arguments.mode == RunMode::validate) {
+        std::cout << "The input is valid.\n";
+        return EXIT_OK;
+    }
     RunManifest run_manifest;   // outside the try block: the catch below ends in die(), which writes to it
     try {
 
@@ -1857,6 +1850,11 @@ int main(int argc, const char* argv[])
     }
     if (param.bc.vbc_z1 == 8)
         validate_platen_constraints(param, var);
+    if (arguments.mode == RunMode::dry_run) {
+        std::cout << "Dry run: nnode = " << var.nnode << ", nelem = " << var.nelem << ", dt = " << var.dt
+                  << " s; no file written.\n";
+        return EXIT_OK;
+    }
 
     // The real run starts here. The setup above writes no file, so a failed one leaves the
     // output of an earlier run as it is.

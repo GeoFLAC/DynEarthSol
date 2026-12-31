@@ -472,6 +472,9 @@ small examples and expected results for CPU MPI and multiple GPUs.
   required; `-h` or `--help` lists every parameter with its description.
 * `dynearthsol2d input.cfg --sim.max_steps=100 '--mat.rho0=[3000, 3300]'` replaces keys of the input
   file, or adds them. The cfg that each frame stores holds these values, marked `# command line`.
+* `dynearthsol2d input.cfg --validate` checks the input. `--dry-run` also builds the mesh and the
+  initial fields, or reads the frame of a restart, and prints the number of nodes and elements and
+  `dt`. Both stop before the isostasy adjustment and write no file.
 * The input format is documented in `examples/defaults.cfg`, and working cases
   are under `examples/`.
 * Process exit codes are two digits whose first digit says who fixes it: 1x the

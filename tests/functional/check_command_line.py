@@ -14,6 +14,9 @@
   itself can be asked for on the command line.
 - A refused override names itself and stops the run before it writes a file, with exit 11 for a
   wrong key or value and 10 for an argument in another form.
+- --validate checks the input, and --dry-run also sets up the model, a fresh one or a restart. Both
+  exit with 0, or with the code of the error, and change no file, not even those of a finished run of
+  the same name. --dry-run prints the mesh and dt of the first frame, and finds a missing mesh file.
 - With --mpi, on 2 ranks: the same fields as with the values in the file, also when an override
   makes the restart inherit its cfg, and one message for a refused override.
 """
@@ -31,7 +34,7 @@ sys.path.insert(0, str(HERE))
 from des_test_utils import fields, physical_differences, read_config, write_config
 
 RECREATE = HERE.parents[1]/'utils'/'recreate_cfg.py'
-CONFIG, CONFIG_VALUE = 10, 11
+CONFIG, CONFIG_VALUE, IO_OPEN = 10, 11, 20
 
 
 def base():
@@ -142,17 +145,48 @@ def check_refused(command, out):
             (['--sim.max_steps=5\nmax_time_in_yr=1'], CONFIG_VALUE, 'or a line break'),
             (['--sim.max_steps=five'], CONFIG_VALUE, '--max_steps: not a decimal integer'),
             (['--mat.rho0=3000'], CONFIG_VALUE, 'must be a list'),
-            (['--sim.max_steps'], CONFIG, '--sim.max_steps: not of the form --section.key=value'),
-            (['--max_steps=5'], CONFIG, '--max_steps=5: not of the form'),
-            (['-n=5'], CONFIG, '-n=5: not of the form')):
+            (['--sim.max_steps'], CONFIG, '--sim.max_steps: no argument of DES; a key has the form --section.key=value'),
+            (['--max_steps=5'], CONFIG, '--max_steps=5: no argument of DES'),
+            (['--dry-run=mesh'], CONFIG, '--dry-run=mesh: no argument of DES'),
+            (['-n=5'], CONFIG, '-n=5: no argument of DES')):
         result = run(command, folder, 'run.cfg', *arguments)
         assert result.stdout.count(message) == 1, (arguments, result.stdout[-2000:])
         assert result.returncode == code, (arguments, result.returncode)
         assert sorted(p.name for p in folder.iterdir()) == ['run.cfg'], arguments
-    for arguments in ([], ['run.cfg', 'run.cfg'], ['--sim.max_steps=5'], ['run.cfg', '--sim.max_steps', '5']):
+    for arguments in ([], ['run.cfg', 'run.cfg'], ['--sim.max_steps=5'], ['run.cfg', '--sim.max_steps', '5'],
+                      ['run.cfg', '--validate', '--dry-run']):
         result = run(command, folder, *arguments)
         assert result.returncode != 0 and 'Usage: ' in result.stdout, (arguments, result.stdout[-2000:])
     print('refused arguments name themselves and leave no file')
+
+
+def snapshot(folder):
+    return {p.name: (p.stat().st_mtime_ns, p.stat().st_size) for p in folder.iterdir()}
+
+
+def check_modes(command, out):
+    folder = out/'modes'
+    folder.mkdir(parents=True)
+    write_config(folder/'run.cfg', base())
+    completed(command, folder, 'run.cfg')
+    before = snapshot(folder)
+    first = (folder/'run.info').read_text().splitlines()[0].split()     # frame, step, time, dt, wall time, nnode, nelem
+    size = f'nnode = {first[5]}, nelem = {first[6]}, dt = '
+    restart = ('--sim.is_restarting=yes', '--sim.restarting_from_modelname=run', '--sim.restarting_from_frame=1')
+    for more in ((), restart, (*restart, '--sim.is_inheriting_frame_cfg=yes')):
+        assert completed(command, folder, 'run.cfg', '--validate', *more).stdout.count('The input is valid.') == 1
+        log = completed(command, folder, '--dry-run', 'run.cfg', *more).stdout
+        assert log.count(size) == 1 and 'Starting simulation' not in log, log[-2000:]
+        assert more or abs(float(log.split(size)[1].split()[0])/float(first[3]) - 1) < 1e-4, (log[-200:], first)
+    for arguments, code in (
+            (('--validate', '--sim.max_steps=five'), CONFIG_VALUE), (('--dry-run', '--sim.max_walltime=90'), CONFIG_VALUE),
+            (('--dry-run', '--mesh.meshing_option=91', '--mesh.poly_filename=missing.poly'), IO_OPEN),
+            (('--dry-run', *restart[:2], '--sim.restarting_from_frame=7'), IO_OPEN)):
+        result = run(command, folder, 'run.cfg', *arguments)
+        assert result.returncode == code, (arguments, result.returncode, result.stdout[-2000:])
+    completed(command, folder, 'run.cfg', '--dry-run', '--sim.modelname=new/run')
+    assert snapshot(folder) == before
+    print('--validate and --dry-run change no file')
 
 
 if __name__ == '__main__':
@@ -170,3 +204,4 @@ if __name__ == '__main__':
     check_stored(command, folder)
     check_precedence(command, out)
     check_refused(command, out)
+    check_modes(command, out)

@@ -1961,7 +1961,7 @@ std::string apply_overrides(const std::string& text, const std::vector<std::stri
         const std::size_t eq = arg.find('=');
         const std::string key = arg.compare(0, 2, "--") == 0 ? arg.substr(2, eq - 2) : "";
         if (eq == std::string::npos || !opt::detail::is_option_name(key))
-            throw opt::ConfigError(arg + ": not of the form --section.key=value", false);
+            throw opt::ConfigError(arg + ": no argument of DES; a key has the form --section.key=value", false);
         if (!registry.knows(key))
             throw opt::ConfigError(arg + ": unrecognised option (a misspelled or retired key)", true);
         if (!given.insert(key).second)
@@ -4600,6 +4600,42 @@ static bool cfg_flag(const std::map<std::string, std::string>& raw, const char *
 }
 
 
+std::optional<CommandLine> parse_command_line(int argc, const char* const argv[])
+{
+    CommandLine line;
+    int files = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const bool validate = arg == "--validate";
+        if (validate || arg == "--dry-run") {
+            if (line.mode != RunMode::run) return std::nullopt;
+            line.mode = validate ? RunMode::validate : RunMode::dry_run;
+        }
+        else if (arg[0] == '-' && arg != "-h" && arg != "--help" && arg != "--list-fields")
+            line.overrides.push_back(arg);
+        else {
+            line.filename = arg;
+            ++files;
+        }
+    }
+    if (files != 1) return std::nullopt;
+    return line;
+}
+
+
+void print_usage(std::ostream& out, const std::string& program)
+{
+    out << "Usage: " << program << " config_file [arguments]\n"
+           "       " << program << " -h or --help\n"
+           "       " << program << " --list-fields\n"
+           "Arguments, in any order:\n"
+           "  --section.key=value   replace this key of the file, or add it\n"
+           "  --validate            check the input and stop; does not look for a mesh file or a restart frame,\n"
+           "                        and writes no file\n"
+           "  --dry-run             also set up the model, print its size and dt, and stop; writes no file\n";
+}
+
+
 bool input_inherits_frame_cfg(const CommandLine& arguments)
 {
     opt::Registry cfg;
@@ -4624,7 +4660,6 @@ void get_input_parameters(const CommandLine& arguments, Param& p, RunRecords& re
     declare_parameters(cfg, p);
     // print help message
     if (arguments.filename == "-h" || arguments.filename == "--help") {
-        std::cout << "Config file options, also taken as --section.key=value after the file name:\n" << cfg.help();
         const char* exe =
 #ifdef THREED
             "dynearthsol3d"
@@ -4635,6 +4670,8 @@ void get_input_parameters(const CommandLine& arguments, Param& p, RunRecords& re
             ".gpu"
 #endif
             ;
+        print_usage(std::cout, std::string("./") + exe);
+        std::cout << "\nConfig file options:\n" << cfg.help();
         // The patterns are split across literals: a whole copy in .rodata would surface as a
         // stray match in the very extraction they describe.
         std::cout << "\nFields of a run, their datasets and the functions that it must call:\n"
