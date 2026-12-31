@@ -86,6 +86,12 @@ def read_data(des, frame):
     stuff.vz = np.array(velocity[:,-1])
     stuff.pls = des.read_field(frame,'plastic strain')
 
+    # A fixed mesh has none, nor a frame before restart revision 6.
+    try:
+        stuff.vref = des.read_field(frame, 'volume_ref')
+    except KeyError:
+        stuff.vref = np.zeros_like(stuff.pls)
+
     stress = des.read_field(frame, 'stress')
     stuff.tI = first_invariant(stress)
     stuff.tII = second_invariant(stress)
@@ -170,6 +176,7 @@ def compare(old, new):
             (old.sII,    new.sII,    'Strain II'),
             (old.srI,    new.srI,    'S. rate I'),
             (old.srII,   new.srII,   'S. rate II'),
+            (old.vref,   new.vref,   'Ref. volume'),
             (old.visc,   new.visc,   'Viscosity'),
             (old.m_x,    new.m_x,    'Marker X'),
             (old.m_z,    new.m_z,    'Marker Z'),

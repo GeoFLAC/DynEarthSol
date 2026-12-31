@@ -1242,6 +1242,11 @@ struct Variables {
     // R2 baseline (mark_quiet_required): plstrain minus its growth since the last remesh, so a
     // fossil band stays frozen. Includes the prescribed weak zone (init, restart re-seed).
     double_vec *plstrain_remesh = nullptr;
+    // The NMD penalty (volume_drift): the reference volume of each element, and at each node the mean
+    // of ln(volume/volume_ref) over its elements, which update_volume_growth() renews in each step
+    // and after a remesh. A mesh move other than by the velocity must scale volume_ref as it scales the
+    // volume. Both null on a fixed mesh, and until start_volume_drift().
+    double_vec *volume_ref = nullptr, *volume_growth_n = nullptr;
     double_vec *stressyy = nullptr, *dpressure = nullptr, *viscosity = nullptr;
     double_vec *old_mean_stress = nullptr;
     double_vec *ntmp = nullptr;

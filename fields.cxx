@@ -186,6 +186,7 @@ void reallocate_variables(const Param& param, Variables& var)
     renew(var.ymass, n);
   
     renew(var.edvoldt, e);
+    var.volume_growth_n->assign(n, 0.0);
     if (var.pore_closure_strain) var.pore_closure_strain->assign(e, 0.0);
 
 
@@ -1065,15 +1066,24 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }
 
+            // The force sees the stored stress and the NMD penalty: a soft stress on the volume drift
+            // (Puso and Solberg, 2006; see volume_drift_stress()), positive (tension) in a dilated
+            // element. It is not stored, so no constitutive law sees it.
+            double sm[NSTR];
+            for (int k = 0; k < NSTR; ++k) sm[k] = s[k];
+            if (var.volume_ref) {
+                const double penalty = volume_drift_stress(var, e);
+                for (int k = 0; k < NDIMS; ++k) sm[k] += penalty;
+            }
 
             for (int i=0; i<NODES_PER_ELEM; ++i) {
 #ifdef THREED
-                tr[i] = (s[0]*shpdx[i] + s[3]*shpdy[i] + s[4]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[3]*shpdx[i] + s[1]*shpdy[i] + s[5]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM*2] = (s[4]*shpdx[i] + s[5]*shpdy[i] + s[2]*shpdz[i] + buoy) * vol;
+                tr[i] = (sm[0]*shpdx[i] + sm[3]*shpdy[i] + sm[4]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM] = (sm[3]*shpdx[i] + sm[1]*shpdy[i] + sm[5]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM*2] = (sm[4]*shpdx[i] + sm[5]*shpdy[i] + sm[2]*shpdz[i] + buoy) * vol;
 #else
-                tr[i] = (s[0]*shpdx[i] + s[2]*shpdz[i]) * vol;
-                tr[i+NODES_PER_ELEM] = (s[2]*shpdx[i] + s[1]*shpdz[i] + buoy) * vol;
+                tr[i] = (sm[0]*shpdx[i] + sm[2]*shpdz[i]) * vol;
+                tr[i+NODES_PER_ELEM] = (sm[2]*shpdx[i] + sm[1]*shpdz[i] + buoy) * vol;
 #endif
             }
         }

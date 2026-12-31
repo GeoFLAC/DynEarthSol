@@ -599,6 +599,12 @@ namespace {
             double_vec *new_volume_old = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.volume_old, *new_volume_old, e);
 
+            double_vec *new_volume_ref = new double_vec(e);
+            inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.volume_ref, *new_volume_ref, e);
+            #pragma acc wait
+            delete var.volume_ref;
+            var.volume_ref = new_volume_ref;
+
             if (rs.conservative_plstrain_remap)
                 rs.old_plstrain.reset(var.plstrain);
             else

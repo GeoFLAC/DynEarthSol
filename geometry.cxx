@@ -333,6 +333,67 @@ void compute_edvoldt(const Variables &var, double_vec &dvoldt,
 }
 
 
+// The nodal mean of ln(volume/volume_ref), by the operator of compute_dvoldt; volume_drift() takes it
+// from there. Needs volume and volume_n of the same mesh.
+void update_volume_growth(const Variables &var)
+{
+    MARK_CALL(var);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::VolumeGrowth, var, 0.0)) return;
+#endif
+    const int mpi_ee = mpi_element_end(var), mpi_ne = mpi_node_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee)
+    for (int e=0; e<mpi_ee; ++e)
+        (*var.etmp)[e] = log_ratio((*var.volume)[e], (*var.volume_ref)[e]) * (*var.volume)[e];
+    mpi_sync(var, *var.etmp, MpiEntity::Element);
+
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(mpi_ne)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ne)
+    for (int n=0; n<mpi_ne; ++n) {
+        const int npatch = var.support.size(n);
+        const int* patch = var.support.patch(n);
+        double acc = 0;
+        for (int i=0; i<npatch; ++i)
+            acc += (*var.etmp)[patch[i]];
+        (*var.volume_growth_n)[n] = acc / (*var.volume_n)[n];
+    }
+    mpi_sync(var, *var.volume_growth_n, MpiEntity::Node);
+}
+
+
+// Moves the reference volume so that the penalty of update_force() fades with the Maxwell time of the
+// element: it would otherwise lock a slow viscous flow. The stored stress does not change. Not with
+// the plastic strain: the elements that yield are those that drift. For every step: the jumps of a
+// rarer relaxation slow the flow too. The ghost elements of an MPI rank keep the old volume, which
+// nothing reads.
+void relax_volume_drift(const Variables &var, double dt)
+{
+    MARK_CALL(var);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::VolumeRelax, var, dt)) return;
+#endif
+    const int mpi_ee = mpi_element_end(var);
+
+    PROFILE_RANGE(__FUNCTION__);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(mpi_ee,dt)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_ee,dt)
+    for (int e=0; e<mpi_ee; ++e) {
+        const double stiffness = dt * var.mat->shearm(e);
+        const double x = volume_drift(var, e) * stiffness / ((*var.viscosity)[e] + stiffness);   // backward Euler
+        (*var.volume_ref)[e] *= 1 + x * (1 + x / 2);   // exp(x), whose call costs more than the rest
+    }
+}
+
+
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd, double_vec &etmp,
                 double_vec *stressyy)
 {

@@ -29,6 +29,8 @@ A checkpoint of a run with GoSPL without the coupling's records gets none: a res
 needs control.gospl_allow_inexact_restart = yes, unless the checkpoint is of step 0.
 A checkpoint without the cfg, defaults and build texts of /provenance gets them empty: a restart
 then compares no defaults.
+A checkpoint without volume_ref gets none: a restart then measures the volume drift from the
+checkpoint's mesh.
 The frame, and a marker file copied with it, get the restart revision that DES checks
 (the restart_revision attribute). A checkpoint frame or marker file of a restart revision
 above RESTART_REVISION, as a later build writes, is refused.
@@ -62,7 +64,7 @@ HEADERLEN = 4096    # the ASCII header of a des-binary file
 # pair has PAIR_REVISION. A "Serves:" line above a helper for some revisions only names them.
 PAIR_REVISION = 4       # the layout of a .save/.chkpt pair, in both formats
 FILE_REVISION = 5       # one frame holds the checkpoint
-RESTART_REVISION = 5    # the data that a restart reads
+RESTART_REVISION = 6    # the data that a restart reads
 
 I4, U4, F8 = np.int32, np.uint32, np.float64
 

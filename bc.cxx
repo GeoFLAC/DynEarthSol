@@ -2299,6 +2299,7 @@ static inline double boundary_growth(const Variables& var, int e, double_vec& vo
     const double rdv = new_volume / (use_updated_surface_volume ? volume[e] : (*var.volume_old)[e]);
     (*var.volume_old)[e] = (use_updated_surface_volume ? (*var.volume_old)[e] : volume[e]) * rdv;
     volume[e] = new_volume;
+    if (var.volume_ref) (*var.volume_ref)[e] *= rdv;
     return rdv;
 }
 

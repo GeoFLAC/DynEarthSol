@@ -500,8 +500,9 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `restarting_from_modelname` and `restarting_from_frame` to set. A frame of revision 5.2 or 5.3
   restarts directly, without it, if the rheology has no rate-and-state friction. So does one of
   revision 5.1, if also no side wall has a free normal or the run has no gravity. A frame of 5.4
-  restarts directly; it holds no cfg or defaults, so the restart compares no defaults. With GoSPL, see
-  [its Known Limitations](gospl_driver/README.md#known-limitations).
+  restarts directly; it holds no cfg or defaults, so the restart compares no defaults.
+  One of 5.5 restarts directly too. After a restart from any frame before 5.6 the volume drift
+  starts from the frame's mesh. With GoSPL, see [its Known Limitations](gospl_driver/README.md#known-limitations).
 * **Restart from the cfg that a frame stores**: `sim.is_inheriting_frame_cfg = yes` with four keys
   restarts a run, and `python utils/recreate_cfg.py FRAME -o run.cfg` restores the cfg of any frame,
   below a header that says how to rebuild its executable
