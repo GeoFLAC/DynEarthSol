@@ -999,13 +999,13 @@ void SurfaceTopo::tabulate()
         for (int m = 0; m < M; ++m) {
             double sum = 0.5 * (s[0] + ((m % 2) ? -s[M-1] : s[M-1]));
             for (int i = 1; i < M - 1; ++i)
-                sum += s[i] * std::cos(pn * m * i);
+                sum += s[i] * portable::cos(pn * m * i);
             a[m] = 2.0 * sum / (M - 1);
         }
         #pragma omp for
         for (int i = 0; i < M; ++i) {
             for (int m = 0; m < M; ++m)
-                cmiT[(size_t)i * M + m] = std::cos(pn * m * i);
+                cmiT[(size_t)i * M + m] = portable::cos(pn * m * i);
         }
         // e^{-k_m d_j}, folded together with the DCT-I end weights
         #pragma omp for
@@ -1014,7 +1014,7 @@ void SurfaceTopo::tabulate()
             for (int j = 0; j < ND; ++j) {
                 const double u = double(j) / (ND - 1);
                 const double d = dmax * u * u;
-                am[(size_t)m * ND + j] = w * a[m] * std::exp(-(M_PI * m / Lg) * d);
+                am[(size_t)m * ND + j] = w * a[m] * portable::exp(-(M_PI * m / Lg) * d);
             }
         }
         #pragma omp for
@@ -1052,7 +1052,7 @@ void SurfaceTopo::tabulate()
         #pragma omp for
         for (int m = 0; m < M; ++m) {
             for (int i = 0; i < M; ++i)
-                cmi[(size_t)m * M + i] = std::cos(pn * m * i);
+                cmi[(size_t)m * M + i] = portable::cos(pn * m * i);
         }
         #pragma omp for
         for (int i = 0; i < M; ++i) {
@@ -1091,7 +1091,7 @@ void SurfaceTopo::tabulate()
                     const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
                     const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
                     B[(size_t)m * M + n] = wm * wn * A[(size_t)m * M + n]
-                                         * std::exp(-std::sqrt(km*km + kn*kn) * d);
+                                         * portable::exp(-std::sqrt(km*km + kn*kn) * d);
                 }
             }
             // inverse, pass over n: U[m][j] = sum_n B[m][n] cos(pn n j)
@@ -1447,8 +1447,8 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
     {
         // De is measured against the time the stress evolved since the last remesh.
         const double dt_remesh = std::max(var.time - var.last_remesh_time, var.dt);
-        const double lde0 = std::log10(param.mesh.remesh_deborah_min);
-        const double lde1 = std::log10(param.mesh.remesh_deborah_max);
+        const double lde0 = portable::log10(param.mesh.remesh_deborah_min);
+        const double lde1 = portable::log10(param.mesh.remesh_deborah_max);
         double_vec *spr_blend_weight = rs.spr_blend_weight.get();
         // Host loop: visc()/shearm() read the host-side MatProps.
         #pragma acc wait
@@ -1461,7 +1461,7 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
             // t: position within [De_min, De_max], linear in log10(De) because De
             // spans decades and neither bound is a physical threshold -- only the
             // decade between them is meaningful.
-            double t = (std::log10(t_maxwell / dt_remesh) - lde0) / (lde1 - lde0);
+            double t = (portable::log10(t_maxwell / dt_remesh) - lde0) / (lde1 - lde0);
             t = std::clamp(t, 0.0, 1.0);
             // smoothstep: the cubic 3t^2 - 2t^3, i.e. the Hermite interpolant of
             // (0,0) and (1,1) with w'(0) = w'(1) = 0, so an element
@@ -2952,6 +2952,23 @@ static Bounds simplex_bounds(ConstArrayIndirectAccessor coordinate)
     return bounds;
 }
 
+// Bound on the overlap of two cells that only touch, from their boxes, which must overlap. A face whose
+// vertices are off by shift along each axis sweeps at most the section of the common box across that axis.
+static double touching_volume(const Bounds &a, const Bounds &b, double shift)
+{
+    double width[NDIMS];
+    for (int d = 0; d < NDIMS; ++d)
+        width[d] = std::min(a.upper[d], b.upper[d]) - std::max(a.lower[d], b.lower[d]) + shift;
+    double sum = 0;
+    for (int d = 0; d < NDIMS; ++d) {
+        double strip = shift;
+        for (int k = 0; k < NDIMS; ++k)
+            if (k != d) strip *= width[k];
+        sum += strip;
+    }
+    return sum;
+}
+
 static bool disjoint(const Bounds &a, const Bounds &b)
 {
     for (int d = 0; d < NDIMS; ++d)
@@ -3241,7 +3258,7 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
                 const Point &point = cap.vertex[k];
                 Point delta;
                 for (int d = 0; d < NDIMS; ++d) delta[d] = point[d]-center[d];
-                ordered[k] = {std::atan2(dot(v,delta),dot(u,delta)), point};
+                ordered[k] = {portable::atan2(dot(v,delta),dot(u,delta)), point};
             }
             std::sort(ordered,ordered+cap.count,
                       [](const auto &a, const auto &b) { return a.first < b.first; });
@@ -3570,6 +3587,12 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
             for (int d = 0; d < NDIMS; ++d) group.points[i][d] = centers[group.elements[i]][d];
         group.tree = std::make_unique<NANOKDTree>(NDIMS,group.cloud);
     }
+    // A remesh can return a shared vertex a few ulp off. MMG scales the mesh to a unit box and back, so
+    // these are ulp of the extent of the mesh. The factor is that of match_simplex_vertices().
+    double vertex_shift = 0;
+    for (std::size_t n = 0; n < old_coordinate.size(); ++n)
+        for (int d = 0; d < NDIMS; ++d) vertex_shift = std::max(vertex_shift, std::fabs(old_coordinate[n][d]));
+    vertex_shift *= 16 * std::numeric_limits<double>::epsilon();
     using Candidate = nanoflann::ResultItem<std::uint32_t,double>;
     std::vector<Candidate> candidates, nearby;
     // The threads find the overlaps of a block of cells. The visits follow one by one in the order
@@ -3584,7 +3607,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
         int end = std::min(begin + block_size, cell_count);
         int degenerate = 0;
         #pragma omp parallel for default(none) schedule(dynamic, 8) reduction(|:degenerate) \
-            firstprivate(begin, end, candidates, nearby) \
+            firstprivate(begin, end, vertex_shift, candidates, nearby) \
             shared(nearest_old_cell, old_coordinate, old_connectivity, new_coordinate, new_connectivity, integrate_shape_products, \
                    integrate_first_moments, enclose, radii, bounds, groups, overlaps, covered_volume)
         for (int e = begin; e < end; ++e) {
@@ -3629,6 +3652,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                 return a.second < b.second || (a.second == b.second && a.first < b.first);
             });
 
+            const double receiver_volume = std::fabs(compute_volume(coordinate));
             const auto integrate = [&](bool pad_faces) {
                 found.clear();
                 double covered = 0;
@@ -3637,9 +3661,14 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                     const auto source = old_coordinate.view_const(old_connectivity[old]);
                     const auto intersection = overlap::intersect(source, coordinate, bounds[old], target_bounds,
                         nullptr, 0, integrate_shape_products, integrate_first_moments, pad_faces);
+                    // A strip between cells that only touch must not seed a trace of the old cell's material or
+                    // pores. In thin cells the bound on the strip can exceed the cell, so an overlap above 1e-6
+                    // of the smaller cell always counts. The 1e-6 is untuned: strips reached 3e-8 of cells 1e4
+                    // times thinner than long. Thinner cells can keep a strip.
                     if (!intersection) {
                         degenerate = 1;
-                    } else if (intersection->volume > 0) {
+                    } else if (intersection->volume > std::min(overlap::touching_volume(bounds[old], target_bounds, vertex_shift),
+                                   1e-6 * std::min(receiver_volume, std::fabs(compute_volume(source))))) {
                         found.push_back({old, *intersection});
                         covered += intersection->volume;
                     }
@@ -3651,7 +3680,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
 #ifdef THREED
             // Padding measured on a large donor can overfill a small receiver.
             // Recompute all moments on the same exact faces before testing for overlap.
-            if (overlap_exceeds_cell_volume(cell_volume, std::fabs(compute_volume(coordinate))))
+            if (overlap_exceeds_cell_volume(cell_volume, receiver_volume))
                 cell_volume = integrate(false);
 #endif
         }

@@ -439,6 +439,9 @@ make usegwb=1
 # NVHPC/profiler build (uses nvc++ when set)
 make nprof=1
 
+# debug build with the same bits on the CPU and the GPU (see doc/cpu-gpu-comparison.md)
+make nofma=1
+
 # embed the uncommitted code changes in the executable (off by default)
 make snapshot_diff=1
 

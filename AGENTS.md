@@ -20,6 +20,9 @@ you cannot infer from the tree.
   and classes. Read "Code comments" before you write a comment or doc text, and
   "Source files and classes" before you add a file or a class. Check a change
   you review against both.
+- Elementary functions and sums of doubles follow "Rules for new code" in
+  `doc/cpu-gpu-comparison.md`, or a GPU run cannot be compared exactly with a
+  CPU run.
 - A new member of `Variables` gets a row in `field_table.hpp`: follow "Add a
   field" in `doc/field-table.md`. A function that `init()`, every step, slow
   step or remesh must call gets a row in `UPDATE_CALLS` and has a

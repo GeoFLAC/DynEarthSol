@@ -431,11 +431,7 @@ constexpr int slow_updates_interval = 10;
  F(func_time,                    output(STEP, "phase_changes, main", NONE, KEPT),                     ALWAYS,                           "") \
  F(field_watch,                  scratch(STEP, KEPT),                                                 var.field_watch,                  "") \
  F(stale_fields,                 scratch(STEP, KEPT),                                                 var.stale_fields,                 "") \
- F(input_sums,                   scratch(STEP, KEPT),                                                 var.input_sums,                   "") \
- /* lookup tables */ \
- F(log_table,                    derived("init_var", INIT, KEPT),                                     var.log_table,                    "") \
- F(tan_table,                    derived("init_var", INIT, KEPT),                                     var.tan_table,                    "") \
- F(sin_table,                    derived("init_var", INIT, KEPT),                                     var.sin_table,                    "")
+ F(input_sums,                   scratch(STEP, KEPT),                                                 var.input_sums,                   "")
 
 #define UNUSED_FIELDS(F) \
  /* field                       kind      held when  datasets */ \
