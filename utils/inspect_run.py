@@ -27,6 +27,13 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from Dynearthsol import YEAR2SEC, frames_on_disk, manifest_records, marker_filename
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION, RESTART_REVISION
 
+# The single values that every restart reads, as restart() in dynearthsol.cxx does: those of every
+# frame, those of a frame with checkpoint data, and those of the markers.
+FRAME_VALUES = ('steps', 'nnode', 'nelem', 'nseg', 'time_sec')
+STATE_VALUES = ('info_display_next_step', 'compensation_pressure', 'bottom_temperature', 'dt', 'last step dt',
+                'max_global_vel_mag', 'reference_frame_time', 'last_remesh_time', 'nremesh', 'max_surf_vel')
+MARKER_VALUES = ('markerset.nmarkers', 'markerset.last_id', 'markerset.reserved_space')
+
 TIMES = ('init', 'compute', 'remesh', 'output', 'phase_change', 'surface')
 
 
@@ -55,7 +62,7 @@ def first_start(records):
         run = record['runtime.model']
         if run['restarting'] != 'yes' or \
                 os.path.normpath(run['restart_from_model']) != os.path.normpath(run['modelname']):
-            return instant(run['start_time'])
+            return instant(run.get('start_time', 'unknown'))    # builds before 2026-09-26 wrote start_utc
     return None
 
 
@@ -108,11 +115,35 @@ def field_ranges(f):
     return ranges
 
 
+def absent(f, names):
+    return [name for name in names if name not in f or not f[name].size]
+
+
+def damage(f):
+    '''What a frame of its revision should hold and does not; empty for a sound one.'''
+    if 'revision' not in f.attrs:
+        return ['revision']
+    lost = ['VTKHDF/grid/' + group for group in ('PointData', 'CellData') if 'VTKHDF/grid/' + group not in f]
+    # utils/convert_checkpoint.py adds what an earlier revision does not hold.
+    if f.attrs['revision'] == FILE_REVISION:
+        lost += absent(f, FRAME_VALUES)
+        # The frame of a fatal error holds no segments and no checkpoint data.
+        if 'segment' in f and f.attrs.get('restart_revision', 0) == RESTART_REVISION:
+            lost += absent(f, STATE_VALUES)
+            if 'markerset.nmarkers' in f:
+                lost += absent(f, MARKER_VALUES)
+    return lost
+
+
 def describe_frame(frame, path):
     try:
         with h5py.File(path, 'r') as f:
+            lost = damage(f)
+            if lost:
+                return dict(frame=frame, error='holds no ' + ', '.join(lost))
             ranges = field_ranges(f)
-            return dict(frame=frame, step=int(f['steps'][0]), nonfinite=nonfinite(f),
+            return dict(frame=frame, step=None if absent(f, ['steps']) else int(f['steps'][0]),
+                        nonfinite=nonfinite(f),
                         min_mesh_quality=ranges.get('mesh quality', {}).get('min'), fields=ranges)
     except OSError as e:
         return dict(frame=frame, error=str(e))
@@ -134,12 +165,13 @@ def restart_from(model, frame, path):
     '''What a restart needs to know about the frame; None if none can read it, or if it holds NaN.'''
     try:
         with h5py.File(path, 'r') as f:
+            if damage(f):
+                return None
             layout, revision = int(f.attrs['revision']), int(f.attrs.get('restart_revision', 0))
             has_markers = 'markerset.nmarkers' in f
             if layout == PAIR_REVISION:
                 readable = has_markers and os.path.isfile('%s.chkpt.%06d.vtkhdf' % (model, frame))
             else:
-                # The frame of a fatal error holds no segments.
                 readable = layout == FILE_REVISION and 'segment' in f and \
                     (has_markers or is_marker_file(marker_filename(model, frame), f))
             if not readable or nonfinite(f):
@@ -154,6 +186,8 @@ def is_marker_file(path, f):
     if not os.path.isfile(path):
         return False
     with h5py.File(path, 'r') as marker:
+        if absent(f, ['frame id']) or absent(marker, ('steps', 'frame id') + MARKER_VALUES):
+            return False
         return marker['frame id'][0] == f['frame id'][0] and not nonfinite(marker)
 
 
@@ -217,7 +251,7 @@ def as_text(report):
     if report['stages']:
         lines.append('stages:   ' + ', '.join('%s %s' % stage for stage in report['stages'].items()))
     if end:
-        lines.append('end:      %s at %s' % (end['stopped_by'], end['end_time'])
+        lines.append('end:      %s at %s' % (end['stopped_by'], end.get('end_time', 'unknown time'))
                      + (', exit code %s' % end['exit_code'] if 'exit_code' in end else ''))
         if 'message' in end:
             lines.append('message:  %s' % end['message'])
@@ -233,7 +267,7 @@ def as_text(report):
                         if report['dt_over_median'] is not None else ''))
     if frame:
         lines.append('frame %d:  ' % frame['frame'] + (
-            'cannot be read: ' + frame['error'] if 'error' in frame else
+            'damaged: ' + frame['error'] if 'error' in frame else
             'NaN or Inf in ' + ', '.join('%s (%d)' % item for item in frame['nonfinite'].items())
             if frame['nonfinite'] else 'no NaN or Inf')
             + (', lowest mesh quality %.3g' % frame['min_mesh_quality']

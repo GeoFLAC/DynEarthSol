@@ -3,9 +3,9 @@
 
 Usage: check_inspect_run.py EXECUTABLE OUTPUT_DIRECTORY
 
-A finished, a failed, a stopped and a killed run; a frame with a NaN, without its marker file, or of
-an earlier restart revision; a new run under the name of an earlier one; a name without a run. The
-frame that the tool names for a restart does restart.
+A finished, a failed, a stopped and a killed run; a frame with a NaN, without its marker file,
+without a value that a restart reads, or of an earlier restart revision; a new run under the name of
+an earlier one; a name without a run. The frame that the tool names for a restart does restart.
 """
 import argparse
 import json
@@ -23,6 +23,8 @@ from check_run_files import EXIT_IO_OPEN, EXIT_RUNTIME_NAN, ISOSTASY, RESTART, r
 from des_test_utils import edit_checkpoint, write_config
 
 TOOL = HERE.parents[1] / 'utils' / 'inspect_run.py'
+sys.path.insert(0, str(TOOL.parent))
+from inspect_run import FRAME_VALUES, MARKER_VALUES, STATE_VALUES
 
 
 def call(prefix, *options):
@@ -62,8 +64,9 @@ def check_finished(exe, out):
     rows, record = info.read_text(), manifest.read_text()
     info.write_text(rows.replace('1.0000e+00', '0.0000e+00'))
     start = next(line for line in record.splitlines() if line.startswith('start_time'))
-    manifest.write_text(record.replace(start, 'start_time = unknown'))
-    report = inspect(folder / 'run')
+    for other in ('start_utc = 2026-09-26T23:53:59Z', 'start_time = unknown'):
+        manifest.write_text(record.replace(start, other))
+        report = inspect(folder / 'run')
     assert report['info']['dt_sec'] == 0 and report['dt_over_median'] is None, report
     assert report['restart']['frame'] == 1 and not report['has_files_of_earlier_run'], report
 
@@ -117,10 +120,60 @@ def check_frames(exe, out):
     assert 'error' in report['frame'] and report['restart']['frame'] == 0, report
 
 
+def check_damaged(exe, out):
+    """A last frame without a value that a restart reads: DES refuses it, and the tool says so and names
+    the frame before it."""
+    folder = out / 'damaged'
+    run(exe, folder, 0)
+    last = folder / 'run.save.000001'
+    shutil.copy(f'{last}.vtkhdf', folder / 'sound')
+
+    def refused(edit, name, by_des=True):
+        edit()
+        report, text = inspect(folder / 'run'), call(folder / 'run').stdout
+        assert report['frame'] == {'frame': 1, 'error': f'holds no {name}'}, (name, report)
+        assert report['restart']['frame'] == 0, (name, report)
+        assert f'damaged: holds no {name}\n' in text and 'restart:  from frame 0' in text, (name, text)
+        if by_des:
+            assert name in run(exe, folder, None, **RESTART, sim__max_steps=4), name
+        shutil.copy(folder / 'sound', f'{last}.vtkhdf')
+
+    for name in FRAME_VALUES + STATE_VALUES + MARKER_VALUES[1:]:
+        refused(lambda: edit_checkpoint(last, drop=[name]), name)
+
+    def empty_steps():
+        edit_checkpoint(last, drop=['steps'])
+        edit_checkpoint(last, add={'steps': []})
+    refused(empty_steps, 'steps', by_des=False)
+    refused(lambda: edit_checkpoint(last, drop=['VTKHDF/grid/CellData']), 'VTKHDF/grid/CellData', by_des=False)
+    refused(lambda: set_attribute(f'{last}.vtkhdf', 'revision', None), 'revision', by_des=False)
+    assert inspect(folder / 'run')['restart']['frame'] == 1
+
+    # A value of the marker file.
+    folder = out / 'damaged-markers'
+    run(exe, folder, 0, sim__has_separate_marker_file='yes')
+    marker = folder / 'run.marker.000001.vtkhdf'
+    shutil.copy(marker, folder / 'sound')
+    for name in ('steps', 'frame id') + MARKER_VALUES:
+        drop_dataset(marker, name)
+        report = inspect(folder / 'run')
+        assert 'error' not in report['frame'] and report['restart']['frame'] == 0, (name, report)
+        shutil.copy(folder / 'sound', marker)
+
+
+def drop_dataset(path, name):
+    import h5py
+    with h5py.File(path, 'r+') as f:
+        del f[name]
+
+
 def set_attribute(path, name, value):
     import h5py
     with h5py.File(path, 'r+') as frame:
-        frame.attrs[name] = value
+        if value is None:
+            del frame.attrs[name]
+        else:
+            frame.attrs[name] = value
 
 
 def check_failed(exe, out):
@@ -199,7 +252,7 @@ def main():
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     exe, out = args.executable.resolve(), args.output.resolve()
-    for check in (check_finished, check_frames, check_failed, check_name_used_again, check_interrupted,
+    for check in (check_finished, check_frames, check_damaged, check_failed, check_name_used_again, check_interrupted,
                   check_signal_in_adjustment):
         check(exe, out)
     check_no_run(out)

@@ -803,7 +803,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     bin.read_array(*var.coord0, "coord0");
 
-    // Misc. items
+    // Misc. items. utils/inspect_run.py lists the single values that every restart reads.
     {
         bin.read_scalar(var.time, "time_sec");
         bin.read_scalar(var.info_display_next_step, "info_display_next_step");
