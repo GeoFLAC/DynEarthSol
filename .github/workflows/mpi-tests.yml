@@ -149,8 +149,10 @@ jobs:
           path: |
             ${{ env.LOGS }}/des-mpi/**/results.json
             ${{ env.LOGS }}/des-mpi/**/*.log
+            ${{ env.LOGS }}/des-mpi/**/*.manifest
             ${{ env.LOGS }}/des-halo-*/accelerator-*/results.json
             ${{ env.LOGS }}/des-halo-*/accelerator-*/*.log
             ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/results.json
             ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/*.log
             ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/*/*.log
+            ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/**/*.manifest
