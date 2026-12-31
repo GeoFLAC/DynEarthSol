@@ -115,6 +115,11 @@ static void declare_parameters(opt::Registry &cfg,
         ("sim.max_time_in_yr", opt::value<double>(&p.sim.max_time_in_yr),
          "Max. time (in years). The run ends on the first step past it and writes a frame of its "
          "last step (see sim.is_waiting_for_full_window).")
+        ("sim.max_walltime", opt::value<std::string>(&p.sim.max_walltime)->default_value(""),
+         "Max. wall time of this run as [D-]HH:MM:SS, for example 1-12:00:00, 36:00:00 or 00:30:00.\n"
+         "Empty: no limit. The run ends before it, at the end of a step, writes a frame and exits\n"
+         "with 70, or with 71 if it cannot restart from a frame with its cfg as it is. A restart\n"
+         "gets the whole time again. SIGTERM, SIGINT and SIGUSR1 end a run in the same way.")
         ("sim.output_step_interval", opt::value<int>(&p.sim.output_step_interval),
          "Output step interval; 0 writes no frames by step, as when unset")
         ("sim.output_time_interval_in_yr", opt::value<double>(&p.sim.output_time_interval_in_yr),
@@ -3359,6 +3364,34 @@ static void read_refinement_criteria(const opt::Registry &vm, Mesh &mesh)
     mesh.mmg_refinement_criteria = selected;
 }
 
+
+// Seconds of a sim.max_walltime, [D-]HH:MM:SS. The short forms of Slurm's --time are refused: a
+// number alone is minutes there, and 12:30 minutes and seconds.
+static int64_t parse_walltime(const std::string &text)
+{
+    const auto number = [](const std::string &s) {
+        const bool ok = !s.empty() && s.size() <= 6 && s.find_first_not_of("0123456789") == std::string::npos;
+        return ok ? std::stoll(s) : -1LL;
+    };
+    const std::size_t dash = text.find('-');
+    const bool has_days = dash != std::string::npos;
+    const long long days = has_days ? number(text.substr(0, dash)) : 0;
+    std::vector<std::string> part;
+    std::istringstream clock(has_days ? text.substr(dash + 1) : text);
+    for (std::string field; std::getline(clock, field, ':'); ) part.push_back(field);
+
+    long long sec = 0;
+    if (days >= 0 && part.size() == 3 && part[1].size() == 2 && part[2].size() == 2 && text.back() != ':') {
+        const long long h = number(part[0]), m = number(part[1]), s = number(part[2]);
+        if (h >= 0 && m >= 0 && s >= 0 && m < 60 && s < 60 && !(has_days && h >= 24))
+            sec = ((days*24 + h)*60 + m)*60 + s;
+    }
+    if (sec <= 0)
+        die_error(EXIT_CONFIG_VALUE, "sim.max_walltime = '", text, "' is not a time of the form [D-]HH:MM:SS, "
+                  "for example 1-12:00:00, 36:00:00 or 00:30:00.");
+    return sec;
+}
+
 static void validate_parameters(const opt::Registry &vm, Param &p)
 {
     parse_point_source(vm,p,"fluid_source",p.fluid_point_sources,true);
@@ -3427,6 +3460,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         p.sim.max_steps = std::numeric_limits<int>::max();
     if ( ! vm.count("sim.max_time_in_yr") )
         p.sim.max_time_in_yr = std::numeric_limits<double>::max();
+    p.sim.max_walltime_sec = p.sim.max_walltime.empty() ? 0 : parse_walltime(p.sim.max_walltime);
 
     // An aspect ratio: in (0,1) it would refine the wall-normal axis; a negative one means nothing,
     // and a NaN or an infinite one leaves no wall-normal size.
