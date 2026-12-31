@@ -862,7 +862,7 @@ private:
     void compute_integration_stage_sources(const Param &param, const Variables &var, const Subcycle &run,
                                const StageTrial &trial, double time, double stop);
     int advance_nodes(const Param &param, Variables &var, const Subcycle &run, const Substep &pass,
-                      StageTrial trial, double &boundary);
+                      StageTrial trial, double &boundary_mass);
     bool advance_stage(const Param &param, Variables &var, Subcycle &run, Substep &pass);
     void set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const;
     void restore_initial_fluid_state(Variables &var, Subcycle &run);

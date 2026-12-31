@@ -5903,7 +5903,7 @@ inline bool HydraulicStep::StageTrial::recover_pressure_and_temperature(Hydrauli
 }
 
 int HydraulicStep::advance_nodes(const Param &param, Variables &var, const Subcycle &run,
-                                 const Substep &pass, StageTrial trial, double &boundary)
+                                 const Substep &pass, StageTrial trial, double &boundary_mass)
 {
     auto *const step = this;
     const int owned_nodes = run.owned_nodes;
@@ -5923,6 +5923,8 @@ int HydraulicStep::advance_nodes(const Param &param, Variables &var, const Subcy
     const double *matrix = run.weights.data();
     const double *rhs = run.forcing.data();
     int status = 0;
+    // A local, as a kernel of nvc++ crashes that sums into a reference parameter.
+    double boundary = 0;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param,var,trial) \
         firstprivate(owned_nodes,step,wells,porous_tags) \
@@ -5978,6 +5980,7 @@ int HydraulicStep::advance_nodes(const Param &param, Variables &var, const Subcy
         } else next_target = step->target[n]+(change-step->target_roundoff[n]);
         if (!trial.recover_pressure_and_temperature(step,param,var,n,side,change,next_target,boundary)) status |= rejected;
     }
+    boundary_mass += boundary;
     return mpi_any(var,status);
 }
 
