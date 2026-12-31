@@ -5813,11 +5813,13 @@ std::optional<double> transfer_material_fractions(
             }
             destination[last] -= moved;
             // Subtraction can leave a positive residue on the empty side
-            // of a cut. A trace of intact solid would carry a filling
+            // of a cut, 1e-14 of the new cell at 4000 cell sizes from the
+            // origin. A trace of intact solid would carry a filling
             // history. Check its support before moving any water.
-            if (coupled && destination[last] > 0. &&
-                destination[last] <= 64 * std::numeric_limits<double>::epsilon() * volume &&
-                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) == 0.)
+            const double cell_volume = (*var.volume)[e];
+            if (coupled && destination[last] > 0. && destination[last] <= 1e-12 * cell_volume &&
+                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) <=
+                    64 * std::numeric_limits<double>::epsilon() * cell_volume)
                 destination[last] = 0.;
         }
         if (coupled) {
