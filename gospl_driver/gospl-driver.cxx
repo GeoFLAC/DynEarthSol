@@ -4,7 +4,6 @@
 
 #include "gospl_extensions.h"
 #include <Python.h>
-#include <csignal>
 #include <iostream>
 #include <iomanip>
 #include <cmath>
@@ -34,6 +33,9 @@ bool GoSPLDriver::init_python() {
     
     // On Linux an h5py that brings its own libhdf5 (a pip wheel) loads with RTLD_DEEPBIND,
     // so it takes symbols from its own libraries, not DES's libhdf5.
+    //
+    // main() must have set its action for SIGINT before: Python replaces only the default one, by a
+    // handler that acts when bytecode runs, so never between two couplings.
     Py_Initialize();
     if (PyRun_SimpleString(
             "import ctypes, importlib.util, os, sys\n"
@@ -57,11 +59,6 @@ bool GoSPLDriver::init_python() {
         std::cerr << "Failed to initialize gospl extensions" << std::endl;
         return false;
     }
-
-    // Py_Initialize() installs Python's SIGINT handler, which only raises
-    // KeyboardInterrupt the next time bytecode runs -- never, between coupling
-    // events -- so Ctrl-C was swallowed. Restore the default so it kills the run.
-    std::signal(SIGINT, SIG_DFL);
 
     // GoSPL prints "--- step done in ..." after every runProcesses() step, which
     // here is once per coupling event; DES summarises the coupling at its own

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -24,6 +25,36 @@
     } } while (0)
 
 namespace {
+
+// Keeps the actions of SIGTERM and SIGINT over a call of MMG, which sets its own, an exit, and then
+// the default. A signal in the call waits until its end. Every thread holds the signals back, as
+// the system gives one to any thread that does not; those of MPI and the GPU do so from their start.
+class KeepStopSignals
+{
+    struct sigaction term, interrupt;
+
+    static void hold(bool on)
+    {
+        #pragma omp parallel default(none) shared(on)
+        hold_stop_signals(on);
+    }
+
+public:
+    KeepStopSignals()
+    {
+        hold(true);
+        sigaction(SIGTERM, nullptr, &term);
+        sigaction(SIGINT, nullptr, &interrupt);
+    }
+    ~KeepStopSignals()
+    {
+        sigaction(SIGTERM, &term, nullptr);
+        sigaction(SIGINT, &interrupt, nullptr);
+        hold(false);
+    }
+    KeepStopSignals(const KeepStopSignals&) = delete;
+    KeepStopSignals& operator=(const KeepStopSignals&) = delete;
+};
 
 // Stops if MMG left no usable mesh, or an imperfect one that the caller does not tolerate.
 void check_mmg_end(int ier, bool tolerate_low_failure)
@@ -208,7 +239,12 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     MMG_OK(MMG3D_Set_dparameter(mmgMesh, mmgSol, MMG3D_DPARAM_hmin,  hmin));
     MMG_OK(MMG3D_Set_dparameter(mmgMesh, mmgSol, MMG3D_DPARAM_hausd, hausd));
 
-    check_mmg_end(MMG3D_mmg3dlib(mmgMesh, mmgSol), in.tolerate_low_failure);
+    int ier;
+    {
+        const KeepStopSignals keep;
+        ier = MMG3D_mmg3dlib(mmgMesh, mmgSol);
+    }
+    check_mmg_end(ier, in.tolerate_low_failure);
 
     int na;
     MMG_OK(MMG3D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, nullptr, &out.nseg, nullptr, &na));
@@ -289,7 +325,12 @@ void mmg_adapt(const Mesh &mesh, const MMGInput &in, MMGOutput &out)
     MMG_OK(MMG2D_Set_dparameter(mmgMesh, mmgSol, MMG2D_DPARAM_hmin,  hmin));
     MMG_OK(MMG2D_Set_dparameter(mmgMesh, mmgSol, MMG2D_DPARAM_hausd, hausd));
 
-    check_mmg_end(MMG2D_mmg2dlib(mmgMesh, mmgSol), in.tolerate_low_failure);
+    int ier;
+    {
+        const KeepStopSignals keep;
+        ier = MMG2D_mmg2dlib(mmgMesh, mmgSol);
+    }
+    check_mmg_end(ier, in.tolerate_low_failure);
 
     MMG_OK(MMG2D_Get_meshSize(mmgMesh, &out.nnode, &out.nelem, nullptr, &out.nseg));
     out.coord.resize((std::size_t)out.nnode * NDIMS);

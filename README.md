@@ -470,7 +470,10 @@ small examples and expected results for CPU MPI and multiple GPUs.
 * The input format is documented in `examples/defaults.cfg`, and working cases
   are under `examples/`.
 * Process exit codes are two digits whose first digit says who fixes it: 1x the
-  input, 2x the environment, 3x-6x the code. The list is in `exit_codes.hpp`.
+  input, 2x the environment, 3x-6x the code. 7x is no error: the run stopped before its end.
+  The list is in `exit_codes.hpp`.
+* `sim.max_walltime` or `kill -USR1 <pid>` ends a run early with a frame to restart from and
+  exit code 70: [doc/provenance.md](doc/provenance.md#a-run-that-stops-early).
 * The [input file generator](https://geoflac.github.io/des-inputgen) builds a
   cfg from a web form.
 * Benchmark cases with analytical solutions are under `benchmarks/`; the
