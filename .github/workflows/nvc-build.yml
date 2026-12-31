@@ -29,6 +29,7 @@ on:
       - 'local-symbols.map'
       - '.github/workflows/nvc-build.yml'
       - '.github/workflows/scripts/nvhpc-hostptr-scan.sh'
+      - '.github/workflows/scripts/make-parallel.sh'
       - '.github/workflows/ci-image-resolve.yml'
       - 'docker/Dockerfile.cuda'
       - 'docker/nvcc_check.cu'
@@ -96,10 +97,10 @@ jobs:
       # No HDF5_*_DIR: the Makefile finds the paths itself.
       # Use an AVX2 target for consistent code generation across runners.
       run: |
-        echo "BASE_MAKE=make NVHPC_DIR=$NVHPC_DIR NVHPC_HOST_TARGET=x86-64-v3" >> "$GITHUB_ENV"
+        echo "BASE_MAKE=bash $PWD/.github/workflows/scripts/make-parallel.sh NVHPC_DIR=$NVHPC_DIR NVHPC_HOST_TARGET=x86-64-v3" >> "$GITHUB_ENV"
 
     - name: make ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80
-      run: make clean openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80 -j
+      run: make clean openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 GPU_CC=80
 
     # 26.5 can build a data clause with no host address, which hangs the run on
     # a GPU; the build itself passes. The scan finds it without a GPU.
@@ -108,7 +109,7 @@ jobs:
       run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
 
     - name: make ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80
-      run: make cleanall openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80 -j
+      run: make cleanall openacc=1 ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} openacc=1 nprof=1 GPU_CC=80
 
     # The NVTX calls change the generated code, so scan this binary too.
     - name: scan the ${{ matrix.ndims }}D nprof GPU binary for data clauses with no host address
@@ -116,7 +117,7 @@ jobs:
       run: bash .github/workflows/scripts/nvhpc-hostptr-scan.sh 80 dynearthsol${{ matrix.ndims }}d.gpu
 
     - name: make ndims=${{ matrix.ndims }} nprof=1 opt=0
-      run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0 -j
+      run: make cleanall ndims=${{ matrix.ndims }} && $BASE_MAKE ndims=${{ matrix.ndims }} nprof=1 opt=0
 
     # A new worktree takes its submodules, and lbvh inside knn-bvh, from the main
     # clone, and a clone of a local path from that path. The clone uses the MMG
@@ -125,9 +126,9 @@ jobs:
       if: matrix.ndims == 2 && matrix.nvhpc == '25.7'
       run: |
         git worktree add --detach "$RUNNER_TEMP/offline" HEAD
-        https_proxy=http://127.0.0.1:9 $BASE_MAKE -C "$RUNNER_TEMP/offline" ndims=2 openacc=1 GPU_CC=80 -j prepare
+        https_proxy=http://127.0.0.1:9 $BASE_MAKE -C "$RUNNER_TEMP/offline" ndims=2 openacc=1 GPU_CC=80 prepare
         git clone -q "$PWD" "$RUNNER_TEMP/clone"
-        https_proxy=http://127.0.0.1:9 $BASE_MAKE -C "$RUNNER_TEMP/clone" ndims=2 openacc=1 GPU_CC=80 -j prepare \
+        https_proxy=http://127.0.0.1:9 $BASE_MAKE -C "$RUNNER_TEMP/clone" ndims=2 openacc=1 GPU_CC=80 prepare \
           MMG_INCLUDE="$PWD/mmg/build/include" MMG_LIB_DIR="$PWD/mmg/build/lib"
 
   nvc-build-26:
