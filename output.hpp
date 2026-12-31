@@ -96,7 +96,8 @@ private:
     // checkpoint_names: the names of its /Checkpoint group.
     void check_frame(const Variables& var, const std::set<std::string>& names,
                      const std::set<std::string>& checkpoint_names);
-    void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage) const;
+    void write_checkpoint_arrays(HDF5Output& bin, const Variables& var, CheckpointStage stage,
+                                 const std::string& filename) const;
     // Fills held_ from the window that ends on this step.
     void hold_window_averages(const Variables& var);
     // Shared with compact compute ranks; the caller waits before host use.

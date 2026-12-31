@@ -1695,14 +1695,7 @@ namespace {
         coupling.years += dt_years;
         coupling.steps++;
 
-        // Check whether it's time to couple
-        bool do_couple;
-        if (var.gospl_driver->coupling_by_time)
-            do_couple = (coupling.years >= var.gospl_driver->coupling_interval_in_yr);
-        else
-            do_couple = (coupling.steps >= var.gospl_driver->coupling_frequency);
-
-        if (!do_couple)
+        if (!var.gospl_driver->coupling_due(coupling.steps, coupling.years))
             return 0;  // GoSPL idle this step
 
         // ===== COUPLING STEP =====
@@ -2626,6 +2619,11 @@ void update_max_surface_speed(const Param& param, const Variables& var, double d
     #pragma acc wait
 
     surfinfo.max_surf_vel = maxdh / dh_time;
+
+    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
+    // remesh takes dh / dt for the speed of the surface.
+    if (param.control.surface_process_option == 11)
+        std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
 }
 
 // The elements that touch a boundary whose nodes move apart from the rock.
@@ -2796,10 +2794,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume,
                        markersets, elemmarkers, markers_in_elem, pore_volume_fractions);
     update_max_surface_speed(param, var, dh_time, surfinfo);
-    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
-    // remesh takes dh / dt for the speed of the surface.
-    if (param.control.surface_process_option == 11)
-        std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
 #ifndef THREED
     if (param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 && var.steps != 0)
         report_terrigenous_rates(var);

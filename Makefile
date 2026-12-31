@@ -177,9 +177,6 @@ ifeq ($(usempi), 1)
 ifneq ($(filter-out 0,$(nprof)),)
 $(error usempi=1 currently supports builds without nprof)
 endif
-ifeq ($(usegospl), 1)
-$(error usempi=1 does not support GoSPL coupling yet; build usegospl=1 without usempi)
-endif
 MPI_CXX ?= mpicxx
 CXX = $(MPI_CXX)
 ## Open MPI and MPICH spell the wrapper introspection differently.
@@ -215,7 +212,14 @@ ifeq ($(useexo), 1)
 	endif
 endif
 
-ifeq ($(usegospl), 1)
+## An MPI build reaches GoSPL in processes of its own (gospl_driver/run_coupled.py), so it
+## compiles and links nothing of GoSPL's environment.
+GOSPL_IN_PROCESS := $(if $(filter 1,$(usempi)),,$(filter 1,$(usegospl)))
+ifeq ($(usegospl)$(usempi), 11)
+	GOSPL_CXXFLAGS = -DHAS_GOSPL_CPP_INTERFACE -Igospl_driver
+endif
+
+ifeq ($(GOSPL_IN_PROCESS), 1)
 	# GoSPL extensions library configuration
 	# Path to locally built gospl_extensions (clone from GitHub)
 	GOSPL_EXT_DIR ?= $(HOME)/opt/gospl_extensions
@@ -274,7 +278,7 @@ ifeq ($(strip $(HDF5_INCLUDE_DIR))$(strip $(HDF5_LIB_DIR)),)
 	endif
 endif
 ifeq ($(strip $(HDF5_INCLUDE_DIR))$(strip $(HDF5_LIB_DIR)),)
-	ifeq ($(usegospl), 1)
+	ifeq ($(GOSPL_IN_PROCESS), 1)
 		ifneq ($(OSNAME), Darwin)
 			HDF5_INCLUDE_DIR := $(call firstdir,hdf5.h,$(PYTHON_PREFIX_INCLUDE))
 			HDF5_LIB_DIR := $(if $(HDF5_INCLUDE_DIR),$(PYTHON_LIB_DIR))
@@ -438,13 +442,13 @@ ifneq (, $(findstring clang++, $(CXX_BACKEND)))
 		## keeps omp.h under lib/clang/<ver>/include, not beside the library.
 		## usegospl=1 takes the gospl env's libomp first: GoSPL's Python loads
 		## it into the DES process, and a second libomp there aborts the run.
-		OPENMP_INC_DIRS = $(if $(filter 1,$(usegospl)),$(CONDA_ENV_PATH)/include) \
+		OPENMP_INC_DIRS = $(if $(filter 1,$(GOSPL_IN_PROCESS)),$(CONDA_ENV_PATH)/include) \
 			external/openmp-install/include \
 			$(BREW_PREFIX)/opt/libomp/include \
 			$(BREW_PREFIX)/opt/llvm/lib/clang/*/include \
 			$(MACPORTS_PREFIX)/include/libomp \
 			$(call under,$(CONDA_PREFIX),/include)
-		OPENMP_LIB_DIRS = $(if $(filter 1,$(usegospl)),$(CONDA_ENV_PATH)/lib) \
+		OPENMP_LIB_DIRS = $(if $(filter 1,$(GOSPL_IN_PROCESS)),$(CONDA_ENV_PATH)/lib) \
 			external/openmp-install/lib \
 			$(BREW_PREFIX)/opt/libomp/lib \
 			$(BREW_PREFIX)/opt/llvm/lib \
@@ -681,6 +685,9 @@ SRCS =	\
 ifeq ($(usegospl), 1)
 	SRCS += gospl_driver/gospl-driver.cxx
 endif
+ifeq ($(usegospl)$(usempi), 11)
+	SRCS += gospl_driver/gospl-remote.cxx
+endif
 
 INCS =	\
 	array2d.hpp \
@@ -730,7 +737,7 @@ INCS =	\
 	utils.hpp
 
 ifeq ($(usegospl), 1)
-	INCS += gospl_driver/gospl-driver.hpp
+	INCS += gospl_driver/gospl-driver.hpp gospl_driver/gospl-remote.hpp
 endif
 
 OBJS = $(SRCS:.cxx=.$(ndims)d$(suffix).o)
@@ -1075,7 +1082,7 @@ ifeq ($(useexo), 1)
 		exit 1; \
 	fi
 endif
-ifeq ($(usegospl), 1)
+ifeq ($(GOSPL_IN_PROCESS), 1)
 	$(call hdf5_same_file,GoSPL's h5py,$(PYTHON_PREFIX_INCLUDE),$(PYTHON_LIB_DIR))
 endif
 endif
@@ -1148,7 +1155,7 @@ endif
 		"$(if $(strip $(FEATURE_$(f)_FLAGS)),[on],[off])" \
 		"$${r:-? run make feature-map}";)
 
-ifeq ($(usegospl), 1)
+ifeq ($(GOSPL_IN_PROCESS), 1)
 .PHONY: install-gospl-wrapper
 install-gospl-wrapper: 
 	@echo '#!/bin/bash' > dynearthsol-gospl
@@ -1181,7 +1188,7 @@ $(EXE): $(M_OBJS) $(OBJS) $(C3X3_DIR)/lib$(C3X3_LIBNAME).a $(KNN_BVH_LIB) $(MMG_
 			-L$(C3X3_DIR) -l$(C3X3_LIBNAME) \
 			-o $@
 
-ifeq ($(usegospl), 1)
+ifeq ($(GOSPL_IN_PROCESS), 1)
 	@+$(MAKE) install-gospl-wrapper
 	@echo ""
 	@echo "=============================================="
@@ -1206,7 +1213,7 @@ ifeq ($(OSNAME), Darwin)  # fix for dynamic library problem on Mac
 		@for d in $(OPENMP_RPATH) $(GOSPL_RPATH) $(GWB_RPATH); do \
 			otool -l $@ | grep -qF " path $$d (" || install_name_tool -add_rpath $$d $@; \
 		done
-ifeq ($(usegospl), 1)
+ifeq ($(GOSPL_IN_PROCESS), 1)
 		@# gospl_extensions records a bare install name; point it at the file.
 		install_name_tool -change libgospl_extensions.so $(abspath $(GOSPL_LIB_DIR))/libgospl_extensions.so $@
 endif
@@ -1360,7 +1367,7 @@ clean-submodules:
 
 deepclean: 
 	@rm -f $(TET_OBJS) $(TRI_OBJS) $(OBJS) $(EXE)
-ifeq ($(usegospl), 1)
+ifeq ($(GOSPL_IN_PROCESS), 1)
 	@rm -f dynearthsol-gospl
 endif
 	@+$(MAKE) -C $(C3X3_DIR) clean openacc=$(openacc)
@@ -1368,7 +1375,7 @@ endif
 cleanall: clean
 	@rm -f $(TET_OBJS) $(TRI_OBJS) $(OBJS) $(EXE)
 	@+$(MAKE) -C $(C3X3_DIR) clean openacc=$(openacc)
-ifeq ($(usegospl), 1)
+ifeq ($(GOSPL_IN_PROCESS), 1)
 	@rm -f dynearthsol-gospl
 endif
 	@+$(MAKE) -C $(C3X3_DIR) clean

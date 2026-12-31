@@ -450,7 +450,8 @@ static void read_whole_array(HDF5Input &bin, double_vec &values, const char *nam
     else bin.read_array(values, name);
 }
 
-// GoSPL itself starts again at a restart, so once it has coupled the run would go on in another way.
+// An MPI build saves and restores GoSPL's own state. Without it GoSPL starts again at a restart, so once
+// it has coupled the run would go on in another way.
 static void read_gospl_coupling(const Param &param, HDF5Input &bin, int steps, GoSPLCoupling &coupling)
 {
     // A frame of a run without GoSPL or of an earlier revision has no record.
@@ -462,6 +463,13 @@ static void read_gospl_coupling(const Param &param, HDF5Input &bin, int steps, G
         bin.read_scalar(coupling.remeshes, "gospl coupling remeshes");
         read_whole_array(bin, coupling.surface, "gospl coupling surface");
     }
+    int state = 0;
+    if (bin.has_array("gospl state")) bin.read_scalar(state, "gospl state");
+#ifdef HAS_GOSPL_CPP_INTERFACE
+    // main() restores the state when it starts GoSPL, or stops.
+    if (GoSPLDriver::keeps_state() && !param.control.gospl_allow_inexact_restart) coupling.restored_state = state;
+#endif
+    if (coupling.restored_state) return;
     if (has_record ? coupling.surface.empty() : steps == 0) return;
     if (!param.control.gospl_allow_inexact_restart)
         die_error(EXIT_IO_RESTART, has_record ? "GoSPL coupled before this frame"
@@ -474,6 +482,15 @@ static void read_gospl_coupling(const Param &param, HDF5Input &bin, int steps, G
         std::cerr << "Warning: the frame does not say whether GoSPL coupled before it: GoSPL and its first "
                      "interval start at this step.\n";
 }
+
+#ifdef HAS_GOSPL_CPP_INTERFACE
+[[noreturn]] static void refuse_gospl_state(const std::string &frame_file)
+{
+    die_error(EXIT_IO_RESTART, "GoSPL cannot continue from ", GoSPLDriver::state_folder(frame_file),
+              ", for the reason above. To let GoSPL start again from the surface of DES, set "
+              "control.gospl_allow_inexact_restart = yes.");
+}
+#endif
 
 static void read_earthquake_state(const Param &param, HDF5Input &bin, EarthquakeState &state)
 {
@@ -1561,7 +1578,11 @@ static std::string restart_obstacle(const Param &param, const Variables &var)
 {
     if (!param.sim.has_marker_output)
         return "sim.has_marker_output = no, so no frame holds the markers that a restart needs.";
-    if (var.gospl_coupling && !var.gospl_coupling->surface.empty() && !param.control.gospl_allow_inexact_restart)
+    bool lacks_gospl_state = var.gospl_coupling && !var.gospl_coupling->surface.empty();
+#ifdef HAS_GOSPL_CPP_INTERFACE
+    lacks_gospl_state = lacks_gospl_state && !GoSPLDriver::keeps_state();
+#endif
+    if (lacks_gospl_state && !param.control.gospl_allow_inexact_restart)
         return "GoSPL has coupled, and its own state is not saved. To go on, though not exactly, restart with "
                "control.gospl_allow_inexact_restart = yes.";
     return "";
@@ -1896,15 +1917,24 @@ int main(int argc, const char* argv[])
         // Step 2: Generate GoSPL mesh from DynEarthSol surface nodes (or reuse existing on restart)
         std::string mesh_file = "gospl_mesh.npz";
         bool reuse_mesh = false;
-        
-        if (param.sim.is_restarting) {
+        const int state = var.gospl_coupling->restored_state;
+        const std::string frame_file = frame_filename(param.sim.restarting_from_modelname, "save",
+                                                      param.sim.restarting_from_frame);
+
+        if (state) {
+            if (!var.gospl_driver->load_mesh(frame_file, state, mesh_file)) refuse_gospl_state(frame_file);
+            reuse_mesh = true;
+        } else if (param.sim.is_restarting) {
             // Only check for existing mesh when restarting
             std::ifstream mesh_check(mesh_file);
             reuse_mesh = mesh_check.good();
             mesh_check.close();
         }
         
-        if (reuse_mesh) {
+        if (state) {
+            std::cout << "Restarting: Took " << mesh_file << " from " << GoSPLDriver::state_folder(frame_file)
+                      << "." << std::endl;
+        } else if (reuse_mesh) {
             std::cout << "Restarting: Found existing GoSPL mesh file: " << mesh_file << ". Reusing it." << std::endl;
         } else {
             std::cout << "Generating new GoSPL mesh..." << std::endl;
@@ -1941,6 +1971,13 @@ int main(int argc, const char* argv[])
             var.gospl_driver->coupling_frequency = param.control.gospl_coupling_frequency;
             var.gospl_driver->coupling_interval_in_yr  = param.control.gospl_coupling_interval_in_yr;
             var.gospl_driver->velocity_coupling  = param.control.gospl_velocity_coupling;
+            if (state) {
+                if (!var.gospl_driver->load_state(frame_file, state)) refuse_gospl_state(frame_file);
+                // Until the first coupling, GoSPL's surface is still to be set to that of DES.
+                var.gospl_driver->needs_elevation_reset = var.gospl_coupling->surface.empty();
+                std::cout << "Restarting: GoSPL continues at " << var.gospl_driver->get_current_time() << " yr."
+                          << std::endl;
+            }
             if (var.gospl_driver->coupling_by_time)
                 std::cout << "GoSPL coupling mode: every " << var.gospl_driver->coupling_interval_in_yr << " yr"
                           << (var.gospl_driver->velocity_coupling ? " [velocity coupling enabled]" : "") << std::endl;

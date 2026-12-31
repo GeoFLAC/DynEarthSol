@@ -21,9 +21,10 @@ the vendored CLI11 header, so Boost is not needed. Existing cfg files
 apply without new simulation parameters. One CPU rank uses the ordinary
 full-range kernels. A one-rank GPU run uses the same compact
 backend as multi-GPU runs. NVHPC profiling cannot currently be combined with
-`usempi=1`. GoSPL coupling is not yet available with `usempi=1`; the Makefile
-rejects `usempi=1 usegospl=1`. Serial/OpenMP and non-MPI OpenACC executables
-remain separate.
+`usempi=1`. With `usempi=1 usegospl=1`, GoSPL runs on MPI ranks of its own, which
+`gospl_driver/run_coupled.py` starts beside those of DES (see "Run with MPI" in
+`gospl_driver/README.md`). Serial/OpenMP and non-MPI OpenACC executables remain
+separate.
 
 ## Stopping a run
 
@@ -37,7 +38,8 @@ kill -USR1 "$(sed -n 's/^pid = //p' model.manifest | tail -1)"   # on the host o
 
 Do not signal the launcher. Open MPI's `mpirun` passes SIGUSR1 on, but ends the job on SIGTERM and
 SIGINT before the last frame is complete. A script that starts the launcher, as `ibrun` on TACC does,
-passes nothing on. `sim.max_walltime` needs no signal.
+passes nothing on. `run_coupled.py`, which starts a run with GoSPL, passes SIGUSR1 to the command that
+starts DES. `sim.max_walltime` needs no signal.
 
 ## NVIDIA GPU MPI
 

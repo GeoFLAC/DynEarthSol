@@ -1118,13 +1118,15 @@ enum CheckpointStage {
     checkpoint_after_remesh = 2
 };
 
-// GoSPL's coupling since its last event, which each frame saves. GoSPL's own surface is not saved.
+// GoSPL's coupling since its last event, which each frame saves. GoSPL's own state is saved only in
+// an MPI build, in a folder beside the frame.
 struct GoSPLCoupling {
     int steps = 0;
     double years = 0.;
     double_vec surface;     // x, y, z of the top nodes after the last event, in the order of the node
                             // numbers; empty before the first event
     int remeshes = 0;       // of the whole run at the last event; a later one renumbers the top nodes
+    int restored_state = 0; // of GoSPL's own state that this restart takes from the folder; 0: none
 };
 
 

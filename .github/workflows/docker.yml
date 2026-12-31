@@ -29,6 +29,7 @@ on:
       # tests them
       - 'gospl_driver/**'
       - 'tests/functional/check_gospl.py'
+      - 'tests/functional/check_gospl_mpi.py'
       - '!**.md'
   push:
     branches: [ "master" ]
@@ -43,6 +44,7 @@ on:
       - '.github/workflows/scripts/docker-cache-prune.sh'
       - 'gospl_driver/**'
       - 'tests/functional/check_gospl.py'
+      - 'tests/functional/check_gospl_mpi.py'
   # Weekly, without the cache: catches a new Ubuntu or conda package that
   # breaks an image before a user does.
   schedule:
@@ -190,6 +192,19 @@ jobs:
             CONDA_ENV_PATH=$HOME/miniforge3/envs/gospl PYTHON_VERSION=3.11
           python tests/functional/check_gospl.py ./dynearthsol-gospl check-gospl \
             || { tail -n 40 check-gospl/gospl.log check-gospl/from*/resumed.log; exit 1; }
+        '
+
+    # DES and GoSPL on MPI ranks of their own, both with the env's MPI, whose compiler
+    # wrapper is told to call the image's compiler. METIS is in the env too.
+    - name: test GoSPL with an MPI build of DES
+      if: env.GOSPL == '1'
+      run: |
+        docker run --rm --network none -e OMPI_CXX=${{ startsWith(matrix.image, 'clang') && 'clang++' || 'g++' }} des-test bash -lc '
+          set -e
+          make -j$(nproc) ndims=3 usempi=1 usegospl=1 fieldcheck=1 MPI_CXX=$CONDA_PREFIX/bin/mpicxx \
+            METIS_INCLUDE_DIR=$CONDA_PREFIX/include METIS_LIB_DIR=$CONDA_PREFIX/lib
+          python tests/functional/check_gospl_mpi.py ./dynearthsol3d.mpi check-gospl-mpi --serial ./dynearthsol3d \
+            || { tail -n 40 check-gospl-mpi/*/run.log check-gospl-mpi/*/gospl-worker.log; exit 1; }
         '
 
     # A pip wheel of h5py loads its own libhdf5 beside the env's that DES links;

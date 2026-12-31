@@ -171,6 +171,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   Root CPU mesh management handles MMG and remapping. GPU identity, full-field,
   checkpoint and restart checks accompany the backend;
   scientific equivalence and speedup must be verified for each workload.
+- GoSPL coupling in MPI builds (`usempi=1 usegospl=1`, 3D).
+  `gospl_driver/run_coupled.py` starts DES together with GoSPL, which runs on its
+  own number of MPI ranks. The result does not depend on the number of DES
+  ranks, and with one GoSPL rank it is that of the serial build. Each frame
+  also keeps GoSPL's state, in a folder beside it, so a restart continues
+  exactly on the same number of GoSPL ranks ([#158]).
 - MPI interior-node/halo overlap for thermal, force and mass assembly. Mesh
   checks collect geometry only, and inactive serpentinization/monitor paths
   avoid unused collections. Per-rank operation and

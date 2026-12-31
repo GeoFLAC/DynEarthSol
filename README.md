@@ -231,8 +231,8 @@ defaults are not what you want.
     `GOSPL_EXT_DIR` and `CONDA_ENV_PATH` default to `~/opt/gospl_extensions`
     and `~/miniforge3/envs/gospl`. `make usegospl=1` also writes the
     `dynearthsol-gospl` wrapper script.
-  * GoSPL coupling is not yet available in MPI builds; `make usempi=1 usegospl=1`
-    stops with an error.
+  * An MPI build (`usempi=1 usegospl=1`) runs GoSPL in processes of its own; start
+    it with `gospl_driver/run_coupled.py`.
   * The tutorial
     [Coupling with GoSPL](https://geoflac.github.io/DynEarthSol/docs/tutorial/couplinggospl)
     walks through setup and a worked example; `gospl_driver/README.md` is the

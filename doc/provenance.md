@@ -121,7 +121,7 @@ What a failure in each stage leaves, and what to do:
 * After a NaN, the frames just before the stop can hold NaN too, as DES does not check every frame.
 * A restart that fails in `adjust` or `first_frame` leaves the frame that it read: start the same
   restart again.
-* Once GoSPL has coupled, a restart needs `control.gospl_allow_inexact_restart = yes` and does not
+* Once GoSPL has coupled in a build without MPI, a restart needs `control.gospl_allow_inexact_restart = yes` and does not
   continue the run exactly (`gospl_driver/README.md`, "Known Limitations").
 
 ### How the run ended: `[runtime.end]`
@@ -181,9 +181,9 @@ run, unless it comes within a second of the first, as from GNU `timeout`.
 | 70 | stopped early | restarts from `restart_frame` |
 | 71 | stopped early, and a restart with the cfg as it is does not work; `message` says why | must not restart by itself |
 
-Exit code 71 comes with `sim.has_marker_output = no`, once GoSPL has coupled without
-`control.gospl_allow_inexact_restart = yes`, and if the wall time ends in the isostasy adjustment,
-before the first frame. A signal in that adjustment ends the process as if DES did not catch it (143
+Exit code 71 comes with `sim.has_marker_output = no`, once GoSPL has coupled in a build without MPI and
+without `control.gospl_allow_inexact_restart = yes`, and if the wall time ends in the isostasy
+adjustment, before the first frame. A signal in that adjustment ends the process as if DES did not catch it (143
 for SIGTERM). After a stop in the adjustment the manifest says `adjust = failed`.
 
 * The wall time counts as `wall_time` does, and a run always makes at least one step. So a limit below
