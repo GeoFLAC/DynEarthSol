@@ -10,7 +10,7 @@
 #pragma acc routine seq
 inline double biot_porosity(double phi0, double alpha, double eps)
 {
-    return alpha == phi0 ? phi0 : phi0 - (alpha - phi0) * std::expm1(-eps);
+    return alpha == phi0 ? phi0 : phi0 - (alpha - phi0) * portable::expm1(-eps);
 }
 
 // Bound d(log phi)/d eps by the initial fractional pore-volume response
@@ -37,15 +37,15 @@ inline double advance_porosity(double phi0, double alpha, double phi, double eps
         return biot_porosity(phi,alpha,eps);
     const double join = pore_transition(phi0,alpha);
     if (phi < join) {
-        if (eps <= 0) return phi*std::exp(eps*(alpha/phi0));
-        const double to_join = std::log(join/phi)*(phi0/alpha);
-        if (eps <= to_join) return phi*std::exp(eps*(alpha/phi0));
+        if (eps <= 0) return phi*portable::exp(eps*(alpha/phi0));
+        const double to_join = portable::log(join/phi)*(phi0/alpha);
+        if (eps <= to_join) return phi*portable::exp(eps*(alpha/phi0));
         return biot_porosity(join,alpha,eps-to_join);
     }
     const double next = biot_porosity(phi,alpha,eps);
     if (next >= join || !std::isfinite(eps)) return next;
-    const double tail = eps+std::log1p((phi-join)/(alpha-phi));
-    return join*std::exp(tail*(alpha/phi0));
+    const double tail = eps+portable::log1p((phi-join)/(alpha-phi));
+    return join*portable::exp(tail*(alpha/phi0));
 }
 
 // Recoverable pore fraction. Keep small changes accurate on each side.
@@ -53,10 +53,10 @@ inline double advance_porosity(double phi0, double alpha, double phi, double eps
 inline double recovered_porosity(double ref, double alpha, double phi, double strain)
 {
     if (strain == 0 || phi == 0) return 0;
-    const double loss = (alpha-phi)*std::expm1(strain);
+    const double loss = (alpha-phi)*portable::expm1(strain);
     if (ref == 0 || alpha <= ref) return loss;
     const double join = pore_transition(ref,alpha);
-    if (phi <= join) return -phi*std::expm1(-strain*(alpha/ref));
+    if (phi <= join) return -phi*portable::expm1(-strain*(alpha/ref));
     if (phi-loss >= join) return loss;
     return phi-advance_porosity(ref,alpha,phi,-strain);
 }
@@ -67,11 +67,11 @@ inline double biot_pore_strain(double phi0, double alpha, double phi)
     if (phi < phi0 && alpha > phi0) {
         const double join = pore_transition(phi0,alpha);
         if (phi < join)
-            return -std::log1p((phi0-join)/(alpha-phi0)) + std::log(phi/join)*(phi0/alpha);
+            return -portable::log1p((phi0-join)/(alpha-phi0)) + portable::log(phi/join)*(phi0/alpha);
     }
     const double reference_gap = alpha-phi0;
     const double change = (phi0-phi)/reference_gap;
-    return change > -.5 ? -std::log1p(change) : std::log(reference_gap/(alpha-phi));
+    return change > -.5 ? -portable::log1p(change) : portable::log(reference_gap/(alpha-phi));
 }
 
 #pragma acc routine seq
@@ -428,12 +428,10 @@ public:
     // The strength of a piece over the offsets from x to y, for a cohesion that is not
     // negative: the lowest and highest amc, anphi and ten_max, and bounds of the size of
     // their second derivatives per unit plastic strain (for ten_max, of cohesion/tan_phi
-    // before the cap at tension_max; -1 where not known) and of the error of the lookup
-    // tables in them.
+    // before the cap at tension_max; -1 where not known).
     struct StrengthRange {
         double amc[2], anphi[2], ten_max[2];
         double curvature_amc, curvature_anphi, curvature_ten;
-        double error_amc, error_anphi, error_ten;
     };
     #pragma acc routine seq
     StrengthRange piece_strength_range(const StrengthPiece& piece, double x, double y) const;
@@ -581,10 +579,6 @@ private:
     // strain on each material's weakening segment, built by the constructor.
     double_vec cohesion_slope, friction_slope, dilation_slope;
 
-    const double_vec &log_table;
-    const double_vec &tan_table;
-    const double_vec &sin_table;
-
     const double_vec *porosity;
     double_vec porosity0, hydraulic_perm;
     double_vec dual_porosity_storage, dual_porosity_exchange;
@@ -622,10 +616,8 @@ private:
     #pragma acc routine seq
     void rsf_terms(int e, double slip_rate, double state_variable, int state_model,
                    double terms[2]) const;
-    // rsf selects the library trigonometry of rate-and-state instead of the
-    // tables of Mohr-Coulomb.
     #pragma acc routine seq
-    AngleFactors angle_factors(int e, double phi, double psi, bool rsf) const;
+    AngleFactors angle_factors(int e, double phi, double psi) const;
     // The angle factors of the piece at friction angle phi and dilation angle
     // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
     #pragma acc routine seq
