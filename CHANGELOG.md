@@ -487,6 +487,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   on bit for bit as a run that never stopped, except the averages of the output
   window that the stop cut. `doc/provenance.md` has a Slurm script that restarts
   until the model is done ([#280]).
+- `python utils/inspect_run.py <modelname>` says how a run ended or how far it
+  is, whether its last frame holds NaN or Inf, and the frame to restart from;
+  `--json` prints one line for a script ([#283]).
 
 ### Changed
 
