@@ -195,11 +195,11 @@ void principal_stress(T s, double s1[NDIMS], double s3[NDIMS])
     }
 #else
     const double mag = second_invariant(s);
-    const double theta = 0.5 * std::atan2(2*s[2], s[0] - s[1]);
+    const double theta = 0.5 * portable::atan2(2*s[2], s[0] - s[1]);
     // Tension-positive, z up: theta is the angle from +x toward +z of the most tensile axis,
     // which s3 takes; s1 is at a right angle. Shear with sxz > 0 stretches along (1, 1).
-    s1[0] = mag * std::sin(theta);  s1[1] = -mag * std::cos(theta);
-    s3[0] = mag * std::cos(theta);  s3[1] = mag * std::sin(theta);
+    s1[0] = mag * portable::sin(theta);  s1[1] = -mag * portable::cos(theta);
+    s3[0] = mag * portable::cos(theta);  s3[1] = mag * portable::sin(theta);
 #endif
 }
 
@@ -275,7 +275,7 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
         const double tiny_strain_rate = 1e-45;
         const double_vec rate = second(strain_rate), tau = second(stress);
         double_vec a(rate.size());
-        for (std::size_t e = 0; e < a.size(); ++e) a[e] = std::log10(rate[e] + tiny_strain_rate);
+        for (std::size_t e = 0; e < a.size(); ++e) a[e] = portable::log10(rate[e] + tiny_strain_rate);
         bin.write_cell_array(a, "strain-rate II log10");
         bin.write_cell_array(first(stress), "stress I");
         bin.write_cell_array(tau, "stress II");

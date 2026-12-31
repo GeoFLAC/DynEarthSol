@@ -1244,7 +1244,7 @@ static double platen_average(const Variables& var, const array_t& field, bool we
     double t = 0, m = 0;
     double low = std::numeric_limits<double>::max(), high = -low;
     // On one CPU thread: on several, the last digits of the sums change from run to run.
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
+    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(count, weighted) \
         reduction(+:t,m) reduction(min:low) reduction(max:high)
     for (int i=0; i<count; ++i) {
         const int n = top[i];
@@ -1985,7 +1985,7 @@ namespace {
         // each vector loop ends with a wait of all its threads, which a longer vector makes
         // dearer. Of 128, 256 and 1024, 256 is the fastest or within 11 % of it for 550 and
         // 1750 surface nodes, on an A5000 and an A100.
-        #pragma acc parallel if(des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
+        #pragma acc parallel if(sums_in_parallel() && des_acc_offload_enabled()) num_gangs(1) num_workers(1) \
             vector_length(256) async firstprivate(ntop, rounds, dt, base_level, S0, C0, C1, is_report)
         {
             int found_basins[6] = {-1, -1, -1, -1, 0, 0};
@@ -2075,7 +2075,7 @@ namespace {
                         double right = -((top[k+1] - fill[k+1]) - d) / (x[k+1] - x[k]);
                         if (side == 0 && k == b0) left = - S0 / C0;    // the supply enters here
                         if (side == 1 && k == b1) right = S0 / C0;
-                        double dhk = coeff * exp(-C1*d) * (right - left) / dx;
+                        double dhk = coeff * portable::exp(-C1*d) * (right - left) / dx;
                         if (b1 > b0 && k == (side == 0 ? b1 : b0))
                             dhk = 0.;                 // the far coast
                         if (dhk < 0.)
@@ -2159,8 +2159,8 @@ namespace {
             const double depth = base_level - (*var.coord)[(*var.surfinfo.top_nodes)[i]][1];
             double dhi = 0.;
             if (depth > 0.) {
-                dhi = dh_hemipelagic * exp(-pow((depth - depth_max)/width, 2));
-                dhi += dh_pelagic * (1. - exp(-pow(depth/pelagic_width, 2)));
+                dhi = dh_hemipelagic * portable::exp(-portable::pow((depth - depth_max)/width, 2));
+                dhi += dh_pelagic * (1. - portable::exp(-portable::pow(depth/pelagic_width, 2)));
                 (*var.surfinfo.dh)[i] += dhi;
             }
             dhs[i] = dhi;
@@ -2411,7 +2411,7 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
                 if (!(gap > 0. && recoverable < phi))
                     die(EXIT_RUNTIME_NAN, "Deposited recoverable pores require positive Biot pore capacity.");
                 dilation = phi-recoverable >= pore_transition(ref,alpha)
-                    ? std::log1p(recoverable/gap)
+                    ? portable::log1p(recoverable/gap)
                     : biot_pore_strain(ref,alpha,phi)-biot_pore_strain(ref,alpha,phi-recoverable);
             }
         }
