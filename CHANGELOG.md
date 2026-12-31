@@ -436,6 +436,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   With `control.fluid_mass_option=1`, ρ_f is the element mean of the nodal
   densities from the equation of state.
   It needs `has_hydraulic_diffusion` ([#202]).
+- `sim.derived_fields` takes `volume-drift`: the frames hold the volume change
+  that the antilocking correction hides from the stress, `volume drift`, and the
+  penalty on it, `volume drift stress` ([#263]).
+- At each frame of a run with a moving mesh the log prints the share of the
+  penalty on the volume drift in the internal work ([#263]).
 - A run restarts from the frames that `sim.has_output_during_remeshing` writes
   before and after a remesh ([#165]).
 - `sim.is_waiting_for_full_window` (default `no`): with averaged output, regular
@@ -541,6 +546,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 - **Breaking.** Frames hold the cfg, defaults and build records, and their
   revision is 5.5. Frames of 5.4 or earlier restart as before, without the
   comparison of defaults and without `sim.is_inheriting_frame_cfg` ([#273]).
+- Frames of runs with a moving mesh also hold the reference volumes that a
+  restart needs (`volume_ref`), and the revision of all frames is now 5.6. A
+  frame of 5.4 or 5.5 restarts directly; its volume drift starts from zero
+  ([#263]).
 - **Breaking.** A restart with GoSPL stops with exit 22 after its first
   coupling, and after step 0 from a frame that does not record the coupling (of
   an earlier revision, or of a run without GoSPL).
@@ -897,6 +906,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   replaces frame 0, `.info` and `.manifest` of an earlier run ([#278]).
 - OpenACC builds run finite-density water (`control.fluid_mass_option = 1`)
   instead of stopping with exit 1 in the first step ([#282]).
+- **Results change for all runs with a moving mesh.** Elements of very weak or
+  dilating rock no longer shrink or swell without limit, which caused many
+  remeshes and a small timestep. The shipped core complex, subduction and rift
+  change little. A thin weak fault gets too strong with fewer than six elements
+  across, unless lines in the `.poly` file follow its edges ([#263]).
 - After remeshing, DES checks unresolved markers and nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
 - With `ic.temperature_option = 3`, a fixed adiabatic boundary
