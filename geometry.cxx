@@ -995,13 +995,13 @@ void SurfaceTopo::tabulate()
         for (int m = 0; m < M; ++m) {
             double sum = 0.5 * (s[0] + ((m % 2) ? -s[M-1] : s[M-1]));
             for (int i = 1; i < M - 1; ++i)
-                sum += s[i] * std::cos(pn * m * i);
+                sum += s[i] * portable::cos(pn * m * i);
             a[m] = 2.0 * sum / (M - 1);
         }
         #pragma omp for
         for (int i = 0; i < M; ++i) {
             for (int m = 0; m < M; ++m)
-                cmiT[(size_t)i * M + m] = std::cos(pn * m * i);
+                cmiT[(size_t)i * M + m] = portable::cos(pn * m * i);
         }
         // e^{-k_m d_j}, folded together with the DCT-I end weights
         #pragma omp for
@@ -1010,7 +1010,7 @@ void SurfaceTopo::tabulate()
             for (int j = 0; j < ND; ++j) {
                 const double u = double(j) / (ND - 1);
                 const double d = dmax * u * u;
-                am[(size_t)m * ND + j] = w * a[m] * std::exp(-(M_PI * m / Lg) * d);
+                am[(size_t)m * ND + j] = w * a[m] * portable::exp(-(M_PI * m / Lg) * d);
             }
         }
         #pragma omp for
@@ -1048,7 +1048,7 @@ void SurfaceTopo::tabulate()
         #pragma omp for
         for (int m = 0; m < M; ++m) {
             for (int i = 0; i < M; ++i)
-                cmi[(size_t)m * M + i] = std::cos(pn * m * i);
+                cmi[(size_t)m * M + i] = portable::cos(pn * m * i);
         }
         #pragma omp for
         for (int i = 0; i < M; ++i) {
@@ -1087,7 +1087,7 @@ void SurfaceTopo::tabulate()
                     const double wm = (m == 0 || m == M - 1) ? 0.5 : 1.0;
                     const double wn = (n == 0 || n == M - 1) ? 0.5 : 1.0;
                     B[(size_t)m * M + n] = wm * wn * A[(size_t)m * M + n]
-                                         * std::exp(-std::sqrt(km*km + kn*kn) * d);
+                                         * portable::exp(-std::sqrt(km*km + kn*kn) * d);
                 }
             }
             // inverse, pass over n: U[m][j] = sum_n B[m][n] cos(pn n j)
@@ -1443,8 +1443,8 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
     {
         // De is measured against the time the stress evolved since the last remesh.
         const double dt_remesh = std::max(var.time - var.last_remesh_time, var.dt);
-        const double lde0 = std::log10(param.mesh.remesh_deborah_min);
-        const double lde1 = std::log10(param.mesh.remesh_deborah_max);
+        const double lde0 = portable::log10(param.mesh.remesh_deborah_min);
+        const double lde1 = portable::log10(param.mesh.remesh_deborah_max);
         double_vec *spr_blend_weight = rs.spr_blend_weight.get();
         // Host loop: visc()/shearm() read the host-side MatProps.
         #pragma acc wait
@@ -1457,7 +1457,7 @@ void compute_spr_blend_weight(const Param &param, const Variables &var, RemeshSc
             // t: position within [De_min, De_max], linear in log10(De) because De
             // spans decades and neither bound is a physical threshold -- only the
             // decade between them is meaningful.
-            double t = (std::log10(t_maxwell / dt_remesh) - lde0) / (lde1 - lde0);
+            double t = (portable::log10(t_maxwell / dt_remesh) - lde0) / (lde1 - lde0);
             t = std::clamp(t, 0.0, 1.0);
             // smoothstep: the cubic 3t^2 - 2t^3, i.e. the Hermite interpolant of
             // (0,0) and (1,1) with w'(0) = w'(1) = 0, so an element
@@ -2962,7 +2962,7 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
                 const Point &point = cap.vertex[k];
                 Point delta;
                 for (int d = 0; d < NDIMS; ++d) delta[d] = point[d]-center[d];
-                ordered[k] = {std::atan2(dot(v,delta),dot(u,delta)), point};
+                ordered[k] = {portable::atan2(dot(v,delta),dot(u,delta)), point};
             }
             std::sort(ordered,ordered+cap.count,
                       [](const auto &a, const auto &b) { return a.first < b.first; });

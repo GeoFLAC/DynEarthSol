@@ -155,10 +155,12 @@ int phi2_chebyshev_degree(double bound, double error_share)
 {
     const double eps = std::numeric_limits<double>::epsilon();
     if (!(bound > 0 && bound*std::sqrt(eps) <= 1)) return 0;
-    const double log_inverse_epsilon = -std::log(eps);
-    const double ellipse_log_radius = std::acosh(1+2*log_inverse_epsilon/bound);
+    const double log_inverse_epsilon = -portable::log(eps);
+    // acosh(1+u)
+    const double u = 2*log_inverse_epsilon/bound;
+    const double ellipse_log_radius = portable::log1p(u+std::sqrt(u)*std::sqrt(u+2));
     if (!std::isfinite(ellipse_log_radius)) return 0;
-    const double log_bound = 2*log_inverse_epsilon+std::log(4/(error_share*log_inverse_epsilon*log_inverse_epsilon));
+    const double log_bound = 2*log_inverse_epsilon+portable::log(4/(error_share*log_inverse_epsilon*log_inverse_epsilon));
     return std::max(1,int(std::ceil(log_bound/ellipse_log_radius))-1);
 }
 
@@ -197,7 +199,7 @@ bool prefer_pressure_series(const std::vector<PressureLink> &coupling, const dou
 // Time-averaged response phi_2(-x) for a nonnegative decay rate times the interval.
 static double mean_pressure_factor(double x)
 {
-    if (x >= .5) return (x+std::expm1(-x))/(x*x);
+    if (x >= .5) return (x+portable::expm1(-x))/(x*x);
     double term = .5, sum = term;
     for (int k = 3; ; ++k) {
         term *= -x/k;
@@ -210,7 +212,7 @@ void phi2_chebyshev_coefficients(double bound, int degree, double_vec &coef)
 {
     // DCT-I at the extrema. Reuse the cosine samples at all orders.
     double_vec cosine(2*degree), value(degree+1);
-    for (int j = 0; j < degree; ++j) cosine[j] = std::cos(M_PI*j/degree);
+    for (int j = 0; j < degree; ++j) cosine[j] = portable::cos(M_PI*j/degree);
     cosine[degree] = -1;
     for (int j = 1; j < degree; ++j) cosine[2*degree-j] = cosine[j];
     for (int j = 0; j <= degree; ++j) {
@@ -252,7 +254,7 @@ int max_pressure_power_iterations(double diagonal, double remaining, int degree,
     // A normalized power sweep also scales, normalizes and compares
     // vectors. Reserve two products for the residual and three for bounds.
     const double budget = .5*visits*(degree-reduced)-5;
-    const double estimate = std::log(std::numeric_limits<double>::epsilon())/std::log(remaining/diagonal);
+    const double estimate = portable::log(std::numeric_limits<double>::epsilon())/portable::log(remaining/diagonal);
     return estimate < budget ? int(std::min(budget,double(std::numeric_limits<int>::max()))) : 0;
 }
 
