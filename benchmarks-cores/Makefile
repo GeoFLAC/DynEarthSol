@@ -19,7 +19,9 @@
 #   NSYS    1 = profile with nsys                           (default: 0)
 #   VTK     1 = also convert output to VTK after run        (default: 0)
 #   PYTHON  Python with numpy and h5py  (default: python, or python3 where there is no python)
-#   INDIR   1 = run in a subdirectory (model-<CASE>-<MODELNAME>) to avoid overwriting output from other runs (default: 0)
+#   INDIR   1 = write into a subdirectory (model-<CASE>-<MODELNAME>) to avoid overwriting output from other runs (default: 0)
+#   ARGS    More arguments of the executable, such as --sim.max_steps=10    (default: none)
+#   RESTART_FRAME  Frame that fresh-restart-cmp restarts from  (default: restarting_from_frame of CASE, or 2)
 #
 # Targets
 # -------
@@ -28,8 +30,7 @@
 #   cmp               Re-run and compare against the stored reference.
 #   restart           Resume from an existing checkpoint and compare.
 #   fresh-restart-cmp Full determinism check: fresh run → checkpoint → restart → diff.
-#                     Requires is_restarting / restarting_from_frame /
-#                     restarting_from_modelname to be present in CASE.
+#                     Stores the fresh run in orig-frc-<CASE>/.
 #   store             Move current output into orig-<CASE>/ (called by 'set').
 #   job               Run in the background; copy config with a timestamped name.
 #   cmpjob            Compare orig-job/ against ~/data/jobs/<CASE>/ (Form 2 compare).
@@ -53,6 +54,7 @@ NSYS := 0
 VTK := 0
 NDIMS := 3
 INDIR := 0
+ARGS :=
 # python first: in a conda environment it is the one that has h5py.
 PYTHON := $(if $(shell command -v python 2>/dev/null),python,python3)
 EXE := ../dynearthsol$(NDIMS)d
@@ -68,7 +70,7 @@ endif
 # Reject a knob this Makefile does not know: a misspelled CASES= would otherwise
 # benchmark the default case and report a plausible-looking time.
 KNOWN_VARS = CASE FRAME OMP NDIMS ACC DEBUG NSYS VTK INDIR EXE NUM TFLAG \
-             ORIG CURR KERNEL PYTHON
+             ORIG CURR KERNEL PYTHON ARGS RESTART_FRAME
 CMDLINE_VARS = $(foreach v,$(.VARIABLES),$(if $(filter command line,$(origin $(v))),$(v)))
 UNKNOWN_VARS = $(filter-out $(KNOWN_VARS),$(CMDLINE_VARS))
 ifneq ($(UNKNOWN_VARS),)
@@ -104,8 +106,8 @@ endif
 
 
 # Use single cpu for omp to avoid round-off errors
-RUN_TEST = rm -f ${MODELNAME}.*; OMP_NUM_THREADS=${OMP} ${TFLAG} ${DEBUGFLAG} ${EXE} ${CASE}
-RESTART_TEST = OMP_NUM_THREADS=${OMP} ${TFLAG} ${DEBUGFLAG} ${EXE} ${CASE}
+RESTART_TEST = OMP_NUM_THREADS=${OMP} ${TFLAG} ${DEBUGFLAG} ${EXE} ${CASE} ${ARGS}
+RUN_TEST = rm -f ${MODELNAME}.*; ${RESTART_TEST}
 
 # One model under another spelling ("./result", an absolute path, a symlinked directory):
 # resolve the directory. A prefix differing only in case is not caught.
@@ -127,13 +129,8 @@ all: cmp
 test:
 ifeq ($(INDIR), 1)
 	@echo "Test in directory: model-${CASE}-${MODELNAME} ..."
-	mkdir -p model-${CASE}-${MODELNAME}
-	cp $(CURDIR)/${EXE} model-${CASE}-${MODELNAME}/
-	cp $(CURDIR)/${CASE} model-${CASE}-${MODELNAME}/
-	@if [ -f "$(CURDIR)/../snapshot.diff" ]; then cp "$(CURDIR)/../snapshot.diff" model-${CASE}-${MODELNAME}/; fi
-	cd model-${CASE}-${MODELNAME} && \
-	rm -f ${MODELNAME}.* && \
-	OMP_NUM_THREADS=${OMP} ${TFLAG} ${DEBUGFLAG} ./$(notdir ${EXE}) $(notdir ${CASE})
+	rm -f model-${CASE}-${MODELNAME}/${MODELNAME}.*
+	${RESTART_TEST} --output-dir=model-${CASE}-${MODELNAME}
 else
 	${RUN_TEST}
 endif
@@ -172,22 +169,13 @@ restart: detect-orig
 	cp ${MODELNAME}.info ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.info
 	-cp ${MODELNAME}.manifest ${MODELNAME}.${GITID}.${CASENAME}.${OMP}.manifest
 
-# restart reproducibility test; config file with restart information is needed
-IS_RESTART_EXISTS := $(shell grep -i "^[[:space:]\#]*is_restarting[[:space:]]*=" $(CASE))
-RESTART_FRAME := $(shell awk -F '=' '/^[[:space:]]*restarting_from_frame/ {gsub(/^[ \t]+|[ \t]+/, "", $$2); print $$2}' $(CASE))
-MODELNAME_EXISTS := $(shell grep -i "^[[:space:]\#]*restarting_from_modelname[[:space:]]*=" $(CASE))
-FRC_CASE = $(CASE:%.cfg=%-frc.cfg)
+# restart reproducibility test
+FRC_ORIG = orig-frc-${CASE}
+RESTART_FRAME := $(or $(shell awk -F '=' '/^[ \t]*restarting_from_frame[ \t]*=/ {sub(/$(HASH).*/, "", $$2); gsub(/[ \t]/, "", $$2); print $$2}' $(CASE)),2)
 fresh-restart-cmp:
-	$(if $(strip $(IS_RESTART_EXISTS)),,$(error Error: 'sim.is_restarting' does not exist in ${CASE}...))
-	$(if $(strip $(RESTART_FRAME)),,$(error Error: 'sim.restarting_from_frame' is not set in ${CASE}...))
-	$(if $(strip $(MODELNAME_EXISTS)),,$(error Error: 'sim.restarting_from_modelname' does not exist in ${CASE}...))
-	@sed 's|^[[:space:]\#]*is_restarting[[:space:]]*=.*|is_restarting = no|' ${CASE} > ${FRC_CASE}
-	${MAKE} set CASE=${FRC_CASE}
-	@sed 's|^[[:space:]\#]*is_restarting[[:space:]]*=.*|is_restarting = yes|' ${CASE} > ${FRC_CASE}
-	@sed 's|^[[:space:]\#]*restarting_from_modelname[[:space:]]*=.*|restarting_from_modelname = orig-${FRC_CASE}/${MODELNAME}|' ${FRC_CASE} > ${FRC_CASE}.tmp
-	@mv ${FRC_CASE}.tmp ${FRC_CASE}
-	${MAKE} CASE=${FRC_CASE}
-	rm -f ${FRC_CASE}
+	rm -f ${FRC_ORIG}/${MODELNAME}.* ${MODELNAME}.*
+	${RESTART_TEST} --output-dir=${FRC_ORIG} --sim.is_restarting=no
+	${MAKE} restart ORIG=${FRC_ORIG} ARGS='${ARGS} --sim.is_restarting=yes --sim.restarting_from_modelname=${FRC_ORIG}/${MODELNAME} --sim.restarting_from_frame=${RESTART_FRAME}'
 
 store:
 	rm -rf ${ORIG}
