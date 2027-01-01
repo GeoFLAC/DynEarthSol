@@ -7,7 +7,9 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
 1. A material point (weak_plane_driver.cxx, with the return of weak_plane.hpp) under unconfined
    plane-strain compression along x reaches 2 c_w / ((1 - tan(phi_w) cot(theta)) sin(2 theta))
    where the plane slips (theta > phi_w), with or without dilation, and opens at
-   weak_plane_max_tension when stretched along its normal.
+   weak_plane_max_tension when stretched along its normal. Single returns from stresses beyond
+   both surfaces, with shear and tension at once, end on the surfaces: at the corner
+   (T, c - T tan(phi_w)) where the plane both slips and opens.
 2. DES shortens a box without gravity along x, between free-slip walls, with a free top. Where the
    plane cannot slip (beta 0 and 90) the load is the strength of the rock,
    2 c sqrt((1 + sin phi) / (1 - sin phi)). Where it slips, the load falls below 70 % of that. The
@@ -19,9 +21,13 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
 3. The planes turn with the rock: without a remesh, each element's normal is F^-T N, normalized,
    with F from the element's start (coord0) and present corners and N from mat.ti_axis. A restart
    from the middle frame gives the same normal and stress, bit for bit; through remeshes the normal
-   stays a unit vector.
+   stays a unit vector. Two materials with planes 45 degrees apart keep their own planes
+   through remeshes: a remesh averages the planes of the old elements of the same material only.
 4. A box stretched along the normal of a vertical plane opens at weak_plane_max_tension.
 5. A plane in one material of two leaves the other intact.
+   With elasto-visco-plastic rock that keeps its viscous stress, the shear heating has the work of
+   the slip on the plane: at a steady load, the heat of a frame is 0.85 to 1.2 of the stress power,
+   sigma : D summed over the elements, as the slip comes and goes; without that work it was 0.16.
 6. Bad input stops with exit 11.
 """
 import argparse
@@ -190,6 +196,13 @@ def point(exe, beta, strain, dilation=0):
                                 check=True).stdout)
 
 
+def returned(exe, sn, tau, dilation):
+    """sn and tau after one return from sn and tau (tension positive)."""
+    arguments = ['return', PLANE_COHESION, PLANE_FRICTION, dilation, PLANE_TENSION, 50e9, 30e9, sn, tau]
+    return np.array(subprocess.run([str(exe), *map(str, arguments)], capture_output=True, text=True,
+                                   check=True).stdout.split(), float)
+
+
 def initial_normal(beta, three_d):
     b = np.radians(beta)
     return np.array([-np.sin(b), 0, np.cos(b)]) if three_d else np.array([-np.sin(b), np.cos(b)])
@@ -232,6 +245,21 @@ def main():
         tension = point(point_exe, 90, 0.001)
         print(f'  opening: {tension/PLANE_TENSION:.9f} of weak_plane_max_tension')
         assert abs(tension/PLANE_TENSION - 1) < 1e-9
+        corner = PLANE_COHESION - PLANE_TENSION*np.tan(np.radians(PLANE_FRICTION))
+        for sn, tau, dilation, expected in ((3e6, 5.5e6, 0, (PLANE_TENSION, corner)),   # opens and slips
+                                            (3e6, 5.5e6, 10, (PLANE_TENSION, corner)),
+                                            (2.5e6, 4.6e6, 10, (PLANE_TENSION, corner)),
+                                            (3e6, 3e6, 0, (PLANE_TENSION, 3e6)),       # opens only
+                                            (-5e6, 9e6, 10, None)):                    # slips only
+            after = returned(point_exe, sn, tau, dilation)
+            fs = after[1] + after[0]*np.tan(np.radians(PLANE_FRICTION)) - PLANE_COHESION
+            print(f'  return from ({sn/1e6:g}, {tau/1e6:g}) MPa, dilation {dilation}: '
+                  f'({after[0]/1e6:.6f}, {after[1]/1e6:.6f}), f_s {fs:.1e} Pa')
+            assert max(fs, after[0] - PLANE_TENSION) < 1e-9*PLANE_COHESION, (sn, tau, after)
+            if expected:
+                assert np.allclose(after, expected, rtol=0, atol=1e-9*PLANE_COHESION), (sn, tau, after)
+            else:
+                assert abs(fs) < 1e-9*PLANE_COHESION and after[0] < PLANE_TENSION, (sn, tau, after)
 
     rock = jaeger(0)
     print('DES: beta  load/rock  load/plane  largest f_s (MPa)  most turned normal (degree)')
@@ -264,6 +292,25 @@ def main():
     print(f"remesh: {log.count('Remeshing starts')} remeshes, |n| - 1 up to {np.abs(np.linalg.norm(normal, axis=1) - 1).max():.1e}")
     assert log.count('Remeshing starts') >= 2 and np.allclose(np.linalg.norm(normal, axis=1), 1, atol=1e-12)
 
+    # Planes 45 degrees apart in two layers, too strong to slip: through remeshes, each element
+    # keeps the plane of its own material, turned only by the small strain of the box.
+    layers = 'mattype_option = 1\nnum_mattype_layers = 2\nlayer_mattypes = [1, 0]\nmattype_layer_depths = [0.5]'
+    axes = {0: initial_normal(0, True), 1: initial_normal(45, True)}
+    run(exe, out/'remesh-layers', 0, planes='0, 1', nmat=2, layers=layers, shortening=0.008,
+        replace=(('min_quality = 0.01', 'min_quality = 0.99'),
+                 ('quality_check_step_interval = 1000000', 'quality_check_step_interval = 250'),
+                 ('ti_axis = [-0.0, 0, 1.0]', 'ti_axis = [0, 0, 1, {}, 0, {}]'.format(axes[1][0], axes[1][2])),
+                 (f'weak_plane_cohesion0 = [{PLANE_COHESION}]', 'weak_plane_cohesion0 = [1e9]'),
+                 (f'weak_plane_cohesion1 = [{PLANE_COHESION}]', 'weak_plane_cohesion1 = [1e9]')))
+    frame = max((out/'remesh-layers').glob('wp.save.*.vtkhdf'))
+    normal, material = read_frame(frame, 'weak plane normal', 'material')
+    log = (out/'remesh-layers'/'wp.log').read_text()
+    own = np.stack([axes[int(m)] if three_d else axes[int(m)][[0, 2]] for m in material])
+    off = np.degrees(np.arccos(np.minimum(1, np.abs(np.einsum('ki,ki->k', normal, own)))))
+    print(f"remesh, two planes 45 degrees apart: {log.count('Remeshing starts')} remeshes, "
+          f"largest angle to the plane of the element's material {off.max():.2f} degree")
+    assert log.count('Remeshing starts') >= 4 and off.max() < 2, off.max()
+
     sxx, *_ = run(exe, out/'tension', 90, push=-SPEED)     # normal along x, pulled
     print(f'tension: {sxx/PLANE_TENSION:.4f} of weak_plane_max_tension')
     assert abs(sxx/PLANE_TENSION - 1) < 0.01, sxx
@@ -277,6 +324,23 @@ def main():
           f'lower {-np.average(sxx[lower], weights=volume[lower])/1e6:.1f} MPa')
     assert -np.average(sxx[upper], weights=volume[upper]) < 0.5*rock
     assert -np.average(sxx[lower], weights=volume[lower]) > 0.9*rock
+
+    # Viscous rock, too weak in viscosity to yield, around a plane that slips: the heat is the work.
+    viscous = (('rheology_type = elasto-plastic',
+                'rheology_type = elasto-visco-plastic\nmax_viscosity = 2.5e20\nmin_viscosity = 2.5e20'),
+               ('surface_process_option = 0', 'surface_process_option = 0\nhas_shear_heating = yes'))
+    run(exe, out/'heating', 45, shortening=0.008, replace=viscous)
+    x, conn, s, heat, velocity = read_frame(max((out/'heating').glob('wp.save.*.vtkhdf')), 'coordinate',
+                                            'connectivity', 'stress', 'shear heating', 'velocity')
+    edges = np.transpose(x[conn][:, 1:] - x[conn][:, :1], (0, 2, 1))
+    L = np.transpose(velocity[conn][:, 1:] - velocity[conn][:, :1], (0, 2, 1)) @ np.linalg.inv(edges)
+    volume = np.abs(np.linalg.det(edges))/(6 if three_d else 2)
+    full = (np.stack([np.stack([s[:, 0], s[:, 3], s[:, 4]], -1), np.stack([s[:, 3], s[:, 1], s[:, 5]], -1),
+                      np.stack([s[:, 4], s[:, 5], s[:, 2]], -1)], 1) if three_d else
+            np.stack([np.stack([s[:, 0], s[:, 2]], -1), np.stack([s[:, 2], s[:, 1]], -1)], 1))
+    ratio = (heat*volume).sum()/(np.einsum('kij,kij->k', full, L)*volume).sum()
+    print(f'shear heating with viscous rock: heat / stress power {ratio:.3f}')
+    assert 0.7 < ratio < 1.3, ratio
 
     for name, extra, replace in (
             ('rate-and-state rheology', '', (('rheology_type = elasto-plastic', 'rheology_type = elasto-plastic-rsf'),)),

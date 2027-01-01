@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 
+#include "3x3-C/dsyevh3.h"
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
@@ -14,6 +15,7 @@
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
+#include "remesh-scratch.hpp"
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -1367,17 +1369,52 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 
 
 // The normal of each element's plane of weakness along mat.ti_axis of its dominant material.
+// The normal of a plane of weakness of material mt as the input sets it, mat.ti_axis; in 2D
+// (x, z) of the axis, as a unit vector.
+template <class Row>
+static void input_weak_plane_normal(const Param& param, int mt, Row n)
+{
+    const auto& axis = param.mat.ti_axes[mt];
+#ifdef THREED
+    for (int d = 0; d < NDIMS; ++d) n[d] = axis[d];
+#else
+    const double norm = std::hypot(axis[0], axis[2]);
+    n[0] = axis[0] / norm;
+    n[1] = axis[2] / norm;
+#endif
+}
+
 void init_weak_plane_normal(const Param& param, Variables& var)
 {
     MARK_CALL(var);
+    for (int e = 0; e < var.nelem; ++e)
+        input_weak_plane_normal(param, dominant_material(var, e), (*var.weak_plane_normal)[e]);
+}
+
+// After a remesh: the normal of each new element is the main axis of the orientation n n carried
+// from the old elements of its own dominant material (nn_interpolate_elem_fields). An element
+// that no old element of its material overlaps takes mat.ti_axis of that material, as at the
+// start.
+void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshScratch& rs)
+{
+    #pragma omp parallel for default(none) shared(param, var, rs)
     for (int e = 0; e < var.nelem; ++e) {
-        const auto& axis = param.mat.ti_axes[dominant_material(var, e)];
+        const int mt = dominant_material(var, e);
+        auto n = (*var.weak_plane_normal)[e];
+        if (!rs.has_weak_plane[mt] || rs.weak_plane_weight[mt][e] <= 0) {
+            input_weak_plane_normal(param, mt, n);
+            continue;
+        }
+        const auto m = (*rs.weak_plane_orientation[mt])[e];
 #ifdef THREED
-        for (int d = 0; d < NDIMS; ++d) (*var.weak_plane_normal)[e][d] = axis[d];
+        double a[3][3] = {{m[0], m[3], m[4]}, {m[3], m[1], m[5]}, {m[4], m[5], m[2]}}, q[3][3], w[3];
+        dsyevh3(a, q, w);
+        const int major = w[0] >= w[1] ? (w[0] >= w[2] ? 0 : 2) : (w[1] >= w[2] ? 1 : 2);
+        for (int d = 0; d < 3; ++d) n[d] = q[d][major];
 #else
-        const double norm = std::hypot(axis[0], axis[2]);
-        (*var.weak_plane_normal)[e][0] = axis[0] / norm;
-        (*var.weak_plane_normal)[e][1] = axis[2] / norm;
+        const double angle = 0.5 * std::atan2(2 * m[2], m[0] - m[1]);
+        n[0] = std::cos(angle);
+        n[1] = std::sin(angle);
 #endif
     }
 }

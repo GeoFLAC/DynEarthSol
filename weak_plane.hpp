@@ -18,12 +18,15 @@ struct WeakPlane {
 // Slip gamma along the shear traction m dilates by gamma tan(psi) normal to the plane; an
 // opening strains only along n. The stress changes by the isotropic elastic law:
 //     ds = -G gamma (m n + n m) - (gamma tan(psi) + opening) ((K - 2G/3) I + 2G n n),
-// so tau falls by G gamma and sn by (K + 4G/3) (gamma tan(psi) + opening). As in the return of
-// the rock, the bisector of the corner at sn = T decides between the two modes.
+// so tau falls by G gamma and sn by (K + 4G/3) (gamma tan(psi) + opening). An opening leaves
+// tau as it is, so the plane only opens where tau is at most that of the corner at sn = T,
+// c - T tan(phi). Above it the plane slips, and where slip alone leaves sn > T, it returns to
+// the corner: tau falls to that of the corner and the plane opens the rest of the way to T.
 // Returns the principal values of the plastic strain in `plastic`, in the plane of n and m
-// and 0 across it, and whether the plane yielded.
+// and 0 across it, and whether the plane yielded. `work`, if given, gets the work of the
+// traction on that strain, with the mean of the traction before and after the return.
 inline bool weak_plane_return(const WeakPlane& plane, double bulkm, double shearm, double s[3][3],
-                              double plastic[3])
+                              double plastic[3], double* work = nullptr)
 {
     const double* n = plane.normal;
     double traction[3], sn = 0;
@@ -40,24 +43,28 @@ inline bool weak_plane_return(const WeakPlane& plane, double bulkm, double shear
     const double fs = tau + sn * plane.tan_friction - plane.cohesion;
     const double ft = sn - plane.tension;
     plastic[0] = plastic[1] = plastic[2] = 0;
+    if (work) *work = 0;
     if (fs <= 0 && ft <= 0) return false;
 
     const double a1 = bulkm + 4. / 3 * shearm, a2 = bulkm - 2. / 3 * shearm;
-    const double pa = std::sqrt(1 + plane.tan_friction * plane.tan_friction) + plane.tan_friction;
     const double corner_tau = plane.cohesion - plane.tension * plane.tan_friction;
     double gamma = 0, opening = 0;
-    if (ft > 0 && tau - corner_tau - pa * (sn - plane.tension) <= 0) {
-        opening = ft / a1;
+    if (tau <= corner_tau) {
+        opening = ft / a1;   // here f_t > 0: with sn <= T, tau <= corner_tau keeps f_s <= 0
     }
     else {
         gamma = fs / (shearm + a1 * plane.tan_dilation * plane.tan_friction);
         gamma = std::min(gamma, tau / shearm);   // slip does not reverse the shear traction
-        const double sn_after = sn - a1 * gamma * plane.tan_dilation;
-        if (sn_after > plane.tension) opening = (sn_after - plane.tension) / a1;
+        if (sn - a1 * gamma * plane.tan_dilation > plane.tension) {
+            gamma = (tau - corner_tau) / shearm;
+            opening = (sn - plane.tension) / a1 - gamma * plane.tan_dilation;
+        }
     }
     if (tau > 0)
         for (int i = 0; i < 3; ++i) m[i] /= tau;
     const double normal_strain = gamma * plane.tan_dilation + opening;
+    if (work)
+        *work = (tau - 0.5 * shearm * gamma) * gamma + (sn - 0.5 * a1 * normal_strain) * normal_strain;
     for (int i = 0; i < 3; ++i)
         for (int j = 0; j < 3; ++j)
             s[i][j] -= shearm * gamma * (m[i] * n[j] + n[i] * m[j])

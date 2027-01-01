@@ -7045,6 +7045,7 @@ void rebuild_mesh_topology(const Param &param, Variables &var, RemeshScratch &rs
 void interpolate_mesh_fields(const Param &param, Variables &var, RemeshScratch &rs, const OldMesh &old, double_vec &old_surface_area)
 {
     Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
+    if (var.weak_plane_normal) rs.has_weak_plane = param.mat.has_weak_plane;
 
     // interpolating fields defined on elements
     nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
@@ -7233,6 +7234,7 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
     transfer_markers_and_inflow(param, var, rs, old, side_inflow);
     prepare_cell_targets(param, var, donor, target);
     transfer_cell_integrals(param, var, rs, fluid_remap, old, donor, target);
+    if (var.weak_plane_normal) finish_weak_plane_normal(param, var, rs);
     rs.old_plstrain.reset();
     rs.old_centered_stress.reset();
     rs.old_centered_stressyy.reset();

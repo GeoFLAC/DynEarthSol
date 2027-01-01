@@ -590,39 +590,42 @@ namespace {
             #pragma acc wait
 
             // A plane of weakness has no sign: n and -n are one plane. Carry n n, which has none,
-            // and take the new normal as its main eigenvector: the mean orientation of the old
-            // planes, weighted as the other fields are.
+            // for each material with a plane apart, over the old elements of that dominant
+            // material only, and their weight. finish_weak_plane_normal takes the new normal.
             if (var.weak_plane_normal) {
                 const array_t& old_normal = *var.weak_plane_normal;
                 const int old_nelem = static_cast<int>(old_normal.size());
-                tensor_t orientation(old_nelem), mapped(e);
-                for (int k = 0; k < old_nelem; ++k) {
-                    const auto n = old_normal[k];
+                const int nmat = static_cast<int>(rs.has_weak_plane.size());
+                rs.weak_plane_orientation.clear();
+                rs.weak_plane_orientation.resize(nmat);
+                rs.weak_plane_weight.assign(nmat, double_vec());
+                int_vec old_material(old_nelem);
+                for (int k = 0; k < old_nelem; ++k) old_material[k] = dominant_material(var, k);
+                for (int mt = 0; mt < nmat; ++mt) {
+                    if (!rs.has_weak_plane[mt]) continue;
+                    tensor_t orientation(old_nelem, 0);
+                    double_vec weight(old_nelem);
+                    for (int k = 0; k < old_nelem; ++k) {
+                        if (old_material[k] != mt) continue;   // orientation and weight stay 0
+                        const auto n = old_normal[k];
 #ifdef THREED
-                    const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[2]*n[2], n[0]*n[1], n[0]*n[2], n[1]*n[2]};
+                        const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[2]*n[2], n[0]*n[1], n[0]*n[2], n[1]*n[2]};
 #else
-                    const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[0]*n[1]};
+                        const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[0]*n[1]};
 #endif
-                    for (int c = 0; c < NSTR; ++c) orientation[k][c] = m[c];
-                }
-                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, orientation, mapped, e);
-                #pragma acc wait
-                array_t *new_normal = new array_t(e);
-                for (int i = 0; i < e; ++i) {
-                    const auto m = mapped[i];
-#ifdef THREED
-                    double a[3][3] = {{m[0], m[3], m[4]}, {m[3], m[1], m[5]}, {m[4], m[5], m[2]}}, q[3][3], w[3];
-                    dsyevh3(a, q, w);
-                    const int major = w[0] >= w[1] ? (w[0] >= w[2] ? 0 : 2) : (w[1] >= w[2] ? 1 : 2);
-                    for (int d = 0; d < 3; ++d) (*new_normal)[i][d] = q[d][major];
-#else
-                    const double angle = 0.5 * std::atan2(2 * m[2], m[0] - m[1]);
-                    (*new_normal)[i][0] = std::cos(angle);
-                    (*new_normal)[i][1] = std::sin(angle);
-#endif
+                        for (int c = 0; c < NSTR; ++c) orientation[k][c] = m[c];
+                        weight[k] = 1;
+                    }
+                    rs.weak_plane_orientation[mt] = std::make_unique<tensor_t>(e);
+                    rs.weak_plane_weight[mt].resize(e);
+                    inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, orientation,
+                                 *rs.weak_plane_orientation[mt], e);
+                    inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, weight,
+                                 rs.weak_plane_weight[mt], e);
+                    #pragma acc wait
                 }
                 delete var.weak_plane_normal;
-                var.weak_plane_normal = new_normal;
+                var.weak_plane_normal = new array_t(e);
                 mark_carried(var, {FIELD(weak_plane_normal)});
             }
 

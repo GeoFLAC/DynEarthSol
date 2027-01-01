@@ -4,9 +4,13 @@
 //
 // usage: weak_plane_driver beta c phi psi T K G strain steps
 //   beta: dip of the plane from x (degree); c, T: Pa; phi, psi: degree; strain: total eps_xx.
+// or:    weak_plane_driver return c phi psi T K G sn tau
+//   one return from the normal stress sn and shear stress tau on a horizontal plane; prints
+//   sn and tau after it.
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <string>
 #include "weak_plane.hpp"
 
 static void elastic(double K, double G, const double de[3][3], double s[3][3])
@@ -31,6 +35,16 @@ static void step(const WeakPlane& plane, double K, double G, const double s0[3][
 
 int main(int argc, char** argv)
 {
+    if (argc == 10 && std::string(argv[1]) == "return") {
+        const double deg = M_PI / 180;
+        WeakPlane plane = {{0, 0, 1}, std::atof(argv[2]), std::tan(std::atof(argv[3]) * deg),
+                           std::tan(std::atof(argv[4]) * deg), std::atof(argv[5])};
+        const double tau = std::atof(argv[9]);
+        double s[3][3] = {{0, 0, tau}, {0, 0, 0}, {tau, 0, std::atof(argv[8])}}, plastic[3];
+        weak_plane_return(plane, std::atof(argv[6]), std::atof(argv[7]), s, plastic);
+        std::printf("%.17g %.17g\n", s[2][2], std::fabs(s[0][2]));
+        return 0;
+    }
     if (argc != 10) {
         std::fprintf(stderr, "usage: %s beta c phi psi T K G strain steps\n", argv[0]);
         return 2;

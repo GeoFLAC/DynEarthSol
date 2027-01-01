@@ -32,7 +32,8 @@ weak_plane_max_tension = [1e6]
 - Cohesion, friction angle and dilation angle soften linearly between each material's `pls0`
   and `pls1`, as those of the rock do. The dilation angle is at most the friction angle.
 - `weak_plane_max_tension` is the tensile strength of the plane, at most
-  $c_w/\tan\phi_w$, the apex of its shear surface.
+  $c_w/\tan\phi_w$, the apex of its shear surface. It does not soften of its own: a plane that
+  has opened keeps it, unless the apex of the softened shear surface falls below it.
 
 The plane needs `rheology_type` elasto-plastic or elasto-visco-plastic, isotropic elasticity
 and viscosity (TI stiffness and TI viscosity do not yield), explicit mechanics, and a CPU build
@@ -53,8 +54,10 @@ $$
 Where one does not hold, slip $\gamma$ along the shear traction $\mathbf m$, with the plastic strain
 $\tfrac12\gamma(\mathbf m\mathbf n + \mathbf n\mathbf m) + \gamma\tan\psi_w\,\mathbf n\mathbf n$, or
 an opening along $\mathbf n$, returns the stress to the plane's surface with the isotropic elastic
-moduli. As for the rock, the bisector of the corner at $\sigma_n = T_w$ decides between slip and
-opening. The slip adds to the plastic strain, so it also softens the rock. An element takes the
+moduli. An opening leaves $\tau$ as it is, so the plane only opens where $\tau$ is at most that of
+the corner, $c_w - T_w\tan\phi_w$; above it, the plane slips, and where slip alone leaves
+$\sigma_n > T_w$, the stress returns to the corner, slipping and opening. The slip adds to the plastic strain, so it also softens the rock. With `control.has_shear_heating`, the work of the slip and opening heats the rock, also where an
+elasto-visco-plastic element keeps its viscous stress. An element takes the
 plane of its dominant material.
 
 With a plane at angle $\theta$ between its normal and the compression $\sigma_1$, the unconfined
@@ -73,7 +76,9 @@ where the plane slips ($\theta > \phi_w$), and that of the rock elsewhere.
 The normal of each element starts along `mat.ti_axis` and then turns as the normal of a material
 plane, $\mathbf n \propto \mathbf F^{-\mathsf T}\mathbf N$: spin rotates the plane, and flattening
 turns it toward the plane of flattening, as a cleavage does. A remesh carries the orientation
-$\mathbf n\mathbf n$, which has no sign, and takes its main eigenvector. Frames hold the normal as
+$\mathbf n\mathbf n$, which has no sign, from the old elements of the same dominant material only,
+and takes its main eigenvector; where no old element of that material was, the plane starts along
+`mat.ti_axis`. Frames hold the normal as
 `weak plane normal`, and a restart continues it. A restart that turns the plane on in a run that
 did not have it stops: the normal of the run so far is unknown.
 
@@ -89,6 +94,11 @@ did not have it stops: the normal of the run so far is unknown.
   stress favours the kink bands in the models tried. A fault along the cleavage needs a discrete
   weak layer in the mesh, such as a weak zone or a layer of another material.
 - The number and width of the bands depend on the mesh, as for any softening plasticity.
+- The normal belongs to the element, not to its material. An element whose dominant material
+  changes during the run, by deposition, a phase change or the motion of markers, keeps the normal
+  it had: new shale on basement takes the basement's normal, not its own `mat.ti_axis`. A remesh
+  does not reset it either. Models that make plane materials during the run need a record of the
+  material of each normal, which this version does not keep.
 
 ## References
 

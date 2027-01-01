@@ -62,6 +62,14 @@ struct RemeshScratch {
     std::vector<char> node_outside;
 
     SplitParents split_parent;
+
+    // Per material with a plane of weakness (has_weak_plane, else empty): per NEW element, the
+    // orientation n n of the old elements of that dominant material, weighted as the other
+    // fields are, and the weight of those old elements. Filled by nearest_neighbor_interpolation,
+    // read by finish_weak_plane_normal once the new elements have their materials.
+    std::vector<char> has_weak_plane;
+    std::vector<std::unique_ptr<tensor_t>> weak_plane_orientation;
+    std::vector<double_vec> weak_plane_weight;
 };
 
 #endif

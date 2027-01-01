@@ -773,14 +773,15 @@ static bool weak_plane_of(const Param& param, const Variables& var, int e, doubl
 }
 
 // weak_plane_return() on the stress of an element, whose 2D plane lies in the x-z plane.
-// Returns the increment of plastic strain, measured as plastic_increment() does.
+// Returns the increment of plastic strain, measured as plastic_increment() does, and in
+// `work` the work of the slip and opening per volume.
 template <typename T>
 static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shearm, T s, double& syy,
-                              bool plane_strain)
+                              bool plane_strain, double& work)
 {
     double full[FULL_NDIMS][FULL_NDIMS], plastic[3];
     full_tensor(s, syy, full);
-    if (!weak_plane_return(plane, bulkm, shearm, full, plastic)) return 0;
+    if (!weak_plane_return(plane, bulkm, shearm, full, plastic, &work)) return 0;
 #ifdef THREED
     s[0] = full[0][0]; s[1] = full[1][1]; s[2] = full[2][2];
     s[3] = full[0][1]; s[4] = full[0][2]; s[5] = full[1][2];
@@ -3133,6 +3134,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (shear_heating)
             for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
         bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
+        double plane_work = 0;   // slip and opening on the plane of weakness
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
@@ -3329,7 +3331,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (has_weak_planes) {
             WeakPlane plane;
             if (weak_plane_of(param, var, e, plstrain[e], plane)) {
-                const double slip = weak_plane_slip(plane, bulkm, shearm, s, syy, plane_strain);
+                const double slip = weak_plane_slip(plane, bulkm, shearm, s, syy, plane_strain, plane_work);
                 plstrain[e] += slip;
                 delta_plstrain[e] += slip;
             }
@@ -3358,9 +3360,11 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         }
         if (shear_heating) {
             double heat = 0;
+            // The dashpot's heat leaves out the plane of weakness; plastic_heat() has it,
+            // in the whole change of the stress.
             if (param.mat.rheol_type == MatProps::rh_viscous || heat_maxwell)
                 heat = viscous_heat(viscosity[e], strain_dt, edot, heat_start, s,
-                                    heat_maxwell, plane_strain, heat_syy_start, syy);
+                                    heat_maxwell, plane_strain, heat_syy_start, syy) + plane_work;
             else if (yielded)
                 heat = plastic_heat(bulkm, shearm, heat_start, s,
                                     de, dpp, plane_strain, heat_syy_start, syy,

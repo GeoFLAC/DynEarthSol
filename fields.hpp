@@ -140,6 +140,8 @@ void update_highpass_mean(Variables& var);
 void update_coordinate(const Variables& var, array_t& coord);
 void init_weak_plane_normal(const Param& param, Variables& var);
 void update_weak_plane_normal(const Variables& var, double dt);
+struct RemeshScratch;
+void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshScratch& rs);
 void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
                    double dt);
 
