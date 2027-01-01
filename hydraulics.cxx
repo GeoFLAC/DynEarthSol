@@ -7359,7 +7359,8 @@ void ContentRemap::project_donor(const Variables &var, DonorFields &donors, int 
     double corner[NODES_PER_ELEM][NODES_PER_ELEM];
     const bool partition = rebuilt_inventory && !cut && opened > 0.;
     if (partition)
-        corner_overlaps(donors.coordinates.view_const(donors.connectivity[old]),var.coord->view_const(nodes),corner);
+        corner_overlaps(donors.coordinates.view_const(donors.connectivity[old]),var.coord->view_const(nodes),
+                        corner, overlap.pad_faces);
     if (cut) openings.sharpen = false;
     double *target = nullptr, *magnitude = nullptr;
     if (fluid) {
