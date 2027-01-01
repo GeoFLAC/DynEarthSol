@@ -5800,7 +5800,8 @@ std::optional<double> transfer_material_fractions(
             for (int k = 0; k + 1 < end - begin; ++k) {
                 const auto &region = interfaces.region[begin + k];
                 half_spaces[k] = region.plane;
-                const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1);
+                const double inside = clipped_simplex_volume(donor, target, half_spaces, k + 1,
+                                       nullptr, intersection.pad_faces);
                 const double change = (1. - phi) * (region.scale * inside - volume * shares[region.material]);
                 // Coupled transfer has a separate buffer per overlap. Use
                 // the measured region directly so an empty cut stays empty.
@@ -5818,7 +5819,8 @@ std::optional<double> transfer_material_fractions(
             // history. Check its support before moving any water.
             const double cell_volume = (*var.volume)[e];
             if (coupled && destination[last] > 0. && destination[last] <= 1e-12 * cell_volume &&
-                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1) <=
+                clipped_simplex_volume(donor, target, half_spaces, end - begin - 1,
+                                       nullptr, intersection.pad_faces) <=
                     64 * std::numeric_limits<double>::epsilon() * cell_volume)
                 destination[last] = 0.;
         }
