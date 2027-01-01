@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
 from des_test_utils import (checkpoint_arrays, compare_continuation, digest,
-                            fields, mesh_measures, read_config, roller_free, run_des, simplex_gradients)
+                            fields, mesh_measures, read_config, roller_free, run_des, simplex_gradients, write_surface_poly)
 
 BULK, SHEAR, DENSITY = 2e7, 1e7, 2650.
 
@@ -165,6 +165,17 @@ def surface_diffusion(executable, folder):
     check('disabled')
     c.update(has_moving_mesh='false', surface_process_option='1')
     check('stationary')
+    if dimension == 2:
+        # Without motion the cliff stays vertical. The diffusion operator
+        # must diagnose it after the automatic step has been selected.
+        poly = folder/'cliff.poly'
+        write_surface_poly(poly, [0, .5, .5, 1], [0, 0, .25, .25], 1, .05)
+        cfg['mesh'].update(meshing_option='90', poly_filename=str(poly.resolve()))
+        cfg['sim'].update(modelname='cliff', max_steps='1')
+        c.update(has_moving_mesh='true', surface_diffusivity='1')
+        cfg['bc'].update(stress_val_z1='0', vbc_val_x1='0')
+        cliff = run_des(executable, folder, 'cliff', cfg, check=False)
+        assert cliff.returncode == 42 and 'Invalid horizontal projection' in cliff.stdout, cliff.stdout[-500:]
     return result
 
 
