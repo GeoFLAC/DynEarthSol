@@ -215,7 +215,7 @@ def run_from_porosity(exe, out, name, config, porosity, timeout=120, threads=1):
     """Run config(name, changes) from the porosity POROSITY(centroids of the elements). Returns the log."""
     seed = f'{name}_seed'
     one_step = [('sim', 'max_steps', 1), ('sim', 'output_step_interval', 1)]
-    run_des(exe, out, seed, config(seed, one_step), threads=threads)
+    run_des(exe, out, seed, config(seed, one_step), timeout, threads=threads)
     des = Dynearthsol(str(out / seed))
     centroids = des.read_field(1, 'coordinate')[des.read_field(1, 'connectivity')].mean(axis=1)
     edit_checkpoint(out / f'{seed}.save.000001', replace={'porosity': porosity(centroids)})

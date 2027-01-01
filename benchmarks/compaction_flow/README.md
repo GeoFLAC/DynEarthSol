@@ -68,7 +68,7 @@ Largest error, for the first two over all porosities from 1 to 30 %:
 
 | | 2D | 3D |
 |---|---|---|
-| compaction length, `--rows` 6 | 1.0 % | 1.7 % |
+| compaction length, `--rows` 6 | 1.0 % | 0.8 % |
 | speed of planar waves, 4 | 0.7 % | 1.5 % |
 | speed of the round wave, 4 in 2D and 1.5 in 3D | 1.1 % | 1.9 % |
 | the same with `--fast` | 1.1 % | 2.1 % |

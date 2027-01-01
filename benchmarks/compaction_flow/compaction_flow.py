@@ -57,7 +57,12 @@ LIMITS = {2: 0.02, 3: 0.03}                                                     
 def measure_length(exe, out, name, rock, porosity, rows):
     """The compaction length over the exact one, once the pressures have settled, before the porosity changes."""
     length = rock.compaction_length(porosity)
-    run_des(exe, out, name, sinking_column(rock, name, porosity, 12, rows, 2, 500), timeout=600)
+    # It barely deforms. A remesh, for an element that is poor from the start, would only add frames.
+    changes = [('mesh', 'quality_check_step_interval', 1000000000)]
+    if rock.ndims == 3:
+        # 2.5 elements across: with 2, TetGen left an element of zero volume in 3 of these 12 columns on x86.
+        changes += [('mesh', side, 2.5 * length / rows) for side in ('xlength', 'ylength')]
+    run_des(exe, out, name, sinking_column(rock, name, porosity, 12, rows, 2, 500, changes), timeout=1800)
     des = Dynearthsol(str(out / name))
     measured = []
     for frame in (1, 2):
