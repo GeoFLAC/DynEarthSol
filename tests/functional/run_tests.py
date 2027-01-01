@@ -195,7 +195,9 @@ TESTS = [
 
 def run(command):
     start = time.time()
-    env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+    # A few tests set more threads. With more of them than cores, threads that spin while they wait keep the others from
+    # a core: on 4 cores beside 3 other tests a step took 0.3 s instead of 0.1 ms. Passive ones sleep.
+    env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', OMP_WAIT_POLICY='passive')
     done = subprocess.run(['bash', '-c', command], cwd=HERE, env=env, text=True, errors='replace',
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     return done.returncode, done.stdout, time.time() - start
