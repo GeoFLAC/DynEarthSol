@@ -2349,6 +2349,8 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
                 minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
+    // Only positive projected lengths constrain the pre-motion estimate.
+    // The diffusion operator validates the actual surface after motion.
     // A stationary production mesh has no surface update. During initial
     // isostasy the surface integrator enforces its own explicit substeps.
     const double surface_diffusivity = fixed_step || !param.control.has_moving_mesh
@@ -2359,8 +2361,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         const auto& top = *var.bfacets[iboundz1];
         const int count = top.size();
         #pragma acc parallel loop if(des_acc_offload_enabled()) reduction(min:surface_h2) async
-        for (int i = 0; i < count; ++i)
-            surface_h2 = std::min(surface_h2, min_projected_altitude_squared(var, top[i].first, top[i].second));
+        for (int i = 0; i < count; ++i) {
+            const double h2 = min_projected_altitude_squared(var, top[i].first, top[i].second);
+            surface_h2 = std::min(surface_h2, h2 > 0 ? h2 : std::numeric_limits<double>::max());
+        }
 #else
         // simple_diffusion() uses consecutive nodes in the stored profile,
         // which need not be mesh neighbors on an overhanging surface.
@@ -2378,7 +2382,8 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             for (int i = 0; i < count; ++i) {
                 if (top[i] >= owned) continue;
                 const double dx = coord[top[i+1]][0] - coord[top[i]][0];
-                surface_h2 = std::min(surface_h2, dx*dx);
+                const double h2 = dx*dx;
+                surface_h2 = std::min(surface_h2, h2 > 0 ? h2 : std::numeric_limits<double>::max());
             }
         }
 #endif
@@ -2494,7 +2499,7 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     }
 
     // On the current projection this limits the Euler diffusion number to one.
-    const double dt_surface = surface_diffusivity > 0
+    const double dt_surface = surface_diffusivity > 0 && surface_h2 < std::numeric_limits<double>::max()
         ? (0.5 / NODES_PER_FACET) * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
     // The step is the smallest of the limits, times dt_fraction.
     // The single-rate estimate uses max D and the minimum mesh altitude.
