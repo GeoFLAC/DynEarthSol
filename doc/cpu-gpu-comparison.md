@@ -9,7 +9,6 @@ round alike, so any difference is an error.
 
 - turns off FMA, and asks for IEEE division and for sums in the order of the source;
 - takes the elementary functions from `portable_math.hpp`, else they are those of `std::`;
-- adds the water balances on one host thread (`sums_in_parallel()` in `mpi_acc.hpp`);
 - searches nearest neighbors with the kd-tree also in a GPU build (`KNN_ON_GPU` in `mpi_acc.hpp`).
 
 ## Compare
@@ -32,7 +31,6 @@ only and accepts differences below 1e-8.
 
 ## Limits
 
-- The water balances of MPI runs are rounded sums, whose last digits depend on the number of ranks.
 - Make both runs on one host. MMG built with another compiler can make another mesh.
 - `nofma=1` refuses `opt=3`, which compiles with `-ffast-math`.
 - Tested with nvc++ 25.7 and 26.5 on x86 without AVX-512 (`-tp=znver3`), and with 26.9 on ARM (Grace). If nvc++ fails
@@ -41,6 +39,6 @@ only and accepts differences below 1e-8.
 ## Rules for new code
 
 - Call `portable::exp()`, `portable::log()` and the like, not those of `std::`.
-- Do not sum doubles with `reduction(+:x)`: the order depends on the threads. Use `add_terms()`, or sum integers.
-  A term may be the sum over a fixed block of `sum_block()` consecutive nodes or elements.
-  A minimum, a maximum and the sum over the patch of one node are safe.
+- Sum doubles as "Design notes" in [CONTRIBUTING.md](../CONTRIBUTING.md#design-notes) says: with `add_terms()`, not with
+  `reduction(+:x)`. A term may be the sum over a fixed block of `sum_block()` consecutive nodes or elements, which is
+  one node or element in a GPU or `nofma=1` build.

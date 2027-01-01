@@ -152,7 +152,7 @@ TESTS = [
      'python3 initial_stress/check_topo_ref_pressure.py --exe {exe} --ndims {nd}'),
     ('23', 'slant-boundary conditions alone and at corners over several steps',
      'python3 bc/check_slant_corners.py {exe} --ndims {nd} --workdir {out}'),
-    ('2', 'rigid top plate with one and with three threads', 'python3 bc/check_platen_threads.py {exe} {out}'),
+    ('2', 'the same bits with any number of threads', 'python3 check_thread_count.py {exe} {out}'),
     ('2', 'external temperature input', 'python3 external_temperature/check_external_temperature.py --exe {exe}'),
     ('3', 'external temperature input', 'python3 external_temperature/check_external_temperature.py --exe3d {exe}'),
     ('2', 'runs that a signal or the wall time stops',

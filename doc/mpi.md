@@ -191,8 +191,9 @@ Distributed kernels include temperature/pore-pressure updates, strain rate,
 constitutive stress/strain/plasticity and friction, force, velocity, coordinates,
 stress rotation, volumes, volume-change rates, mixed discretization, masses and
 timestep bounds. Boundary conditions use global wall extents; node owners supply
-authoritative values. The norms of the PT solver are exact global sums; the fluid and heat
-balances are rounded ones, whose last digits can vary with the number of ranks.
+authoritative values. Global sums, such as residual norms and the fluid balance,
+are exact (`add_terms()` in `utils.hpp`): they do not depend on the number of
+ranks, threads or GPUs.
 
 Each rank advances porosity, permeability, pore recovery, shear heating and
 coupled heat and water transport on its compact mesh. With finite-density
@@ -203,7 +204,7 @@ when coupled, the new nodal volumes of a moving mesh, and donor mass or final
 filling fraction for opening pores.
 The owner of a draining node also shares its total outflow when the
 water supply limits the flux. Water and energy budgets count each owned
-node once. Only these sums can differ by reduction order. Element corners
+node once, in exact sums. Element corners
 stay in simplex order across redistribution, remeshing and restart.
 The [pore storage model](../benchmarks/poromechanics/pore-storage.md#inputs-and-diagnostics)
 has the same physical input restrictions for serial and distributed runs.
