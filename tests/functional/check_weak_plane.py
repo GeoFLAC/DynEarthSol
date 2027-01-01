@@ -31,6 +31,7 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
 6. Bad input stops with exit 11.
 """
 import argparse
+from collections import namedtuple
 import os
 from pathlib import Path
 import shlex
@@ -107,8 +108,8 @@ weak_plane_max_tension = [{plane_tension}]
 
 
 def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, layers='', extra='', replace=(),
-        check=True, stress=False, halves=False, restart=False):
-    """Run the box with the plane at beta degrees from x; return the volume means of sigma_xx and sigma_zz."""
+        check=True, restart=False):
+    """Run the box with the plane at beta degrees from x; return the exit code, which check requires to be 0."""
     folder.mkdir(parents=True, exist_ok=True)
     resolution = 1e3 if exe.name.endswith('2d') else 1.25e3
     steps = int(shortening * LENGTH / SPEED / (resolution / (2 * 1e5 * SPEED)))
@@ -129,14 +130,18 @@ def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, lay
     done = subprocess.run([str(exe), 'wp.cfg'], cwd=folder, capture_output=True, text=True,
                           env=dict(os.environ, OMP_NUM_THREADS='1'))
     (folder/'wp.log').write_text(done.stdout + done.stderr)
-    if not check:
-        return done.returncode
-    assert done.returncode == 0, folder/'wp.log'
-    if halves:
-        return read_frame(folder/f"{'wpr' if restart else 'wp'}.save.000002.vtkhdf", 'weak plane normal', 'stress')
-    with h5py.File(max(folder.glob('wp.save.*.vtkhdf')), 'r') as f:
-        x, conn, s = f['coordinate'][:], f['connectivity'][:], f['stress'][:]
-        normal = f['weak plane normal'][:]
+    assert not check or done.returncode == 0, folder/'wp.log'
+    return done.returncode
+
+
+# The last frame of a run: the volume means of sigma_xx and sigma_zz, and per element the stress,
+# the normal of the plane, sigma_xx, the volume and the centre.
+Box = namedtuple('Box', 'sxx szz stress normal element_sxx volume centre')
+
+
+def box(folder):
+    x, conn, s, normal = read_frame(max(folder.glob('wp.save.*.vtkhdf')), 'coordinate', 'connectivity', 'stress',
+                                    'weak plane normal')
     corners = x[conn]
     if x.shape[1] == 2:
         a, b = corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]
@@ -146,9 +151,8 @@ def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, lay
         volume = np.abs(np.einsum('ij,ij->i', corners[:, 1]-corners[:, 0],
                                   np.cross(corners[:, 2]-corners[:, 0], corners[:, 3]-corners[:, 0])))/6
         sxx, szz = s[:, 0], s[:, 2]
-    if stress:
-        return np.average(sxx, weights=volume), np.average(szz, weights=volume), s, normal
-    return np.average(sxx, weights=volume), np.average(szz, weights=volume), sxx, volume, corners.mean(axis=1)
+    return Box(np.average(sxx, weights=volume), np.average(szz, weights=volume), s, normal, sxx, volume,
+               corners.mean(axis=1))
 
 
 def read_frame(path, *names):
@@ -264,7 +268,9 @@ def main():
     rock = jaeger(0)
     print('DES: beta  load/rock  load/plane  largest f_s (MPa)  most turned normal (degree)')
     for beta in (0, 15, 30, 45, 60, 90):
-        sxx, szz, s_all, normal = run(exe, out/f'beta{beta}', beta, stress=True)
+        run(exe, out/f'beta{beta}', beta)
+        result = box(out/f'beta{beta}')
+        sxx, s_all, normal = result.sxx, result.stress, result.normal
         shear, _ = plane_excess(s_all, normal, three_d)
         turned = np.degrees(np.arccos(np.minimum(1, np.abs(normal @ initial_normal(beta, three_d))))).max()
         print(f'  {beta:4d}  {-sxx/rock:.4f}  {-sxx/jaeger(beta):.4f}  {shear/1e6:.4f}  {turned:.2f}', flush=True)
@@ -280,9 +286,11 @@ def main():
     error = check_kinematics(out/'kinematics', 45, three_d)
     print(f'kinematics: largest angle between the normal and F^-T N {error:.4f} degree')
     assert error < 0.05, error
-    whole = run(exe, out/'whole', 30, replace=(('output_step_interval = {s}', 'output_step_interval = {h}'),), halves=True)
-    resumed = run(exe, out/'whole', 30, replace=(('output_step_interval = {s}', 'output_step_interval = {h}'),),
-                  halves=True, restart=True)
+    halves = (('output_step_interval = {s}', 'output_step_interval = {h}'),)
+    run(exe, out/'whole', 30, replace=halves)
+    run(exe, out/'whole', 30, replace=halves, restart=True)
+    whole, resumed = (read_frame(out/'whole'/f'{name}.save.000002.vtkhdf', 'weak plane normal', 'stress')
+                      for name in ('wp', 'wpr'))
     assert all(np.array_equal(a, b) for a, b in zip(whole, resumed)), 'restart'
     print('restart from the middle frame: normal and stress bit for bit')
     run(exe, out/'remesh', 30, replace=(('min_quality = 0.01', 'min_quality = 0.99'),
@@ -311,14 +319,17 @@ def main():
           f"largest angle to the plane of the element's material {off.max():.2f} degree")
     assert log.count('Remeshing starts') >= 4 and off.max() < 2, off.max()
 
-    sxx, *_ = run(exe, out/'tension', 90, push=-SPEED)     # normal along x, pulled
+    run(exe, out/'tension', 90, push=-SPEED)     # normal along x, pulled
+    sxx = box(out/'tension').sxx
     print(f'tension: {sxx/PLANE_TENSION:.4f} of weak_plane_max_tension')
     assert abs(sxx/PLANE_TENSION - 1) < 0.01, sxx
 
     # Two layers, the plane only in the upper one: the lower keeps the rock's strength.
-    _, _, sxx, volume, centre = run(exe, out/'layers', 45, planes='1', nmat=2,
-                                    layers='mattype_option = 1\nnum_mattype_layers = 2\nlayer_mattypes = [1, 0]\n'
-                                           'mattype_layer_depths = [0.5]')
+    run(exe, out/'layers', 45, planes='1', nmat=2,
+        layers='mattype_option = 1\nnum_mattype_layers = 2\nlayer_mattypes = [1, 0]\n'
+               'mattype_layer_depths = [0.5]')
+    layered = box(out/'layers')
+    sxx, volume, centre = layered.element_sxx, layered.volume, layered.centre
     upper, lower = centre[:, -1] > -0.4*HEIGHT, centre[:, -1] < -0.6*HEIGHT
     print(f'layers: upper {-np.average(sxx[upper], weights=volume[upper])/1e6:.1f} MPa, '
           f'lower {-np.average(sxx[lower], weights=volume[lower])/1e6:.1f} MPa')
