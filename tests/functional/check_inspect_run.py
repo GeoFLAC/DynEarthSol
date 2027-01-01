@@ -9,6 +9,7 @@ an earlier one; a name without a run. The frame that the tool names for a restar
 """
 import argparse
 import json
+import os
 from pathlib import Path
 import shutil
 import signal
@@ -42,7 +43,15 @@ def inspect(prefix):
     def refuse(constant):
         raise AssertionError(f'{constant} is not JSON: {line}')
     report = json.loads(line, parse_constant=refuse)
-    assert report['state'] in text.stdout, text.stdout
+    # A script matches the values as single words, the text says the state with spaces.
+    assert ' ' not in report['state'] and report['state'].replace('_', ' ') in text.stdout, text.stdout
+    if report['restart']:
+        needs = report['restart']['needs_conversion']
+        said = needs + (' (a later build wrote the frame)' if needs == 'unknown' else '')
+        assert f'needs utils/convert_checkpoint.py: {said}\n' in text.stdout, (said, text.stdout)
+    number = report['unfinished_frame']
+    assert ('partial: ' in text.stdout) == (number is not None), text.stdout
+    assert number is None or f'partial:  frame {number}, its write did not end\n' in text.stdout, text.stdout
     return report
 
 
@@ -52,11 +61,11 @@ def check_finished(exe, out):
     report = inspect(folder / 'run')
     assert (report['state'], report['last_stage']) == ('finished', 'time_loop'), report
     assert report['end']['stopped_by'] == 'max_steps' and report['end']['last_step'] == 2, report
-    assert report['frame']['frame'] == report['restart']['frame'] == 1, report
+    assert report['frame']['last'] == report['restart']['frame'] == 1, report
     assert report['frame']['step'] == 2 and report['dt_over_median'] == 1, report
     assert report['frame']['nonfinite'] == {} and 0 < report['frame']['min_mesh_quality'] <= 1, report
     assert report['frame']['fields']['temperature']['min'] > 0, report
-    assert report['restart']['convert'] == 'not needed' and report['part_files'] == [], report
+    assert report['restart']['needs_conversion'] == 'no' and report['unfinished_frame'] is None, report
     # The parts add up to the wall time, each rounded to a millisecond.
     wall = report['end']['wall_time_sec']
     assert abs(sum(report['time_shares'].values()) - 1) * wall < 0.005, report
@@ -79,7 +88,7 @@ def check_finished(exe, out):
     info.write_text(''.join(row.split()[0] + ' 7' * (len(row.split()) - 1) + '\n' for row in rows))
     assert without_age(inspect(folder / 'run')) == without_age(report)
     info.write_text(rows[0] + '\n')
-    assert inspect(folder / 'run')['frame']['frame'] == 0
+    assert inspect(folder / 'run')['frame']['last'] == 0
     info.unlink()
     assert without_age(inspect(folder / 'run')) == without_age(report)
 
@@ -94,11 +103,11 @@ def check_frames(exe, out):
     run(exe, folder, 0, sim__has_separate_marker_file='yes')
     last = folder / 'run.save.000001'
 
-    for revision, convert in ((0, 'needed'), (3, 'maybe needed'), (99, 'written by a later build')):
+    for revision, needs in ((0, 'yes'), (3, 'maybe'), (99, 'unknown')):
         shutil.copy(f'{last}.vtkhdf', folder / 'kept')
         set_attribute(f'{last}.vtkhdf', 'restart_revision', revision)
         report = inspect(folder / 'run')
-        assert report['restart'] == {'frame': 1, 'restart_revision': revision, 'convert': convert}, report
+        assert report['restart'] == {'frame': 1, 'restart_revision': revision, 'needs_conversion': needs}, report
         shutil.move(folder / 'kept', f'{last}.vtkhdf')
 
     # A pair of layout revision 4 needs its .chkpt file.
@@ -109,7 +118,7 @@ def check_frames(exe, out):
     edit_checkpoint(last, add={'markerset.nmarkers': [1]})
     assert inspect(folder / 'run')['restart']['frame'] == 0
     (folder / 'run.chkpt.000001.vtkhdf').touch()
-    assert inspect(folder / 'run')['restart'] == {'frame': 1, 'restart_revision': revision, 'convert': 'needed'}
+    assert inspect(folder / 'run')['restart'] == {'frame': 1, 'restart_revision': revision, 'needs_conversion': 'yes'}
     (folder / 'run.chkpt.000001.vtkhdf').unlink()
     shutil.move(folder / 'kept', f'{last}.vtkhdf')
 
@@ -126,7 +135,7 @@ def check_frames(exe, out):
         return values
     edit_checkpoint(last, replace={'temperature': one_nan})
     report = inspect(folder / 'run')
-    assert report['frame']['frame'] == 1 and report['frame']['nonfinite'] == {'temperature': 1}, report
+    assert report['frame']['last'] == 1 and report['frame']['nonfinite'] == {'temperature': 1}, report
     assert report['restart']['frame'] == 0, report
 
     Path(f'{last}.vtkhdf').write_bytes(b'not a frame')
@@ -145,7 +154,7 @@ def check_damaged(exe, out):
     def refused(edit, name, by_des=True):
         edit()
         report, text = inspect(folder / 'run'), call(folder / 'run').stdout
-        assert report['frame'] == {'frame': 1, 'error': f'holds no {name}'}, (name, report)
+        assert report['frame'] == {'last': 1, 'error': f'holds no {name}'}, (name, report)
         assert report['restart']['frame'] == 0, (name, report)
         assert f'damaged: holds no {name}\n' in text and 'restart:  from frame 0' in text, (name, text)
         if by_des:
@@ -221,7 +230,6 @@ def check_name_used_again(exe, out):
     report = inspect(folder / 'run')
     assert report['state'] == 'failed' and report['restart']['frame'] == 1, report
     assert not report['has_files_of_earlier_run'], report
-    assert report['part_files'] == ['run.save.000001.vtkhdf.part'], report
 
 
 def check_interrupted(exe, out):
@@ -238,9 +246,30 @@ def check_interrupted(exe, out):
             restart = dict(RESTART, sim__restarting_from_frame=report['restart']['frame'])
             run(exe, folder, 0, **restart, sim__max_steps=report['frame']['step'] + 1)
         else:
-            assert (report['state'], report['last_stage']) == ('no end record', 'first_frame'), report
+            assert (report['state'], report['last_stage']) == ('no_end_record', 'first_frame'), report
             assert report['end'] is report['time_shares'] is None and report['pid'] > 0, report
             assert 0 <= report['newest_file_age_sec'] < 60 and report['restart']['frame'] >= 1, report
+
+
+def check_unfinished_frame(exe, out):
+    """The frame that the last start of the run was writing, not one that an earlier run left."""
+    folder = out / 'unfinished'
+    run(exe, folder, 0)
+
+    def leave(name, age):
+        path = folder / f'run.{name}.vtkhdf.part'
+        path.touch()
+        os.utime(path, (time.time() - age, time.time() - age))
+
+    leave('save.000018', 3600)
+    assert inspect(folder / 'run')['unfinished_frame'] is None
+    leave('save.000003', 0)
+    leave('marker.000003', 0)
+    assert inspect(folder / 'run')['unfinished_frame'] == 3
+    # Nothing says when a run without a manifest began.
+    (folder / 'run.manifest').unlink()
+    (folder / 'run.save.000003.vtkhdf.part').unlink()
+    assert inspect(folder / 'run')['unfinished_frame'] == 18
 
 
 def check_signal_in_adjustment(exe, out):
@@ -264,8 +293,8 @@ def main():
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     exe, out = args.executable.resolve(), args.output.resolve()
-    for check in (check_finished, check_frames, check_damaged, check_failed, check_name_used_again, check_interrupted,
-                  check_signal_in_adjustment):
+    for check in (check_finished, check_frames, check_damaged, check_failed, check_name_used_again,
+                  check_unfinished_frame, check_interrupted, check_signal_in_adjustment):
         check(exe, out)
     check_no_run(out)
     print('The reports on finished, failed, stopped and killed runs passed.')

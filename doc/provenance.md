@@ -221,22 +221,24 @@ python utils/inspect_run.py result --json | jq -r '.state, .restart.frame'
 
 | Field | What it says |
 |---|---|
-| `state` | `finished`, `stopped` (a signal or `sim.max_walltime`), `failed`, `no end record` (killed, crashed or still running) or `no manifest` |
+| `state` | `finished`, `stopped` (a signal or `sim.max_walltime`), `failed`, `no_end_record` (killed, crashed or still running) or `no_manifest` |
 | `last_stage`, `stages` | the checklist of `[runtime.stages]`, without the times |
 | `runner`, `pid`, `newest_file_age_sec` | where to look whether a run without an end record still exists, and how long ago it wrote a file |
 | `end` | `[runtime.end]`, numbers as numbers |
 | `time_shares` | each time of the summary over `wall_time` |
 | `dt_over_median` | the last `dt` over the median of all frames of the run. A small value can mean a collapsing time step; the tool does not judge it. `null` if the median is 0 |
-| `frame` | the last frame: its number, `step`, `time_yr`, `dt_sec`, `walltime_sec`, `nnode` and `nelem`; `nonfinite` counts the NaN and Inf of each dataset that holds any, `fields` gives the finite `min` and `max` of each field, `min_mesh_quality` the worst element. Only `error` if the file cannot be read or lacks a value that it should hold |
-| `restart` | the last frame that holds the values that every restart reads, its markers and no NaN or Inf, its `restart_revision`, and `convert`: whether it needs `utils/convert_checkpoint.py` (`maybe needed`: it depends on the cfg, and DES says so) |
+| `frame` | the last frame: its number `last`, `step`, `time_yr`, `dt_sec`, `walltime_sec`, `nnode` and `nelem`; `nonfinite` counts the NaN and Inf of each dataset that holds any, `fields` gives the finite `min` and `max` of each field, `min_mesh_quality` the worst element. Only `error` if the file cannot be read or lacks a value that it should hold |
+| `restart` | the last frame that holds the values that every restart reads, its markers and no NaN or Inf, its `restart_revision`, and `needs_conversion`: whether it needs `utils/convert_checkpoint.py`: `yes`, `no`, `maybe` (it depends on the cfg, and DES says so) or `unknown` (a later build wrote the frame: restart it with that build) |
 | `has_files_of_earlier_run` | the frames of this name are of an earlier run, and this one has none yet |
-| `part_files` | frames whose write did not end |
+| `unfinished_frame` | the frame that the run was writing when it ended, or is writing now; `null` if there is none. Its file is `<modelname>.save.NNNNNN.vtkhdf.part`. One that an earlier run of this name left does not count |
 
 * `.info` only tells which frames belong to the run; without it, all of this name count. Every value
   comes from the frames.
 * A field without a value is `null`, and so is a NaN.
 * The exit code is 0 when the inspection worked, whatever the state of the run, and 1 when no run has
   that name.
+* To restart a run, take `restart.frame`: the tool has checked that frame. `end.restart_frame` is the
+  frame that the run wrote at a clean stop, which it did not check; a run with another end has none.
 * `restart` reads the frame only. After exit code 71, `end.message` says why the cfg as it is cannot
   restart.
 * A restart under a new name that ends before its first frame has no frame of its own, so `restart` is
