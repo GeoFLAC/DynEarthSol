@@ -1,3 +1,4 @@
+#include "parallel-reduction.hpp"
 #include <algorithm>
 #ifdef ACC
 #include <cuda_runtime.h>
@@ -734,17 +735,17 @@ void apply_conditions(const Variables &var, const SideConditions &c, array_t &ve
         reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-        reduction(max:BOUNDX0_max, BOUNDX1_max) reduction(min:BOUNDX0_min, BOUNDX1_min, zmin)
+        copy(BOUNDX0_max, BOUNDX1_max) copy(BOUNDX0_min, BOUNDX1_min, zmin)
     for (int i=0; i<var.nnode; ++i) {
         const double z = (*var.coord)[i][1];
         const uint flag = (*var.bcflag)[i];
-        if (z < zmin) zmin = z;
+        reduce_minimum(&zmin, z);
         if (flag & BOUNDX0) {
-            if (z > BOUNDX0_max) BOUNDX0_max = z;
-            if (z < BOUNDX0_min) BOUNDX0_min = z;
+            reduce_maximum(&BOUNDX0_max, z);
+            reduce_minimum(&BOUNDX0_min, z);
         } else if (flag & BOUNDX1) {
-            if (z > BOUNDX1_max) BOUNDX1_max = z;
-            if (z < BOUNDX1_min) BOUNDX1_min = z;
+            reduce_maximum(&BOUNDX1_max, z);
+            reduce_minimum(&BOUNDX1_min, z);
         }
     }
     #pragma acc wait

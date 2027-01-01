@@ -1,3 +1,4 @@
+#include "parallel-reduction.hpp"
 #include "iostream"
 #include <algorithm>
 #include <memory>
@@ -31,7 +32,7 @@ namespace {
             reduction(+:nmissing)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector deviceptr(neighbors) \
-            reduction(+:nmissing)
+            copy(nmissing)
         for (int i=0; i<nquery; i++) {
             int found = -1;
             for (int j=0; j<k; j++) {
@@ -46,7 +47,7 @@ namespace {
                 }
             }
             elem[i][0] = found;
-            if (found < 0) ++nmissing;
+            if (found < 0) reduce_count(&nmissing, 1);
         }
         return nmissing;
     }

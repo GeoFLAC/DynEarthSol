@@ -1,3 +1,4 @@
+#include "parallel-reduction.hpp"
 #include <algorithm>
 #include <array>
 #include <climits>
@@ -4287,9 +4288,9 @@ int bad_mesh_quality(const Param &param, const Variables &var, int &index, doubl
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, smallest_vol) reduction(min:tiny)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:tiny) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(tiny) async
     for (int e=0; e<var.nelem; e++)
-        if ((*var.volume)[e] < smallest_vol && e < tiny) tiny = e;
+        if ((*var.volume)[e] < smallest_vol) reduce_first(&tiny, e);
     #pragma acc wait
     if (tiny < INT_MAX) {
         {

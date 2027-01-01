@@ -1502,7 +1502,7 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, work) firstprivate(mpi_ee) reduction(min:limit)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) reduction(min:limit)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) copy(limit)
     for (int e = 0; e < mpi_ee; ++e) {
         if (!hydraulic_element(*var.mat, e)) {
             for (int i = 0; i < NODES_PER_ELEM; ++i) work[e][i] = 0;
@@ -1514,7 +1514,7 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
         const double exchange = var.matrix_pressure ? var.mat->exchange(e) : 0;
         // Each exchange row includes the mobile and matrix pressures with
         // opposite signs. Bound the full row so the difference decays.
-        if (exchange > 0) limit = std::min(limit, var.mat->matrix_capacity(e)/(2*exchange));
+        if (exchange > 0) reduce_minimum(&limit, var.mat->matrix_capacity(e)/(2*exchange));
         const double matrix_row = 2*exchange*(*var.volume)[e]/NODES_PER_ELEM;
         for (int i = 0; i < NODES_PER_ELEM; ++i)
             work[e][i] = kv * var.mat->permeability_shape_at(e).row_sum(g, i) + matrix_row;
@@ -1528,10 +1528,10 @@ static double pressure_step_limit(const Param &param, const Variables &var, elem
 #ifndef ACC
     #pragma omp parallel for default(none) shared(param, var) firstprivate(mpi_ee) reduction(min:ratio)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) reduction(min:ratio)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ee) copy(ratio)
     for (int e = 0; e < mpi_ee; ++e) {
         if (hydraulic_element(*var.mat, e))
-            ratio = std::min(ratio, hydraulic_storage_floor_ratio(param, *var.mat, e));
+            reduce_minimum(&ratio, hydraulic_storage_floor_ratio(param, *var.mat, e));
     }
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) var.mpi->minimum(&ratio, 1);
