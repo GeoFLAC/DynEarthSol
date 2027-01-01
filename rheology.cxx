@@ -3317,12 +3317,12 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             dpressure[e] = new_trace-old_s;
         }
         reduce_maximum(&opening_rate, predicted_rate);
-        if (rejection != 0) {
-            reduce_count(&rejected_returns, 1);
-            reduce_flags(&rejection_reasons, 1 << rejection);
-            // Preserve the exact integer key used by MPI and the error report.
-            reduce_minimum(&first_rejection, double(e)*int(reject_reason_count) + rejection);
-        }
+        // Keep these updates unconditional. NVHPC can drop conditional
+        // updates in this kernel, suppressing the rejected-return report.
+        reduce_count(&rejected_returns, rejection != 0);
+        reduce_flags(&rejection_reasons, (rejection != 0) << rejection);
+        reduce_minimum(&first_rejection, double(e)*int(reject_reason_count) + rejection
+                       + (rejection == 0)*std::numeric_limits<double>::max());
         // std::cerr << "stress " << e << ": ";
         // print(std::cerr, s, NSTR);
         // std::cerr << '\n';

@@ -112,6 +112,7 @@ TESTS = [
      'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case hydraulic-yield --steps 9'),
     ('23', 'stress remapping: hydraulic yield without stress averaging',
      'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case hydraulic-yield-unmixed --steps 9'),
+    ('2', 'rejected plastic return', 'python3 check_rejected_return.py {exe} {out}'),
     ('2', 'stress remapping: startup-boundary',
      'python3 check_stress_remap.py {exe} {exe} {out} --ndims 2 --case startup-boundary'),
     ('3', 'stress remapping: hinge modes',
