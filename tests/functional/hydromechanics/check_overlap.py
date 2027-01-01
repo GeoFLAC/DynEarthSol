@@ -43,7 +43,7 @@ def reference_volume(a, b):
     return ConvexHull(vertices).volume
 
 
-def build_driver(output, dimension, driver="overlap"):
+def build_driver(output, dimension, driver="overlap", binary64=False):
     exe = output/f'{driver}{dimension}d'
     # -pthread: nanoflann starts threads, and glibc before 2.34 keeps them in a library of its own.
     command = [*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2', '-pthread',
@@ -51,6 +51,8 @@ def build_driver(output, dimension, driver="overlap"):
                '-DGPP1X', '-DSOA', '-I'+str(ROOT), '-I'+str(ROOT/'nanoflann/include')]
     if dimension == 3:
         command.append('-DTHREED')
+    if binary64:
+        command.append('-DOVERLAP_REAL=double')
     if driver == 'remap':
         # MarkerSet reads HDF5 checkpoints. Use the solver's header location.
         config = subprocess.check_output(['make', '-s', 'config'], cwd=ROOT, text=True)
@@ -222,7 +224,7 @@ def check_touching_cells(dimension, exe, unit):
         np.testing.assert_array_equal(overlap_output(exe, touching, '--visit', str(np.abs(corner).max())), 0.)
 
 
-def check_kept_overlaps(dimension, exe, unit):
+def check_kept_overlaps(dimension, exe, unit, binary64):
     # The visitor must keep a real overlap, however thin the cell and far the origin.
     rng = np.random.default_rng(8)
     slivers = []
@@ -235,6 +237,11 @@ def check_kept_overlaps(dimension, exe, unit):
         cell[:, -1] -= 1e6
         slivers.append((cell, cell))
     assert (overlap_output(exe, slivers, '--visit')[:, 0] > 0).all()
+    if binary64:
+        slivers += [(a, b[[0, 2, 3, 1]]) for a, b in slivers]
+        padded, volume, total, _ = overlap_output(exe, slivers, '--partition').T
+        assert padded.all()
+        np.testing.assert_allclose(total, volume, rtol=2e-11, atol=0.)
 
     thin = unit*np.r_[1e-9, np.ones(dimension-1)]
     pairs = [(thin+shift, thin+shift) for shift in (0., np.r_[np.zeros(dimension-1), -1e6])]
@@ -346,6 +353,12 @@ def overlap_cases(rng, dimension):
 
 
 def check_small_receivers(exe, unit):
+    rng = np.random.default_rng(246)
+    targets = [rng.uniform(.05, .25, 3) + unit*width
+               for width in (1.e-4, 1.e-5, 1.e-6) for _ in range(100)]
+    _, volume, total, empty = overlap_output(exe, [(unit, t) for t in targets], '--partition').T
+    assert np.all(empty == 0)
+    np.testing.assert_allclose(total, volume, rtol=2e-9, atol=0.)
     # Every receiver is strictly inside the unit donor. Barycentric values
     # at its vertices give all P1 products by the tetrahedral mass matrix.
     for scale in (2.**-12, 1., 2.**16):
@@ -381,8 +394,10 @@ def main():
     run_solver([str(remap)], log=output/'remap.log', check=True, timeout=30)
     rng = np.random.default_rng(20261109)
     records = []
-    for dimension in (2, 3):
-        exe = build_driver(output, dimension)
+    for dimension, binary64 in ((2, False), (3, False), (3, True)):
+        folder = output/'binary64' if binary64 else output
+        folder.mkdir(exist_ok=True)
+        exe = build_driver(folder, dimension, binary64=binary64)
         check_shared_edge(dimension, exe)
         unit, pairs, expected = overlap_cases(rng, dimension)
         if dimension == 3:
@@ -390,9 +405,9 @@ def main():
         check_containing_cells(exe, unit)
         check_corner_volumes(dimension, exe, unit)
         check_touching_cells(dimension, exe, unit)
-        check_kept_overlaps(dimension, exe, unit)
+        check_kept_overlaps(dimension, exe, unit, binary64)
         volume = check_overlap_moments(dimension, exe, unit, pairs, expected)
-        records.append(dict(dimension=dimension, pairs=len(pairs),
+        records.append(dict(dimension=dimension, binary64=binary64, pairs=len(pairs),
                             max_volume_error=float(np.max(np.abs(volume-expected))),
                             executable_sha256=digest(exe)))
         print('PASS production overlap', dimension, flush=True)

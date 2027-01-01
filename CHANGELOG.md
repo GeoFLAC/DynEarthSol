@@ -509,7 +509,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   start as many as `OMP_NUM_THREADS`, and on the GoSPL example one BLAS thread
   was as fast as four ([#199]).
 - Conservative remapping skips disjoint cells before computing intersections.
-- Single-GPU remeshing reduces the cost of locating samples in the old mesh.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
