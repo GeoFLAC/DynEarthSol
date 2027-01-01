@@ -889,6 +889,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- A run gives the same bits with any number of OpenMP threads, and when it is
+  repeated, also with pore water and with `control.PT_option = 1`. Results
+  change with `PT_option = 1`; with a rigid top plate (`bc.vbc_z1 = 8`) and in
+  the water and heat balances they change by round-off ([#290]).
 - In runs with created pores, a remesh no longer leaves an element a trace of
   a rock that it only touches. Runs with a conservative remap change by
   round-off ([#276]).
