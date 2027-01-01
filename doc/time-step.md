@@ -329,7 +329,9 @@ not, slip $\gamma$ along the shear traction, dilating by $\gamma\tan\psi_w$, or 
 $\mathbf n$ returns the stress to the plane's surface with the isotropic elastic moduli. The plane
 opens alone where $\tau \le c_w - T_w\tan\phi_w$, the shear stress of the corner at
 $\sigma_n = T_w$, and above it slips, or slips and opens to the corner (`weak_plane_return()` in
-`weak_plane.hpp`). The slip adds to the plastic strain. See `doc/weak-plane.md`.
+`weak_plane.hpp`). With hydraulic diffusion, $\sigma_n$ is the effective normal stress, shifted
+by the same pore pressure as the rock's strength. The slip adds to the plastic strain, and its
+plastic volume to the pore fluid. See `doc/weak-plane.md`.
 
 ### 2.3.3 Elasto-visco-plasticity
 

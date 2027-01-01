@@ -747,9 +747,11 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
 
 // The plane of weakness of element e: that of its dominant material, softened over the
 // material's pls0 to pls1 as the rock's strength is, with the element's normal, which has
-// turned with the rock (mat.weak_plane_mattypes, update_weak_plane_normal()).
+// turned with the rock (mat.weak_plane_mattypes, update_weak_plane_normal()). The pore
+// pressure q of the rock's own strength (pore_strength()) acts on the plane too: its effective
+// normal stress is sn + q, so it slips at c - q tan(phi) - sn tan(phi) and opens at T - q.
 #pragma acc routine seq
-static bool weak_plane_of(const Param& param, const Variables& var, int e, double pls, WeakPlane& plane)
+static bool weak_plane_of(const Param& param, const Variables& var, int e, double pls, double q, WeakPlane& plane)
 {
     const Mat& mat = param.mat;
     // dominant_material(): the largest weight, the lowest index on a tie.
@@ -775,15 +777,18 @@ static bool weak_plane_of(const Param& param, const Variables& var, int e, doubl
     // The cut-off stays below the apex as the plane weakens.
     plane.tension = plane.tan_friction > 0 ? std::min(mat.weak_plane_max_tension[m], plane.cohesion / plane.tan_friction)
                                            : mat.weak_plane_max_tension[m];
+    plane.cohesion -= q * plane.tan_friction;
+    plane.tension -= q;
     return true;
 }
 
 // weak_plane_return() on the stress of an element, whose 2D plane lies in the x-z plane.
-// Returns the increment of plastic strain, measured as plastic_increment() does, and in
-// `work` the work of the slip and opening per volume.
+// Returns the increment of plastic strain, measured as plastic_increment() does, in `volume`
+// the plastic volume strain of the slip and opening, and in `work` their work per volume, with
+// work_pressure on that volume as in plastic_heat().
 #pragma acc routine seq
 static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shearm, TensorAccessor s, double& syy,
-                              bool plane_strain, double& work)
+                              bool plane_strain, double work_pressure, double& volume, double& work)
 {
 #ifdef THREED
     double full[3][3] = {{s[0], s[3], s[4]}, {s[3], s[1], s[5]}, {s[4], s[5], s[2]}};
@@ -792,6 +797,8 @@ static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shear
 #endif
     double plastic[3];
     if (!weak_plane_return(plane, bulkm, shearm, full, plastic, &work)) return 0;
+    volume = plastic[0] + plastic[1];
+    work += work_pressure * volume;
 #ifdef THREED
     s[0] = full[0][0]; s[1] = full[1][1]; s[2] = full[2][2];
     s[3] = full[0][1]; s[4] = full[0][2]; s[5] = full[1][2];
@@ -3143,7 +3150,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         if (shear_heating)
             for (int d = 0; d < NSTR; ++d) heat_start[d] = s[d];
         bool heat_maxwell = param.mat.rheol_type == MatProps::rh_maxwell;
-        double plane_work = 0;   // slip and opening on the plane of weakness
+        double plane_work = 0, plane_volume = 0;   // slip and opening on the plane of weakness
 
         switch (param.mat.rheol_type) {
         case MatProps::rh_elastic:
@@ -3338,8 +3345,9 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         // The plane of weakness limits the stress of the rock, whichever branch gave it.
         if (has_weak_planes) {
             WeakPlane plane;
-            if (weak_plane_of(param, var, e, plstrain[e], plane)) {
-                const double slip = weak_plane_slip(plane, bulkm, shearm, s, syy, plane_strain, plane_work);
+            if (weak_plane_of(param, var, e, plstrain[e], pore_pressure_contribution, plane)) {
+                const double slip = weak_plane_slip(plane, bulkm, shearm, s, syy, plane_strain, plastic_work_pressure,
+                                                    plane_volume, plane_work);
                 plstrain[e] += slip;
                 delta_plstrain[e] += slip;
             }
@@ -3351,7 +3359,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const double final_trace = trace(s) + (plane_strain ? syy : 0);
             const double elastic_volume = (final_trace - pore_start_trace - dim*dpp) / bulk;
             double plastic_volume = trace(de) - elastic_volume;
-            if (dilation > 0) plastic_volume = dilation;
+            // The rock's predicted dilation leaves out that of its plane of weakness.
+            if (dilation > 0) plastic_volume = dilation + plane_volume;
             else if (var.mat->has_opening_material_fraction(e)) {
                 // An isochoric shear return must not connect an intact cell
                 // through cancellation in the difference of stress traces.

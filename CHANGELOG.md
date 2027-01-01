@@ -23,8 +23,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   friction angle and tensile strength; the cohesion and friction soften with
   the plastic strain, the tensile strength only where the apex of the shear
   surface falls below it (Jaeger, 1960). The plane turns with the rock, and
-  frames hold its normal as `weak plane normal`. It runs on the CPU and the
-  GPU, with or without MPI. `doc/weak-plane.md` describes it,
+  frames hold its normal as `weak plane normal`. Pore pressure acts on its
+  effective normal stress. It runs on the CPU and the GPU, with or without
+  MPI. `doc/weak-plane.md` describes it,
   `examples/slate-cleavage.cfg` is an example, and
   `tests/functional/check_weak_plane.py` checks its strength against Jaeger's
   curve.

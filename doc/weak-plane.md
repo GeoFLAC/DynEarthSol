@@ -36,9 +36,11 @@ weak_plane_max_tension = [1e6]
   has opened keeps it, unless the apex of the softened shear surface falls below it.
 
 The plane needs `rheology_type` elasto-plastic or elasto-visco-plastic, isotropic elasticity
-and viscosity (TI stiffness and TI viscosity do not yield) and explicit mechanics, and it does
-not yet work with hydraulic diffusion. An input that breaks one of these rules stops with exit
-11. It runs on the CPU and the GPU, with or without MPI.
+and viscosity (TI stiffness and TI viscosity do not yield) and explicit mechanics. With hydraulic
+diffusion, its material must not start intact (zero `ic.porosity_by_mattype`) under
+`control.porosity_evolution_option`: the step that approaches the first connection of new pores
+predicts the opening of the rock, not of the plane. An input that breaks one of these rules stops
+with exit 11. It runs on the CPU and the GPU, with or without MPI.
 
 ## The return
 
@@ -60,6 +62,13 @@ $\sigma_n > T_w$, the stress returns to the corner, slipping and opening. The sl
 plastic strain, so it also softens the rock. With `control.has_shear_heating`, the work of the slip
 and opening heats the rock, also where an elasto-visco-plastic element keeps its viscous stress. An
 element takes the plane of its dominant material.
+
+With hydraulic diffusion, the pore pressure acts on the plane as on the rock (Terzaghi): the normal
+stress in $f_s$ and $f_t$ is the effective one, $\sigma_n + q$, with $q$ the pore pressure times
+`mat.failure_pressure_coeff`, the shift of the rock's own strength. The plane then slips at a
+cohesion lowered by $q\tan\phi_w$ and opens at $T_w - q$. The volume that its dilation and opening
+make goes to the pore fluid as the rock's plastic volume does, so an undrained opening lowers the
+pore pressure.
 
 With a plane at angle $\theta$ between its normal and the compression $\sigma_1$, the unconfined
 strength is (Jaeger, 1960)

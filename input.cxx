@@ -1679,9 +1679,10 @@ static void declare_parameters(opt::Registry &cfg,
          "strength of the rock, the plane normal to mat.ti_axis slips where its shear traction reaches "
          "weak_plane_cohesion - normal stress * tan(weak_plane_friction_angle) (tension positive), and opens where "
          "its normal stress reaches weak_plane_max_tension (Jaeger, 1960). Its strength softens over the material's "
-         "pls0 to pls1, and its slip adds to the plastic strain. Needs rheology_type elasto-plastic or "
-         "elasto-visco-plastic, isotropic elasticity and viscosity, and a CPU build without MPI. An element takes the "
-         "plane of its dominant material.")
+         "pls0 to pls1, and its slip adds to the plastic strain. With hydraulic diffusion the normal stress is the "
+         "effective one, raised by the pore pressure times mat.failure_pressure_coeff, as for the rock. Needs "
+         "rheology_type elasto-plastic or elasto-visco-plastic, isotropic elasticity and viscosity, and explicit "
+         "mechanics. An element takes the plane of its dominant material.")
         ("mat.weak_plane_cohesion0", opt::list(),
          "Cohesion of the plane of weakness when weakening starts (in Pa), one value for all materials of "
          "mat.weak_plane_mattypes or one for each")
@@ -2527,8 +2528,6 @@ static void read_weak_plane(const opt::Registry &vm, Param &p)
     if (vm.count("mat.ti_stiffness") || vm.count("mat.ti_viscosity_ratios"))
         die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires isotropic elasticity and viscosity: TI rheology "
                                "does not yield.");
-    if (p.control.has_hydraulic_diffusion)
-        die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes does not work with control.has_hydraulic_diffusion yet.");
     if (p.control.has_PT)
         die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires explicit mechanics (control.has_PT = no).");
 
@@ -4462,6 +4461,13 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         }
 
         const bool has_reference_porosity = read_reference_porosity(vm, p, nmat_key);
+        // A material that starts intact opens new pores; the step that approaches their first
+        // connection (approaching_opening) predicts the opening of the rock, not of the plane.
+        if (p.control.has_hydraulic_diffusion && p.control.porosity_evolution_option)
+            for (int m = 0; m < int(p.mat.has_weak_plane.size()); ++m)
+                if (p.mat.has_weak_plane[m] && p.ic.porosity[m] == 0)
+                    die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes lists a material with no initial porosity "
+                                           "under control.porosity_evolution_option: the plane cannot open new pores yet.");
         get_numbers(vm, "mat.hydraulic_perm", p.mat.hydraulic_perm, p.mat.nmat, nmat_key, true);
         read_pore_properties(vm, p, nmat_key);
         get_numbers(vm, "mat.biot_coeff", p.mat.biot_coeff, p.mat.nmat, nmat_key, true);

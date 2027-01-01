@@ -29,7 +29,12 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    the slip on the plane. At a steady load, the heat of a frame was 0.85 to 1.2 of the stress
    power, sigma : D summed over the elements, as the slip comes and goes, and the check allows 0.7
    to 1.3; without that work it was 0.16.
-6. Bad input stops with exit 11.
+6. Pore pressure q (hydraulic diffusion) acts on the plane through its effective normal stress
+   sn + q. With a uniform, constant q = 1 MPa, the box is bit for bit the dry box whose strengths
+   are shifted by hand: the plane's cohesion by -q tan(phi_w) and its tensile strength by -q, the
+   rock's cohesion by -q (N - 1) / (2 sqrt(N)) and its tension cut-off by -q. Stretched undrained,
+   the plane opens where sn + q reaches weak_plane_max_tension, and its opening lowers q.
+7. Bad input stops with exit 11.
 """
 import argparse
 from collections import namedtuple
@@ -354,10 +359,40 @@ def main():
     print(f'shear heating with viscous rock: heat / stress power {ratio:.3f}')
     assert 0.7 < ratio < 1.3, ratio
 
+    # Pore pressure: the plane and the rock take the effective stress.
+    q = 1e6
+    wet = (('gravity = 0', 'gravity = 0\nhas_hydraulic_diffusion = yes\nhas_poroelastic_pressure_feedback = no'),
+           ('weakzone_option = 0', 'weakzone_option = 0\nporosity_by_mattype = [0.1]\n'
+                                   f'pore_pressure_option = 2\npore_pressure_value = {q!r}'))
+    n = (1 + np.sin(np.radians(FRICTION))) / (1 - np.sin(np.radians(FRICTION)))
+    rock_shifted = float(COHESION - q*(n - 1)/(2*np.sqrt(n)))
+    plane_shifted = float(PLANE_COHESION - q*np.tan(np.radians(PLANE_FRICTION)))
+    shifted = tuple((f'{key} = [{old}]', f'{key} = [{new!r}]') for key, old, new in (
+        ('cohesion0', COHESION, rock_shifted), ('cohesion1', COHESION, rock_shifted),
+        ('weak_plane_cohesion0', PLANE_COHESION, plane_shifted), ('weak_plane_cohesion1', PLANE_COHESION, plane_shifted),
+        ('weak_plane_max_tension', PLANE_TENSION, float(PLANE_TENSION - q)))) + (('max_tension = 1e9', f'max_tension = {1e9 - q!r}'),)
+    run(exe, out/'pore-pressure', 45, replace=wet, extra='hydraulic_perm = [0]')
+    run(exe, out/'pore-pressure-shifted', 45, replace=shifted)
+    wet_box, dry_box = box(out/'pore-pressure'), box(out/'pore-pressure-shifted')
+    pressure, = read_frame(max((out/'pore-pressure').glob('wp.save.*.vtkhdf')), 'pore pressure')
+    assert np.all(pressure == q), (pressure.min(), pressure.max())
+    assert np.array_equal(wet_box.stress, dry_box.stress) and np.array_equal(wet_box.normal, dry_box.normal)
+    print(f'pore pressure {q/1e6:g} MPa: load {-wet_box.sxx/1e6:.3f} MPa, bit for bit that of the shifted strengths')
+    undrained = ((wet[0][0], wet[0][1].replace('feedback = no', 'feedback = yes')), wet[1])
+    run(exe, out/'pore-pressure-opening', 90, push=-SPEED, replace=undrained, extra='hydraulic_perm = [0]')
+    opened = box(out/'pore-pressure-opening')
+    pressure, = read_frame(max((out/'pore-pressure-opening').glob('wp.save.*.vtkhdf')), 'pore pressure')
+    effective = opened.sxx + pressure.mean()     # nodal and nearly uniform
+    print(f'undrained opening: sigma_xx {opened.sxx/1e6:.3f} MPa, pore pressure {pressure.mean()/1e6:.3f} MPa, '
+          f'effective {effective/PLANE_TENSION:.4f} of weak_plane_max_tension')
+    assert pressure.max() < q and abs(effective/PLANE_TENSION - 1) < 0.01, (effective, pressure.max())
+
     for name, extra, replace in (
             ('rate-and-state rheology', '', (('rheology_type = elasto-plastic', 'rheology_type = elasto-plastic-rsf'),)),
             ('dilation above friction', 'weak_plane_dilation_angle0 = [30]', ()),
-            ('tension above the apex', '', ((f'weak_plane_max_tension = [{PLANE_TENSION}]', 'weak_plane_max_tension = [1e8]'),))):
+            ('tension above the apex', '', ((f'weak_plane_max_tension = [{PLANE_TENSION}]', 'weak_plane_max_tension = [1e8]'),)),
+            ('plane in intact opening rock', 'hydraulic_perm = [0]',
+             (('gravity = 0', 'gravity = 0\nhas_hydraulic_diffusion = yes\nporosity_evolution_option = 1'),))):
         code = run(exe, out/name.replace(' ', '-'), 45, shortening=0, extra=extra, replace=replace, check=False)
         assert code == 11, (name, code, (out/name.replace(' ', '-')/'wp.log').read_text()[-300:])
     code = run(exe, out/'unknown-material', 45, planes='3', shortening=0, check=False)
