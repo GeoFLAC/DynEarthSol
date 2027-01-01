@@ -123,6 +123,7 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.radiogenic_source = new double_vec(e, 0);
         var.dyn_fric_coeff = new double_vec(e);
         var.state_variable = new double_vec(e);
+        if (!param.mat.has_weak_plane.empty()) var.weak_plane_normal = new array_t(e);
 
     }
 
@@ -1361,5 +1362,55 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
         jaumann_rate_2d(strain[e], dt, w2);
 
 #endif
+    }
+}
+
+
+// The normal of each element's plane of weakness along mat.ti_axis of its dominant material.
+void init_weak_plane_normal(const Param& param, Variables& var)
+{
+    MARK_CALL(var);
+    for (int e = 0; e < var.nelem; ++e) {
+        const auto& axis = param.mat.ti_axes[dominant_material(var, e)];
+#ifdef THREED
+        for (int d = 0; d < NDIMS; ++d) (*var.weak_plane_normal)[e][d] = axis[d];
+#else
+        const double norm = std::hypot(axis[0], axis[2]);
+        (*var.weak_plane_normal)[e][0] = axis[0] / norm;
+        (*var.weak_plane_normal)[e][1] = axis[2] / norm;
+#endif
+    }
+}
+
+// The plane of weakness turns with the rock as a material plane does: its normal follows
+// n = F^-T N / |F^-T N|, so over a step n <- n - dt L^T n, normalized, with the velocity
+// gradient L_ij = dv_i/dx_j of the element. Spin rotates the plane; stretching turns it
+// toward the plane of flattening, as a cleavage does.
+void update_weak_plane_normal(const Variables& var, double dt)
+{
+    MARK_CALL(var);
+    #pragma omp parallel for default(none) shared(var) firstprivate(dt)
+    for (int e = 0; e < var.nelem; ++e) {
+        double shpd[NDIMS][NODES_PER_ELEM];
+#ifdef THREED
+        get_local_shape_fn(var, e, shpd[0], shpd[1], shpd[2]);
+#else
+        get_local_shape_fn(var, e, shpd[0], shpd[1]);
+#endif
+        ConstArrayIndirectAccessor v = var.vel->view_const((*var.connectivity)[e]);
+        double gradient[NDIMS][NDIMS] = {};        // gradient[i][j] = dv_i/dx_j
+        for (int k = 0; k < NODES_PER_ELEM; ++k)
+            for (int i = 0; i < NDIMS; ++i)
+                for (int j = 0; j < NDIMS; ++j)
+                    gradient[i][j] += v[k][i] * shpd[j][k];
+        auto n = (*var.weak_plane_normal)[e];
+        double turned[NDIMS], norm2 = 0;
+        for (int j = 0; j < NDIMS; ++j) {
+            turned[j] = n[j];
+            for (int i = 0; i < NDIMS; ++i) turned[j] -= dt * gradient[i][j] * n[i];
+            norm2 += turned[j] * turned[j];
+        }
+        const double norm = std::sqrt(norm2);
+        for (int j = 0; j < NDIMS; ++j) n[j] = turned[j] / norm;
     }
 }

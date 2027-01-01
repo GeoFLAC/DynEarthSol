@@ -2532,6 +2532,8 @@ static void read_weak_plane(const opt::Registry &vm, Param &p)
                                "does not yield.");
     if (p.control.has_hydraulic_diffusion)
         die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes does not work with control.has_hydraulic_diffusion yet.");
+    if (p.control.has_PT)
+        die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires explicit mechanics (control.has_PT = no).");
 
     double_vec *values[] = {&mat.weak_plane_cohesion0, &mat.weak_plane_cohesion1, &mat.weak_plane_friction_angle0,
                             &mat.weak_plane_friction_angle1, &mat.weak_plane_max_tension,

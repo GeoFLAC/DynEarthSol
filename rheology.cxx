@@ -747,7 +747,8 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
 
 #ifndef ACC
 // The plane of weakness of element e: that of its dominant material, softened over the
-// material's pls0 to pls1 as the rock's strength is (mat.weak_plane_mattypes).
+// material's pls0 to pls1 as the rock's strength is, with the element's normal, which has
+// turned with the rock (mat.weak_plane_mattypes, update_weak_plane_normal()).
 static bool weak_plane_of(const Param& param, const Variables& var, int e, double pls, WeakPlane& plane)
 {
     const Mat& mat = param.mat;
@@ -756,7 +757,12 @@ static bool weak_plane_of(const Param& param, const Variables& var, int e, doubl
     const double span = mat.pls1[m] - mat.pls0[m];
     const double t = span > 0 ? std::min(1., std::max(0., (pls - mat.pls0[m]) / span)) : (pls >= mat.pls1[m]);
     const auto soften = [t](double start, double end) { return start + t * (end - start); };
-    for (int d = 0; d < FULL_NDIMS; ++d) plane.normal[d] = mat.ti_axes[m][d];
+    const auto n = (*var.weak_plane_normal)[e];
+#ifdef THREED
+    for (int d = 0; d < FULL_NDIMS; ++d) plane.normal[d] = n[d];
+#else
+    plane.normal[0] = n[0]; plane.normal[1] = 0; plane.normal[2] = n[1];
+#endif
     plane.cohesion = soften(mat.weak_plane_cohesion0[m], mat.weak_plane_cohesion1[m]);
     plane.tan_friction = std::tan(soften(mat.weak_plane_friction_angle0[m], mat.weak_plane_friction_angle1[m]) * DEG2RAD);
     plane.tan_dilation = std::tan(soften(mat.weak_plane_dilation_angle0[m], mat.weak_plane_dilation_angle1[m]) * DEG2RAD);

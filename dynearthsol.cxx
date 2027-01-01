@@ -230,6 +230,7 @@ void init(const Param& param, Variables& var)
         }
 
     initial_weak_zone(param, var, *var.plstrain);
+    if (var.weak_plane_normal) init_weak_plane_normal(param, var);
     *var.plstrain_remesh = *var.plstrain;   // a prescribed weak zone is not R2 growth
     if (param.mat.rheol_type & MatProps::rh_rsf) {
         initial_friction_coeff(param, var, *var.dyn_fric_coeff);
@@ -980,6 +981,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             }
         }
         bin.read_array(*var.plstrain, "plastic strain");
+        if (var.weak_plane_normal) {
+            // The normal has turned with the rock since the run began, so it cannot start again from mat.ti_axis.
+            if (!bin.has_array("weak plane normal"))
+                die(EXIT_IO_RESTART, "The frame holds no weak plane normal: mat.weak_plane_mattypes can only continue a "
+                                     "run that had it.");
+            bin.read_array(*var.weak_plane_normal, "weak plane normal");
+        }
         const bool plastic_content = bin.has_array("plastic pore content");
         const bool plastic_pending = bin.has_array("pending plastic pore content");
         if (plastic_content || plastic_pending) {
@@ -2161,6 +2169,7 @@ int main(int argc, const char* argv[])
         // elastic stress/strain are objective (frame-indifferent)
         if (param.mat.rheol_type & MatProps::rh_elastic)
             rotate_stress(var, *var.stress, *var.strain, rotation_dt);
+        if (var.weak_plane_normal) update_weak_plane_normal(var, rotation_dt);
 
         // Drain the async rotate_stress: the monitor and the slow-step updates below read
         // stress and strain on the host.

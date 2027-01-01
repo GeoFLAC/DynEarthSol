@@ -1140,6 +1140,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     }
 
     bin.write_cell_array(*var.strain, "strain");
+    if (var.weak_plane_normal) bin.write_cell_array(*var.weak_plane_normal, "weak plane normal");
     bin.write_cell_array(*var.stress, "stress");
 
     bin.write_cell_array(*var.viscosity, "viscosity");

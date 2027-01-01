@@ -14,10 +14,15 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    walls keep the box from shearing as the point does, so its stress is not uniform and its mean
    is not the point's strength (0.96 to 1.4 of it here); item 1 checks that strength. The return
    leaves each element on the plane's surface; the pressure of the mixed stress
-   (control.is_using_mixed_stress) moves it off by up to 1 % of the load (0.00005 MPa without it).
-3. A box stretched along the normal of a vertical plane opens at weak_plane_max_tension.
-4. A plane in one material of two leaves the other intact.
-5. Bad input stops with exit 11.
+   (control.is_using_mixed_stress) moves it off by up to 2 % of the load (0.00005 MPa without it).
+   The planes turn with the rock, by a few degrees here, where the bands slip.
+3. The planes turn with the rock: without a remesh, each element's normal is F^-T N, normalized,
+   with F from the element's start (coord0) and present corners and N from mat.ti_axis. A restart
+   from the middle frame gives the same normal and stress, bit for bit; through remeshes the normal
+   stays a unit vector.
+4. A box stretched along the normal of a vertical plane opens at weak_plane_max_tension.
+5. A plane in one material of two leaves the other intact.
+6. Bad input stops with exit 11.
 """
 import argparse
 import os
@@ -96,7 +101,7 @@ weak_plane_max_tension = [{plane_tension}]
 
 
 def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, layers='', extra='', replace=(),
-        check=True, stress=False):
+        check=True, stress=False, halves=False, restart=False):
     """Run the box with the plane at beta degrees from x; return the volume means of sigma_xx and sigma_zz."""
     folder.mkdir(parents=True, exist_ok=True)
     resolution = 1e3 if exe.name.endswith('2d') else 1.25e3
@@ -107,8 +112,12 @@ def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, lay
                       nx=-np.sin(b), nz=np.cos(b), planes=planes, plane_cohesion=PLANE_COHESION,
                       plane_friction=PLANE_FRICTION, plane_tension=PLANE_TENSION, extra=extra)
     for old, new in replace:
+        old, new = old.format(s=steps, h=steps//2), new.format(s=steps, h=steps//2)
         assert old in text, old
         text = text.replace(old, new)
+    if restart:
+        text = text.replace('[sim]\n', '[sim]\nis_restarting = yes\nrestarting_from_modelname = wp\nrestarting_from_frame = 1\n', 1)
+        text = text.replace('modelname = wp\nmax_steps', 'modelname = wpr\nmax_steps', 1)
     (folder/'wp.cfg').write_text(text)
     # One thread: the meshes are small, and the tests of run_tests.py run side by side.
     done = subprocess.run([str(exe), 'wp.cfg'], cwd=folder, capture_output=True, text=True,
@@ -117,9 +126,11 @@ def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, lay
     if not check:
         return done.returncode
     assert done.returncode == 0, folder/'wp.log'
+    if halves:
+        return read_frame(folder/f"{'wpr' if restart else 'wp'}.save.000002.vtkhdf", 'weak plane normal', 'stress')
     with h5py.File(max(folder.glob('wp.save.*.vtkhdf')), 'r') as f:
         x, conn, s = f['coordinate'][:], f['connectivity'][:], f['stress'][:]
-        material = f['material'][:] if 'material' in f else None
+        normal = f['weak plane normal'][:]
     corners = x[conn]
     if x.shape[1] == 2:
         a, b = corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]
@@ -130,8 +141,27 @@ def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, lay
                                   np.cross(corners[:, 2]-corners[:, 0], corners[:, 3]-corners[:, 0])))/6
         sxx, szz = s[:, 0], s[:, 2]
     if stress:
-        return np.average(sxx, weights=volume), np.average(szz, weights=volume), s
+        return np.average(sxx, weights=volume), np.average(szz, weights=volume), s, normal
     return np.average(sxx, weights=volume), np.average(szz, weights=volume), sxx, volume, corners.mean(axis=1)
+
+
+def read_frame(path, *names):
+    with h5py.File(path, 'r') as f:
+        return [f[name][:] for name in names]
+
+
+def check_kinematics(folder, beta, three_d):
+    """The largest angle (degree) between each element's normal and F^-T N."""
+    x, x0, conn, normal = read_frame(max(folder.glob('wp.save.*.vtkhdf')), 'coordinate', 'coord0', 'connectivity',
+                                     'weak plane normal')
+    start, now = x0[conn], x[conn]
+    dX = np.transpose(start[:, 1:] - start[:, :1], (0, 2, 1))     # columns: edges of the element
+    dx = np.transpose(now[:, 1:] - now[:, :1], (0, 2, 1))
+    F = dx @ np.linalg.inv(dX)
+    n0 = initial_normal(beta, three_d)
+    expected = np.einsum('kji,j->ki', np.linalg.inv(F), n0)         # F^-T N
+    expected /= np.linalg.norm(expected, axis=1)[:, None]
+    return np.degrees(np.arccos(np.minimum(1, np.abs(np.einsum('ki,ki->k', expected, normal))))).max()
 
 
 def jaeger(beta):
@@ -160,10 +190,15 @@ def point(exe, beta, strain, dilation=0):
                                 check=True).stdout)
 
 
-def plane_excess(s, beta, three_d):
-    """Largest f_s and f_t over the elements, in Pa."""
+def initial_normal(beta, three_d):
     b = np.radians(beta)
-    n = np.array([-np.sin(b), 0, np.cos(b)])
+    return np.array([-np.sin(b), 0, np.cos(b)]) if three_d else np.array([-np.sin(b), np.cos(b)])
+
+
+def plane_excess(s, normal, three_d):
+    """Largest f_s and f_t over the elements, in Pa, on each element's plane: its normal turns
+    with the rock (update_weak_plane_normal)."""
+    n = normal if three_d else np.stack([normal[:, 0], np.zeros(len(normal)), normal[:, 1]], 1)
     if three_d:
         full = np.stack([np.stack([s[:, 0], s[:, 3], s[:, 4]], -1), np.stack([s[:, 3], s[:, 1], s[:, 5]], -1),
                          np.stack([s[:, 4], s[:, 5], s[:, 2]], -1)], 1)
@@ -171,8 +206,8 @@ def plane_excess(s, beta, three_d):
         zero = np.zeros(len(s))
         full = np.stack([np.stack([s[:, 0], zero, s[:, 2]], -1), np.stack([zero, zero, zero], -1),
                          np.stack([s[:, 2], zero, s[:, 1]], -1)], 1)
-    traction = full @ n
-    sn = traction @ n
+    traction = np.einsum('kij,kj->ki', full, n)
+    sn = np.einsum('ki,ki->k', traction, n)
     tau = np.linalg.norm(traction - sn[:, None]*n, axis=1)
     return (tau + sn*np.tan(np.radians(PLANE_FRICTION)) - PLANE_COHESION).max(), (sn - PLANE_TENSION).max()
 
@@ -199,16 +234,35 @@ def main():
         assert abs(tension/PLANE_TENSION - 1) < 1e-9
 
     rock = jaeger(0)
-    print('DES: beta  load/rock  load/plane  largest f_s (MPa)')
+    print('DES: beta  load/rock  load/plane  largest f_s (MPa)  most turned normal (degree)')
     for beta in (0, 15, 30, 45, 60, 90):
-        sxx, szz, s_all, *_ = run(exe, out/f'beta{beta}', beta, stress=True)
-        shear, _ = plane_excess(s_all, beta, three_d)
-        print(f'  {beta:4d}  {-sxx/rock:.4f}  {-sxx/jaeger(beta):.4f}  {shear/1e6:.4f}', flush=True)
-        assert shear < 1e-2*-sxx, (beta, shear)
+        sxx, szz, s_all, normal = run(exe, out/f'beta{beta}', beta, stress=True)
+        shear, _ = plane_excess(s_all, normal, three_d)
+        turned = np.degrees(np.arccos(np.minimum(1, np.abs(normal @ initial_normal(beta, three_d))))).max()
+        print(f'  {beta:4d}  {-sxx/rock:.4f}  {-sxx/jaeger(beta):.4f}  {shear/1e6:.4f}  {turned:.2f}', flush=True)
+        assert turned < 5, (beta, turned)
+        assert shear < 2e-2*-sxx, (beta, shear)
         if beta in (0, 90):
             assert abs(-sxx/rock - 1) < 0.01, (beta, -sxx, rock)
         else:
             assert -sxx < 0.7*rock, (beta, -sxx)
+
+    # The normal follows the material plane; a restart continues it; a remesh keeps it a unit vector.
+    run(exe, out/'kinematics', 45, shortening=0.02)
+    error = check_kinematics(out/'kinematics', 45, three_d)
+    print(f'kinematics: largest angle between the normal and F^-T N {error:.4f} degree')
+    assert error < 0.05, error
+    whole = run(exe, out/'whole', 30, replace=(('output_step_interval = {s}', 'output_step_interval = {h}'),), halves=True)
+    resumed = run(exe, out/'whole', 30, replace=(('output_step_interval = {s}', 'output_step_interval = {h}'),),
+                  halves=True, restart=True)
+    assert all(np.array_equal(a, b) for a, b in zip(whole, resumed)), 'restart'
+    print('restart from the middle frame: normal and stress bit for bit')
+    run(exe, out/'remesh', 30, replace=(('min_quality = 0.01', 'min_quality = 0.99'),
+                                         ('quality_check_step_interval = 1000000', 'quality_check_step_interval = 500')))
+    normal, = read_frame(max((out/'remesh').glob('wp.save.*.vtkhdf')), 'weak plane normal')
+    log = (out/'remesh'/'wp.log').read_text()
+    print(f"remesh: {log.count('Remeshing starts')} remeshes, |n| - 1 up to {np.abs(np.linalg.norm(normal, axis=1) - 1).max():.1e}")
+    assert log.count('Remeshing starts') >= 2 and np.allclose(np.linalg.norm(normal, axis=1), 1, atol=1e-12)
 
     sxx, *_ = run(exe, out/'tension', 90, push=-SPEED)     # normal along x, pulled
     print(f'tension: {sxx/PLANE_TENSION:.4f} of weak_plane_max_tension')

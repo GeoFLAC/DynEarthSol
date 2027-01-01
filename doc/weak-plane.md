@@ -1,0 +1,95 @@
+# Plane of weakness: slate, shale and other foliated rock
+
+Slate splits along its cleavage and shale along its bedding: such rock is weaker along one
+plane than across it. A material listed in `mat.weak_plane_mattypes` keeps the Mohr–Coulomb
+strength of the rock and also has a plane of weakness with a strength of its own, the single
+plane of weakness of Jaeger (1960), known in FLAC as the ubiquitous-joint model. The plane
+is present in every element of the material, smeared over it, not as a discrete fault.
+
+```ini
+[mat]
+rheology_type = elasto-plastic
+ti_axis = [-0.5, 0, 0.866]            # normal of the plane: cleavage at 30 degrees
+weak_plane_mattypes = [0]
+weak_plane_cohesion0 = [4e6]
+weak_plane_cohesion1 = [1e6]
+weak_plane_friction_angle0 = [20]
+weak_plane_friction_angle1 = [15]
+weak_plane_dilation_angle0 = [0]
+weak_plane_dilation_angle1 = [0]
+weak_plane_max_tension = [1e6]
+```
+
+`examples/slate-cleavage.cfg` is a complete model.
+
+## Input
+
+- `mat.weak_plane_mattypes` lists the materials that have a plane. The other `weak_plane_*`
+  keys take one value for all listed materials or one for each, in the order of the list.
+- The plane is normal to `mat.ti_axis` of its material, one triplet for all materials or one
+  per material. In 2D the axis lies in the x–z plane. A normal $(-\sin a, 0, \cos a)$ gives a
+  plane at $a$ degrees from x, rising to the right where $a > 0$.
+- Cohesion, friction angle and dilation angle soften linearly between each material's `pls0`
+  and `pls1`, as those of the rock do. The dilation angle is at most the friction angle.
+- `weak_plane_max_tension` is the tensile strength of the plane, at most
+  $c_w/\tan\phi_w$, the apex of its shear surface.
+
+The plane needs `rheology_type` elasto-plastic or elasto-visco-plastic, isotropic elasticity
+and viscosity (TI stiffness and TI viscosity do not yield), explicit mechanics, and a CPU build
+without MPI. It does not yet work with hydraulic diffusion. An input that breaks one of these
+rules stops with exit 11.
+
+## The return
+
+After the return of the rock, the traction on the plane, with the element's unit normal
+$\mathbf n$, has the normal stress $\sigma_n = \mathbf n\cdot\boldsymbol\sigma\mathbf n$ (tension
+positive) and the shear stress $\tau = |\boldsymbol\sigma\mathbf n - \sigma_n\mathbf n|$. They must
+meet
+
+$$
+f_s = \tau + \sigma_n\tan\phi_w - c_w \le 0, \qquad f_t = \sigma_n - T_w \le 0 .
+$$
+
+Where one does not hold, slip $\gamma$ along the shear traction $\mathbf m$, with the plastic strain
+$\tfrac12\gamma(\mathbf m\mathbf n + \mathbf n\mathbf m) + \gamma\tan\psi_w\,\mathbf n\mathbf n$, or
+an opening along $\mathbf n$, returns the stress to the plane's surface with the isotropic elastic
+moduli. As for the rock, the bisector of the corner at $\sigma_n = T_w$ decides between slip and
+opening. The slip adds to the plastic strain, so it also softens the rock. An element takes the
+plane of its dominant material.
+
+With a plane at angle $\theta$ between its normal and the compression $\sigma_1$, the unconfined
+strength is (Jaeger, 1960)
+
+$$
+\sigma_1 = \frac{2 c_w}{(1 - \tan\phi_w\cot\theta)\sin 2\theta}
+$$
+
+where the plane slips ($\theta > \phi_w$), and that of the rock elsewhere.
+
+![Unconfined strength against the dip of the plane from the compression: Jaeger's curve and the return of DES at a material point](weak-plane-strength.png)
+
+## The plane turns with the rock
+
+The normal of each element starts along `mat.ti_axis` and then turns as the normal of a material
+plane, $\mathbf n \propto \mathbf F^{-\mathsf T}\mathbf N$: spin rotates the plane, and flattening
+turns it toward the plane of flattening, as a cleavage does. A remesh carries the orientation
+$\mathbf n\mathbf n$, which has no sign, and takes its main eigenvector. Frames hold the normal as
+`weak plane normal`, and a restart continues it. A restart that turns the plane on in a run that
+did not have it stops: the normal of the run so far is unknown.
+
+## What it shows and what it does not
+
+- The strength of the rock depends on the angle of the plane: the curve above, exact at a
+  material point.
+- The plane opens at its tensile strength.
+- Under shortening, slip on the plane localizes in bands across it, kink bands, inside which the
+  plane turns by tens of degrees. A band whose plane turns away from the weakest angle hardens.
+- A smeared plane does not make faults that follow it. Slip on the plane gives the same strain
+  in a band parallel to it as in a band across it, and the turning of the plane relative to the
+  stress favours the kink bands in the models tried. A fault along the cleavage needs a discrete
+  weak layer in the mesh, such as a weak zone or a layer of another material.
+- The number and width of the bands depend on the mesh, as for any softening plasticity.
+
+## References
+
+Jaeger, J. C. (1960). Shear failure of anisotropic rocks. *Geological Magazine*, 97(1), 65–72.

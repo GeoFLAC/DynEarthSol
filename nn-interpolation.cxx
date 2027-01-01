@@ -1,9 +1,11 @@
 #include "iostream"
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 
+#include "3x3-C/dsyevh3.h"
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "field_table.hpp"
@@ -586,6 +588,43 @@ namespace {
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_strain, e);
 
             #pragma acc wait
+
+            // A plane of weakness has no sign: n and -n are one plane. Carry n n, which has none,
+            // and take the new normal as its main eigenvector: the mean orientation of the old
+            // planes, weighted as the other fields are.
+            if (var.weak_plane_normal) {
+                const array_t& old_normal = *var.weak_plane_normal;
+                const int old_nelem = static_cast<int>(old_normal.size());
+                tensor_t orientation(old_nelem), mapped(e);
+                for (int k = 0; k < old_nelem; ++k) {
+                    const auto n = old_normal[k];
+#ifdef THREED
+                    const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[2]*n[2], n[0]*n[1], n[0]*n[2], n[1]*n[2]};
+#else
+                    const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[0]*n[1]};
+#endif
+                    for (int c = 0; c < NSTR; ++c) orientation[k][c] = m[c];
+                }
+                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, orientation, mapped, e);
+                #pragma acc wait
+                array_t *new_normal = new array_t(e);
+                for (int i = 0; i < e; ++i) {
+                    const auto m = mapped[i];
+#ifdef THREED
+                    double a[3][3] = {{m[0], m[3], m[4]}, {m[3], m[1], m[5]}, {m[4], m[5], m[2]}}, q[3][3], w[3];
+                    dsyevh3(a, q, w);
+                    const int major = w[0] >= w[1] ? (w[0] >= w[2] ? 0 : 2) : (w[1] >= w[2] ? 1 : 2);
+                    for (int d = 0; d < 3; ++d) (*new_normal)[i][d] = q[d][major];
+#else
+                    const double angle = 0.5 * std::atan2(2 * m[2], m[0] - m[1]);
+                    (*new_normal)[i][0] = std::cos(angle);
+                    (*new_normal)[i][1] = std::sin(angle);
+#endif
+                }
+                delete var.weak_plane_normal;
+                var.weak_plane_normal = new_normal;
+                mark_carried(var, {FIELD(weak_plane_normal)});
+            }
 
             double_vec *new_radiogenic_source = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.radiogenic_source, *new_radiogenic_source, e);

@@ -321,6 +321,15 @@ With evolving porosity, compaction and dilation follow the pore volume, and dila
 the critical state. A return that finds no admissible stress stops the run with a message,
 rather than accepting a stress outside the yield surface.
 
+A material of `mat.weak_plane_mattypes` also has a plane of weakness (Jaeger, 1960), with the
+element's unit normal $\mathbf n$. After the return of the rock, elasto-plastic or
+elasto-visco-plastic, the traction on the plane, normal stress $\sigma_n$ and shear stress
+$\tau$, must meet $\tau + \sigma_n \tan\phi_w \le c_w$ and $\sigma_n \le T_w$. Where it does
+not, slip $\gamma$ along the shear traction, dilating by $\gamma\tan\psi_w$, or an opening along
+$\mathbf n$ returns the stress to the plane's surface with the isotropic elastic moduli, and the
+bisector of the corner at $\sigma_n = T_w$ chooses between them (`weak_plane_return()` in
+`weak_plane.hpp`). The slip adds to the plastic strain. See `doc/weak-plane.md`.
+
 ### 2.3.3 Elasto-visco-plasticity
 
 For the elasto-visco-plastic rheologies, both the Maxwell stress $\boldsymbol\sigma_{\rm ve}$
@@ -369,6 +378,13 @@ Only the remainder of the strain increment loads the stress.
 For rheologies with an elastic part, the Jaumann rotation (C13-33)–(C13-35) is applied after
 the mesh update of section 2.4, to both stress and strain, with the time step of the step just taken (`rotate_stress()`). It
 uses the spin of the current velocity.
+
+The normal of a plane of weakness then turns with the rock as the normal of a material plane,
+$\mathbf n \propto \mathbf F^{-\mathsf T}\mathbf N$: over the step,
+$\mathbf n \leftarrow (\mathbf n - \Delta t\,\mathbf L^{\mathsf T}\mathbf n)/|\cdot|$ with the
+velocity gradient $L_{ij} = \partial u_i/\partial x_j$ of the element
+(`update_weak_plane_normal()`). A remesh carries the sign-free $\mathbf n\mathbf n$ and takes
+its main eigenvector.
 
 ## 2.4 Velocity and displacement update
 
