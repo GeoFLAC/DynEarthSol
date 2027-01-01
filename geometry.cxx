@@ -3119,7 +3119,7 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
 
 // Map the physical cuts to the donor reference tetrahedron. The
 // receiver uses the same basis functions in its own vertex order.
-[[maybe_unused]] static SimplexOverlap clip_matching_cell(const Simplex &old, const int *donor_index,
+static SimplexOverlap clip_matching_cell(const Simplex &old, const int *donor_index,
         Plane *planes, const Real *tolerance, int plane_count, double cell_volume,
         bool integrate_shape_products, bool integrate_first_moments)
 {
@@ -3192,16 +3192,14 @@ static std::optional<SimplexOverlap> intersect(ConstArrayIndirectAccessor source
         for (int d = 0; d < NDIMS; ++d)
             tolerance[p] += margin[d]*std::fabs(planes[p][d+1]);
     }
-    // An unchanged cell has the same barycentric frame on both sides.
-    // On 53-bit hosts a Cartesian face fan can lose the thickness of a
-    // sliver. Clip in reference coordinates and apply its Jacobian once.
-    if constexpr (std::numeric_limits<Real>::digits == std::numeric_limits<double>::digits) {
-        int donor_index[N];
-        if (match_simplex_vertices(source,target,donor_index,0)) {
-            return clip_matching_cell(old,donor_index,planes,tolerance,plane_count,
-                                      std::fabs(compute_volume(target)),integrate_shape_products,
-                                      integrate_first_moments);
-        }
+    // A Cartesian face fan can lose the thickness of a sliver even in
+    // extended precision. Unchanged cells share a reference tetrahedron
+    // even when remeshing has reordered the vertices.
+    int donor_index[N];
+    if (match_simplex_vertices(source,target,donor_index,0)) {
+        return clip_matching_cell(old,donor_index,planes,tolerance,plane_count,
+                                  std::fabs(compute_volume(target)),integrate_shape_products,
+                                  integrate_first_moments);
     }
     return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale*scale*scale,integrate_shape_products,
                 integrate_first_moments);

@@ -224,7 +224,7 @@ def check_touching_cells(dimension, exe, unit):
         np.testing.assert_array_equal(overlap_output(exe, touching, '--visit', str(np.abs(corner).max())), 0.)
 
 
-def check_kept_overlaps(dimension, exe, unit, binary64):
+def check_kept_overlaps(dimension, exe, unit):
     # The visitor must keep a real overlap, however thin the cell and far the origin.
     rng = np.random.default_rng(8)
     slivers = []
@@ -237,7 +237,7 @@ def check_kept_overlaps(dimension, exe, unit, binary64):
         cell[:, -1] -= 1e6
         slivers.append((cell, cell))
     assert (overlap_output(exe, slivers, '--visit')[:, 0] > 0).all()
-    if binary64:
+    if dimension == 3:
         slivers += [(a, b[[0, 2, 3, 1]]) for a, b in slivers]
         padded, volume, total, _ = overlap_output(exe, slivers, '--partition').T
         assert padded.all()
@@ -405,7 +405,7 @@ def main():
         check_containing_cells(exe, unit)
         check_corner_volumes(dimension, exe, unit)
         check_touching_cells(dimension, exe, unit)
-        check_kept_overlaps(dimension, exe, unit, binary64)
+        check_kept_overlaps(dimension, exe, unit)
         volume = check_overlap_moments(dimension, exe, unit, pairs, expected)
         records.append(dict(dimension=dimension, binary64=binary64, pairs=len(pairs),
                             max_volume_error=float(np.max(np.abs(volume-expected))),
