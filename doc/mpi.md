@@ -290,7 +290,7 @@ them into each rank's variables. A new scalar
 that the kernel reads goes into both. A global scalar result comes from a
 reduction (`minimum()`, `sum()`, `maximum()`). If rank 0's time loop reads it
 afterwards, copy it to `master` in the case (`if (rank == 0) master->... = ...`),
-as `TimeStep` and `Residual` do.
+as `TimeStep` does.
 
 **4. Work that only rank 0 can do.** Operations that need the global mesh,
 markers or MMG are listed in `management()`. Their case first brings rank 0's
@@ -304,7 +304,7 @@ when only material counts changed. OpenACC offload is off during these operation
 
 **5. The version rule.** After every operation, `execute()` advances `version`
 unless the operation is on the list at its end (`Collect`, `Geometry`,
-`Boundary`, `Sample`, `Average`, `Metrics`, `TimeStep`, `Residual`, `Report`).
+`Boundary`, `Sample`, `Average`, `Metrics`, `TimeStep`, `Report`).
 `full()`, `geometry()`, `boundary()` and `surface_coordinates()` gather again
 only when the version has moved since their last gather. An operation that
 changes any field must therefore not be on the list; one that only reads

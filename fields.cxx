@@ -1164,38 +1164,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
 
 }
 
-double calculate_residual_force(const Variables& var, array_t& force_residual)
-{
-#ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Residual, var, 0.0)) return var.mpi->result();
-#endif
-    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-
-    PROFILE_RANGE(__FUNCTION__);
-    double l2 = 0.0;
-    double num = var.nnode * NDIMS;
-#ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel()) num = var.mpi->global_nodes() * NDIMS;
-#endif
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force_residual, num) reduction(+:l2) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) reduction(+:l2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-    for (int i=mpi_nb; i<mpi_ne; ++i)
-        for (int j = 0; j < NDIMS; ++j)
-            l2 += std::pow(force_residual[i][j], 2) / num;
-
-    #pragma acc wait
-
-#ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel()) l2 = var.mpi->sum(l2);
-#endif
-    return std::sqrt(l2);
-}
-
-
 void update_velocity(const Variables& var, array_t& vel)
 {
     MARK_CALL(var);

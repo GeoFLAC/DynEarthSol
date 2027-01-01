@@ -345,7 +345,6 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial, HydraulicSte
         ++result.evaluations;
         result.residual = evaluate_mechanical_trial(param, var, w, initial, displacement_dt,
                                                     iteration == 0 ? &w.magnitude : nullptr);
-        var.l2_residual = result.residual;
         if (iteration == 0) {
             result.initial_residual = result.residual;
             result.warm_initial_residual = result.residual;
@@ -415,7 +414,6 @@ PTResult solve_pt(const Param& param, Variables& var, bool initial, HydraulicSte
                         break;
                     }
                 }
-                var.l2_residual = result.residual;
             }
         }
         if (iteration == 0) result.initial_residual = result.residual;

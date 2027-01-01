@@ -557,7 +557,6 @@ const char* op_name(MpiOp op) {
         OP_NAME(TimeStep);
         OP_NAME(OldMeanStress);
         OP_NAME(VelocityBC);
-        OP_NAME(Residual);
         OP_NAME(PhysicalPT);
         OP_NAME(InitialPT);
         OP_NAME(Surface);
@@ -1439,17 +1438,12 @@ struct MpiSimulation::Impl {
                 master->global_dt_min = var.global_dt_min;
             }
             break;
-        case MpiOp::Residual:
-            scalar = calculate_residual_force(var, *var.force_residual);
-            if (rank == 0) master->l2_residual = scalar;
-            break;
         case MpiOp::PhysicalPT:
         case MpiOp::InitialPT:
             var.slip_step_increment = arg;
             pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) :
                                           run_physical_step_pt(param, var, &hydraulic_step);
             if (rank == 0) {
-                master->l2_residual = var.l2_residual;
                 master->PT_initial_residual_max = var.PT_initial_residual_max;
                 master->PT_skip_scale_update = var.PT_skip_scale_update;
                 master->PT_force_residual_valid = var.PT_force_residual_valid;
@@ -1623,7 +1617,6 @@ struct MpiSimulation::Impl {
         case MpiOp::Average:
         case MpiOp::Metrics:
         case MpiOp::TimeStep:
-        case MpiOp::Residual:
         case MpiOp::Report:
             break;
         default:
@@ -1864,10 +1857,6 @@ int MpiSimulation::local_element(int global) const {
         if (at != range.second && *at == global) return int(at - rows.begin());
     }
     return -1;
-}
-
-int MpiSimulation::global_nodes() const {
-    return impl_->global_n;
 }
 
 double MpiSimulation::result() const {
