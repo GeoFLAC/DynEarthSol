@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <numeric>
 #include <array>
 #include <cstdint>
 #include <climits>
@@ -2772,9 +2773,32 @@ void compute_pt_mass(const Variables& var, const double_vec& effective_viscosity
 }
 
 
+static bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAccessor current,
+                                   int *current_to_old, double tolerance)
+{
+    bool matched[NODES_PER_ELEM] = {};
+    int permutation[NODES_PER_ELEM];
+    for (int i = 0; i < NODES_PER_ELEM; ++i) {
+        int match = -1;
+        for (int j = 0; j < NODES_PER_ELEM && match < 0; ++j) {
+            if (matched[j]) continue;
+            bool coincident = true;
+            for (int d = 0; d < NDIMS; ++d)
+                coincident = coincident && std::fabs(old[j][d]-current[i][d]) <= tolerance;
+            if (coincident) match = j;
+        }
+        if (match < 0) return false;
+        matched[match] = true;
+        permutation[i] = match;
+    }
+    if (current_to_old) std::copy_n(permutation,NODES_PER_ELEM,current_to_old);
+    return true;
+}
 namespace { namespace overlap {
 
-#ifdef THREED
+#if defined(THREED) && defined(OVERLAP_REAL)
+using Real = OVERLAP_REAL;
+#elif defined(THREED)
 using Real = long double;
 #else
 using Real = double;
@@ -3012,7 +3036,7 @@ static void integrate_moments(Real v, const ShapeValues *const values[N],
 // share the same boundary.
 static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
                            const Shape &current_shape, const Plane *planes, const Real *tolerance,
-                           int plane_count, Real scale, bool integrate_shape_products,
+                           int plane_count, Real scale_volume, bool integrate_shape_products,
                            bool integrate_first_moments)
 {
     // Every later cut stays inside the donor. Skip a target plane that
@@ -3140,7 +3164,6 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
     if (!count) return {};
     for (int d = 0; d < NDIMS; ++d) center[d] /= count;
     SimplexOverlap result;
-    const Real scale_volume = scale*scale*scale;
     // All tetrahedra in a face fan share the two centers and each edge endpoint twice.
     const bool need_values = integrate_shape_products || integrate_first_moments;
     ShapeValues at_center, at_midpoint, at_vertex[MAX_VERTEX];
@@ -3165,6 +3188,28 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
         }
     }
     return result;
+}
+
+// Map the physical cuts to the donor reference tetrahedron. The
+// receiver uses the same basis functions in its own vertex order.
+[[maybe_unused]] static SimplexOverlap clip_matching_cell(const Simplex &old, const int *donor_index,
+        Plane *planes, const Real *tolerance, int plane_count, double cell_volume,
+        bool integrate_shape_products, bool integrate_first_moments)
+{
+    Simplex unit{};
+    for (int d = 0; d < NDIMS; ++d) unit[d+1][d] = 1;
+    Shape basis, receiver;
+    basis.build(unit);
+    for (int p = 0; p < N; ++p)
+        planes[p] = receiver.coefficient[p] = basis.coefficient[donor_index[p]];
+    for (int p = N; p < plane_count; ++p) {
+        const Plane physical = planes[p];
+        for (int d = 0; d < NDIMS; ++d)
+            planes[p][d+1] = std::inner_product(old[d+1].begin(),old[d+1].end(),
+                                                physical.begin()+1,Real{0});
+    }
+    return clip(unit,basis,receiver,planes,tolerance,plane_count,6*cell_volume,
+                integrate_shape_products,integrate_first_moments);
 }
 #endif
 
@@ -3205,12 +3250,33 @@ static std::optional<SimplexOverlap> intersect(ConstArrayIndirectAccessor source
         planes[plane_count] = current_shape.coefficient[p];
     for (int h = 0; h < half_space_count; ++h, ++plane_count)
         planes[plane_count] = scaled_plane(half_spaces[h], source, scale);
+    // A cut supported only on a receiver face has zero volume. Test
+    // support on the original vertices without padding internal cuts.
+    if (!pad_faces) {
+        for (int p = N; p < plane_count; ++p) {
+            bool positive = false;
+            for (const Point &vertex : current)
+                if (evaluate(planes[p],vertex) > face_roundoff) { positive = true; break; }
+            if (!positive) return SimplexOverlap{};
+        }
+    }
     for (int p = 0; pad_faces && p < plane_count; ++p) {
         tolerance[p] = face_roundoff;
         for (int d = 0; d < NDIMS; ++d)
             tolerance[p] += margin[d]*std::fabs(planes[p][d+1]);
     }
-    return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale,integrate_shape_products,
+    // An unchanged cell has the same barycentric frame on both sides.
+    // On 53-bit hosts a Cartesian face fan can lose the thickness of a
+    // sliver. Clip in reference coordinates and apply its Jacobian once.
+    if constexpr (std::numeric_limits<Real>::digits == std::numeric_limits<double>::digits) {
+        int donor_index[N];
+        if (match_simplex_vertices(source,target,donor_index,0)) {
+            return clip_matching_cell(old,donor_index,planes,tolerance,plane_count,
+                                      std::fabs(compute_volume(target)),integrate_shape_products,
+                                      integrate_first_moments);
+        }
+    }
+    return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale*scale*scale,integrate_shape_products,
                 integrate_first_moments);
 #else
     // One pass retains k of n vertices and adds at most 2*min(k,n-k)
@@ -3318,7 +3384,8 @@ SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
 
 double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
                               ConstArrayIndirectAccessor new_coordinate,
-                              const HalfSpace *half_spaces, int count, double *donor_moment)
+                              const HalfSpace *half_spaces, int count, double *donor_moment,
+                              bool pad_faces)
 {
     if (count > MAX_OVERLAP_HALF_SPACES)
         die(EXIT_INTERNAL_ASSERT, "Too many half-spaces for a simplex overlap.");
@@ -3326,7 +3393,7 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
     const auto new_bounds = overlap::simplex_bounds(new_coordinate);
     const auto result = overlap::disjoint(old_bounds, new_bounds) ? SimplexOverlap{} :
         overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, half_spaces, count,
-                           false, donor_moment != nullptr);
+                           false, donor_moment != nullptr, pad_faces);
     if (!result) overlap::die_degenerate();
     if (donor_moment)
         std::copy_n(result->donor_moment, NODES_PER_ELEM, donor_moment);
@@ -3334,7 +3401,7 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
 }
 
 void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccessor target,
-                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM])
+                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM], bool pad_faces)
 {
     // The part of a simplex lumped to vertex i has N_i >= N_j for
     // every other barycentric coordinate. These planes divide it into
@@ -3372,7 +3439,7 @@ void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccesso
         std::copy_n(destination[i],NDIMS,cuts);
         for (int j = 0; j < N; ++j) {
             std::copy_n(source[j],NDIMS,cuts+NDIMS);
-            volume[i][j] = clipped_simplex_volume(donor,target,cuts,2*NDIMS);
+            volume[i][j] = clipped_simplex_volume(donor,target,cuts,2*NDIMS,nullptr,pad_faces);
         }
     }
 }
@@ -3502,6 +3569,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                     } else if (intersection->volume > std::min(overlap::touching_volume(bounds[old], target_bounds, vertex_shift),
                                    1e-6 * std::min(receiver_volume, std::fabs(compute_volume(source))))) {
                         found.push_back({old, *intersection});
+                        found.back().intersection.pad_faces = pad_faces;
                         covered += intersection->volume;
                     }
                 }
@@ -3530,24 +3598,9 @@ bool match_simplex_vertices(ConstArrayIndirectAccessor old, ConstArrayIndirectAc
             scale = std::max({scale,std::fabs(old[i][d]),std::fabs(current[i][d])});
     // A stationary vertex can round during boundary reconstruction.
     const double tolerance = 16*std::numeric_limits<double>::epsilon()*scale;
-    bool matched[NODES_PER_ELEM] = {};
-    int permutation[NODES_PER_ELEM];
-    for (int i = 0; i < NODES_PER_ELEM; ++i) {
-        int match = -1;
-        for (int j = 0; j < NODES_PER_ELEM && match < 0; ++j) {
-            if (matched[j]) continue;
-            bool coincident = true;
-            for (int d = 0; d < NDIMS; ++d)
-                coincident = coincident && std::fabs(old[j][d]-current[i][d]) <= tolerance;
-            if (coincident) match = j;
-        }
-        if (match < 0) return false;
-        matched[match] = true;
-        permutation[i] = match;
-    }
-    if (current_to_old) std::copy_n(permutation,NODES_PER_ELEM,current_to_old);
-    return true;
+    return match_simplex_vertices(old,current,current_to_old,tolerance);
 }
+
 
 int matching_cell_donor(const std::vector<CellOverlap> &overlaps, ConstArrayIndirectAccessor cell,
                         const array_t &old_coord, const conn_t &old_connectivity,
