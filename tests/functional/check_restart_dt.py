@@ -172,10 +172,18 @@ def surface_diffusion(executable, folder):
         write_surface_poly(poly, [0, .5, .5, 1], [0, 0, .25, .25], 1, .05)
         cfg['mesh'].update(meshing_option='90', poly_filename=str(poly.resolve()))
         cfg['sim'].update(modelname='cliff', max_steps='1')
-        c.update(has_moving_mesh='true', surface_diffusivity='1')
+        c.update(has_moving_mesh='true', surface_diffusivity='1e-10')
         cfg['bc'].update(stress_val_z1='0', vbc_val_x1='0')
         cliff = run_des(executable, folder, 'cliff', cfg, check=False)
         assert cliff.returncode == 42 and 'Invalid horizontal projection' in cliff.stdout, cliff.stdout[-500:]
+
+        # Horizontal compression on the same face separates its endpoints
+        # before diffusion. Use a small diffusivity to resolve the narrow gap.
+        cfg['bc'].update(stress_bc_z1='1', stress_val_z1='-1e6')
+        opened = run(executable, folder, cfg, 'opening-cliff', 1)
+        before, after = (opened.read_field(frame, 'coordinate') for frame in opened.frames[:2])
+        edge = (before[:, 0] == .5) & (before[:, 1] >= 0)
+        assert edge.sum() == 2 and np.ptp(after[edge, 0]) > 0
     return result
 
 
