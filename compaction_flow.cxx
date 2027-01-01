@@ -49,6 +49,29 @@ enum NodeSlot {
 };
 static_assert(std::is_same_v<flow_cache, Array2D<double,node_slots>>, "flow_nodes has another number of slots");
 
+// The sum of etmp[first] to etmp[last-1], after the queued kernels. By blocks of a fixed size, in ntmp: the last digits
+// then do not depend on the number of threads, and the host reads few of the memory pages that the GPU uses.
+double sum_of_terms(const Variables &var, int first, int last)
+{
+    constexpr int block = 64;   // untuned
+    const int nblocks = (last - first + block - 1) / block;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(first, last, block, nblocks)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(first, last, block, nblocks)
+    for (int b = 0; b < nblocks; ++b) {
+        const int end = std::min(first + (b+1)*block, last);
+        double sum = 0;
+        #pragma acc loop seq
+        for (int i = first + b*block; i < end; ++i) sum += (*var.etmp)[i];
+        (*var.ntmp)[b] = sum;
+    }
+    #pragma acc wait
+    double total = 0;
+    for (int b = 0; b < nblocks; ++b) total += (*var.ntmp)[b];
+    return total;
+}
+
 #pragma acc routine seq
 inline double solid_pressure(const Param &param, const Variables &var, int e)
 {
@@ -410,26 +433,45 @@ void advance_compaction_flow(const Param &param, const Variables &var)
         update_flow(var);
         update_fluid_pressure(var, var.dt / nsub, strain_dt / var.dt);
     }
-    #pragma acc wait
 
-    // The solid takes up no fluid, so its volume strain is the change of the pores. The sums are serial, so
-    // that they do not depend on the number of threads.
     double_vec &balance = *var.liquid_balance;
     for (int side = 0; side < nbdrytypes_hydro; ++side) balance[liquid_inflow + side] -= outflow[side] * var.dt;
-    for (int n = 0; n < var.nnode; ++n) balance[liquid_inflow + iboundz1] -= (*var.flow_nodes)[n][node_drained];
+    if (param.bc.hbc_type[iboundz1] == hbc_prescribed_pressure) {
+        const int ntop = var.surfinfo.ntop;
+        // In the order of the nodes: a restart can change that of surfinfo.top_nodes, and so the last digits.
+#ifndef ACC
+        #pragma omp parallel for default(none) shared(var) firstprivate(ntop)
+#endif
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(ntop)
+        for (int i = 0; i < ntop; ++i)
+            (*var.etmp)[i] = (*var.flow_nodes)[(*var.bnodes[iboundz1])[i]][node_drained];
+        balance[liquid_inflow + iboundz1] -= sum_of_terms(var, 0, ntop);
+    }
+
+    // The solid takes up no fluid, so its volume strain is the change of the pores.
+    int invalid = 0;
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(param, var) firstprivate(strain_dt) reduction(|:invalid)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(strain_dt) \
+        reduction(|:invalid)
     for (int e = 0; e < var.nelem; ++e) {
         ElemCacheAccessor tr = (*var.tmp_result)[e];
         const double start = tr[slot_start], coupling = tr[slot_coupling];
-        balance[liquid_expansion] -= tr[slot_storage] * ((*var.fluid_pressure)[e] - start) * (*var.volume)[e];
+        (*var.etmp)[e] = tr[slot_storage] * ((*var.fluid_pressure)[e] - start) * (*var.volume)[e];
         double &phi = (*var.porosity)[e];
         tr[slot_solid] = solid_pressure(param, var, e);
         tr[slot_mixture] = (1 - phi) * tr[slot_solid] + phi * start;
         tr[slot_effective] = tr[slot_mixture] - coupling * start;
         phi += coupling * (*var.edvoldt)[e] * strain_dt;
+        invalid |= !(phi >= 0);
+    }
+    balance[liquid_expansion] -= sum_of_terms(var, 0, var.nelem);
+    if (!invalid) return;
+    for (double phi : *var.porosity)
         if (!(phi >= 0))
             die_error(EXIT_RUNTIME_NAN, "The porosity of an element is ", phi, " at step ", var.steps,
                       ": the solid closes more pores in a step than there are.");
-    }
 }
 
 void compact_solid(const Param &param, const Variables &var)
@@ -528,14 +570,18 @@ double liquid_volume(const Variables &var)
 
 BoundaryLiquid boundary_liquid_volume(const Variables &var, const double_vec &volume)
 {
-    #pragma acc wait
-    BoundaryLiquid sum = {};
-    for (int e : *var.top_elems) sum.top += (*var.porosity)[e] * volume[e];
-    for (int i = var.ntop_elems; i < var.nboundary_elems; ++i) {
-        const int e = (*var.boundary_elems)[i];
-        sum.bottom += (*var.porosity)[e] * volume[e];
+    // top_elems is the start of boundary_elems, which only a model that restores its bottom has.
+    const int_vec &elems = var.boundary_elems ? *var.boundary_elems : *var.top_elems;
+    const int ntop = var.ntop_elems, count = std::max(ntop, var.nboundary_elems);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var, elems, volume) firstprivate(count)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(count)
+    for (int i = 0; i < count; ++i) {
+        const int e = elems[i];
+        (*var.etmp)[i] = (*var.porosity)[e] * volume[e];
     }
-    return sum;
+    return {sum_of_terms(var, 0, ntop), sum_of_terms(var, ntop, count)};
 }
 
 void keep_liquid_volume(const Variables &var, const BoundaryLiquid &before)
