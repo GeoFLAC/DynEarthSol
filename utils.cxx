@@ -103,7 +103,7 @@ void die_together(ExitCode code, const char* msg)
     die(code);
 }
 
-#ifdef ACC
+#if defined(ACC) && defined(__CUDACC__)
 #include <cuda_runtime.h>
 template<bool minimum>
 __device__ void update_extreme(double *out, double value)
