@@ -108,7 +108,7 @@ int main(int argc, char **argv)
                 });
             continue;
         }
-        if (mode == "--visit") {
+        if (mode == "--visit" || mode == "--partition") {
             conn_t cell(1);
             array_t mesh(NODES_PER_ELEM+1);
             for (int j=0; j<NODES_PER_ELEM; ++j) {
@@ -121,7 +121,7 @@ int main(int argc, char **argv)
                 [&](int, const std::vector<CellOverlap> &rows, double) {
                     if (rows.empty()) return;
                     result = rows.front().intersection;
-                    if (!result.pad_faces) {
+                    if (!result.pad_faces || mode == "--partition") {
                         HalfSpace cut = {};
                         cut.origin[0] = .5*(current[0][0]+current[1][0]);
                         double sum = 0;
@@ -130,9 +130,19 @@ int main(int argc, char **argv)
                             sum += clipped_simplex_volume(old.view_const(nodes), current.view_const(nodes),
                                                           &cut, 1, nullptr, result.pad_faces);
                         }
-                        if (std::abs(sum-result.volume) > 2e-11*result.volume) std::abort();
+                        if (mode == "--partition") {
+                            cut.origin[0] = current[0][0];
+                            cut.normal[0] = -1;
+                            const double left = clipped_simplex_volume(old.view_const(nodes), current.view_const(nodes),
+                                                                       &cut, 1, nullptr, result.pad_faces);
+                            std::printf("%d %.17g %.17g %.17g\n", int(result.pad_faces), result.volume, sum, left);
+                        } else if (std::abs(sum-result.volume) > 2e-11*result.volume) {
+                            std::fprintf(stderr,"Cut sum %.17g, overlap %.17g\n",sum,result.volume);
+                            std::exit(1);
+                        }
                     }
                 });
+            if (mode == "--partition") continue;
         } else {
             result = simplex_overlap(old.view_const(nodes),current.view_const(nodes),products,first_moments);
         }
