@@ -30,7 +30,7 @@ enum class MpiOp {
     State, Temperature, PorePressure, PoreStart, Porosity, FluidStep, SurfaceExchange, FluidContent, ShearHeat, StrainRate, Stress, Force, Velocity,
     Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, Mass, MassFixedHydraulics, TimeStep,
     OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceTopography,
-    Remesh, PhaseChange, PrescribedSlip, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
+    Remesh, PhaseChange, PrescribedSlip, WeakPlaneNormal, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
 };
 
 // Root keeps the global management/output mesh. Each compute rank, including

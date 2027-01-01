@@ -1428,11 +1428,16 @@ void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshSc
 void update_weak_plane_normal(const Variables& var, double dt)
 {
     MARK_CALL(var);
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(dt)
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::WeakPlaneNormal, var, dt)) return;
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt) async
-    for (int e = 0; e < var.nelem; ++e) {
+    // A rank turns the planes of the elements it owns, as rotate_stress() rotates their stress.
+    const int mpi_ee = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(dt, mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt, mpi_ee) async
+    for (int e = 0; e < mpi_ee; ++e) {
         double shpd[NDIMS][NODES_PER_ELEM];
 #ifdef THREED
         get_local_shape_fn(var, e, shpd[0], shpd[1], shpd[2]);

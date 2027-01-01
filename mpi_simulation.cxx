@@ -548,6 +548,7 @@ const char* op_name(MpiOp op) {
         OP_NAME(Velocity);
         OP_NAME(Coordinate);
         OP_NAME(Rotation);
+        OP_NAME(WeakPlaneNormal);
         OP_NAME(Volume);
         OP_NAME(Dvoldt);
         OP_NAME(Edvoldt);
@@ -1413,6 +1414,9 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::Rotation:
             rotate_stress(var, *var.stress, *var.strain, arg);
+            break;
+        case MpiOp::WeakPlaneNormal:
+            update_weak_plane_normal(var, arg);
             break;
         case MpiOp::Volume:
             update_element_volumes(var);

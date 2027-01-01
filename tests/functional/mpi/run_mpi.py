@@ -654,7 +654,7 @@ def main():
 
     # Exercise optional kernels that the stock examples leave disabled.
     optional = [(name,ndims) for name in ("hydraulic","hydraulic-sources","pt-hydraulic","thermal-off",
-                                          "material-fractions")
+                                          "material-fractions","weak-plane")
                 for ndims in ((2,3) if args.serial3d else (2,))]
     for name,ndims in optional:
         if name=="material-fractions":
@@ -667,11 +667,24 @@ def main():
                              mattype_layer_depths=f"[{.45*float(cfg['mesh']['zlength'])}]")
             cfg["mat"].update(num_materials="2",rho0="[2700, 3300]",cohesion0="[4.4e7, 1e7]",
                               cohesion1="[4e6, 1e6]")
+        elif name=="weak-plane":
+            # Two layers with planes of weakness 45 degrees apart, weak enough to slip, on a
+            # moving mesh: each rank slips and turns the planes of its own elements, and the
+            # remeshes carry each layer's planes on root.
+            cfg=configure(ndims,True,1000,steps=40,output_interval=10)
+            cfg["ic"].update(mattype_option="1",num_mattype_layers="2",layer_mattypes="[0, 1]",
+                             mattype_layer_depths="[0.45]")
+            cfg["mat"].update(num_materials="2",rho0="[2700, 2700]",
+                              ti_axis="[0, 0, 1, -0.7071067811865475, 0, 0.7071067811865476]",
+                              weak_plane_mattypes="[0, 1]",weak_plane_cohesion0="[4e6]",
+                              weak_plane_cohesion1="[1e6]",weak_plane_friction_angle0="[20]",
+                              weak_plane_friction_angle1="[15]",weak_plane_max_tension="[1e6]")
+            cfg["control"]["has_shear_heating"]="yes"
         else:
             cfg=configure(ndims,False,1000,steps=8,output_interval=2)
         if name=="thermal-off":
             cfg["control"]["has_thermal_diffusion"]="no"
-        elif name!="material-fractions":
+        elif name not in ("material-fractions","weak-plane"):
             cfg["control"]["has_hydraulic_diffusion"]="yes"
             cfg["ic"]["porosity_by_mattype"]="[0.01]"
             cfg["mat"]["hydraulic_perm"]="[1e-20]"
@@ -714,10 +727,10 @@ def main():
             cfg["ic"].update(porosity_by_mattype="[0.3]", weakzone_option="0")
         label=f"optional-{name}-{ndims}d"
         reference,_=run(label+"-parent",cfg,executables["serial" if ndims==2 else "serial3d"])
-        if name=="material-fractions":
+        if name in ("material-fractions","weak-plane"):
             log=(reference/"run.log").read_text()
             if "Remeshing finished" not in log:
-                raise RuntimeError(f"{label}: no remesh created the fractions")
+                raise RuntimeError(f"{label}: no remesh")
         ranks_to_check = (2, 3, 4) if name == "pt-hydraulic" else (2,)
         for ranks in ranks_to_check:
             current,timing=run(f"{label}-mpi{ranks}",cfg,
