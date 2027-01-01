@@ -119,7 +119,19 @@ int main(int argc, char **argv)
             for (int d=0; d<NDIMS; ++d) mesh[NODES_PER_ELEM][d] = argc > 2 ? std::atof(argv[2]) : old[0][d];
             visit_cell_overlaps(mesh,cell,current,cell,products,first_moments,
                 [&](int, const std::vector<CellOverlap> &rows, double) {
-                    if (!rows.empty()) result = rows.front().intersection;
+                    if (rows.empty()) return;
+                    result = rows.front().intersection;
+                    if (!result.pad_faces) {
+                        HalfSpace cut = {};
+                        cut.origin[0] = .5*(current[0][0]+current[1][0]);
+                        double sum = 0;
+                        for (int sign : {-1, 1}) {
+                            cut.normal[0] = sign;
+                            sum += clipped_simplex_volume(old.view_const(nodes), current.view_const(nodes),
+                                                          &cut, 1, nullptr, result.pad_faces);
+                        }
+                        if (std::abs(sum-result.volume) > 2e-11*result.volume) std::abort();
+                    }
                 });
         } else {
             result = simplex_overlap(old.view_const(nodes),current.view_const(nodes),products,first_moments);

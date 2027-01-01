@@ -3245,7 +3245,8 @@ SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
 
 double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
                               ConstArrayIndirectAccessor new_coordinate,
-                              const HalfSpace *half_spaces, int count, double *donor_moment)
+                              const HalfSpace *half_spaces, int count, double *donor_moment,
+                              bool pad_faces)
 {
     if (count > MAX_OVERLAP_HALF_SPACES)
         die(EXIT_INTERNAL_ASSERT, "Too many half-spaces for a simplex overlap.");
@@ -3253,7 +3254,7 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
     const auto new_bounds = overlap::simplex_bounds(new_coordinate);
     const auto result = overlap::disjoint(old_bounds, new_bounds) ? SimplexOverlap{} :
         overlap::intersect(old_coordinate, new_coordinate, old_bounds, new_bounds, half_spaces, count,
-                           false, donor_moment != nullptr);
+                           false, donor_moment != nullptr, pad_faces);
     if (!result) overlap::die_degenerate();
     if (donor_moment)
         std::copy_n(result->donor_moment, NODES_PER_ELEM, donor_moment);
@@ -3261,7 +3262,7 @@ double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
 }
 
 void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccessor target,
-                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM])
+                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM], bool pad_faces)
 {
     // The part of a simplex lumped to vertex i has N_i >= N_j for
     // every other barycentric coordinate. These planes divide it into
@@ -3299,7 +3300,7 @@ void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccesso
         std::copy_n(destination[i],NDIMS,cuts);
         for (int j = 0; j < N; ++j) {
             std::copy_n(source[j],NDIMS,cuts+NDIMS);
-            volume[i][j] = clipped_simplex_volume(donor,target,cuts,2*NDIMS);
+            volume[i][j] = clipped_simplex_volume(donor,target,cuts,2*NDIMS,nullptr,pad_faces);
         }
     }
 }
@@ -3429,6 +3430,7 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
                     } else if (intersection->volume > std::min(overlap::touching_volume(bounds[old], target_bounds, vertex_shift),
                                    1e-6 * std::min(receiver_volume, std::fabs(compute_volume(source))))) {
                         found.push_back({old, *intersection});
+                        found.back().intersection.pad_faces = pad_faces;
                         covered += intersection->volume;
                     }
                 }
