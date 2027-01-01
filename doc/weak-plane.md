@@ -36,8 +36,8 @@ weak_plane_max_tension = [1e6]
   has opened keeps it, unless the apex of the softened shear surface falls below it.
 
 The plane needs `rheology_type` elasto-plastic or elasto-visco-plastic, isotropic elasticity
-and viscosity (TI stiffness and TI viscosity do not yield), explicit mechanics, and a CPU build
-without MPI. It does not yet work with hydraulic diffusion. An input that breaks one of these
+and viscosity (TI stiffness and TI viscosity do not yield), explicit mechanics, and a build
+without MPI, for the CPU or the GPU. It does not yet work with hydraulic diffusion. An input that breaks one of these
 rules stops with exit 11.
 
 ## The return

@@ -1397,6 +1397,8 @@ void init_weak_plane_normal(const Param& param, Variables& var)
 // start.
 void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshScratch& rs)
 {
+    // The remap of the material fractions can still be on the device.
+    #pragma acc wait
     #pragma omp parallel for default(none) shared(param, var, rs)
     for (int e = 0; e < var.nelem; ++e) {
         const int mt = dominant_material(var, e);
@@ -1426,7 +1428,10 @@ void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshSc
 void update_weak_plane_normal(const Variables& var, double dt)
 {
     MARK_CALL(var);
+#ifndef ACC
     #pragma omp parallel for default(none) shared(var) firstprivate(dt)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt) async
     for (int e = 0; e < var.nelem; ++e) {
         double shpd[NDIMS][NODES_PER_ELEM];
 #ifdef THREED

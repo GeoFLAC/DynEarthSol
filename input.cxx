@@ -2522,8 +2522,8 @@ static void read_weak_plane(const opt::Registry &vm, Param &p)
         if (mat.has_weak_plane[m]) die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes lists a material twice.");
         mat.has_weak_plane[m] = 1;
     }
-#if defined(ACC) || defined(USEMPI)
-    die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires a CPU executable without MPI.");
+#ifdef USEMPI
+    die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires an executable without MPI.");
 #endif
     if ((mat.rheol_type != MatProps::rh_ep && mat.rheol_type != MatProps::rh_evp) || mat.duvaut_lions)
         die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires rheology_type elasto-plastic or elasto-visco-plastic.");

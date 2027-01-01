@@ -25,6 +25,7 @@ struct WeakPlane {
 // Returns the principal values of the plastic strain in `plastic`, in the plane of n and m
 // and 0 across it, and whether the plane yielded. `work`, if given, gets the work of the
 // traction on that strain, with the mean of the traction before and after the return.
+#pragma acc routine seq
 inline bool weak_plane_return(const WeakPlane& plane, double bulkm, double shearm, double s[3][3],
                               double plastic[3], double* work = nullptr)
 {

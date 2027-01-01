@@ -2171,8 +2171,8 @@ int main(int argc, const char* argv[])
             rotate_stress(var, *var.stress, *var.strain, rotation_dt);
         if (var.weak_plane_normal) update_weak_plane_normal(var, rotation_dt);
 
-        // Drain the async rotate_stress: the monitor and the slow-step updates below read
-        // stress and strain on the host.
+        // Drain the async rotate_stress and update_weak_plane_normal: the monitor and the
+        // slow-step updates below read stress and strain on the host.
         #pragma acc wait
         monitor_write_if_due(param, var);
 

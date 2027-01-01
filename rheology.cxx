@@ -745,27 +745,33 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
     return std::sqrt(0.5*squared);
 }
 
-#ifndef ACC
 // The plane of weakness of element e: that of its dominant material, softened over the
 // material's pls0 to pls1 as the rock's strength is, with the element's normal, which has
 // turned with the rock (mat.weak_plane_mattypes, update_weak_plane_normal()).
+#pragma acc routine seq
 static bool weak_plane_of(const Param& param, const Variables& var, int e, double pls, WeakPlane& plane)
 {
     const Mat& mat = param.mat;
-    const int m = dominant_material(var, e);
+    // dominant_material(): the largest weight, the lowest index on a tie.
+    int m = 0;
+    for (int k = 1; k < var.mat->nmat; ++k)
+        if (var.mat->material_weight(e, k) > var.mat->material_weight(e, m)) m = k;
     if (!mat.has_weak_plane[m]) return false;
     const double span = mat.pls1[m] - mat.pls0[m];
     const double t = span > 0 ? std::min(1., std::max(0., (pls - mat.pls0[m]) / span)) : (pls >= mat.pls1[m]);
-    const auto soften = [t](double start, double end) { return start + t * (end - start); };
     const auto n = (*var.weak_plane_normal)[e];
 #ifdef THREED
     for (int d = 0; d < FULL_NDIMS; ++d) plane.normal[d] = n[d];
 #else
     plane.normal[0] = n[0]; plane.normal[1] = 0; plane.normal[2] = n[1];
 #endif
-    plane.cohesion = soften(mat.weak_plane_cohesion0[m], mat.weak_plane_cohesion1[m]);
-    plane.tan_friction = std::tan(soften(mat.weak_plane_friction_angle0[m], mat.weak_plane_friction_angle1[m]) * DEG2RAD);
-    plane.tan_dilation = std::tan(soften(mat.weak_plane_dilation_angle0[m], mat.weak_plane_dilation_angle1[m]) * DEG2RAD);
+    plane.cohesion = mat.weak_plane_cohesion0[m] + t * (mat.weak_plane_cohesion1[m] - mat.weak_plane_cohesion0[m]);
+    const double friction = mat.weak_plane_friction_angle0[m]
+                          + t * (mat.weak_plane_friction_angle1[m] - mat.weak_plane_friction_angle0[m]);
+    const double dilation = mat.weak_plane_dilation_angle0[m]
+                          + t * (mat.weak_plane_dilation_angle1[m] - mat.weak_plane_dilation_angle0[m]);
+    plane.tan_friction = std::tan(friction * DEG2RAD);
+    plane.tan_dilation = std::tan(dilation * DEG2RAD);
     // The cut-off stays below the apex as the plane weakens.
     plane.tension = plane.tan_friction > 0 ? std::min(mat.weak_plane_max_tension[m], plane.cohesion / plane.tan_friction)
                                            : mat.weak_plane_max_tension[m];
@@ -775,12 +781,16 @@ static bool weak_plane_of(const Param& param, const Variables& var, int e, doubl
 // weak_plane_return() on the stress of an element, whose 2D plane lies in the x-z plane.
 // Returns the increment of plastic strain, measured as plastic_increment() does, and in
 // `work` the work of the slip and opening per volume.
-template <typename T>
-static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shearm, T s, double& syy,
+#pragma acc routine seq
+static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shearm, TensorAccessor s, double& syy,
                               bool plane_strain, double& work)
 {
-    double full[FULL_NDIMS][FULL_NDIMS], plastic[3];
-    full_tensor(s, syy, full);
+#ifdef THREED
+    double full[3][3] = {{s[0], s[3], s[4]}, {s[3], s[1], s[5]}, {s[4], s[5], s[2]}};
+#else
+    double full[3][3] = {{s[0], 0, s[2]}, {0, syy, 0}, {s[2], 0, s[1]}};
+#endif
+    double plastic[3];
     if (!weak_plane_return(plane, bulkm, shearm, full, plastic, &work)) return 0;
 #ifdef THREED
     s[0] = full[0][0]; s[1] = full[1][1]; s[2] = full[2][2];
@@ -791,7 +801,6 @@ static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shear
 #endif
     return plastic_increment(plastic, plane_strain);
 }
-#endif
 
 // Approximate saturated plastic dissipation by midpoint stress work plus
 // pressure work on plastic pore volume (Coussy, 2004, Ch. 8). Recover the
@@ -2961,8 +2970,8 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         ? var.slip_step_increment : 0.0;
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
-    const bool has_weak_planes = !param.mat.has_weak_plane.empty();
 #endif
+    const bool has_weak_planes = !param.mat.has_weak_plane.empty();
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
     double opening_rate = 0;
@@ -2979,7 +2988,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating,has_weak_planes) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
@@ -3326,7 +3335,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 //            std::exit(1);
             break;
         }
-#ifndef ACC
         // The plane of weakness limits the stress of the rock, whichever branch gave it.
         if (has_weak_planes) {
             WeakPlane plane;
@@ -3336,7 +3344,6 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                 delta_plstrain[e] += slip;
             }
         }
-#endif
         const bool yielded = delta_plstrain[e] > 0;
         if (yielded && (plastic_pore_coefficient != 0 || var.plastic_volume_strain_increment)) {
             const int dim = plane_strain ? 3 : NDIMS;
