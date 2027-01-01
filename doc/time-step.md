@@ -176,10 +176,14 @@ smaller than $\min_e h_e\big/\!\left(5\sqrt{M_s/\rho}\right)$, the step that the
 floor of (5) allows.
 
 **Surface diffusion.** On a moving mesh the automatic limit is
-$\Delta t_{\rm surf}=h_s^2/(2n_f\kappa_s)$. Here $h_s$ is the smallest horizontal
-spacing in the stored 2D profile or the minimum altitude of a projected top
+$\Delta t_{\rm surf}=h_s^2/(2n_f\kappa_s)$. Here $h_s$ is the smallest positive horizontal
+spacing in the stored 2D profile or the minimum positive altitude of a projected top
 triangle in 3D. $\kappa_s$ includes the largest active erosion or deposition
 multiplier. A stationary mesh or zero diffusivity adds no limit.
+This estimate limits the interval between exchanges with mechanics and transport.
+Surface substeps alone cannot update those coupled fields. A vertical face can
+open during mesh motion, so zero projected lengths do not set the outer step.
+The diffusion operator checks the moved geometry before applying any flux.
 
 After mesh motion, each projected facet contributes its P1 gradient Gram
 matrix $D_f$ weighted by its length or area. DES divides the assembled rows by
