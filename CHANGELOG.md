@@ -512,7 +512,6 @@ For a release, the full auto-generated list of merged pull requests is in its
   was as fast as four ([#199]).
 - Conservative remapping spends less time intersecting disjoint cells and
   searching for unchanged donors during dry heat and stress transfer.
-- Single-GPU remeshing reduces the cost of locating samples in the old mesh.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
