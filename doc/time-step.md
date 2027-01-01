@@ -513,9 +513,9 @@ the balance of a solid that keeps its volume.
 
 The stress $\boldsymbol\sigma$ of the frames is that of the solid. The force balance (1) takes the stress and the weight of
 solid and fluid together, $(1-\phi)\boldsymbol\sigma - \phi p_f\mathbf I$ and
-$(1-\phi)\rho_s + \phi\rho_f$, and so does the reference pressure. The solid resists compaction with the effective
-pressure $P_e = P_t - c p_f$, where $P_t = (1-\phi)P_s + \phi p_f$ is the pressure of the mixture and $P_s$ that of the
-solid:
+$(1-\phi)\rho_s + \phi\rho_f$, and so does the reference pressure of `control.ref_pressure_option = 0`, with the
+`ic.porosity_by_mattype` of `mat.mattype_ref`. The solid resists compaction with the effective pressure
+$P_e = P_t - c p_f$, where $P_t = (1-\phi)P_s + \phi p_f$ is the pressure of the mixture and $P_s$ that of the solid:
 
 $$
 \dot\epsilon_v = -\frac{\dot P_e}{K} - c \frac{P_t - p_f}{(1-\phi) \zeta} ,\qquad \zeta = r \eta \phi^{-m} , \tag{12b}
@@ -660,7 +660,8 @@ The fields move to the new mesh in several ways. Nodal fields, temperature inclu
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of
 sample points that falls in each. The fluid pressure of compaction flow moves this way as its
-difference from the reference pressure, and the porosity by the overlaps of (13). The stress of
+difference from the reference pressure, and the porosity by the overlaps of (13). Rock that
+enters as a boundary goes back to its plane has the initial porosity of its material. The stress of
 rheologies with a viscous part is instead recovered by superconvergent patch recovery through
 the nodes. Experimental options
 (`mesh.conservative_plstrain_remap`, `_material_remap`, `_radiogenic_remap`,

@@ -879,11 +879,13 @@ static void declare_parameters(opt::Registry &cfg,
          "and in a maxwell rheology by creep with mat.compaction_viscosity_ratio. The output field 'stress' is that "
          "of the solid alone; rock and fluid together have (1-phi)*stress - phi*pf. "
          "The dataset 'liquid balance' holds what the liquid volume has gained since the start: through each side (x0, "
-         "x1, y0, y1, z0, z1), by expansion, with the pores of deposits, and with the rock that crosses a "
-         "boundary when a remesh or mesh.is_restoring_bottom_every_step puts it back. "
+         "x1, y0, y1, z0, z1), by expansion, with the pores that surface processes add or "
+         "remove, and with the rock that crosses a boundary when a remesh or mesh.is_restoring_bottom_every_step puts "
+         "it back. "
          "The solid follows the fluid only if its elastic waves, at control.characteristic_speed * "
-         "control.inertial_scaling, cross the model much faster than the porosity changes: the run warns if its "
-         "force balance is open at two regular frames in a row (not with control.use_global_velocity_scaling). "
+         "control.inertial_scaling and slower with a stiff fluid, cross the model much faster than the porosity "
+         "changes: the run warns if its force balance is open at two regular frames in a row (not with "
+         "control.use_global_velocity_scaling). "
          "Below a porosity of 0.001 solid and fluid lose their hold on each other. "
          "Known limits: where creeping rock with many pores meets rock with few or none, the elements at the contact "
          "exchange volume of the solid, and the fluid pressure alternates between them. "
@@ -892,7 +894,8 @@ static void declare_parameters(opt::Registry &cfg,
          "rheology. It does not support MPI, "
          "control.has_PT, control.has_hydraulic_diffusion, control.fluid_mass_option = 1, "
          "control.is_quasi_static = no, control.is_using_mixed_stress = no, control.has_highpass_damping, "
-         "control.has_shear_heating, ic.isostasy_adjustment_time_in_yr or mesh.force_balanced_stress_remap. "
+         "control.has_shear_heating, bc.hbc_reference_depth_*, ic.isostasy_adjustment_time_in_yr or "
+         "mesh.force_balanced_stress_remap. "
          "Models 1 and 2 retain elastic water storage, and with them initially zero porosity requires "
          "finite-density flow. Mixed materials with initially intact solids "
          "on a moving mesh use conservative material remapping. "
@@ -1771,7 +1774,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.compaction_viscosity_ratio", opt::list()->default_value("[1e3]"),
          "Compaction flow with a maxwell rheology: ratio r in zeta = r * viscosity * porosity^-m, which resists the "
          "viscous compaction of the solid. The default is a numerical one: set that of the rock. "
-         "The compaction length (McKenzie 1984) is about sqrt(permeability*zeta/fluid_visc).")
+         "The compaction length (McKenzie 1984) is sqrt(permeability/fluid_visc*(1-porosity)*(zeta + 4/3*viscosity)), "
+         "in 2D without mat.is_plane_strain with viscosity in place of 4/3*viscosity.")
         ("mat.compaction_viscosity_exponent", opt::list()->default_value("[0]"),
          "Exponent m of the porosity in mat.compaction_viscosity_ratio.")
         ("mat.percolation_threshold", opt::list()->default_value("[0]"),

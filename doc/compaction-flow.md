@@ -49,23 +49,26 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
 
        length = sqrt(k/mu * (1 - phi) * (zeta + 2*(1 - 1/ndims)*eta))
 
-   with the permeability `k`, the fluid viscosity `mu`, the porosity `phi` and the rock viscosity `eta`. In the example
-   it is 98 m in the background and 345 m at the center of the blob. The model must be many lengths high. In the
-   benchmark, a `mesh.resolution` of a third to a quarter of the length in the background is fine enough. The example
-   has four fifths of it for speed; on a mesh two to three times finer the blob rises by 1 to 2 % more. Of several
-   rocks, take those that conduct: the length of a tight one is almost zero.
+   with the permeability `k`, the fluid viscosity `mu`, the porosity `phi` and the rock viscosity `eta`. With
+   `mat.is_plane_strain = yes` the factor of `eta` is 4/3, as in 3D. In the example it is 98 m in the background and
+   345 m at the center of the blob. The model must be many lengths high. In the benchmark, a `mesh.resolution` of a
+   third to a quarter of the length in the background is fine enough. The example has four fifths of it for speed; on a
+   mesh two to three times finer the blob rises by 1 to 2 % more. Of several rocks, take those that conduct: the length
+   of a tight one is almost zero.
 5. **Fix the walls.** By default x0 and x1 pull the model apart, the base is free on a Winkler foundation, and in 3D y0
    and y1 are free. For a model at rest set `bc.vbc_val_x0 = 0`, `bc.vbc_val_x1 = 0`, `bc.vbc_z0 = 1` and
    `bc.has_winkler_foundation = no`, in 3D also `bc.vbc_y0 = 1` and `bc.vbc_y1 = 1`. If the walls move and the base
    stays on the foundation, `mesh.is_restoring_bottom_every_step = yes` with `mesh.remeshing_option = 1` keeps the base
    on its plane. The rock that enters there has the porosity of the elements at the base, and its fluid comes with it.
+   Without this key the base returns to its plane only at a remesh, and the rock that enters then has the porosity of
+   `ic.porosity_by_mattype`.
 6. **Open the sides to the fluid.** All are closed by default. `bc.hbc_z1 = 2` lets fluid leave through the top, against
    the pressure `bc.hbc_val_z1`, 0 by default, plus the weight of the water up to `control.surf_base_level`
    (`bc.has_water_loading`). None comes back. Type 3 prescribes an outward flux, so a negative value feeds the model.
    A background that carries `k/mu * (1 - phi) * (density difference) * gravity` stays as it is only if the base
    supplies this flux. The density of the rock is that at its temperature: with the default `mat.alpha`, rock at 1500 K
    is 4 % lighter than `mat.rho0`. A side that drains more than the rock supplies pulls the pressure down without a
-   limit, and no message says so.
+   limit, and no message says so until an element has lost all its pores (exit 50).
 7. **Choose the start.** `ic.porosity_option = 1` adds a Gaussian blob to the porosity, set by the keys
    `ic.porosity_blob_*`. With `ic.pore_pressure_option = 3` the fluid starts at the pressure of the rock, with 0, the
    default, at a hydrostatic one. The rock then squeezes it, and a soft fluid loses volume: in the example 4 % in
@@ -75,7 +78,9 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
    - *The scaled mass of the solid.* By default `control.characteristic_speed` is 0, which stands for the speed of the
      fastest boundary. If no boundary moves, set it, or the solid hardly moves and no wave rises. Its elastic waves run
      at `characteristic_speed * inertial_scaling` and must cross the model much faster than the porosity changes: in the
-     example in 0.8 kyr, while the blob takes about 14 kyr for one compaction length. Three times faster waves take
+     example in 0.8 kyr, while the blob takes about 14 kyr for one compaction length. This is the speed of rock and
+     fluid together. The rock alone is slower, by `sqrt(K/(K + fluid_bulk_modulus/porosity))` for its bulk modulus `K`:
+     0.91 times in the example, but 0.43 times with 1 % of a fluid as stiff as water. Three times faster waves take
      three times the steps and give the same rise. With ten times slower ones the solid lags, and the blob rises 1.3 km
      in place of 2.0 km.
    - *The Maxwell time.* The limit is half of `mat.min_viscosity` over the shear modulus, whatever the viscosity of the
@@ -94,9 +99,9 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
 - `sim.has_derived_fields = yes` with `sim.derived_fields = [darcy-flux]` adds `darcy flux`, the flux of the fluid
   through the solid in m/s.
 - `liquid balance` holds nine numbers: what the volume of the fluid has gained since the start, in m³ (m² in 2D). In
-  this order: through the sides x0, x1, y0, y1, z0 and z1, as the fluid expands, in the pores of deposits, and in the
-  rock that crosses a boundary when a remesh, or each step, puts it back. The sum is the change of porosity times
-  volume over all elements.
+  this order: through the sides x0, x1, y0, y1, z0 and z1, as the fluid expands, in the pores that the surface
+  processes add or remove, and in the rock that crosses a boundary when a remesh, or each step, puts it back. The sum
+  is the change of porosity times volume over all elements.
 
 This gives the pressure of the fluid above that of rock and fluid together, which opens the pores. `Dynearthsol.py` is
 in the root of the repository; from another folder, put that root in `PYTHONPATH`.
@@ -118,15 +123,17 @@ overpressure = fluid - ((1 - porosity) * solid + porosity * fluid)
 | Compaction flow does not support ... (exit 11) | The message gives the reason. |
 | The frame holds no fluid pressure, or is of a run with compaction flow (exit 22) | A restart (`sim.is_restarting`) can switch compaction flow neither on nor off. |
 
-The run checks the lag at each regular frame, and warns when two in a row fail. So write at least two frames. At the
-start it can warn only because the solid has not settled: the example, with a frame every 0.5 kyr, warns until 3.8 kyr.
-With `control.use_global_velocity_scaling` or without gravity it does not check.
+The run checks the lag at each regular frame, and warns when two in a row fail. The start and a last frame off the
+schedule do not count, so let the output interval be at most a third of the run. At the start it can warn only because
+the solid has not settled: the example, with a frame every 0.5 kyr, warns until 3.8 kyr. With
+`control.use_global_velocity_scaling` or without gravity it does not check.
 
 ## What it does not do
 
 - No plasticity, no melting, no heat carried by the fluid, and no shear heating. Melt does not weaken the rock.
 - No MPI, no pseudo-transient mechanics (`control.has_PT`), no permeability that depends on the direction, and
-  no compressible grains. A build with `openacc=1` runs it on one GPU.
+  no compressible grains. The help text of `control.porosity_evolution_option` names all that is refused. A build with
+  `openacc=1` runs it on one GPU.
 - Heat is stored and conducted as in rock without pores.
 - Phase changes (`mat.phase_change_option`) are accepted, but not tested.
 - **Where rock with many pores meets a tight rock, do not trust single elements.** They exchange some volume of the
