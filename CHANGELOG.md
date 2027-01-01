@@ -176,7 +176,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   own number of MPI ranks. The result does not depend on the number of DES
   ranks, and with one GoSPL rank it is that of the serial build. Each frame
   also keeps GoSPL's state, in a folder beside it, so a restart continues
-  exactly on the same number of GoSPL ranks ([#158]).
+  exactly on the same number of GoSPL ranks ([#287]).
 - MPI interior-node/halo overlap for thermal, force and mass assembly. Mesh
   checks collect geometry only, and inactive serpentinization/monitor paths
   avoid unused collections. Per-rank operation and
@@ -925,7 +925,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   change ([#235]).
 - GoSPL counts time in the same year as the rest of DES, 365.2422 days; it was
   365 days. The coupling interval that GoSPL gets, and the velocities in m/yr,
-  change by 0.07 %, and results of coupled runs with them ([#158]).
+  change by 0.07 %, and results of coupled runs with them ([#287]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same
@@ -1684,7 +1684,6 @@ the [`v1.0.0`](https://github.com/GeoFLAC/DynEarthSol/releases/tag/v1.0.0) tag.
 [#150]: https://github.com/GeoFLAC/DynEarthSol/pull/150
 [#152]: https://github.com/GeoFLAC/DynEarthSol/pull/152
 [#153]: https://github.com/GeoFLAC/DynEarthSol/pull/153
-[#158]: https://github.com/GeoFLAC/DynEarthSol/issues/158
 [#160]: https://github.com/GeoFLAC/DynEarthSol/pull/160
 [#161]: https://github.com/GeoFLAC/DynEarthSol/pull/161
 [#163]: https://github.com/GeoFLAC/DynEarthSol/pull/163
