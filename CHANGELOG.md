@@ -17,6 +17,11 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Compaction flow (`control.porosity_evolution_option = 3`, off by default)
+  moves a fluid such as melt through the pores of `elastic` or `maxwell` rock
+  that compacts, in 2D and 3D. The `stress` in its frames is that of the solid
+  alone. `doc/compaction-flow.md` is its guide and
+  `examples/compaction-flow-2d.cfg` its example ([#266]).
 - `compare.py --all` and `make cmp FRAME=--all` in `benchmarks-cores/` compare
   every number of every output file of two runs, and any difference is a
   failure. `doc/cpu-gpu-comparison.md` shows how to compare a CPU and a GPU
