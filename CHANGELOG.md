@@ -17,6 +17,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- A plane of weakness for slate, shale and other foliated rock
+  (`mat.weak_plane_mattypes`): besides the Mohr-Coulomb strength of the rock,
+  the plane normal to `mat.ti_axis` slips and opens at its own cohesion,
+  friction angle and tensile strength, which soften with the plastic strain
+  (Jaeger, 1960). `tests/functional/check_weak_plane.py` checks its strength
+  against Jaeger's curve.
 - `compare.py --all` and `make cmp FRAME=--all` in `benchmarks-cores/` compare
   every number of every output file of two runs, and any difference is a
   failure. `doc/cpu-gpu-comparison.md` shows how to compare a CPU and a GPU

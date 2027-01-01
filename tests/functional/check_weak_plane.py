@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Check the plane of weakness (mat.weak_plane_mattypes) against the strength of Jaeger (1960).
+
+Tension is positive in DES; the formulas here use compression positive. The plane dips at beta
+from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
+
+1. A material point (weak_plane_driver.cxx, with the return of weak_plane.hpp) under unconfined
+   plane-strain compression along x reaches 2 c_w / ((1 - tan(phi_w) cot(theta)) sin(2 theta))
+   where the plane slips (theta > phi_w), with or without dilation, and opens at
+   weak_plane_max_tension when stretched along its normal.
+2. DES shortens a box without gravity along x, between free-slip walls, with a free top. Where the
+   plane cannot slip (beta 0 and 90) the load is the strength of the rock,
+   2 c sqrt((1 + sin phi) / (1 - sin phi)). Where it slips, the load falls below 70 % of that. The
+   walls keep the box from shearing as the point does, so its stress is not uniform and its mean
+   is not the point's strength (0.96 to 1.4 of it here); item 1 checks that strength. The return
+   leaves each element on the plane's surface; the pressure of the mixed stress
+   (control.is_using_mixed_stress) moves it off by up to 1 % of the load (0.00005 MPa without it).
+3. A box stretched along the normal of a vertical plane opens at weak_plane_max_tension.
+4. A plane in one material of two leaves the other intact.
+5. Bad input stops with exit 11.
+"""
+import argparse
+import os
+from pathlib import Path
+import shlex
+import subprocess
+
+import h5py
+import numpy as np
+
+COHESION, FRICTION = 20e6, 30            # of the rock
+PLANE_COHESION, PLANE_FRICTION = 5e6, 20
+PLANE_TENSION = 2e6
+LENGTH, HEIGHT, WIDTH = 10e3, 5e3, 4e3
+SPEED = 1e-9
+CFG = """[sim]
+modelname = wp
+max_steps = {steps}
+output_step_interval = {steps}
+has_output_during_remeshing = no
+is_outputting_averaged_fields = no
+[mesh]
+meshing_option = 1
+xlength = {length}
+ylength = {width}
+zlength = {height}
+resolution = {resolution}
+min_quality = 0.01
+quality_check_step_interval = 1000000
+[control]
+surface_process_option = 0
+gravity = 0
+inertial_scaling = 1e5
+[bc]
+vbc_x0 = 1
+vbc_val_x0 = {push}
+vbc_x1 = 1
+vbc_val_x1 = 0
+vbc_y0 = 1
+vbc_y1 = 1
+vbc_z0 = 1
+vbc_val_z0 = 0
+has_winkler_foundation = no
+has_water_loading = no
+surface_temperature = 273
+mantle_temperature = 273
+[ic]
+weakzone_option = 0
+{layers}
+[mat]
+rheology_type = elasto-plastic
+is_plane_strain = yes
+num_materials = {nmat}
+rho0 = [2700]
+alpha = [0]
+bulk_modulus = [50e9]
+shear_modulus = [30e9]
+pls0 = [0]
+pls1 = [0.1]
+cohesion0 = [{cohesion}]
+cohesion1 = [{cohesion}]
+friction_angle0 = [{friction}]
+friction_angle1 = [{friction}]
+dilation_angle0 = [0]
+dilation_angle1 = [0]
+max_tension = 1e9
+ti_axis = [{nx}, 0, {nz}]
+weak_plane_mattypes = [{planes}]
+weak_plane_cohesion0 = [{plane_cohesion}]
+weak_plane_cohesion1 = [{plane_cohesion}]
+weak_plane_friction_angle0 = [{plane_friction}]
+weak_plane_friction_angle1 = [{plane_friction}]
+weak_plane_max_tension = [{plane_tension}]
+{extra}
+"""
+
+
+def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, layers='', extra='', replace=(),
+        check=True, stress=False):
+    """Run the box with the plane at beta degrees from x; return the volume means of sigma_xx and sigma_zz."""
+    folder.mkdir(parents=True, exist_ok=True)
+    resolution = 1e3 if exe.name.endswith('2d') else 1.25e3
+    steps = int(shortening * LENGTH / SPEED / (resolution / (2 * 1e5 * SPEED)))
+    b = np.radians(beta)
+    text = CFG.format(steps=steps, length=LENGTH, width=WIDTH, height=HEIGHT, resolution=resolution, push=push,
+                      nmat=nmat, layers=layers, cohesion=COHESION, friction=FRICTION,
+                      nx=-np.sin(b), nz=np.cos(b), planes=planes, plane_cohesion=PLANE_COHESION,
+                      plane_friction=PLANE_FRICTION, plane_tension=PLANE_TENSION, extra=extra)
+    for old, new in replace:
+        assert old in text, old
+        text = text.replace(old, new)
+    (folder/'wp.cfg').write_text(text)
+    # One thread: the meshes are small, and the tests of run_tests.py run side by side.
+    done = subprocess.run([str(exe), 'wp.cfg'], cwd=folder, capture_output=True, text=True,
+                          env=dict(os.environ, OMP_NUM_THREADS='1'))
+    (folder/'wp.log').write_text(done.stdout + done.stderr)
+    if not check:
+        return done.returncode
+    assert done.returncode == 0, folder/'wp.log'
+    with h5py.File(max(folder.glob('wp.save.*.vtkhdf')), 'r') as f:
+        x, conn, s = f['coordinate'][:], f['connectivity'][:], f['stress'][:]
+        material = f['material'][:] if 'material' in f else None
+    corners = x[conn]
+    if x.shape[1] == 2:
+        a, b = corners[:, 1]-corners[:, 0], corners[:, 2]-corners[:, 0]
+        volume = 0.5*np.abs(a[:, 0]*b[:, 1] - a[:, 1]*b[:, 0])
+        sxx, szz = s[:, 0], s[:, 1]
+    else:
+        volume = np.abs(np.einsum('ij,ij->i', corners[:, 1]-corners[:, 0],
+                                  np.cross(corners[:, 2]-corners[:, 0], corners[:, 3]-corners[:, 0])))/6
+        sxx, szz = s[:, 0], s[:, 2]
+    if stress:
+        return np.average(sxx, weights=volume), np.average(szz, weights=volume), s
+    return np.average(sxx, weights=volume), np.average(szz, weights=volume), sxx, volume, corners.mean(axis=1)
+
+
+def jaeger(beta):
+    """Unconfined strength (compression positive) with the plane dipping beta degrees from sigma_1.
+    Jaeger's angle is that of the plane's normal, theta = 90 - beta; the plane slips where theta > phi_w."""
+    rock = 2*COHESION*np.sqrt((1+np.sin(np.radians(FRICTION)))/(1-np.sin(np.radians(FRICTION))))
+    theta = 90 - beta
+    if theta <= PLANE_FRICTION or theta >= 90:
+        return rock
+    q, t = np.radians(theta), np.tan(np.radians(PLANE_FRICTION))
+    return min(rock, 2*PLANE_COHESION/((1 - t/np.tan(q))*np.sin(2*q)))
+
+
+def driver(output):
+    exe = output/'weak_plane_driver'
+    output.mkdir(parents=True, exist_ok=True)
+    root = Path(__file__).resolve().parents[2]
+    subprocess.run([*shlex.split(os.environ.get('CXX', 'g++')), '-std=c++17', '-O2', '-I'+str(root),
+                    str(Path(__file__).with_name('weak_plane_driver.cxx')), '-o', str(exe)], check=True)
+    return exe
+
+
+def point(exe, beta, strain, dilation=0):
+    arguments = [beta, PLANE_COHESION, PLANE_FRICTION, dilation, PLANE_TENSION, 50e9, 30e9, strain, 400]
+    return float(subprocess.run([str(exe), *map(str, arguments)], capture_output=True, text=True,
+                                check=True).stdout)
+
+
+def plane_excess(s, beta, three_d):
+    """Largest f_s and f_t over the elements, in Pa."""
+    b = np.radians(beta)
+    n = np.array([-np.sin(b), 0, np.cos(b)])
+    if three_d:
+        full = np.stack([np.stack([s[:, 0], s[:, 3], s[:, 4]], -1), np.stack([s[:, 3], s[:, 1], s[:, 5]], -1),
+                         np.stack([s[:, 4], s[:, 5], s[:, 2]], -1)], 1)
+    else:
+        zero = np.zeros(len(s))
+        full = np.stack([np.stack([s[:, 0], zero, s[:, 2]], -1), np.stack([zero, zero, zero], -1),
+                         np.stack([s[:, 2], zero, s[:, 1]], -1)], 1)
+    traction = full @ n
+    sn = traction @ n
+    tau = np.linalg.norm(traction - sn[:, None]*n, axis=1)
+    return (tau + sn*np.tan(np.radians(PLANE_FRICTION)) - PLANE_COHESION).max(), (sn - PLANE_TENSION).max()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('exe', type=Path)
+    parser.add_argument('output', type=Path)
+    args = parser.parse_args()
+    exe, out = args.exe.resolve(), args.output.resolve()
+    three_d = exe.name.endswith('3d')
+
+    if not three_d:
+        point_exe = driver(out/'point')
+        print('material point: beta  strength/exact')
+        for beta in (15, 30, 45, 60):
+            for dilation in (0, 10):
+                strength = -point(point_exe, beta, -0.004, dilation)
+                print(f'  {beta:4d} (dilation {dilation:2d})  {strength/jaeger(beta):.9f}')
+                assert abs(strength/jaeger(beta) - 1) < 1e-6, (beta, strength)
+        assert point(point_exe, 80, -0.004) < -5*jaeger(45)          # theta below phi_w: no slip
+        tension = point(point_exe, 90, 0.001)
+        print(f'  opening: {tension/PLANE_TENSION:.9f} of weak_plane_max_tension')
+        assert abs(tension/PLANE_TENSION - 1) < 1e-9
+
+    rock = jaeger(0)
+    print('DES: beta  load/rock  load/plane  largest f_s (MPa)')
+    for beta in (0, 15, 30, 45, 60, 90):
+        sxx, szz, s_all, *_ = run(exe, out/f'beta{beta}', beta, stress=True)
+        shear, _ = plane_excess(s_all, beta, three_d)
+        print(f'  {beta:4d}  {-sxx/rock:.4f}  {-sxx/jaeger(beta):.4f}  {shear/1e6:.4f}', flush=True)
+        assert shear < 1e-2*-sxx, (beta, shear)
+        if beta in (0, 90):
+            assert abs(-sxx/rock - 1) < 0.01, (beta, -sxx, rock)
+        else:
+            assert -sxx < 0.7*rock, (beta, -sxx)
+
+    sxx, *_ = run(exe, out/'tension', 90, push=-SPEED)     # normal along x, pulled
+    print(f'tension: {sxx/PLANE_TENSION:.4f} of weak_plane_max_tension')
+    assert abs(sxx/PLANE_TENSION - 1) < 0.01, sxx
+
+    # Two layers, the plane only in the upper one: the lower keeps the rock's strength.
+    _, _, sxx, volume, centre = run(exe, out/'layers', 45, planes='1', nmat=2,
+                                    layers='mattype_option = 1\nnum_mattype_layers = 2\nlayer_mattypes = [1, 0]\n'
+                                           'mattype_layer_depths = [0.5]')
+    upper, lower = centre[:, -1] > -0.4*HEIGHT, centre[:, -1] < -0.6*HEIGHT
+    print(f'layers: upper {-np.average(sxx[upper], weights=volume[upper])/1e6:.1f} MPa, '
+          f'lower {-np.average(sxx[lower], weights=volume[lower])/1e6:.1f} MPa')
+    assert -np.average(sxx[upper], weights=volume[upper]) < 0.5*rock
+    assert -np.average(sxx[lower], weights=volume[lower]) > 0.9*rock
+
+    for name, extra, replace in (
+            ('rate-and-state rheology', '', (('rheology_type = elasto-plastic', 'rheology_type = elasto-plastic-rsf'),)),
+            ('dilation above friction', 'weak_plane_dilation_angle0 = [30]', ()),
+            ('tension above the apex', '', ((f'weak_plane_max_tension = [{PLANE_TENSION}]', 'weak_plane_max_tension = [1e8]'),))):
+        code = run(exe, out/name.replace(' ', '-'), 45, shortening=0, extra=extra, replace=replace, check=False)
+        assert code == 11, (name, code, (out/name.replace(' ', '-')/'wp.log').read_text()[-300:])
+    code = run(exe, out/'unknown-material', 45, planes='3', shortening=0, check=False)
+    assert code == 11, code
+    print('bad input stops with exit 11')
+
+
+if __name__ == '__main__':
+    main()

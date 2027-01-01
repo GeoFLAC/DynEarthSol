@@ -1674,6 +1674,32 @@ static void declare_parameters(opt::Registry &cfg,
         ("mat.dilation_angle1", opt::list()->default_value("[0]"),
          "Dilation angle after weakening (degrees). For evolving pores, nonnegative softening "
          "sets the opening capacity. Compaction can restore the ability to dilate.")
+        ("mat.weak_plane_mattypes", opt::list(),
+         "Materials with a plane of weakness '[m0, m1, ...]', as in slate or shale: besides the Mohr-Coulomb "
+         "strength of the rock, the plane normal to mat.ti_axis slips where its shear traction reaches "
+         "weak_plane_cohesion - normal stress * tan(weak_plane_friction_angle) (tension positive), and opens where "
+         "its normal stress reaches weak_plane_max_tension (Jaeger, 1960). Its strength softens over the material's "
+         "pls0 to pls1, and its slip adds to the plastic strain. Needs rheology_type elasto-plastic or "
+         "elasto-visco-plastic, isotropic elasticity and viscosity, and a CPU build without MPI. An element takes the "
+         "plane of its dominant material.")
+        ("mat.weak_plane_cohesion0", opt::list(),
+         "Cohesion of the plane of weakness when weakening starts (in Pa), one value for all materials of "
+         "mat.weak_plane_mattypes or one for each")
+        ("mat.weak_plane_cohesion1", opt::list(),
+         "Cohesion of the plane of weakness when weakening saturates (in Pa), as weak_plane_cohesion0")
+        ("mat.weak_plane_friction_angle0", opt::list(),
+         "Friction angle of the plane of weakness when weakening starts (in degree), as weak_plane_cohesion0")
+        ("mat.weak_plane_friction_angle1", opt::list(),
+         "Friction angle of the plane of weakness when weakening saturates (in degree), as weak_plane_cohesion0")
+        ("mat.weak_plane_dilation_angle0", opt::list()->default_value("[0]"),
+         "Dilation angle of slip on the plane of weakness when weakening starts (in degree), at most its "
+         "friction angle, as weak_plane_cohesion0")
+        ("mat.weak_plane_dilation_angle1", opt::list()->default_value("[0]"),
+         "Dilation angle of slip on the plane of weakness when weakening saturates (in degree), as "
+         "weak_plane_dilation_angle0")
+        ("mat.weak_plane_max_tension", opt::list(),
+         "Tensile strength of the plane of weakness (in Pa), at most its cohesion / tan(friction angle), as "
+         "weak_plane_cohesion0")
         ("mat.critical_porosity", opt::list(),
          "Alias for mat.critical_state_porosity.")
         ("mat.critical_state_porosity", opt::list()->default_value("[0]"),
@@ -2469,15 +2495,86 @@ static void read_transport_shapes(const opt::Registry &vm, const char *ti_key, c
 #endif
 }
 
+// The plane of weakness of mat.weak_plane_mattypes: see its help. Reads after the plastic
+// parameters and read_anisotropy(), which gives the plane's normal.
+static void read_weak_plane(const opt::Registry &vm, Param &p)
+{
+    Mat &mat = p.mat;
+    const char *keys[] = {"mat.weak_plane_cohesion0", "mat.weak_plane_cohesion1", "mat.weak_plane_friction_angle0",
+                          "mat.weak_plane_friction_angle1", "mat.weak_plane_max_tension"};
+    if (!vm.count("mat.weak_plane_mattypes")) {
+        for (const char *key : keys)
+            if (vm.count(key)) die_error(EXIT_CONFIG_VALUE, key, " needs mat.weak_plane_mattypes.");
+        for (const char *key : {"mat.weak_plane_dilation_angle0", "mat.weak_plane_dilation_angle1"})
+            if (!vm.defaulted(key)) die_error(EXIT_CONFIG_VALUE, key, " needs mat.weak_plane_mattypes.");
+        return;
+    }
+    // The list has as many entries as it reads without an error, at most one per material.
+    int_vec listed;
+    int count = 0;
+    for (int n = 1; n <= mat.nmat && !count; ++n)
+        if (read_numbers(vm.str("mat.weak_plane_mattypes"), listed, n) == 0) count = n;
+    if (!count) die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes must list 1 to mat.num_materials materials.");
+    listed.resize(count);
+    mat.has_weak_plane.assign(mat.nmat, 0);
+    for (int m : listed) {
+        if (m < 0 || m >= mat.nmat) die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes lists a material that does not exist.");
+        if (mat.has_weak_plane[m]) die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes lists a material twice.");
+        mat.has_weak_plane[m] = 1;
+    }
+#if defined(ACC) || defined(USEMPI)
+    die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires a CPU executable without MPI.");
+#endif
+    if ((mat.rheol_type != MatProps::rh_ep && mat.rheol_type != MatProps::rh_evp) || mat.duvaut_lions)
+        die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires rheology_type elasto-plastic or elasto-visco-plastic.");
+    if (vm.count("mat.ti_stiffness") || vm.count("mat.ti_viscosity_ratios"))
+        die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes requires isotropic elasticity and viscosity: TI rheology "
+                               "does not yield.");
+    if (p.control.has_hydraulic_diffusion)
+        die(EXIT_CONFIG_VALUE, "mat.weak_plane_mattypes does not work with control.has_hydraulic_diffusion yet.");
+
+    double_vec *values[] = {&mat.weak_plane_cohesion0, &mat.weak_plane_cohesion1, &mat.weak_plane_friction_angle0,
+                            &mat.weak_plane_friction_angle1, &mat.weak_plane_max_tension,
+                            &mat.weak_plane_dilation_angle0, &mat.weak_plane_dilation_angle1};
+    const char *names[] = {keys[0], keys[1], keys[2], keys[3], keys[4],
+                           "mat.weak_plane_dilation_angle0", "mat.weak_plane_dilation_angle1"};
+    for (int k = 0; k < 7; ++k) {
+        double_vec given;
+        get_numbers(vm, names[k], given, count, "the number of mat.weak_plane_mattypes", true);
+        values[k]->assign(mat.nmat, 0);
+        for (int i = 0; i < count; ++i) {
+            if (!std::isfinite(given[i])) die_error(EXIT_CONFIG_VALUE, names[k], " must be finite.");
+            (*values[k])[listed[i]] = given[i];
+        }
+    }
+    for (int m : listed)
+        for (int end = 0; end < 2; ++end) {
+            const double cohesion = end ? mat.weak_plane_cohesion1[m] : mat.weak_plane_cohesion0[m];
+            const double friction = end ? mat.weak_plane_friction_angle1[m] : mat.weak_plane_friction_angle0[m];
+            const double dilation = end ? mat.weak_plane_dilation_angle1[m] : mat.weak_plane_dilation_angle0[m];
+            if (cohesion < 0) die(EXIT_CONFIG_VALUE, "mat.weak_plane_cohesion0 and 1 must be >= 0.");
+            if (!(friction >= 0 && friction < 90))
+                die(EXIT_CONFIG_VALUE, "mat.weak_plane_friction_angle0 and 1 must be >= 0 and below 90 degrees.");
+            if (!(dilation >= 0 && dilation <= friction))
+                die(EXIT_CONFIG_VALUE, "mat.weak_plane_dilation_angle0 and 1 must be >= 0 and at most the friction angle.");
+            const double tension = mat.weak_plane_max_tension[m];
+            if (tension < 0 || (friction > 0 && tension > cohesion / std::tan(friction * DEG2RAD) * (1 + 1e-12)))
+                die(EXIT_CONFIG_VALUE, "mat.weak_plane_max_tension must be >= 0 and at most weak_plane_cohesion / "
+                                       "tan(weak_plane_friction_angle), at the start and the end of weakening.");
+        }
+}
+
+
 static void read_anisotropy(const opt::Registry &vm, Param &p)
 {
     Mat &mat = p.mat;
     const bool elasticity = vm.count("mat.ti_stiffness") != 0;
     const bool viscosity = vm.count("mat.ti_viscosity_ratios") != 0;
     const bool uses_axis = elasticity || viscosity || vm.count("mat.ti_permeability_ratios") ||
-                           vm.count("mat.ti_conductivity_ratios");
+                           vm.count("mat.ti_conductivity_ratios") || vm.count("mat.weak_plane_mattypes");
     if (vm.count("mat.ti_axis") && !uses_axis)
-        die(EXIT_CONFIG_VALUE, "mat.ti_axis requires TI stiffness, viscosity, permeability or conductivity ratios.");
+        die(EXIT_CONFIG_VALUE, "mat.ti_axis requires TI stiffness, viscosity, permeability or conductivity ratios, "
+                               "or mat.weak_plane_mattypes.");
     if (uses_axis) {
         double_vec a;
         if (vm.count("mat.ti_axis"))
@@ -4347,6 +4444,7 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.friction_angle1", p.mat.friction_angle1, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dilation_angle0", p.mat.dilation_angle0, p.mat.nmat, nmat_key, true);
         get_numbers(vm, "mat.dilation_angle1", p.mat.dilation_angle1, p.mat.nmat, nmat_key, true);
+        read_weak_plane(vm, p);
 
         get_numbers(vm, "mat.duvaut_lions_time", p.mat.duvaut_lions_time, p.mat.nmat, nmat_key, true);
         for (double tau : p.mat.duvaut_lions_time)

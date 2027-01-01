@@ -16,6 +16,7 @@
 #include "hydraulics.hpp"
 #include "rheology.hpp"
 #include "utils.hpp"
+#include "weak_plane.hpp"
 
 #ifdef THREED
 // Relative margin for the 3D yield screen, scaled by |p0| + anphi*|p2| + |amc|.
@@ -743,6 +744,47 @@ static double plastic_increment(const double plastic[3], bool plane_strain)
     for (int k = 0; k < NDIMS; ++k) squared += (plastic[k]-mean)*(plastic[k]-mean);
     return std::sqrt(0.5*squared);
 }
+
+#ifndef ACC
+// The plane of weakness of element e: that of its dominant material, softened over the
+// material's pls0 to pls1 as the rock's strength is (mat.weak_plane_mattypes).
+static bool weak_plane_of(const Param& param, const Variables& var, int e, double pls, WeakPlane& plane)
+{
+    const Mat& mat = param.mat;
+    const int m = dominant_material(var, e);
+    if (!mat.has_weak_plane[m]) return false;
+    const double span = mat.pls1[m] - mat.pls0[m];
+    const double t = span > 0 ? std::min(1., std::max(0., (pls - mat.pls0[m]) / span)) : (pls >= mat.pls1[m]);
+    const auto soften = [t](double start, double end) { return start + t * (end - start); };
+    for (int d = 0; d < FULL_NDIMS; ++d) plane.normal[d] = mat.ti_axes[m][d];
+    plane.cohesion = soften(mat.weak_plane_cohesion0[m], mat.weak_plane_cohesion1[m]);
+    plane.tan_friction = std::tan(soften(mat.weak_plane_friction_angle0[m], mat.weak_plane_friction_angle1[m]) * DEG2RAD);
+    plane.tan_dilation = std::tan(soften(mat.weak_plane_dilation_angle0[m], mat.weak_plane_dilation_angle1[m]) * DEG2RAD);
+    // The cut-off stays below the apex as the plane weakens.
+    plane.tension = plane.tan_friction > 0 ? std::min(mat.weak_plane_max_tension[m], plane.cohesion / plane.tan_friction)
+                                           : mat.weak_plane_max_tension[m];
+    return true;
+}
+
+// weak_plane_return() on the stress of an element, whose 2D plane lies in the x-z plane.
+// Returns the increment of plastic strain, measured as plastic_increment() does.
+template <typename T>
+static double weak_plane_slip(const WeakPlane& plane, double bulkm, double shearm, T s, double& syy,
+                              bool plane_strain)
+{
+    double full[FULL_NDIMS][FULL_NDIMS], plastic[3];
+    full_tensor(s, syy, full);
+    if (!weak_plane_return(plane, bulkm, shearm, full, plastic)) return 0;
+#ifdef THREED
+    s[0] = full[0][0]; s[1] = full[1][1]; s[2] = full[2][2];
+    s[3] = full[0][1]; s[4] = full[0][2]; s[5] = full[1][2];
+#else
+    s[0] = full[0][0]; s[1] = full[2][2]; s[2] = full[0][2];
+    if (plane_strain) syy = full[1][1];
+#endif
+    return plastic_increment(plastic, plane_strain);
+}
+#endif
 
 // Approximate saturated plastic dissipation by midpoint stress work plus
 // pressure work on plastic pore volume (Coussy, 2004, Ch. 8). Recover the
@@ -2912,6 +2954,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         ? var.slip_step_increment : 0.0;
 #ifndef ACC
     const bool uses_ti = !param.mat.ti_stiffness.empty() || !param.mat.ti_viscosity_ratios.empty();
+    const bool has_weak_planes = !param.mat.has_weak_plane.empty();
 #endif
 
     // Count, lowest element*reject_reason_count+reason, and the set of reasons.
@@ -2925,7 +2968,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         strain_rate, dyn_fric_coeff, state_variable) \
         firstprivate(has_hydraulic_diffusion, needs_slip_rate, initial_equilibrium, \
                      needs_projected_velocity, start_angles, strain_dt, slip_fraction, shear_heating, uses_ti, \
-                     duvaut_lions) \
+                     has_weak_planes, duvaut_lions) \
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
 #endif
@@ -3275,6 +3318,17 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
 //            std::exit(1);
             break;
         }
+#ifndef ACC
+        // The plane of weakness limits the stress of the rock, whichever branch gave it.
+        if (has_weak_planes) {
+            WeakPlane plane;
+            if (weak_plane_of(param, var, e, plstrain[e], plane)) {
+                const double slip = weak_plane_slip(plane, bulkm, shearm, s, syy, plane_strain);
+                plstrain[e] += slip;
+                delta_plstrain[e] += slip;
+            }
+        }
+#endif
         const bool yielded = delta_plstrain[e] > 0;
         if (yielded && (plastic_pore_coefficient != 0 || var.plastic_volume_strain_increment)) {
             const int dim = plane_strain ? 3 : NDIMS;

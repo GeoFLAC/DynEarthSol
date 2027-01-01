@@ -684,6 +684,14 @@ struct Mat {
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1;
+    // Plane of weakness normal to ti_axes[m] (Jaeger, 1960) in the materials of
+    // mat.weak_plane_mattypes: has_weak_plane is empty without any, else one flag per
+    // material, and the weak_plane_* values are per material, read only where the flag is set.
+    std::vector<char> has_weak_plane;
+    double_vec weak_plane_cohesion0, weak_plane_cohesion1;
+    double_vec weak_plane_friction_angle0, weak_plane_friction_angle1;
+    double_vec weak_plane_dilation_angle0, weak_plane_dilation_angle1;
+    double_vec weak_plane_max_tension;
     double_vec critical_state_porosity; // end of shear dilation, resolved per material
     // Duvaut-Lions regularization of the plastic return: set by the *-duvautlions
     // rheology types, with the per-material relaxation time in seconds.
