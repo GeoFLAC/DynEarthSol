@@ -100,7 +100,7 @@ def write_times(paths):
         try:
             times[path] = os.path.getmtime(path)
         except FileNotFoundError:
-            pass
+            pass    # never written, or the run has just renamed it
     return times
 
 
