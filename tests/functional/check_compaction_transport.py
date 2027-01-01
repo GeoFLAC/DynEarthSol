@@ -15,8 +15,11 @@
    box that thins above a foundation: each remesh moves its base back down and fills the new space.
 5. Two rocks of other stiffness and permeability, through remeshes: an element with both conducts as the harmonic
    mean of their laws, the balance and the solid volume of each rock must hold, and a restart must give the same bytes.
-6. Rock without pores below rock with them, squeezed: only its own bulk modulus resists, and it gets no pores.
-7. A layer with pores above or below one without: where the permeability jumps, the pressure in the pores must stay
+6. A box in pure shear whose base goes back to its plane in each step (mesh.is_restoring_bottom_every_step), so
+   rock with its fluid enters there, or leaves. The porosity and the pressure of the fluid against that of the
+   reference stay uniform, and the balance must count the liquid of this rock. Through remeshes, and with four threads.
+7. Rock without pores below rock with them, squeezed: only its own bulk modulus resists, and it gets no pores.
+8. A layer with pores above or below one without: where the permeability jumps, the pressure in the pores must stay
    in the range that it starts with. The other layer does not feel its own, which may leave it.
 """
 import argparse
@@ -180,6 +183,49 @@ def check_refill(exe, out, ndims):
     assert gain > 5e-4 and error < 1e-12
 
 
+def check_restored_bottom(exe, out, ndims):
+    """A thinning or thickening box exchanges rock with the same pores through its base. Where the rock conducts, it
+    takes the flux that the lithostat drives, and its fluid stays on the lithostat. In tight rock that rises with a
+    soft fluid, the fluid keeps its pressure but for the share that Skempton's coefficient gives it of the fall of the
+    load."""
+    fed = [('bc', 'hbc_z1', 2), ('bc', 'hbc_z0', 3), ('bc', 'hbc_val_z0', -STEADY_FLUX)]
+    cases = {'enters': (1, POROSITY, RHO_FLUID, fed), 'leaves': (-1, POROSITY, RHO_FLUID, fed),
+             'tight': (1, 0.4, 100., [('mat', 'hydraulic_perm', '[0]'), ('mat', 'fluid_bulk_modulus', 2e8)])}
+    skempton = 1 / (1 + 5e10 * 0.4 / 2e8)
+    for name, threads in (*((name, 1) for name in cases), ('enters4', 4)):
+        sign, porosity, fluid, changes = cases[name.rstrip('4')]
+        run_des(exe, out, name, with_fluid(ndims, name, [
+            FLUID, *DARCY_FLUX, ('sim', 'max_steps', 16000), ('sim', 'output_step_interval', 8000),
+            ('sim', 'is_outputting_averaged_fields', 'no'), ('mesh', 'quality_check_step_interval', 4000),
+            ('mesh', 'is_restoring_bottom_every_step', 'yes'), ('control', 'inertial_scaling', 1e4),
+            ('control', 'hydraulic_dt_multiplier', 1000), ('bc', 'vbc_val_x1', sign * 1e-9), ('bc', 'vbc_z0', 0),
+            ('bc', 'has_winkler_foundation', 'yes'), ('ic', 'porosity_option', 0),
+            ('ic', 'porosity_by_mattype', f'[{porosity}]'), ('mat', 'fluid_rho0', fluid),
+            ('mat', 'compaction_viscosity_ratio', '[1e5]'), ('mat', 'min_viscosity', 1e19),
+            ('mat', 'max_viscosity', 1e19), *changes]), threads=threads)
+    for name, (sign, porosity, fluid, _) in cases.items():
+        frames = sorted(int(path.name.split('.')[2]) for path in out.glob(f'{name}.save.*.vtkhdf'))
+        first, last = (State(out, name, frame) for frame in (frames[0], frames[-1]))
+        grown = last.volume.sum() / first.volume.sum() - 1
+        rock = last.balance[8] / (first.porosity * first.volume).sum()
+        weight = ((1 - porosity) * RHO_SOLID + porosity * fluid) * GRAVITY
+        kept = (1 - skempton) * grown * last.depth if name == 'tight' else 0.
+        pressure = (last.pressure / weight - last.depth - kept) / SIZE[2]
+        print(f'restored base, {name}: the box grows by {grown:.4f}, the rock at the base brings {rock:.4f} of the '
+              f'liquid; porosity off by {np.abs(last.porosity / porosity - 1).max():.2g}, pressure by '
+              f'{np.abs(pressure).max():.2g} of the lithostat; open {liquid_error(first, last):.2g}')
+        assert len(frames) > 3, 'The run did not remesh'
+        assert sign * grown > 0.05 and abs(rock / grown - 1) < 0.005 and abs(liquid_error(first, last)) < 1e-12
+        # About twice what these meshes give, where the boxes still bob a little on the foundation. In tight rock a
+        # tenth of what the fluid keeps: the elements at the base average it.
+        assert np.abs(last.porosity / porosity - 1).max() < 0.006
+        assert np.abs(pressure).max() < (0.009 if name == 'tight' else 0.003)
+    for path in sorted(out.glob('enters.save.*.vtkhdf')):
+        frame = path.name.split('.')[2]
+        a, b = (fields(out / f'{name}.save.{frame}') for name in ('enters', 'enters4'))
+        assert not physical_differences(a, b), f'frame {frame} differs with four threads'
+
+
 def check_cells(exe, out, ndims):
     phi0, strain, speed = 0.1, 0.01, 1e-9
     end = strain * 4e3 / speed / YEAR
@@ -320,6 +366,7 @@ def main():
     check_cells(exe, out, args.ndims)
     check_budget(exe, out, args.ndims)
     check_refill(exe, out, args.ndims)
+    check_restored_bottom(exe, out, args.ndims)
     check_rock_without_pores(exe, out, args.ndims)
     check_two_rocks(exe, out, args.ndims)
     check_contrast(exe, out, args.ndims)

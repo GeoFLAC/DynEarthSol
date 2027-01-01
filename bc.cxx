@@ -2264,9 +2264,11 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
 // Element E, the I-th that touches the bottom, whose volume restore_bottom_nodes scaled by RDV. The
 // rock that left or entered was at the pressure of its depth, by the density that the Winkler
 // traction takes (apply_stress_bcs), so the pressure follows the depth of the centroid; the
-// deviatoric stress stays. The rock that entered is unstrained.
+// deviatoric stress stays. The rock that entered is unstrained. With compaction flow it has the porosity of
+// the element, and the fluid pressure takes the same change as that of the solid: the rock enters as compacted as
+// the element is.
 #pragma acc routine seq
-static inline void correct_bottom_rock(const Variables& var, int i, int e, double rdv, double gravity,
+static inline void correct_bottom_rock(const Variables& var, int i, int e, double rdv, double gravity, bool has_pores,
                                        bool plane_strain, tensor_t& stress, tensor_t& strain, double_vec& plstrain)
 {
     double rise = 0;    // of the centroid
@@ -2274,9 +2276,11 @@ static inline void correct_bottom_rock(const Variables& var, int i, int e, doubl
         const int n = (*var.connectivity)[e][k];
         if ((*var.bcflag)[n] & BOUNDZ0) rise += (*var.ntmp)[n] / NODES_PER_ELEM;
     }
-    const double pressure_drop = var.mat->rho(e) * gravity * rise;
+    const double density = has_pores ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+    const double pressure_drop = density * gravity * rise;
     for (int d = 0; d < NDIMS; ++d) stress[e][d] += pressure_drop;
     if (plane_strain) (*var.stressyy)[e] += pressure_drop;
+    if (var.fluid_pressure) (*var.fluid_pressure)[e] -= pressure_drop;
 
     const double kept = rdv > 1. ? 1. / rdv : 1.;   // share of the volume
     plstrain[e] *= kept;
@@ -2737,17 +2741,18 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     if (restore_bottom) {
         const int first = var.ntop_elems;
         const double gravity = param.control.gravity;
+        const bool has_pores = param.control.has_pore_fluid();
         const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, elems, volume, stress, strain, plstrain) \
-            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted) if(n - first >= min_threaded_loop)
+            firstprivate(first, n, gravity, has_pores, plane_strain) reduction(max:inverted) if(n - first >= min_threaded_loop)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted)
+            firstprivate(first, n, gravity, has_pores, plane_strain) reduction(max:inverted)
         for (int i = first; i < n; ++i) {
             const int e = elems[i];
             const double rdv = boundary_growth(var, e, volume, false);
-            correct_bottom_rock(var, i-first, e, rdv, gravity, plane_strain, stress, strain, plstrain);
+            correct_bottom_rock(var, i-first, e, rdv, gravity, has_pores, plane_strain, stress, strain, plstrain);
             if (is_inverted(var.coord->view_const((*var.connectivity)[e]))) inverted = std::max(inverted, e);
         }
     }

@@ -20,7 +20,7 @@ enum LiquidBalance {
     liquid_inflow,                          // through each side, from x0 to z1
     liquid_expansion = nbdrytypes_hydro,    // as the fluid pressure falls
     liquid_deposition,                      // in the pores that surface processes add or remove
-    liquid_remesh,                          // in the rock that a remesh adds or removes at a boundary that it moves
+    liquid_restoration,                     // in the rock that crosses a boundary as a remesh, or a step, puts it back
     nliquid_balance
 };
 
@@ -77,12 +77,16 @@ void warn_of_open_balance(const Param &param, const Variables &var, int &open_fr
 // The liquid volume of the model.
 double liquid_volume(const Variables &var);
 
-// The liquid volume of the top elements at element volumes VOLUME.
-double top_liquid_volume(const Variables &var, const double_vec &volume);
+struct BoundaryLiquid {
+    double top, bottom;
+};
+// The liquid volume of the elements at the top, and of those at a bottom that each step puts back, else 0, at element
+// volumes VOLUME.
+BoundaryLiquid boundary_liquid_volume(const Variables &var, const double_vec &volume);
 
-// After the mesh has moved: each element keeps its liquid volume. before: top_liquid_volume() before the
+// After the mesh has moved: each element keeps its liquid volume. before: boundary_liquid_volume() before the
 // surface processes.
-void keep_liquid_volume(const Variables &var, double before);
+void keep_liquid_volume(const Variables &var, const BoundaryLiquid &before);
 
 // The Darcy flux of each element at the present state, in m/s.
 void compaction_darcy_flux(const Param &param, const Variables &var, array_t &flux);

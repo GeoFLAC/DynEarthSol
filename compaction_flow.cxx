@@ -526,19 +526,26 @@ double liquid_volume(const Variables &var)
     return sum;
 }
 
-double top_liquid_volume(const Variables &var, const double_vec &volume)
+BoundaryLiquid boundary_liquid_volume(const Variables &var, const double_vec &volume)
 {
     #pragma acc wait
-    double sum = 0;
-    for (int e : *var.top_elems) sum += (*var.porosity)[e] * volume[e];
+    BoundaryLiquid sum = {};
+    for (int e : *var.top_elems) sum.top += (*var.porosity)[e] * volume[e];
+    for (int i = var.ntop_elems; i < var.nboundary_elems; ++i) {
+        const int e = (*var.boundary_elems)[i];
+        sum.bottom += (*var.porosity)[e] * volume[e];
+    }
     return sum;
 }
 
-void keep_liquid_volume(const Variables &var, double before)
+void keep_liquid_volume(const Variables &var, const BoundaryLiquid &before)
 {
     MARK_CALL(var);
-    // volume_old: what each element had before the move, scaled by its growth in the surface processes.
-    (*var.liquid_balance)[liquid_deposition] += top_liquid_volume(var, *var.volume_old) - before;
+    // volume_old: what each element had before the move, scaled by its growth in the surface processes and as the
+    // bottom was put back.
+    const BoundaryLiquid after = boundary_liquid_volume(var, *var.volume_old);
+    (*var.liquid_balance)[liquid_deposition] += after.top - before.top;
+    (*var.liquid_balance)[liquid_restoration] += after.bottom - before.bottom;
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var)
 #endif

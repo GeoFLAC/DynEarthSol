@@ -94,7 +94,7 @@ TESTS = [
         --set control.hydraulic_dt_multiplier=100''' + extra)
       for nd, cfg, extra in (
           ('2', '2d-ep-irregular.cfg', ''' --set sim.max_steps=20000 --set sim.output_step_interval=5000
-              --set mesh.quality_check_step_interval=10000'''),
+              --set mesh.quality_check_step_interval=10000 --set mesh.is_restoring_bottom_every_step=yes'''),
           ('3', '3d-evp-regular.cfg', ' --set mesh.quality_check_step_interval=200 --set mesh.resolution=10e3'))),
     # The temperature dome from each frame, including both sides of a remesh. The marker, converter
     # and reader checks do not depend on the dimension: they run in 2D.

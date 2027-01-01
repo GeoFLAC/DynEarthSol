@@ -56,7 +56,9 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
    rocks, take those that conduct: the length of a tight one is almost zero.
 5. **Fix the walls.** By default x0 and x1 pull the model apart, the base is free on a Winkler foundation, and in 3D y0
    and y1 are free. For a model at rest set `bc.vbc_val_x0 = 0`, `bc.vbc_val_x1 = 0`, `bc.vbc_z0 = 1` and
-   `bc.has_winkler_foundation = no`, in 3D also `bc.vbc_y0 = 1` and `bc.vbc_y1 = 1`.
+   `bc.has_winkler_foundation = no`, in 3D also `bc.vbc_y0 = 1` and `bc.vbc_y1 = 1`. If the walls move and the base
+   stays on the foundation, `mesh.is_restoring_bottom_every_step = yes` with `mesh.remeshing_option = 1` keeps the base
+   on its plane. The rock that enters there has the porosity of the elements at the base, and its fluid comes with it.
 6. **Open the sides to the fluid.** All are closed by default. `bc.hbc_z1 = 2` lets fluid leave through the top, against
    the pressure `bc.hbc_val_z1`, 0 by default, plus the weight of the water up to `control.surf_base_level`
    (`bc.has_water_loading`). None comes back. Type 3 prescribes an outward flux, so a negative value feeds the model.
@@ -93,8 +95,8 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
   through the solid in m/s.
 - `liquid balance` holds nine numbers: what the volume of the fluid has gained since the start, in m³ (m² in 2D). In
   this order: through the sides x0, x1, y0, y1, z0 and z1, as the fluid expands, in the pores of deposits, and in the
-  rock that remeshes add where they move a boundary back. The sum is the change of porosity times volume over all
-  elements.
+  rock that crosses a boundary when a remesh, or each step, puts it back. The sum is the change of porosity times
+  volume over all elements.
 
 This gives the pressure of the fluid above that of rock and fluid together, which opens the pores. `Dynearthsol.py` is
 in the root of the repository; from another folder, put that root in `PYTHONPATH`.
@@ -125,9 +127,6 @@ With `control.use_global_velocity_scaling` or without gravity it does not check.
 - No plasticity, no melting, no heat carried by the fluid, and no shear heating. Melt does not weaken the rock.
 - No MPI, no pseudo-transient mechanics (`control.has_PT`), no permeability that depends on the direction, and
   no compressible grains. A build with `openacc=1` runs it on one GPU.
-- No bottom that goes back to its plane in every step (`mesh.is_restoring_bottom_every_step`): the pores and the
-  fluid pressure of the rock that enters there are not defined. `mesh.remeshing_option = 1` puts the bottom back at
-  each remesh.
 - Heat is stored and conducted as in rock without pores.
 - Phase changes (`mat.phase_change_option`) are accepted, but not tested.
 - **Where rock with many pores meets a tight rock, do not trust single elements.** They exchange some volume of the

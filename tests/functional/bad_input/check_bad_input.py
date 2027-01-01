@@ -364,8 +364,6 @@ REJECTED += [
         ("resolution = 0.25", "resolution = 0.25\nremesh_bottom_material = 0", "mesh.remesh_bottom_material = -1"),
         ("rheology_type = elastic", "rheology_type = viscous", "another mat.rheology_type than viscous"),
         ("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = yes", "control.has_hydraulic_diffusion = no"),
-        ("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = no\nporosity_evolution_option = 3",
-         "another control.porosity_evolution_option than 3"),
     )]
 REJECTED.append(("mesh.is_restoring_bottom_every_step with one layer of elements",
                  bottom_restore(("resolution = 0.25", "resolution = 1")),

@@ -426,12 +426,13 @@ static void declare_parameters(opt::Registry &cfg,
         ("mesh.is_restoring_bottom_every_step", opt::value<bool>(&p.mesh.is_restoring_bottom_every_step)->default_value(false),
          "Put the bottom nodes back on z = -mesh.zlength in each step, not only at a remesh? Rock then crosses "
          "the bottom, where without this the bottom moves until a remesh restores it. The rock that enters takes "
-         "the material, the deviatoric stress and the marker density of its element, and no plastic strain; "
+         "the material, the deviatoric stress and the marker density of its element, and no plastic strain; with "
+         "compaction flow also the porosity, and its fluid comes with it; "
          "markers follow every mesh.quality_check_step_interval steps, as at the top. An insulated bottom takes in "
          "each step the temperature that a remesh gives it. Needs mesh.remeshing_option 1 or "
          "13, a moving mesh, bc.has_winkler_foundation, bc.winkler_delta_rho = 0 and at least two layers of "
-         "elements; not available with hydraulic diffusion, compaction flow, the viscous rheology, an elastic "
-         "foundation, mesh.remesh_bottom_material or MPI.")
+         "elements; not available with hydraulic diffusion, the viscous rheology, an elastic foundation, "
+         "mesh.remesh_bottom_material or MPI.")
 
         ("mesh.conservative_plstrain_remap", opt::value<bool>(&p.mesh.conservative_plstrain_remap)->default_value(false),
          "Experimental overlap-weighted transfer of accumulated plastic strain as a cell average. "
@@ -878,7 +879,8 @@ static void declare_parameters(opt::Registry &cfg,
          "and in a maxwell rheology by creep with mat.compaction_viscosity_ratio. The output field 'stress' is that "
          "of the solid alone; rock and fluid together have (1-phi)*stress - phi*pf. "
          "The dataset 'liquid balance' holds what the liquid volume has gained since the start: through each side (x0, "
-         "x1, y0, y1, z0, z1), by expansion, with the pores of deposits, and with the rock that remeshes add. "
+         "x1, y0, y1, z0, z1), by expansion, with the pores of deposits, and with the rock that crosses a "
+         "boundary when a remesh or mesh.is_restoring_bottom_every_step puts it back. "
          "The solid follows the fluid only if its elastic waves, at control.characteristic_speed * "
          "control.inertial_scaling, cross the model much faster than the porosity changes: the run warns if its "
          "force balance is open at two regular frames in a row (not with control.use_global_velocity_scaling). "
@@ -3911,8 +3913,6 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                 // The pore pressure and the pore volume of the rock that enters are not defined, and
                 // HydraulicStep::surface_exchange() would count that rock as sediment.
                 {p.control.has_hydraulic_diffusion, "control.has_hydraulic_diffusion = no"},
-                // Nor are they with compaction flow.
-                {p.control.is_compaction_flow(), "another control.porosity_evolution_option than 3"},
             };
             for (const auto &condition : conditions)
                 if (condition.conflict)

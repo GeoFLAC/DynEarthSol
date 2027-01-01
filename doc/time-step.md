@@ -622,8 +622,10 @@ p \leftarrow p - \rho_e g\, d_c ,
 $$
 
 with the element density $\rho_e$ of the Winkler traction, which keeps the nodal forces of a
-lithostatic column in balance. Rock that enters dilutes the total and the plastic strain by the ratio
-of old to new volume. At each quality check, the markers of these elements are corrected with those
+lithostatic column in balance. With compaction flow, $\rho_e$ is the density of rock and fluid together, and the fluid
+pressure changes by as much as $p$, so the effective pressure stays. The rock that enters has the porosity of its
+element, and `liquid balance` counts the liquid of the rock that crosses the bottom. Rock that enters dilutes the
+total and the plastic strain by the ratio of old to new volume. At each quality check, the markers of these elements are corrected with those
 of the surface: a marker below the plane is deleted, and the rock that entered gets markers of its
 element's main material at its element's marker density (`add_inflow_markers()`). Where rock leaves and
 then enters between two checks, the rock that enters is new for the markers too, as for the strain:
