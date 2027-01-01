@@ -21,9 +21,11 @@ on:
 
 jobs:
   rerun:
-    # Four attempts, about an hour of 15-minute waits: untuned. GitHub may not start
-    # this workflow for a rerun that its own token started; then one rerun is all.
-    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 4
+    # Four attempts, about an hour of 15-minute waits, and eight for Nightly, for
+    # which nobody waits: untuned.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < (github.event.workflow_run.name == 'Nightly' && 8 || 4)
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
