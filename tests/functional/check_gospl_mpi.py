@@ -11,7 +11,7 @@ with usegospl=1 (3D). The case is that of check_gospl.py, with a remesh in step 
   of ranks, so the surface must only stay close to that of one rank;
 - the same frames after a restart, before the first coupling, between two couplings and after a
   remesh, also on another number of DES ranks. It must not warn that it does not restore GoSPL;
-- the same frames after a stop by SIGUSR1 between two couplings, with exit 70, and a restart.
+- the same frames after a stop by SIGUSR1, with exit 70, and a restart.
 
 A restart must stop with exit 22 on another number of GoSPL ranks, with a damaged state of GoSPL or
 without it, unless control.gospl_allow_inexact_restart allows GoSPL to start again. DES must stop
@@ -140,7 +140,7 @@ def check_restart(runs):
 
 
 def check_early_stop(runs):
-    frame = 3       # of step 75, so that the stop comes between the couplings in steps 50 and 100
+    frame = 3       # of step 75, so that the stop comes after the coupling in step 50
     result = runs.coupled('stopped', 2, 2, stop_after=frame)
     assert result.returncode == 70, (result.returncode, result.stdout[-1500:])
     manifest = (runs.out/'stopped/run.manifest').read_text()
@@ -148,11 +148,13 @@ def check_early_stop(runs):
     step = int(re.search(r'^last_step = (\d+)$', manifest, re.M)[1])
     result = restart(runs, 'resumed', 3, 2, last, source='stopped')
     assert result.returncode == 0, result.stdout[-1500:]
-    # The frame of the stop is off the schedule, so the later ones have a number that is one higher.
-    later = range(last, LAST + 1)
+    # The frame of a stop between two regular frames is one more, so the later ones have a number that is one
+    # higher. The stop can also come in step 100, which has a regular frame.
+    extra = 1 if step%FRAME else 0
+    later = range(last + 1 - extra, LAST + 1)
     for n in later:
         different = physical_differences(fields(runs.out/f'des2-gospl2/run.save.{n:06d}'),
-                                         fields(runs.out/f'resumed/run.save.{n + 1:06d}'))
+                                         fields(runs.out/f'resumed/run.save.{n + extra:06d}'))
         assert not different, (step, n, different)
     print(f'stopped at step {step} and resumed: {len(later)} equal frames', flush=True)
 
