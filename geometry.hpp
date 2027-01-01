@@ -27,6 +27,8 @@ struct SimplexOverlap {
     double product[NODES_PER_ELEM][NODES_PER_ELEM] = {};
     double donor_moment[NODES_PER_ELEM] = {};
     double target_moment[NODES_PER_ELEM] = {};
+    // Material and pore partitions must cut the same receiver faces.
+    bool pad_faces = true;
 };
 SimplexOverlap simplex_overlap(ConstArrayIndirectAccessor old_coordinate,
                                ConstArrayIndirectAccessor new_coordinate,
@@ -50,12 +52,18 @@ constexpr int MAX_OVERLAP_HALF_SPACES = 8;
 // and, optionally, the integrals of the old shape functions over that region.
 double clipped_simplex_volume(ConstArrayIndirectAccessor old_coordinate,
                               ConstArrayIndirectAccessor new_coordinate,
-                              const HalfSpace *half_spaces, int count, double *donor_moment = nullptr);
+                              const HalfSpace *half_spaces, int count, double *donor_moment = nullptr,
+                              bool pad_faces = true);
 
 // Pairwise intersections of the two median duals within a simplex pair.
 // Rows are new corners, columns are old corners.
 void corner_overlaps(ConstArrayIndirectAccessor old_coordinate, ConstArrayIndirectAccessor new_coordinate,
-                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM]);
+                     double (&volume)[NODES_PER_ELEM][NODES_PER_ELEM], bool pad_faces = true);
+
+inline bool overlap_exceeds_cell_volume(double covered, double volume)
+{
+    return covered - volume > 1e-9 * volume;
+}
 
 // Visit each target cell with its intersections above rounding and their total volume, one by one in
 // the order of the cells. The intersection list is reused between calls. The visitor must not change a mesh.

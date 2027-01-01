@@ -803,7 +803,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
 
     bin.read_array(*var.coord0, "coord0");
 
-    // Misc. items
+    // Misc. items. utils/inspect_run.py lists the single values that every restart reads.
     {
         bin.read_scalar(var.time, "time_sec");
         bin.read_scalar(var.info_display_next_step, "info_display_next_step");
@@ -1758,7 +1758,7 @@ int main(int argc, const char* argv[])
     }
 
     // The threads that MPI and the GPU start inherit this: only those of DES may get the signals,
-    // as mmg_adapt() must hold them back from every thread.
+    // as KeepStopSignals must hold them back from every thread.
     hold_stop_signals(true);
 #if defined(USEMPI) && defined(ACC)
     mpi_select_device();

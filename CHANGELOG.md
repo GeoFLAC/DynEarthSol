@@ -487,6 +487,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   on bit for bit as a run that never stopped, except the averages of the output
   window that the stop cut. `doc/provenance.md` has a Slurm script that restarts
   until the model is done ([#280]).
+- `python utils/inspect_run.py <modelname>` says how a run ended or how far it
+  is, whether its last frame holds NaN or Inf, and the frame to restart from;
+  `--json` prints one line for a script ([#283]).
 
 ### Changed
 
@@ -502,6 +505,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   `OPENBLAS_NUM_THREADS`: GoSPL's only threads are OpenBLAS's, which by default
   start as many as `OMP_NUM_THREADS`, and on the GoSPL example one BLAS thread
   was as fast as four ([#199]).
+- Conservative remapping skips disjoint cells before computing intersections.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
@@ -898,6 +902,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   it when it is complete ([#278]).
 - A run that fails while it builds the mesh or the initial fields no longer
   replaces frame 0, `.info` and `.manifest` of an earlier run ([#278]).
+- Small tetrahedra inside larger donors no longer trigger a false excess-volume
+  error from face tolerances during conservative remapping. Overlapping donors
+  still produce an error with the coordinates of the affected cells.
 - OpenACC builds run finite-density water (`control.fluid_mass_option = 1`)
   instead of stopping with exit 1 in the first step ([#282]).
 - After remeshing, DES checks unresolved markers and nodes against the
