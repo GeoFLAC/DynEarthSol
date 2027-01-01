@@ -1368,7 +1368,6 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
 }
 
 
-// The normal of each element's plane of weakness along mat.ti_axis of its dominant material.
 // The normal of a plane of weakness of material mt as the input sets it, mat.ti_axis; in 2D
 // (x, z) of the axis, as a unit vector.
 template <class Row>
@@ -1384,6 +1383,7 @@ static void input_weak_plane_normal(const Param& param, int mt, Row n)
 #endif
 }
 
+// The normal of each element's plane of weakness along mat.ti_axis of its dominant material.
 void init_weak_plane_normal(const Param& param, Variables& var)
 {
     MARK_CALL(var);
@@ -1393,16 +1393,42 @@ void init_weak_plane_normal(const Param& param, Variables& var)
 
 // After a remesh: the normal of each new element is the main axis of the orientation n n carried
 // from the old elements of its own dominant material (nn_interpolate_elem_fields). An element
-// that no old element of its material overlaps takes mat.ti_axis of that material, as at the
-// start.
+// that no old element of its material overlaps, at the edge of a layer or where the material has
+// just become dominant, takes the normal of the nearest old element of that material, and
+// mat.ti_axis only if the old mesh had none.
 void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshScratch& rs)
 {
     // The remap of the material fractions can still be on the device.
     #pragma acc wait
-    #pragma omp parallel for default(none) shared(param, var, rs)
+    const int nmat = static_cast<int>(rs.has_weak_plane.size());
+    int_vec material(var.nelem);
+    std::vector<char> nearest(var.nelem, 0), needs_tree(nmat, 0);
     for (int e = 0; e < var.nelem; ++e) {
-        const int mt = dominant_material(var, e);
+        const int mt = material[e] = dominant_material(var, e);
+        if (rs.has_weak_plane[mt] && rs.weak_plane_weight[mt][e] <= 0 && rs.weak_plane_donor_center[mt])
+            nearest[e] = needs_tree[mt] = 1;
+    }
+    std::vector<std::unique_ptr<PointCloud>> clouds(nmat);
+    std::vector<std::unique_ptr<NANOKDTree>> trees(nmat);
+    for (int mt = 0; mt < nmat; ++mt) {
+        if (!needs_tree[mt]) continue;
+        clouds[mt] = std::make_unique<PointCloud>(*rs.weak_plane_donor_center[mt]);
+        trees[mt] = std::make_unique<NANOKDTree>(NDIMS, *clouds[mt]);
+    }
+    #pragma omp parallel for default(none) shared(param, var, rs, material, nearest, trees)
+    for (int e = 0; e < var.nelem; ++e) {
+        const int mt = material[e];
         auto n = (*var.weak_plane_normal)[e];
+        if (nearest[e]) {
+            double center[NDIMS] = {};
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                for (int d = 0; d < NDIMS; ++d) center[d] += (*var.coord)[(*var.connectivity)[e][j]][d] / NODES_PER_ELEM;
+            NANOKDTree::IndexType donor;
+            double distance2;
+            trees[mt]->knnSearch(center, 1, &donor, &distance2);
+            for (int d = 0; d < NDIMS; ++d) n[d] = (*rs.weak_plane_donor_normal[mt])[donor][d];
+            continue;
+        }
         if (!rs.has_weak_plane[mt] || rs.weak_plane_weight[mt][e] <= 0) {
             input_weak_plane_normal(param, mt, n);
             continue;

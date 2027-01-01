@@ -18,6 +18,39 @@
 #include "remesh-scratch.hpp"
 
 
+// The centre and the normal of each old element whose dominant material has a plane of
+// weakness, by material (RemeshScratch::weak_plane_donor_center), before the normals are replaced.
+static void keep_weak_plane_donors(const Variables& var, const array_t& old_coord,
+                                   const conn_t& old_connectivity, RemeshScratch& rs)
+{
+    const array_t& old_normal = *var.weak_plane_normal;
+    const int old_nelem = static_cast<int>(old_normal.size());
+    const int nmat = static_cast<int>(rs.has_weak_plane.size());
+    int_vec old_material(old_nelem), count(nmat, 0);
+    for (int k = 0; k < old_nelem; ++k) ++count[old_material[k] = dominant_material(var, k)];
+    rs.weak_plane_donor_center.clear();
+    rs.weak_plane_donor_normal.clear();
+    rs.weak_plane_donor_center.resize(nmat);
+    rs.weak_plane_donor_normal.resize(nmat);
+    int_vec next(nmat, 0);
+    for (int mt = 0; mt < nmat; ++mt) {
+        if (!rs.has_weak_plane[mt] || !count[mt]) continue;
+        rs.weak_plane_donor_center[mt] = std::make_unique<array_t>(count[mt]);
+        rs.weak_plane_donor_normal[mt] = std::make_unique<array_t>(count[mt]);
+    }
+    for (int k = 0; k < old_nelem; ++k) {
+        const int mt = old_material[k];
+        if (!rs.weak_plane_donor_center[mt]) continue;
+        const int i = next[mt]++;
+        for (int d = 0; d < NDIMS; ++d) {
+            double center = 0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) center += old_coord[old_connectivity[k][j]][d];
+            (*rs.weak_plane_donor_center[mt])[i][d] = center / NODES_PER_ELEM;
+            (*rs.weak_plane_donor_normal[mt])[i][d] = old_normal[k][d];
+        }
+    }
+}
+
 namespace {
 
     // The first of the k elements nearest to each query that holds it, or -1. Returns how many
@@ -852,6 +885,8 @@ void nearest_neighbor_interpolation(Variables &var,
             var.shear_heating_rate = power;
             mark_carried(var, {FIELD(shear_heating_rate)});
         }
+        if (!is_surface && var.weak_plane_normal)
+            keep_weak_plane_donors(var, old_coord, old_connectivity, rs);
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
     }
 

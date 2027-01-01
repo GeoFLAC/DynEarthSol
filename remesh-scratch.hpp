@@ -70,6 +70,9 @@ struct RemeshScratch {
     std::vector<char> has_weak_plane;
     std::vector<std::unique_ptr<tensor_t>> weak_plane_orientation;
     std::vector<double_vec> weak_plane_weight;
+    // Per material with a plane: the centre and the normal of each old element of that dominant
+    // material, for a new element that none of them overlaps.
+    std::vector<std::unique_ptr<array_t>> weak_plane_donor_center, weak_plane_donor_normal;
 };
 
 #endif

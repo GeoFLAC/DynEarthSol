@@ -26,8 +26,9 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
 4. A box stretched along the normal of a vertical plane opens at weak_plane_max_tension.
 5. A plane in one material of two leaves the other intact.
    With elasto-visco-plastic rock that keeps its viscous stress, the shear heating has the work of
-   the slip on the plane: at a steady load, the heat of a frame is 0.85 to 1.2 of the stress power,
-   sigma : D summed over the elements, as the slip comes and goes; without that work it was 0.16.
+   the slip on the plane. At a steady load, the heat of a frame was 0.85 to 1.2 of the stress
+   power, sigma : D summed over the elements, as the slip comes and goes, and the check allows 0.7
+   to 1.3; without that work it was 0.16.
 6. Bad input stops with exit 11.
 """
 import argparse

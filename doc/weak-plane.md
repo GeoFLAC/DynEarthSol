@@ -56,9 +56,10 @@ $\tfrac12\gamma(\mathbf m\mathbf n + \mathbf n\mathbf m) + \gamma\tan\psi_w\,\ma
 an opening along $\mathbf n$, returns the stress to the plane's surface with the isotropic elastic
 moduli. An opening leaves $\tau$ as it is, so the plane only opens where $\tau$ is at most that of
 the corner, $c_w - T_w\tan\phi_w$; above it, the plane slips, and where slip alone leaves
-$\sigma_n > T_w$, the stress returns to the corner, slipping and opening. The slip adds to the plastic strain, so it also softens the rock. With `control.has_shear_heating`, the work of the slip and opening heats the rock, also where an
-elasto-visco-plastic element keeps its viscous stress. An element takes the
-plane of its dominant material.
+$\sigma_n > T_w$, the stress returns to the corner, slipping and opening. The slip adds to the
+plastic strain, so it also softens the rock. With `control.has_shear_heating`, the work of the slip
+and opening heats the rock, also where an elasto-visco-plastic element keeps its viscous stress. An
+element takes the plane of its dominant material.
 
 With a plane at angle $\theta$ between its normal and the compression $\sigma_1$, the unconfined
 strength is (Jaeger, 1960)
@@ -77,9 +78,10 @@ The normal of each element starts along `mat.ti_axis` and then turns as the norm
 plane, $\mathbf n \propto \mathbf F^{-\mathsf T}\mathbf N$: spin rotates the plane, and flattening
 turns it toward the plane of flattening, as a cleavage does. A remesh carries the orientation
 $\mathbf n\mathbf n$, which has no sign, from the old elements of the same dominant material only,
-and takes its main eigenvector; where no old element of that material was, the plane starts along
-`mat.ti_axis`. Frames hold the normal as
-`weak plane normal`, and a restart continues it. A restart that turns the plane on in a run that
+and takes its main eigenvector. A new element that no old element of its material overlaps, at the
+edge of a layer, takes the normal of the nearest old element of that material, and `mat.ti_axis`
+only if the old mesh had none. Frames hold the normal as `weak plane normal`, and a restart
+continues it. A restart that turns the plane on in a run that
 did not have it stops: the normal of the run so far is unknown.
 
 ## What it shows and what it does not
