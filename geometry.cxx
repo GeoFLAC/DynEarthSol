@@ -1,3 +1,4 @@
+#include "parallel-reduction.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -1866,7 +1867,7 @@ static double coupling_step(double ceiling, double previous, double ratio, doubl
 }
 
 #pragma acc routine seq
-static inline void update_coupling_rate_maxima(const Variables &var, int e, const array_t &start,
+static inline void element_coupling_rates(const Variables &var, int e, const array_t &start,
                                                ConstArrayIndirectAccessor v, double feedback, double modulus,
                                                double &rate_change, double &rate_scale)
 {
@@ -1883,8 +1884,8 @@ static inline void update_coupling_rate_maxima(const Variables &var, int e, cons
         }
     // The undrained increment converts the omitted volumetric
     // rate into a stress rate and vanishes for uncoupled rock.
-    rate_change = std::max(rate_change,feedback*std::fabs(after-before));
-    rate_scale = std::max(rate_scale,modulus*std::max(std::fabs(after),std::fabs(before)));
+    rate_change = feedback*std::fabs(after-before);
+    rate_scale = modulus*std::max(std::fabs(after),std::fabs(before));
 }
 
 #pragma acc routine seq
@@ -1991,10 +1992,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         default(none) shared(param, var, start) firstprivate(estimate,rsf_step_fraction,drained_wave_limit,subcycled,local_steps,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne,uses_ti)
     // No private() clause needed: vx/vy/vz_element are declared inside the loop.
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min, dt_pwave) \
-        reduction(min:pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
-        reduction(min:hydro_wave_dt, hydro_wave_length, hydro_wave_floor) \
-        reduction(max: global_max_vem, hydro_bound, rate_change, rate_scale) reduction(+: nan_elem_count) async copyin(start) firstprivate(estimate,drained_wave_limit,subcycled,local_steps,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(minl, dt_maxwell, dt_rsf, dt_diffusion, dt_thermal_advection, global_dt_min, dt_pwave) \
+        copy(pressure_wave_length_squared, pressure_wave_time_squared, min_bulk_to_dry_density_ratio) \
+        copy(hydro_wave_dt, hydro_wave_length, hydro_wave_floor) \
+        copy(global_max_vem, hydro_bound, rate_change, rate_scale) copy(nan_elem_count) async copyin(start) firstprivate(estimate,drained_wave_limit,subcycled,local_steps,fixed_step,mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int e=mpi_eb; e<mpi_ee; ++e) {
 
         double vx_element = 0.0, vy_element = 0.0, vz_element = 0.0;
@@ -2027,10 +2028,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         double max_vem = std::sqrt(vx_element*vx_element + vy_element*vy_element);
 #endif
 
-        global_max_vem = std::max(global_max_vem, max_vem);
+        reduce_maximum(&global_max_vem, max_vem);
         // max() silently drops NaN, deflating vmax and inflating the velocity-based dt
         // limits -- count NaN here so a blow-up fails fast instead of spewing frames.
-        nan_elem_count += (max_vem != max_vem);
+        reduce_count(&nan_elem_count, (max_vem != max_vem));
 
         // A fixed step needs only the velocity scale: for the output, and the mass of GVS.
         if (fixed_step) continue;
@@ -2069,28 +2070,23 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         if (uses_ti) {
             if (param.mat.rheol_type == MatProps::rh_maxwell) {
                 // The largest relaxation rate is bounded by ||C|| / (2 eta_min).
-                dt_maxwell = std::min(dt_maxwell,
-                                      var.mat->ti_min_viscosity_ratio(e) * var.mat->visc_min / ti_modulus);
+                reduce_minimum(&dt_maxwell, var.mat->ti_min_viscosity_ratio(e) * var.mat->visc_min / ti_modulus);
             }
         } else
 #endif
-            dt_maxwell = std::min(dt_maxwell,
-                                  0.5 * var.mat->visc_min / (1e-40 + shear));
+            reduce_minimum(&dt_maxwell, 0.5 * var.mat->visc_min / (1e-40 + shear));
         if (rsf_step_fraction > 0) {
             const double rate =
                 2.0 * minh * current_strain_rate_invariant(var, e);
             const double dc = var.mat->d_c(e);
             if (rate > 0 && dc > 0)
-                dt_rsf = std::min(
-                    dt_rsf, rsf_step_fraction * dc / rate);
+                reduce_minimum(&dt_rsf, rsf_step_fraction * dc / rate);
             const double theta = (*var.state_variable)[e];
             if (theta > 0)
-                dt_rsf = std::min(
-                    dt_rsf, rsf_step_fraction * theta);
+                reduce_minimum(&dt_rsf, rsf_step_fraction * theta);
         }
         if (param.control.has_thermal_diffusion)
-            dt_diffusion = std::min(dt_diffusion,
-                0.5 * minh * minh / (var.mat->therm_diff_max * var.mat->conductivity_shape_at(e).bound));
+            reduce_minimum(&dt_diffusion, 0.5 * minh * minh / (var.mat->therm_diff_max * var.mat->conductivity_shape_at(e).bound));
         
         const bool hydraulic = param.control.has_hydraulic_diffusion && hydraulic_element(*var.mat, e);
         const double inverse_biot = hydraulic ? hydraulic_inverse_biot_modulus(*var.mat, e, var.mat->phi0(e)) : 0;
@@ -2099,17 +2095,16 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             // reduction. The transport solver enforces the assembled limit.
             double storage = hydraulic_storage(param, *var.mat, e, inverse_biot);
             if (subcycled) storage *= minh * minh;
-            hydro_bound = std::max(hydro_bound,
-                var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) / storage);
+            reduce_maximum(&hydro_bound, var.mat->permeability_shape_at(e).bound * hydraulic_mobility(*var.mat, e) / storage);
         }
-        minl = std::min(minl, minh);
+        reduce_minimum(&minl, minh);
         const double dry_density = var.mat->rho(e);
         const double inertial_modulus = mass_scaling_modulus(param, bulk, shear);
         if (!param.control.is_quasi_static)
-            dt_pwave = std::min(dt_pwave, 0.5*minh/std::sqrt((bulk + 4.0/3.0*shear)/dry_density));
+            reduce_minimum(&dt_pwave, 0.5*minh/std::sqrt((bulk + 4.0/3.0*shear)/dry_density));
 
         if (hydraulic && param.control.has_darcy_heat_advection)
-            dt_thermal_advection = std::min(dt_thermal_advection, darcy_heat_advection_dt(param, var, e, minh));
+            reduce_minimum(&dt_thermal_advection, darcy_heat_advection_dt(param, var, e, minh));
 
         if (hydraulic && hydraulic_explicit_coupling(param)) {
             double modulus = bulk + 4.0/3.0*shear;
@@ -2118,8 +2113,12 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
 #endif
             const double feedback = drained_wave_limit ? 0 : hydraulic_wave_increment(var,e,inverse_biot);
             modulus += feedback;
-            if (estimate)
-                update_coupling_rate_maxima(var, e, start, v, feedback, modulus, rate_change, rate_scale);
+            if (estimate) {
+                double change, scale;
+                element_coupling_rates(var, e, start, v, feedback, modulus, change, scale);
+                reduce_maximum(&rate_change, change);
+                reduce_maximum(&rate_scale, scale);
+            }
             if (!local_steps) {
                 // Use the same CFL safety factor (1/5) as global_dt_min below.
                 if (!param.control.is_quasi_static) {
@@ -2129,14 +2128,14 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
                     const double sat = var.mat->has_partial_saturation
                         ? element_residual_saturation(*var.mat, e) : 1;
                     const double speed = std::sqrt(modulus / hydraulic_bulk_density(*var.mat, e, sat));
-                    hydro_wave_dt = std::min(hydro_wave_dt, minh / (5*speed));
+                    reduce_minimum(&hydro_wave_dt, minh / (5*speed));
                 } else {
                     // rho_fict = K/(S*v)^2. Divide this length by S*v after
                     // reducing the global velocity, using the same GVS mass floor.
-                    hydro_wave_length = std::min(hydro_wave_length, minh*std::sqrt(bulk/modulus)/5);
+                    reduce_minimum(&hydro_wave_length, minh*std::sqrt(bulk/modulus)/5);
                     if (param.control.use_global_velocity_scaling) {
                         const double density_floor = dry_density*bulk / inertial_modulus;
-                        hydro_wave_floor = std::min(hydro_wave_floor, minh*std::sqrt(density_floor/modulus)/5);
+                        reduce_minimum(&hydro_wave_floor, minh*std::sqrt(density_floor/modulus)/5);
                     }
                 }
             // Bound the pressure stiffness on the same lumped mass
@@ -2144,18 +2143,17 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             } else if (param.control.is_quasi_static) {
                 if (feedback > 0) {
                     const double length_squared = minh*minh*(bulk/feedback);
-                    pressure_wave_length_squared = std::min(pressure_wave_length_squared, length_squared);
+                    reduce_minimum(&pressure_wave_length_squared, length_squared);
                     if (param.control.use_global_velocity_scaling)
-                        pressure_wave_time_squared = std::min(pressure_wave_time_squared,
-                            length_squared*(dry_density/inertial_modulus));
+                        reduce_minimum(&pressure_wave_time_squared, length_squared*(dry_density/inertial_modulus));
                 }
             } else {
                 const double sat = var.mat->has_partial_saturation
                     ? element_residual_saturation(*var.mat, e) : 1;
                 const double rho = hydraulic_bulk_density(*var.mat, e, sat);
-                min_bulk_to_dry_density_ratio = std::min(min_bulk_to_dry_density_ratio, rho/dry_density);
+                reduce_minimum(&min_bulk_to_dry_density_ratio, rho/dry_density);
                 if (feedback > 0)
-                    pressure_wave_time_squared = std::min(pressure_wave_time_squared, minh*minh*(rho/feedback));
+                    reduce_minimum(&pressure_wave_time_squared, minh*minh*(rho/feedback));
             }
         }
 
@@ -2167,12 +2165,11 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             const double speed = param.control.is_quasi_static
                 ? pseudo_speed * std::sqrt(ti_modulus / bulk)
                 : std::sqrt(ti_modulus / dry_density);
-            global_dt_min = std::min(global_dt_min, minh / speed / 5.0);
+            const double directional_dt = minh / speed / 5.0;
+            reduce_minimum(&global_dt_min, directional_dt);
         } else
 #endif
-            global_dt_min = std::min(
-                global_dt_min,
-                minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
+            reduce_minimum(&global_dt_min, minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
     #pragma acc wait
@@ -2475,9 +2472,9 @@ void compute_mass(const Param &param, const Variables &var,
 #ifndef ACC
         #pragma omp parallel for default(none) shared(tmp_result) firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) reduction(|:invalid_hydraulics)
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee) copy(invalid_hydraulics)
         for (int e = mpi_eb; e < mpi_ee; ++e)
-            invalid_hydraulics |= tmp_result[e][invalid_storage_index] != 0;
+            reduce_flags(&invalid_hydraulics, tmp_result[e][invalid_storage_index] != 0);
         #pragma acc wait
         if (mpi_any(var, invalid_hydraulics))
             die_together(EXIT_RUNTIME_NAN, "Invalid current hydraulic properties.");
@@ -2537,10 +2534,10 @@ double worst_elem_quality(const array_t &coord, const conn_t &connectivity,
 #ifndef ACC
     #pragma omp parallel for default(none) shared(coord, connectivity, volume, n) reduction(min:q)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:q) async
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(q) async
     for (int e=0; e<n; e++) {
         double quality = elem_quality(coord, connectivity, volume, e);
-        if (quality < q) q = quality;
+        reduce_minimum(&q, quality);
     }
     #pragma acc wait
     int w = INT_MAX;
@@ -2548,9 +2545,9 @@ double worst_elem_quality(const array_t &coord, const conn_t &connectivity,
 #ifndef ACC
         #pragma omp parallel for default(none) shared(coord, connectivity, volume, n, q) reduction(min:w)
 #endif
-        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(min:w) async
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(w) async
         for (int e=0; e<n; e++) {
-            if (e < w && elem_quality(coord, connectivity, volume, e) == q) w = e;
+            if (elem_quality(coord, connectivity, volume, e) == q) reduce_first(&w, e);
         }
         #pragma acc wait
         if (w == INT_MAX)   // the two passes must evaluate elem_quality identically

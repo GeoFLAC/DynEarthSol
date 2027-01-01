@@ -1,3 +1,4 @@
+#include "parallel-reduction.hpp"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -1063,12 +1064,12 @@ bool MatProps::refresh_elem_cache(const int_vec *elements)
     #pragma omp parallel for default(none) firstprivate(count, ids, fractions) reduction(|:changed,invalid)
 #endif
     // Synchronous: the caller reads the means and the result on the host.
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(|:changed,invalid)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(changed,invalid)
     for (int row = 0; row < count; ++row) {
         const int e = ids ? ids[row] : row;
         if (!update_material_weights(e, fractions)) continue;
-        changed = 1;
-        invalid |= cache_reference_frame(e);
+        reduce_flags(&changed, 1);
+        reduce_flags(&invalid, cache_reference_frame(e));
         auto c = cache_props[e];
         c[MPC_FAILURE_PRESSURE] = arithmetic_property(failure_pressure_coefficients,e);
         c[MPC_CP] = mixed_specific_heat(e,273.);

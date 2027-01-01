@@ -1,6 +1,7 @@
 #ifndef DYNEARTHSOL3D_UTILS_HPP
 #define DYNEARTHSOL3D_UTILS_HPP
 
+#include "parallel-reduction.hpp"
 #include "parameters.hpp"
 #include "exit_codes.hpp"
 #include <algorithm>
@@ -355,8 +356,8 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
         #pragma omp for
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector \
-            reduction(+: n_volume, n_dpressure, n_viscosity, n_stress) \
-            reduction(min: first_elem)
+            copy(n_volume, n_dpressure, n_viscosity, n_stress) \
+            copy(first_elem)
         for (int e=0; e<var.nelem; e++) {
             int nvol = std::isnan((*var.volume)[e]);
             int ndp = std::isnan((*var.dpressure)[e]);
@@ -365,20 +366,20 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
             for (int i=0; i<NSTR; i++)
                 nstr += std::isnan((*var.stress)[e][i]);
 
-            n_volume += nvol;
-            n_dpressure += ndp;
-            n_viscosity += nvis;
-            n_stress += nstr;
+            reduce_count(&n_volume, nvol);
+            reduce_count(&n_dpressure, ndp);
+            reduce_count(&n_viscosity, nvis);
+            reduce_count(&n_stress, nstr);
             if (nvol + ndp + nvis + nstr > 0)
-                first_elem = std::min(first_elem, e);
+                reduce_first(&first_elem, e);
         }
 
 #ifndef ACC
         #pragma omp for
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector \
-            reduction(+: n_temperature, n_tmass, n_force, n_vel, n_coord) \
-            reduction(min: first_node)
+            copy(n_temperature, n_tmass, n_force, n_vel, n_coord) \
+            copy(first_node)
         for (int n=0; n<var.nnode; n++) {
             int ntemp = std::isnan((*var.temperature)[n]);
             int ntm = std::isnan((*var.tmass)[n]);
@@ -389,13 +390,13 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
                 nco += std::isnan((*var.coord)[n][i]);
             }
 
-            n_temperature += ntemp;
-            n_tmass += ntm;
-            n_force += nfo;
-            n_vel += nv;
-            n_coord += nco;
+            reduce_count(&n_temperature, ntemp);
+            reduce_count(&n_tmass, ntm);
+            reduce_count(&n_force, nfo);
+            reduce_count(&n_vel, nv);
+            reduce_count(&n_coord, nco);
             if (ntemp + ntm + nfo + nv + nco > 0)
-                first_node = std::min(first_node, n);
+                reduce_first(&first_node, n);
         }
     }
 

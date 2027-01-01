@@ -69,6 +69,13 @@ def configure(ndims, moving, resolution, steps=196, output_interval=49):
     return cfg
 
 
+def rejected_return_config():
+    """Drive a plastic step across a discontinuity in cohesion."""
+    cfg = configure(2, False, 1000, steps=20, output_interval=20)
+    cfg["mat"].update(pls0="[1e-5]", pls1="[1e-5]", cohesion0="[4e5]", cohesion1="[4.4e7]")
+    return cfg
+
+
 def configure_duvaut_lions(ndims, steps, output_interval):
     """Lower cohesion so the remeshed example yields during a short run."""
     cfg = configure(ndims, True, 1000, steps=steps, output_interval=output_interval)
@@ -1228,8 +1235,7 @@ def main():
     # A Mohr-Coulomb return rejected on some ranks stops the run with one report of the whole
     # mesh's count and lowest element, as in serial. The strength jumps up at a plastic strain
     # that two elements, in different parts, reach at step 7.
-    cfg = configure(2, False, 1000, steps=20, output_interval=20)
-    cfg["mat"].update(pls0="[1e-5]", pls1="[1e-5]", cohesion0="[4e5]", cohesion1="[4.4e7]")
+    cfg = rejected_return_config()
     reports = {}
     for label, command in runs.items():
         directory = work / f"rejected-return-{label}"

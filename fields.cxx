@@ -444,14 +444,14 @@ double nodal_step_limit(const Variables &var, const elem_cache &work, const doub
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, work, mass) firstprivate(inflow, capacity, mpi_ne) reduction(min:limit)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ne) reduction(min:limit)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(mpi_ne) copy(limit)
     for (int n = 0; n < mpi_ne; ++n) {
         double row = 0;
         const int *patch = var.support.patch(n), *local = var.support.local(n);
         for (int k = 0; k < var.support.size(n); ++k) row += work[patch[k]][local[k]];
         if (inflow) row += capacity * (*inflow)[n];
         if (row > 0 && mass[n] > 0)
-            limit = std::min(limit, mass[n] / row);
+            reduce_minimum(&limit, mass[n] / row);
     }
     #pragma acc wait
 #ifdef USEMPI
@@ -1178,10 +1178,15 @@ double calculate_residual_force(const Variables& var, array_t& force_residual)
 #ifndef ACC
     #pragma omp parallel for default(none) shared(var, force_residual, num) reduction(+:l2) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) reduction(+:l2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) copy(l2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
     for (int i=mpi_nb; i<mpi_ne; ++i)
-        for (int j = 0; j < NDIMS; ++j)
-            l2 += std::pow(force_residual[i][j], 2) / num;
+        for (int j = 0; j < NDIMS; ++j) {
+            const double contribution = std::pow(force_residual[i][j], 2) / num;
+#ifdef ACC
+            #pragma acc atomic update
+#endif
+            l2 += contribution;
+        }
 
     #pragma acc wait
 

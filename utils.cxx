@@ -102,3 +102,26 @@ void die_together(ExitCode code, const char* msg)
     if (msg) die(code, msg);
     die(code);
 }
+
+#ifdef ACC
+#include <cuda_runtime.h>
+template<bool minimum>
+__device__ void update_extreme(double *out, double value)
+{
+    if (isnan(value)) return;
+    // Compare signed doubles numerically, including negative boundary elevations.
+    using Bits = unsigned long long;
+    auto *bits = reinterpret_cast<Bits*>(out);
+    Bits previous = atomicCAS(bits, 0ULL, 0ULL);
+    while (minimum ? value < __longlong_as_double(previous) : value > __longlong_as_double(previous)) {
+        const Bits observed = atomicCAS(bits, previous, __double_as_longlong(value));
+        if (observed == previous) break;
+        previous = observed;
+    }
+}
+__device__ void gpu_minimum(double *p, double x) { update_extreme<true>(p,x); }
+__device__ void gpu_maximum(double *p, double x) { update_extreme<false>(p,x); }
+__device__ void gpu_first(int *p, int x) { atomicMin(p,x); }
+__device__ void gpu_count(int *p, int x) { if (x) atomicAdd(p,x); }
+__device__ void gpu_flags(int *p, int x) { if (x) atomicOr(p,x); }
+#endif
