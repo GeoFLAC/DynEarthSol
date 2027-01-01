@@ -155,7 +155,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except BaseException:
+    except BaseException:    # SystemExit too: a rank that ends alone leaves the others and DES waiting
         traceback.print_exc()
         sys.stderr.flush()
         COMM.Abort(53)      # EXIT_RUNTIME_GOSPL
