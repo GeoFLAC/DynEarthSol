@@ -129,6 +129,11 @@ jobs:
             --launcher 'mpiexec --oversubscribe --bind-to none' \
             --workdir "$RUNNER_TEMP/des-pt-mpi"
 
+      # In a container job, runner.temp is the folder's name on the host.
+      - name: name the folder of the logs
+        if: always()
+        run: echo "LOGS=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - name: retain logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -136,10 +141,10 @@ jobs:
           name: mpi-tests
           retention-days: 7
           path: |
-            ${{ runner.temp }}/des-mpi/**/results.json
-            ${{ runner.temp }}/des-mpi/**/*.log
-            ${{ runner.temp }}/des-halo-*/accelerator-*/results.json
-            ${{ runner.temp }}/des-halo-*/accelerator-*/*.log
-            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/results.json
-            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/*.log
-            ${{ runner.temp }}/des-pt-mpi/pt-mpi-*/*/*.log
+            ${{ env.LOGS }}/des-mpi/**/results.json
+            ${{ env.LOGS }}/des-mpi/**/*.log
+            ${{ env.LOGS }}/des-halo-*/accelerator-*/results.json
+            ${{ env.LOGS }}/des-halo-*/accelerator-*/*.log
+            ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/results.json
+            ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/*.log
+            ${{ env.LOGS }}/des-pt-mpi/pt-mpi-*/*/*.log
