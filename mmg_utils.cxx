@@ -1,7 +1,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -25,36 +24,6 @@
     } } while (0)
 
 namespace {
-
-// Keeps the actions of SIGTERM and SIGINT over a call of MMG, which sets its own, an exit, and then
-// the default. A signal in the call waits until its end. Every thread holds the signals back, as
-// the system gives one to any thread that does not; those of MPI and the GPU do so from their start.
-class KeepStopSignals
-{
-    struct sigaction term, interrupt;
-
-    static void hold(bool on)
-    {
-        #pragma omp parallel default(none) shared(on)
-        hold_stop_signals(on);
-    }
-
-public:
-    KeepStopSignals()
-    {
-        hold(true);
-        sigaction(SIGTERM, nullptr, &term);
-        sigaction(SIGINT, nullptr, &interrupt);
-    }
-    ~KeepStopSignals()
-    {
-        sigaction(SIGTERM, &term, nullptr);
-        sigaction(SIGINT, &interrupt, nullptr);
-        hold(false);
-    }
-    KeepStopSignals(const KeepStopSignals&) = delete;
-    KeepStopSignals& operator=(const KeepStopSignals&) = delete;
-};
 
 // Stops if MMG left no usable mesh, or an imperfect one that the caller does not tolerate.
 void check_mmg_end(int ier, bool tolerate_low_failure)

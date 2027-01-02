@@ -72,6 +72,21 @@ constexpr StopSignal stop_signals[] = {{SIGTERM, "SIGTERM"}, {SIGINT, "SIGINT"},
 // through. A new thread inherits this from the thread that starts it.
 void hold_stop_signals(bool on);
 
+// Keeps the actions of SIGTERM and SIGINT over a call of a library that sets its own: MMG's is an
+// exit, METIS's makes the call fail. A signal in the call waits until its end. Every thread holds
+// the signals back, as the system gives one to any thread that does not; those of MPI and the GPU
+// do so from their start.
+class KeepStopSignals
+{
+    struct sigaction term, interrupt;
+
+public:
+    KeepStopSignals();
+    ~KeepStopSignals();
+    KeepStopSignals(const KeepStopSignals&) = delete;
+    KeepStopSignals& operator=(const KeepStopSignals&) = delete;
+};
+
 // Replace the object that p points to by a new T(args...), for example
 //   renew(var.mass, var.nnode);
 // The new object is built before the old one is deleted, so if the allocation throws, p still
