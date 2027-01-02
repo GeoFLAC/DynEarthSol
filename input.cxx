@@ -1773,7 +1773,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Evaluate each material at the transport porosity before taking the harmonic mean.")
         ("mat.compaction_viscosity_ratio", opt::list()->default_value("[]"),
          "Compaction flow with a maxwell rheology: ratio r in zeta = r * viscosity * porosity^-m, which resists the "
-         "viscous compaction of the solid. Required there: no value suits every rock. "
+         "viscous compaction of the solid. Required there: no value suits every rock. To start: 1 with exponent 1, or "
+         "1.67 with exponent 0 (doc/compaction-flow.md). "
          "The compaction length (McKenzie 1984) is sqrt(permeability/fluid_visc*(1-porosity)*(zeta + 4/3*viscosity)), "
          "in 2D without mat.is_plane_strain with viscosity in place of 4/3*viscosity.")
         ("mat.compaction_viscosity_exponent", opt::list()->default_value("[0]"),
@@ -3159,7 +3160,7 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
               p.mat.compaction_viscosity_exponent[m] >= 0 && std::isfinite(p.mat.compaction_viscosity_exponent[m])))
             die(EXIT_CONFIG_VALUE, "Compaction flow with mat.rheology_type = maxwell requires a positive finite "
                 "mat.compaction_viscosity_ratio, which has no default, and a nonnegative finite "
-                "mat.compaction_viscosity_exponent.");
+                "mat.compaction_viscosity_exponent. See doc/compaction-flow.md for values to start from.");
 
     // No fallback to the initial porosity, which can lie below the threshold.
     double_vec given;
