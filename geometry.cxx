@@ -3471,10 +3471,27 @@ void corner_overlaps(ConstArrayIndirectAccessor donor, ConstArrayIndirectAccesso
     }
 }
 
+// Thin cells far from the origin can match by coordinates alone. Require
+// full coverage within the remap tolerance, including the face padding.
+static bool confirm_matching_donor(int donor, ConstArrayIndirectAccessor source,
+                                   ConstArrayIndirectAccessor target, bool first_moments,
+                                   std::vector<CellOverlap> &overlaps)
+{
+    if (!match_simplex_vertices(source,target)) return false;
+    const auto row = simplex_overlap(source,target,false,first_moments);
+    const double volume = std::fabs(compute_volume(target));
+    if (!(row.volume > 0) || overlap_exceeds_cell_volume(row.volume,volume) ||
+        overlap_exceeds_cell_volume(volume,row.volume))
+        return false;
+    overlaps.assign(1,{donor,row});
+    return true;
+}
+
 void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connectivity,
                          const array_t &new_coordinate, const conn_t &new_connectivity,
                          bool integrate_shape_products, bool integrate_first_moments,
-                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit)
+                         const std::function<void(int, const std::vector<CellOverlap> &, double)> &visit,
+                         const int_vec *nearest_old_cell)
 {
     // Centroid of a simplex and the radius about it that encloses the simplex.
     auto enclose = [](const auto &coordinate, double center[NDIMS]) {
@@ -3543,11 +3560,20 @@ void visit_cell_overlaps(const array_t &old_coordinate, const conn_t &old_connec
         int degenerate = 0;
         #pragma omp parallel for default(none) schedule(dynamic, 8) reduction(|:degenerate) \
             firstprivate(begin, end, vertex_shift, candidates, nearby) \
-            shared(old_coordinate, old_connectivity, new_coordinate, new_connectivity, integrate_shape_products, \
+            shared(nearest_old_cell, old_coordinate, old_connectivity, new_coordinate, new_connectivity, integrate_shape_products, \
                    integrate_first_moments, enclose, radii, bounds, groups, overlaps, covered_volume)
         for (int e = begin; e < end; ++e) {
             auto &found = overlaps[e-begin];
             const auto coordinate = new_coordinate.view_const(new_connectivity[e]);
+            if (nearest_old_cell && !integrate_shape_products && e < static_cast<int>(nearest_old_cell->size())) {
+                const int old = (*nearest_old_cell)[e];
+                if (old >= 0 && old < static_cast<int>(old_connectivity.size()) &&
+                    confirm_matching_donor(old,old_coordinate.view_const(old_connectivity[old]),
+                                           coordinate,integrate_first_moments,found)) {
+                    covered_volume[e-begin] = found.front().intersection.volume;
+                    continue;
+                }
+            }
             const auto target_bounds = overlap::simplex_bounds(coordinate);
             double center[NDIMS];
             const double local_radius = enclose(coordinate,center);

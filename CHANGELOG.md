@@ -17,6 +17,8 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- `mesh.conservative_mass_remap` lets dry mixtures conserve solid mass and sensible heat together during remeshing.
+
 - MMG can refine by temperature difference and bulk density contrast, alone
   or together with plastic strain. Size recovery allows coarsening after a
   front passes. Plastic strain remains the default.
@@ -515,7 +517,8 @@ For a release, the full auto-generated list of merged pull requests is in its
   `OPENBLAS_NUM_THREADS`: GoSPL's only threads are OpenBLAS's, which by default
   start as many as `OMP_NUM_THREADS`, and on the GoSPL example one BLAS thread
   was as fast as four ([#199]).
-- Conservative remapping skips disjoint cells before computing intersections.
+- Conservative remapping spends less time intersecting disjoint cells and
+  searching for unchanged donors during dry heat and stress transfer.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs

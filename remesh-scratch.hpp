@@ -31,6 +31,7 @@ struct RemeshScratch {
     std::unique_ptr<double_vec> spr_blend_weight;
     std::unique_ptr<double_vec> spr_p_ref_old;
     std::unique_ptr<int_vec> remesh_is_changed;
+    int_vec nearest_old_cell;  // Candidate from interpolation, verified against the old vertices at transfer.
 
     // The averaged fields the frame after this remesh writes (Output's held averages), carried
     // to the new mesh as their live fields are; null if that frame holds none. avg_stress_n: the
