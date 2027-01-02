@@ -57,6 +57,32 @@ def marker_filename(modelname, frame):
     return '{0}.marker.{1:0=6}.vtkhdf'.format(modelname, frame)
 
 
+def manifest_records(modelname):
+    '''The records of <modelname>.manifest, oldest first ([] without one): {section: {key: value}}
+    each, all values as text. Each restart appends one. Left out: the record that an earlier build
+    wrote after a "could not start" seam.'''
+    records, section, failed = [], {}, False
+    if not os.path.isfile(modelname + '.manifest'):
+        return records
+    with open(modelname + '.manifest') as f:
+        for line in f:
+            # headers and seams begin at column 0; no line of the embedded code diff begins with '['
+            if line.startswith('# ---- a run that could not start'):
+                failed = True
+            elif line.startswith('['):
+                name = line.strip().strip('[]')
+                if name == 'runtime.model':
+                    record = {}
+                    if not failed:
+                        records.append(record)
+                    failed = False
+                section = record.setdefault(name, {})
+            elif '=' in line and not line.startswith('#'):
+                key, value = line.split('=', 1)
+                section[key.strip()] = value.strip()
+    return records
+
+
 class _PerFrame:
     """One value of each frame of des.frames, read from the frame when first asked for:
     des.steps[i] is the step of frame des.frames[i]."""

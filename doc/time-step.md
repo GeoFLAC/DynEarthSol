@@ -180,10 +180,20 @@ $\Delta t_{\rm surf}=h_s^2/(2n_f\kappa_s)$. Here $h_s$ is the smallest positive 
 spacing in the stored 2D profile or the minimum positive altitude of a projected top
 triangle in 3D. $\kappa_s$ includes the largest active erosion or deposition
 multiplier. A stationary mesh or zero diffusivity adds no limit.
-This estimate limits the interval between exchanges with mechanics and transport.
-Surface substeps alone cannot update those coupled fields. A vertical face can
+Local wave steps respect this same outer limit because surface substeps
+update elevation only. Mechanics and water exchange once per outer step.
+This estimate limits how long mechanics and transport use the old surface
+loads and volumes. It is a coupling accuracy estimate, not a stability
+requirement for the diffusion substeps or a bound on the splitting error.
+The substeps update only elevation. A vertical face can
 open during mesh motion, so zero projected lengths do not set the outer step.
 The diffusion operator checks the moved geometry before applying any flux.
+
+The sloping-column test in `check_mass.py` compares one 8 ms step with
+eight automatic 1 ms steps at the same time. Both runs subcycle elevation
+when needed. Against 256 reference steps the shorter coupling interval
+reduces the maximum errors in elevation, stress, pore pressure and nodal
+water mass. The reference measures temporal convergence on the same mesh.
 
 After mesh motion, each projected facet contributes its P1 gradient Gram
 matrix $D_f$ weighted by its length or area. DES divides the assembled rows by
