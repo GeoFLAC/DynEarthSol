@@ -1466,7 +1466,7 @@ struct MpiSimulation::Impl {
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
-                if (param.control.surface_process_option == 11) gather_strip(local.vel, master ? master->vel : nullptr);
+                if (arg != 0) gather_strip(local.vel, master ? master->vel : nullptr);
                 Fields root_coord, local_coord;
                 local_coord.add(local.coord);
                 if (rank == 0) {
@@ -1934,6 +1934,9 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
             // Root keeps the material volume fractions, so with them deposition
             // mixes the surface cells there every step.
             op = MpiOp::SurfaceTopography;
+#ifdef HAS_GOSPL_CPP_INTERFACE
+            if (option == 11) arg = gospl_reads_velocity(var);
+#endif
         }
     }
     Command command{};

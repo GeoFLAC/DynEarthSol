@@ -1681,6 +1681,15 @@ namespace {
     }
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
+    // Whether the top nodes still have the numbers of the last coupling, so that their velocity since then
+    // follows from their coordinates. A remesh renumbers the nodes (renumbering_mesh), so a node may have
+    // another number afterwards even if the surface has as many nodes as before.
+    bool has_surface_history(const Variables& var)
+    {
+        const GoSPLCoupling& coupling = *var.gospl_coupling;
+        return !coupling.surface.empty() && coupling.remeshes == var.nremesh_prior + var.nremesh;
+    }
+
     // Returns the coupling interval that dh covers (s), 0 in a step without coupling.
     double use_gospl(const Param& param, const Variables& var)
     {
@@ -1751,10 +1760,7 @@ namespace {
         // coupling event or after remeshing.
         if (var.gospl_driver->velocity_coupling) {
             std::vector<double> vx_yr(ntop), vy_yr(ntop), vz_yr(ntop);
-            // A remesh renumbers the nodes (renumbering_mesh), so top_nodes[i] may name a different
-            // node afterwards even when the surface node count is unchanged.
-            bool use_time_avg = !coupling.surface.empty() &&
-                                coupling.remeshes == var.nremesh_prior + var.nremesh;
+            const bool use_time_avg = has_surface_history(var);
             std::vector<double> surface_coords_start(use_time_avg ? coords.size() : 0);
             for (std::size_t i = 0; i < surface_coords_start.size(); ++i)
                 surface_coords_start[by_number[i/3]*3 + i%3] = coupling.surface[i];
@@ -2407,6 +2413,16 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
         }
     }
 }
+
+#ifdef HAS_GOSPL_CPP_INTERFACE
+bool gospl_reads_velocity(const Variables& var)
+{
+    const GoSPLDriver& driver = *var.gospl_driver;
+    const GoSPLCoupling& coupling = *var.gospl_coupling;
+    return driver.velocity_coupling && !has_surface_history(var) &&
+           driver.coupling_due(coupling.steps + 1, coupling.years + var.dt / YEAR2SEC);
+}
+#endif
 
 double compute_surface_dh(const Param& param, const Variables& var)
 {
