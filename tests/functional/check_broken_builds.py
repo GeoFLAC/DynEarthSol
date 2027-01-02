@@ -37,11 +37,12 @@ COMPUTE_MASS = '''        if (param.control.use_global_velocity_scaling) var.dt 
 
 # The ones of the time step, not the ones of the isostasy adjustment.
 FORCE = '''    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+    if (var.local_step.wave_height_cutoff > 0.) integrate_local_waves(param,var,wave_displacement);
 '''
 VELOCITY = '''    update_velocity(param, var, *var.vel);
 '''
-SLOW_DT = '''        if ((slow_step || new_ti_limit) && !dt_chosen)
-            var.dt = compute_dt(param, var);'''
+SLOW_DT = '''        if ((slow_step || new_ti_limit || refresh_local) && !dt_chosen)
+            var.dt = compute_dt(param, var, nullptr, local_steps);'''
 
 ROTATE_STRESS = '''        if (param.mat.rheol_type & MatProps::rh_elastic)
             rotate_stress('''
@@ -93,7 +94,7 @@ CASES = {
     'loop-change': ('dynearthsol.cxx', AFTER_MASSES,
                     '        if (slow_step) (*var.temperature)[0] += 1;\n' + AFTER_MASSES,
                     'Error: The time loop changes temperature in step 10,'),
-    'every-step': ('dynearthsol.cxx', SLOW_DT, SLOW_DT.replace('(slow_step || new_ti_limit) && ', ''),
+    'every-step': ('dynearthsol.cxx', SLOW_DT, SLOW_DT.replace('(slow_step || new_ti_limit || refresh_local) && ', ''),
                    'Error: The run calls compute_dt() in step 1, which is not a step of its rows'),
     'wrong-step': ('dynearthsol.cxx', AFTER_MASSES, '        if (var.steps == 57) var.dt *= 0.9;\n' + AFTER_MASSES,
                    'Error: dt changed in step 51 to 59,'),

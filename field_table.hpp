@@ -211,7 +211,7 @@ constexpr int slow_updates_interval = 10;
                                                       ALWAYS,    "coord0") \
  F(vel,            state(STEP, "run_physical_step_pt, update_velocity, apply_vbcs, HydraulicStep::advance", FRAME, LINEAR), \
                                                       ALWAYS,    "velocity") \
- F(force,          output(STEP, "run_physical_step_pt, update_force", FRAME, REBUILT), \
+ F(force,          output(STEP, "run_physical_step_pt, update_force, integrate_local_waves", FRAME, REBUILT), \
                                                       ALWAYS,    "force") \
  F(force_residual, output(STEP, "run_physical_step_pt, update_force", FRAME, RESET), \
                                                       param.control.has_PT && var.PT_force_residual_valid, \
@@ -287,6 +287,7 @@ constexpr int slow_updates_interval = 10;
  F(steps,                       state(STEP, "main", FRAME, KEPT),                                          ALWAYS,                                "steps") \
  F(time,                        state(STEP, "main", FRAME, KEPT),                                          ALWAYS,                                "time_sec") \
  F(dt,                          state(NEW_DT, "main", CHKPT, REBUILT).holds(LAG),                          ALWAYS,                                "dt") \
+ F(local_step,                  scratch(STEP, RESET),                                                      param.control.has_local_time_stepping,     "") \
  F(opening_rate,                scratch(STEP, RESET),                                                      var.fixed_stress_buffer,               "") \
  F(max_relative_water_mass_rate, scratch(STEP, RESET),                                                     var.fixed_stress_buffer,               "") \
  F(hydro_step_limit,            derived("compute_mass", STEP, "update_pore_pressure, compute_mass", RESET), param.control.has_hydraulic_diffusion, "") \
@@ -666,6 +667,7 @@ constexpr bool names_members(const FieldList& list)
                                                param.control.fluid_mass_option == 0) \
  F(update_force,               STEP|ISOSTASY,  !param.control.has_PT && \
                                                (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
+ F(integrate_local_waves,      STEP,           var.local_step.wave_height_cutoff > 0.) \
  F(update_velocity,            STEP|ISOSTASY,  !param.control.has_PT && \
                                                (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
  F(accumulate_shear_heat,      STEP,           var.pending_shear_heat) \
@@ -692,7 +694,8 @@ constexpr bool names_members(const FieldList& list)
  F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(compute_dt,                 STEP,           param.control.fluid_mass_option == 1) \
  F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
- F(compute_dt,                 SLOW,           !chooses_dt_every_step(param)) \
+ F(compute_dt,                 STEP,           !chooses_dt_every_step(param) && needs_local_step_refresh(param, var)) \
+ F(compute_dt,                 SLOW,           !chooses_dt_every_step(param) && !needs_local_step_refresh(param, var)) \
  F(compute_dt,                 EVENT,          sediment_limits_dt(param)) \
  F(Output::average_fields,     STEP,           param.sim.is_outputting_averaged_fields) \
  F(update_earthquake_tracking, STEP,           var.earthquake) \

@@ -1657,6 +1657,28 @@ void isostasy_adjustment(const Param &param, Variables &var, EarlyStop &stop)
 }
 
 
+static bool use_local_steps(const Param &param)
+{
+    const Control &control = param.control;
+    if (!control.has_local_time_stepping || control.fixed_dt != 0 || control.has_hydraulic_diffusion)
+        return false;
+    if ((param.mat.nmat > 1 && param.mat.phase_change_option) || param.source.slip_option) return false;
+
+    // A moving GVS mesh uses the previous motion interval for strain.
+    // Local aging requires state and strain to share the same interval.
+    if (control.use_global_velocity_scaling)
+        return !control.has_moving_mesh && control.rsf_dtheta_max > 0.;
+    return true;
+}
+
+static void initialize_local_steps(const Param &param, Variables &var)
+{
+    if (!use_local_steps(param)) return;
+    // Keep the saved interval when the restored mesh needs no local steps.
+    const double interval = compute_dt(param, var, nullptr, true);
+    if (var.local_step.active()) var.dt = interval;
+}
+
 // Complete the mesh stage after an accepted physical step. Regular checkpoints precede
 // this stage, so a restart at a quality-check boundary must also execute it.
 // resumes_before_remesh: the restart read the frame written before this remesh, so it does
@@ -1675,7 +1697,9 @@ static double remesh_if_needed(const Param& param, Variables& var, bool resumes_
             }
 
             monitor_before_remesh(param, var);
+            var.local_step.clear_schedule();
             remesh(param, var, quality_is_bad);
+            initialize_local_steps(param,var);
             monitor_remesh_update(param, var);
 
             if (param.sim.has_output_during_remeshing) {
@@ -1694,9 +1718,10 @@ static void prepare_next_coupled_step(const Param &param, Variables &var, Hydrau
                  *var.nodal_pressure_storage,*var.ymass,*var.tmp_result);
 }
 
-static inline void update_explicit_motion(const Param &param, Variables &var, bool apply_velocity_bc)
+static inline void update_explicit_motion(const Param &param, Variables &var, bool apply_velocity_bc, array_t &wave_displacement)
 {
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
+    if (var.local_step.wave_height_cutoff > 0.) integrate_local_waves(param,var,wave_displacement);
     update_velocity(param, var, *var.vel);
     if (apply_velocity_bc)
         apply_vbcs(param, var, *var.vel);
@@ -1704,7 +1729,7 @@ static inline void update_explicit_motion(const Param &param, Variables &var, bo
 }
 
 static void run_physical_step_explicit(const Param &param, Variables &var,
-                                       bool correct_motion_after_flow)
+                                       bool correct_motion_after_flow, array_t &wave_displacement)
 {
     update_strain_rate(var, *var.strain_rate);
     compute_dvoldt(var, *var.ntmp, *var.etmp);
@@ -1732,7 +1757,7 @@ static void run_physical_step_explicit(const Param &param, Variables &var,
     // Finite-density flow corrects the motion after pressure recovery.
     // A moving mesh still needs a velocity before that correction.
     if (!correct_motion_after_flow || param.control.has_moving_mesh)
-        update_explicit_motion(param, var, /*apply_velocity_bc=*/false);
+        update_explicit_motion(param, var, /*apply_velocity_bc=*/false,wave_displacement);
 }
 
 int main(int argc, const char* argv[])
@@ -1999,6 +2024,7 @@ int main(int argc, const char* argv[])
 
     // Before the frame: the frame holds the monitor point state.
     monitor_initialize(param, var, monitor_checkpoint_state);
+    initialize_local_steps(param,var);
     if (adjusted) end_stage(run_manifest, "first_frame");
     else skip_stage(run_manifest, "first_frame");
     // A restart rewrites the frame it read.
@@ -2028,6 +2054,8 @@ int main(int argc, const char* argv[])
             var.info_display_next_step = var.steps + param.sim.info_display_step_interval;
     }
 
+    const bool local_steps = use_local_steps(param);
+    array_t wave_displacement;
     const int first_step = var.steps;  // a restart resumes the step count
     ShearHeatReport heat_report;
     HydraulicStep hydraulic_step;
@@ -2073,7 +2101,7 @@ int main(int argc, const char* argv[])
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_physical_step_pt(param, var, &hydraulic_step));
         } else {
-            run_physical_step_explicit(param, var, correct_motion_after_flow);
+            run_physical_step_explicit(param, var, correct_motion_after_flow,wave_displacement);
         }
 
         // One physical commit, after acceptance; PT trials never deposit energy.
@@ -2150,7 +2178,7 @@ int main(int argc, const char* argv[])
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr);
-                update_explicit_motion(param, var, /*apply_velocity_bc=*/true);
+                update_explicit_motion(param, var, /*apply_velocity_bc=*/true,wave_displacement);
             }
             prepare_next_coupled_step(param, var, hydraulic_step);
             dt_chosen = true;
@@ -2181,8 +2209,9 @@ int main(int argc, const char* argv[])
         monitor_write_if_due(param, var);
 
         const bool new_ti_limit = mesh_update.surface_material_changed && sediment_limits_dt(param);
-        if ((slow_step || new_ti_limit) && !dt_chosen)
-            var.dt = compute_dt(param, var);
+        const bool refresh_local = needs_local_step_refresh(param, var);
+        if ((slow_step || new_ti_limit || refresh_local) && !dt_chosen)
+            var.dt = compute_dt(param, var, nullptr, local_steps);
 
         #pragma acc wait
 

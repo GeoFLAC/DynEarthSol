@@ -107,6 +107,7 @@ TESTS = [
     ('23', 'conservative scalar remapping', 'python3 check_plastic_strain_remap.py {exe} {exe} {out} --ndims {nd}'),
     *(('23', f'stress remapping: {case}', 'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case ' + case)
       for case in ('yield-affine', 'fully-prescribed', 'platen', 'column')),
+    ('23', 'explicit local stepping', 'python3 check_local_steps.py {exe} {out} --ndims {nd}'),
     ('23', 'stress remapping: hydraulic yield limit',
      'python3 check_stress_remap.py {exe} {exe} {out} --ndims {nd} --case hydraulic-yield --steps 9'),
     ('23', 'stress remapping: hydraulic yield without stress averaging',

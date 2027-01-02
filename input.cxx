@@ -764,8 +764,10 @@ static void declare_parameters(opt::Registry &cfg,
         ("control.hydrostatic_density", opt::list()->default_value("[]"),
          "Hydrostatic reference densities in kg/m^3 at equal depths from zero to mesh.zlength. "
          "One value gives a constant density. An empty list uses the ordinary body force.")
+        ("control.local_wave_max_substeps", opt::value<int>(&p.control.local_wave_max_substeps)->default_value(2),
+         "Maximum local wave steps per interval when has_local_time_stepping is enabled (2 to 4; default 2).")
         ("control.has_local_time_stepping", opt::value<bool>(&p.control.has_local_time_stepping)->default_value(false),
-         "Enable local explicit stepping in supported solvers (off by default). Hydraulic local "
+         "Enable local explicit stepping in supported solvers (off by default). Without hydraulic diffusion, eligible mechanics can use local wave steps. Hydraulic local "
          "clocks require finite-density storage (control.fluid_mass_option=1), isothermal flow "
          "without fluid sources or time-varying hydraulic boundaries. "
          "Constant prescribed flux boundaries are supported. See control.hydraulic_dt_multiplier for hydraulic timing.")
@@ -3227,8 +3229,7 @@ static void check_local_time_stepping(const Param &p)
     // Local hydraulic clocks require finite-density storage and cannot
     // integrate independent heat/source quadrature or time-dependent boundaries.
     if (!p.control.has_local_time_stepping) return;
-    if (!p.control.has_hydraulic_diffusion)
-        die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping requires hydraulic diffusion.");
+    if (!p.control.has_hydraulic_diffusion) return;
     if (p.control.fluid_mass_option != 1)
         die(EXIT_CONFIG_VALUE,
             "control.has_local_time_stepping with hydraulic diffusion requires finite-density storage "
@@ -3935,6 +3936,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
                     die(EXIT_CONFIG_VALUE, "Non-finite pressure in control.hydrostatic_density.");
             }
         }
+        if (p.control.local_wave_max_substeps < 2 || p.control.local_wave_max_substeps > 4)
+            die(EXIT_CONFIG_VALUE, "control.local_wave_max_substeps must be between 2 and 4.");
+        // PT mechanics takes no local steps. Darcy flow can still use local clocks.
+        if (p.control.has_local_time_stepping && p.control.has_PT && !p.control.has_hydraulic_diffusion)
+            die(EXIT_CONFIG_VALUE, "control.has_local_time_stepping requires explicit mechanics or hydraulic diffusion.");
         // ref_pressure() is 'acc routine seq' and cannot reject an option itself; it
         // returns 0. Keep this range in step with its branches and the help above.
         if (p.control.ref_pressure_option < 0 || p.control.ref_pressure_option > 2) {

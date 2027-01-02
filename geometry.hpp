@@ -91,6 +91,16 @@ int covering_donor(const std::vector<CellOverlap> &overlaps, double volume);
 double project_cell_average(const std::vector<CellOverlap> &overlaps, const double_vec &donor_value,
                             double covered_volume, double uncovered_volume, double exterior_value);
 
+// Gather element values times volume into the shared nodal scratch.
+void project_wave_field_to_nodes(const Variables &var, double_vec &weighted);
+#pragma acc routine seq
+inline double element_mean(ConstConnAccessor conn, const double_vec &nodal)
+{
+    double sum = 0.;
+    for (int i=0; i<NODES_PER_ELEM; ++i) sum += nodal[conn[i]];
+    return sum/NODES_PER_ELEM;
+}
+
 void compute_dvoldt(const Variables &var, double_vec &dvoldt,
                     double_vec &etmp);
 
@@ -241,7 +251,8 @@ double compute_surface_diffusion_dt(const Variables& var, double surface_diffusi
 double_vec dynamic_step_inputs(const Param& param);
 
 class HydraulicStep;
-double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled = nullptr);
+double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled = nullptr,
+                  bool schedule_local = false);
 
 // Whether the time loop chooses dt at every step, and not only at the slow updates.
 inline bool chooses_dt_every_step(const Param& param)
@@ -249,6 +260,11 @@ inline bool chooses_dt_every_step(const Param& param)
     return param.control.use_global_velocity_scaling || param.control.fluid_mass_option == 1 ||
            param.control.porosity_evolution_option != 0 ||
            (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0);
+}
+// A moving mesh changes the fine region selected at the last update.
+inline bool needs_local_step_refresh(const Param& param, const Variables& var)
+{
+    return param.control.has_moving_mesh && var.local_step.active();
 }
 // Whether new sediment can introduce a faster Maxwell mode between the slow updates.
 bool sediment_limits_dt(const Param& param);

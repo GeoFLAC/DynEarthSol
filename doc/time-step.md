@@ -180,6 +180,8 @@ $\Delta t_{\rm surf}=h_s^2/(2n_f\kappa_s)$. Here $h_s$ is the smallest positive 
 spacing in the stored 2D profile or the minimum positive altitude of a projected top
 triangle in 3D. $\kappa_s$ includes the largest active erosion or deposition
 multiplier. A stationary mesh or zero diffusivity adds no limit.
+Local wave steps respect this same outer limit because surface substeps
+update elevation only. Mechanics and water exchange once per outer step.
 This estimate limits how long mechanics and transport use the old surface
 loads and volumes. It is a coupling accuracy estimate, not a stability
 requirement for the diffusion substeps or a bound on the splitting error.
@@ -281,6 +283,24 @@ by refining the step. Remeshing can shorten the interval further. An automatic
 finite-density restart keeps the saved next interval when the controls are unchanged.
 The checkpoint records `hydraulic timestep ratio` for both $m=0$ and $m>1$.
 If the entry is absent, the saved calculation used $m=1$.
+
+**Local wave steps.** Without hydraulic diffusion, `control.has_local_time_stepping` allows a common
+interval for eligible explicit waves. The default is off. After `update_force()` and before
+`update_velocity()`, `integrate_local_waves()` corrects the force on a graded
+mesh. Each rank builds its own work arrays. On a moving mesh an active
+schedule is refreshed after rotation, before output. At two substeps the correction to force $F$ is
+$-H^2 K P M^{-1}F/16$, using the tangent stiffness, the free fine-node
+projector and the diagonal mass. The mesh and tangent are frozen for this
+correction. For a mode confined to the fine region with squared frequency
+$\lambda$, write $z=H^2\lambda$. The two-step polynomial $z(1-z/16)$
+reaches 4 at $z=8$. The leapfrog amplification factors then coincide
+at $-1$, so perturbations can grow even without exponential instability.
+Reduce the interval when testing sensitivity near this resonance.
+Three and four substeps use the [stabilized Chebyshev recurrence](https://arxiv.org/abs/2005.13350)
+with shift $1+0.01/p^2$ for $p$ substeps. This modal argument assumes
+a frozen, linear system with no damping.
+Other stability limits still apply. Rebuild the selection after remeshing
+or restart. Step counters advance once per common interval.
 
 ## 2.2 Nodal mixed discretization
 
