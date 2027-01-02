@@ -2159,7 +2159,7 @@ int main(int argc, const char* argv[])
             // measures the velocity from which compute_mass() scales the GVS mass.
             const bool pores_changed = phase_change_step || var.pore_strain;
             if (update_inertia) {
-                var.dt = compute_dt(param, var);
+                var.dt = compute_dt(param, var, nullptr, local_steps);
                 dt_chosen = true;
             }
             if (update_inertia || pores_changed || masses_follow_state(param))
