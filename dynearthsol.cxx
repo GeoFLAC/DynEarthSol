@@ -1360,9 +1360,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         const double limit = compute_dt(param, var);
         var.dt = hydraulic_adaptive_step(param,var) ? std::min(var.dt,limit) : limit;
     }
-    else if ((!has_saved_speed || old_mixture || missing_surface_limit) && param.control.fixed_dt == 0) {
+    else if ((!has_saved_speed || old_mixture) && param.control.fixed_dt == 0) {
         // Apply any missing stability bound without undoing a saved cutback.
         var.dt = std::min(var.dt, compute_dt(param, var));
+    }
+    else if (missing_surface_limit && param.control.fixed_dt == 0) {
+        // The full mesh is still on root. Keep the saved PT velocity scale.
+        const double limit = compute_surface_diffusion_dt(var, max_surface_diffusivity(param));
+        var.dt = std::min(var.dt, param.control.dt_fraction * limit);
     }
     clear_inactive_pressure_nodes(var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,

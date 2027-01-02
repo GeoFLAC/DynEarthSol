@@ -1,4 +1,7 @@
 #include <algorithm>
+#if defined(ACC) && defined(_OPENACC)
+#include <cuda_runtime.h>
+#endif
 #include <numeric>
 #include <array>
 #include <cstdint>
@@ -1943,6 +1946,66 @@ static double min_projected_altitude_squared(const Variables& var, int e, int fa
 }
 #endif
 
+#if defined(ACC) && defined(_OPENACC)
+// As for the flux bound in bc.cxx, avoid NVHPC 25.7's shared-memory
+// reduction. Positive squared lengths sort in unsigned bit order.
+__device__ void atomic_surface_min(double* minimum, double h2)
+{
+    if (h2 > 0)
+        atomicMin(reinterpret_cast<unsigned long long*>(minimum),
+                  static_cast<unsigned long long>(__double_as_longlong(h2)));
+}
+#pragma acc routine seq bind(atomic_surface_min)
+#endif
+static inline void update_min_surface_height_squared(double* minimum, double h2)
+{
+    if (h2 > 0) *minimum = std::min(*minimum, h2);
+}
+
+// The pre-motion estimate uses positive lengths only. Diffusion checks
+// the actual projection after motion. Wait once for both the preceding
+// element reductions and the optional surface reduction.
+double compute_surface_diffusion_dt(const Variables& var, double surface_diffusivity)
+{
+    double surface_h2 = std::numeric_limits<double>::max();
+    if (surface_diffusivity > 0) {
+#ifdef THREED
+        const auto& top = *var.bfacets[iboundz1];
+        const int count = top.size();
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(surface_h2) async
+        for (int i = 0; i < count; ++i) {
+            const double h2 = min_projected_altitude_squared(var, top[i].first, top[i].second);
+            update_min_surface_height_squared(&surface_h2, h2);
+        }
+#else
+        // simple_diffusion() uses consecutive nodes in the stored profile,
+        // which need not be mesh neighbors on an overhanging surface.
+        const Variables* profile = &var;
+#ifdef USEMPI
+        if (var.mpi && var.mpi->in_kernel()) profile = var.mpi->diffusion_profile();
+#endif
+        if (profile) {
+            const auto& top = *profile->surfinfo.top_nodes;
+            const auto& coord = *profile->coord;
+            const int count = profile->surfinfo.ntop - 1;
+            const int owned = profile == &var ? mpi_node_end(var) : profile->nnode;
+            const bool offload = profile == &var && des_acc_offload_enabled();
+            #pragma acc parallel loop if(offload) gang vector copy(surface_h2) async
+            for (int i = 0; i < count; ++i) {
+                if (top[i] >= owned) continue;
+                const double dx = coord[top[i+1]][0] - coord[top[i]][0];
+                const double h2 = dx*dx;
+                update_min_surface_height_squared(&surface_h2, h2);
+            }
+        }
+#endif
+    }
+    #pragma acc wait
+    // On the current projection this limits the Euler diffusion number to one.
+    return surface_h2 < std::numeric_limits<double>::max()
+        ? (0.5 / NODES_PER_FACET) * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
+}
+
 double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupled)
 {
     MARK_CALL(var);
@@ -2209,46 +2272,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
                 minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
-    // Only positive projected lengths constrain the pre-motion estimate.
-    // The diffusion operator validates the actual surface after motion.
-    // A stationary production mesh has no surface update. During initial
-    // isostasy the surface integrator enforces its own explicit substeps.
+    // Fold the local surface limit into the existing MPI minimum.
     const double surface_diffusivity = fixed_step || !param.control.has_moving_mesh
         ? 0 : max_surface_diffusivity(param);
-    double surface_h2 = std::numeric_limits<double>::max();
-    if (surface_diffusivity > 0) {
-#ifdef THREED
-        const auto& top = *var.bfacets[iboundz1];
-        const int count = top.size();
-        #pragma acc parallel loop if(des_acc_offload_enabled()) reduction(min:surface_h2) async
-        for (int i = 0; i < count; ++i) {
-            const double h2 = min_projected_altitude_squared(var, top[i].first, top[i].second);
-            surface_h2 = std::min(surface_h2, h2 > 0 ? h2 : std::numeric_limits<double>::max());
-        }
-#else
-        // simple_diffusion() uses consecutive nodes in the stored profile,
-        // which need not be mesh neighbors on an overhanging surface.
-        const Variables* profile = &var;
-#ifdef USEMPI
-        if (in_op) profile = var.mpi->diffusion_profile();
-#endif
-        if (profile) {
-            const auto& top = *profile->surfinfo.top_nodes;
-            const auto& coord = *profile->coord;
-            const int count = profile->surfinfo.ntop - 1;
-            const int owned = profile == &var ? mpi_node_end(var) : profile->nnode;
-            const bool offload = profile == &var && des_acc_offload_enabled();
-            #pragma acc parallel loop if(offload) reduction(min:surface_h2) async
-            for (int i = 0; i < count; ++i) {
-                if (top[i] >= owned) continue;
-                const double dx = coord[top[i+1]][0] - coord[top[i]][0];
-                const double h2 = dx*dx;
-                surface_h2 = std::min(surface_h2, h2 > 0 ? h2 : std::numeric_limits<double>::max());
-            }
-        }
-#endif
-    }
-    #pragma acc wait
+    double dt_surface = compute_surface_diffusion_dt(var, surface_diffusivity);
 
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
@@ -2256,14 +2283,14 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
                                pressure_wave_length_squared, pressure_wave_time_squared,
                                min_bulk_to_dry_density_ratio, dt_thermal_advection, dt_pwave,
-                               hydro_wave_dt, hydro_wave_length, hydro_wave_floor, surface_h2};
+                               hydro_wave_dt, hydro_wave_length, hydro_wave_floor, dt_surface};
             var.mpi->minimum(limits, std::size(limits) - (surface_diffusivity == 0));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; pressure_wave_length_squared=limits[5];
             pressure_wave_time_squared=limits[6]; min_bulk_to_dry_density_ratio=limits[7]; dt_thermal_advection=limits[8];
             hydro_wave_dt=limits[10]; hydro_wave_length=limits[11]; hydro_wave_floor=limits[12];
             dt_pwave=limits[9];
-            surface_h2 = limits[13];
+            dt_surface = limits[13];
         }
         double maxima[] = {global_max_vem, hydro_bound, opening_rate, relative_mass_rate,
                            correction, normal, rate_change, rate_scale};
@@ -2358,9 +2385,6 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         dt_hydro_wave = coupled_wave_step(dt_elastic, min_bulk_to_dry_density_ratio, pressure_wave_time_squared);
     }
 
-    // On the current projection this limits the Euler diffusion number to one.
-    const double dt_surface = surface_diffusivity > 0 && surface_h2 < std::numeric_limits<double>::max()
-        ? (0.5 / NODES_PER_FACET) * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
     // The step is the smallest of the limits, times dt_fraction.
     // The single-rate estimate uses max D and the minimum mesh altitude.
     double dt_hydro_global = std::numeric_limits<double>::max();

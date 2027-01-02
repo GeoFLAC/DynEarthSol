@@ -181,6 +181,12 @@ The substeps update only elevation. A vertical face can
 open during mesh motion, so zero projected lengths do not set the outer step.
 The diffusion operator checks the moved geometry before applying any flux.
 
+The sloping-column test in `check_mass.py` compares one 8 ms step with
+eight automatic 1 ms steps at the same time. Both runs subcycle elevation
+when needed. Against 256 reference steps the shorter coupling interval
+reduces the maximum errors in elevation, stress, pore pressure and nodal
+water mass. The reference measures temporal convergence on the same mesh.
+
 After mesh motion, each projected facet contributes its P1 gradient Gram
 matrix $D_f$ weighted by its length or area. DES divides the assembled rows by
 the lumped nodal measure $m_i = \sum_{f\ni i}|f|/n_f$, where $n_f$ is

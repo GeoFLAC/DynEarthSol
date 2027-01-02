@@ -140,12 +140,15 @@ def surface_diffusion(executable, folder):
         with h5py.File(path, 'r+') as f:
             if version == 2:
                 assert f['dt controls version'][0] == 3 and f['dt controls'].size == 14
+            f['max_global_vel_mag'][...] = 7.e-6
             f['dt controls version'][...] = version
             controls = f['dt controls'][:size]
             del f['dt controls'], f['Checkpoint/dt controls']
             f['dt controls'] = controls
             f['Checkpoint/dt controls'] = f['dt controls']
         check(f'v{version}', folder/'fresh')
+        with h5py.File(folder/f'v{version}.save.000002.vtkhdf') as f:
+            assert f['max_global_vel_mag'][0] == 7.e-6
         # An old checkpoint may also carry a tighter, transient accuracy limit.
         with h5py.File(path, 'r+') as f:
             saved = f['dt'][0]
