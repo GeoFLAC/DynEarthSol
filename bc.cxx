@@ -1,5 +1,5 @@
 #include <algorithm>
-#ifdef ACC
+#if defined(ACC) && defined(_OPENACC)
 #include <cuda_runtime.h>
 #endif
 #include <iostream>
@@ -1467,7 +1467,7 @@ void apply_stress_bcs_neumann(const Param& param, const Variables& var, array_t&
 
 }
 
-#ifdef ACC
+#if defined(ACC) && defined(_OPENACC)
 // Avoid racecheck warnings from NVHPC 25.7's generated OpenACC max reduction.
 // Nonnegative doubles, including +infinity, sort in unsigned bit order.
 __device__ void atomic_surface_max(double* maximum, double value)
@@ -1480,7 +1480,7 @@ __device__ void atomic_surface_max(double* maximum, double value)
 
 namespace {
 
-#ifdef ACC
+#if defined(ACC) && defined(_OPENACC)
     #pragma acc routine seq bind(atomic_surface_max)
 #endif
     inline void update_surface_max(double* maximum, double value)
