@@ -2929,7 +2929,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
         firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne) \
         reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) reduction(+:rejected_returns) reduction(min:first_rejection) reduction(|:rejection_reasons) reduction(max:opening_rate)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne,shear_heating) copy(rejected_returns,first_rejection,rejection_reasons,opening_rate)
     for (int e=mpi_eb; e<mpi_ee; e++) {
         ConstConnAccessor conn = (*var.connectivity)[e];
         int rejection = 0;
@@ -3311,15 +3311,13 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
             const double new_trace = plane_strain ? trace(s) + syy : trace(s);
             dpressure[e] = new_trace-old_s;
         }
-        // Updated without a branch or a select: NVHPC loses conditional updates of
-        // these reductions on the GPU, and the run would go on without exit 54 or
-        // report no element. The key is an exact integer in a double: NVHPC's GPU
-        // min reduction of a long long is wrong.
-        opening_rate = std::max(opening_rate,predicted_rate);
-        rejected_returns += rejection != 0;
-        rejection_reasons |= (rejection != 0) << rejection;
-        first_rejection = std::min(first_rejection, double(e)*int(reject_reason_count) + rejection
-                                   + (rejection == 0)*std::numeric_limits<double>::max());
+        reduce_maximum(&opening_rate, predicted_rate);
+        // Keep these updates unconditional. NVHPC can drop conditional
+        // updates in this kernel, suppressing the rejected-return report.
+        reduce_count(&rejected_returns, rejection != 0);
+        reduce_flags(&rejection_reasons, (rejection != 0) << rejection);
+        reduce_minimum(&first_rejection, double(e)*int(reject_reason_count) + rejection
+                       + (rejection == 0)*std::numeric_limits<double>::max());
         // std::cerr << "stress " << e << ": ";
         // print(std::cerr, s, NSTR);
         // std::cerr << '\n';

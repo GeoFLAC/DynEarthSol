@@ -889,6 +889,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- OpenACC builds now use atomic updates for shared diagnostics and time-step
+  limits where NVHPC 25.7 generated conflicting shared-memory accesses
+  during initialization, stepping and remeshing.
 - In runs with created pores, a remesh no longer leaves an element a trace of
   a rock that it only touches. Runs with a conservative remap change by
   round-off ([#276]).

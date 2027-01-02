@@ -1,3 +1,4 @@
+#include "parallel-reduction.hpp"
 #include <cstring>
 #include <iostream> // for std::cerr
 #include <time.h> // for time()
@@ -1542,7 +1543,7 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 #ifndef ACC
     #pragma omp parallel for reduction(+:ncount,is_error) default(none) shared(var,std::cerr)
 #endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector reduction(+:ncount,is_error)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(ncount,is_error)
     for (int e=0; e<var.nelem; ++e) {
         const int_vec &em = (*var.elemmarkers)[e];
         int nmarker_mat = 0;
@@ -1552,22 +1553,23 @@ void MarkerSet::check_marker_elem_consistency(const Variables &var) const
 
         if (elenmarkers != nmarker_mat) {
             printf("Error: markers count mismatch in element %d: %d vs %d\n", e, elenmarkers, nmarker_mat);
-            ++is_error;
+            reduce_count(&is_error, 1);
         }
         for (int i=0; i<elenmarkers; ++i) {
             int m = (*var.markers_in_elem)[e][i];
             if (m < 0 || m >= _nmarkers) {
                 printf("Error: melt production marker %d in element %d is out of range [0,%d)\n", m, e, _nmarkers);
-                ++is_error;
+                reduce_count(&is_error, 1);
+                continue;
             }
 
             int me = (*_elem)[m];
             if (me != e) {
                 printf("Error: marker %d in element %d is not in element %d\n", m, me, e);
-                ++is_error;
+                reduce_count(&is_error, 1);
             }
         }
-        ncount += elenmarkers;
+        reduce_count(&ncount, elenmarkers);
     }
 
     if (_nmarkers != ncount) {
