@@ -47,7 +47,15 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
    volume strain. At 0 nothing is left of either.
 3. **Set the resistance of the rock to compaction.** The compaction viscosity is
    `zeta = compaction_viscosity_ratio * viscosity / porosity^compaction_viscosity_exponent`. The ratio has no default:
-   choose that of your rock. A run with `maxwell` stops without it.
+   a run with `maxwell` stops without it. The value is poorly known. Two starting points for melt in hot rock:
+
+   | Ratio | Exponent | `zeta / viscosity` at 3 % pores | From |
+   |---:|---:|---:|---|
+   | 1 | 1 | 33 | rock that flows around its pores; the ratio is of order 1 ([Simpson et al., 2010](https://doi.org/10.1029/2009JB006376)) |
+   | 5/3 (enter 1.67) | 0 | 1.7 | diffusion creep along grain boundaries, with melt between the grains ([Rudge, 2018](https://doi.org/10.1029/2018JB016530)) |
+
+   The exponent is 0 by default, so set both keys. The two laws differ most where the pores are few: run both if the
+   compaction decides your result. The 0.1 of the example lies between them and is not a measured value.
 4. **Estimate the compaction length.** Over this length the flow and the compaction adjust to each other:
 
        length = sqrt(k/mu * (1 - phi) * (zeta + 2*(1 - 1/ndims)*eta))
