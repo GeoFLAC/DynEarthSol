@@ -442,6 +442,11 @@ static void declare_parameters(opt::Registry &cfg,
          "inherits the interpolated or restored source and the receiving cell density. "
          "Specific heating is recovered using the new density.\n")
 
+        ("mesh.mmg_recover_altitude", opt::value<bool>(&p.mesh.mmg_recover_altitude)->default_value(false),
+         "After mesh.repair_after_mmg, try to recover the previous minimum altitude by moving interior vertices.")
+        ("mesh.repair_after_mmg", opt::value<bool>(&p.mesh.repair_after_mmg)->default_value(false),
+         "After MMG, try to repair cell quality by moving eligible interior vertices "
+         "in any material model. Keep boundaries, contacts and directional sizing fixed.")
         ("mesh.mmg_local_repair", opt::value<bool>(&p.mesh.mmg_local_repair)->default_value(false),
          "Try fixed-connectivity interior repair before MMG. Keep contacts and directionally sized cells fixed. "
          "Required size changes and failed repairs use normal adaptation.")
@@ -4362,6 +4367,9 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         get_numbers(vm, "mat.alpha", p.mat.alpha, p.mat.nmat, nmat_key, true);
         if (p.mesh.remesh_bottom_material < -1 || p.mesh.remesh_bottom_material >= p.mat.nmat)
             die(EXIT_CONFIG_VALUE, "mesh.remesh_bottom_material must be -1 or a valid material index.");
+
+        if (p.mesh.mmg_recover_altitude && !p.mesh.repair_after_mmg)
+            die(EXIT_CONFIG_VALUE, "mesh.mmg_recover_altitude requires mesh.repair_after_mmg.");
 
         if (p.mesh.conservative_mass_remap) {
             if (!p.mesh.conservative_temperature_remap)

@@ -628,6 +628,15 @@ It projects quality and volume deficits onto admissible vertex directions
 and revisits the cells touching each moved vertex. On failure MMG starts
 from the original input. Either route transfers the fields once.
 
+After MMG, `mesh.repair_after_mmg` uses the same physical quality and
+volume checks before transferring fields. This applies to dry, hydraulic,
+plastic and mixed models. Temporary MMG freezes end after adaptation.
+DES protects the new vertices inside the bounding box of each constrained
+face, mixed cell or directionally sized cell. This handles renumbering and
+new vertices without assuming that the two meshes share indices.
+With `mesh.mmg_recover_altitude`, a second bounded trial tries to recover
+the previous shortest altitude. Rejecting it keeps the quality-checked mesh.
+
 The fields move to the new mesh in several ways. Nodal fields, temperature included, are
 interpolated linearly, as in the 2013 paper. An element that the remesh left unchanged keeps
 its values; a changed element averages the old elements that cover it, weighted by the share of
