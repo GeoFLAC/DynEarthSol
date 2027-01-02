@@ -89,9 +89,22 @@ turns it toward the plane of flattening, as a cleavage does. A remesh carries th
 $\mathbf n\mathbf n$, which has no sign, from the old elements of the same dominant material only,
 and takes its main eigenvector. A new element that no old element of its material overlaps, at the
 edge of a layer, takes the normal of the nearest old element of that material, and `mat.ti_axis`
-only if the old mesh had none. Frames hold the normal as `weak plane normal`, and a restart
-continues it. A restart that turns the plane on in a run that
-did not have it stops: the normal of the run so far is unknown.
+only if the old mesh had none. Frames hold the normal as `weak plane normal`.
+
+## Restart
+
+A restart reads `weak plane normal` and `weak plane plastic strain` from the frame and continues
+the run bit for bit. The plane's strength comes from the cfg, so the `weak_plane_*` values can
+change at a restart; each change is listed as a `[restart][cfg]` line.
+
+- `mat.ti_axis` sets only the start: the normals come from the frame, turned since. A restart
+  that changes it warns.
+- A material added to `mat.weak_plane_mattypes` takes its elements' normals from the frame too:
+  every element keeps one, along `ti_axis` of its material at the start and turned with the rock.
+- A restart that turns the plane on in a run that did not have it stops with exit 22 (as does a
+  frame without `weak plane plastic strain`): the normals of the run so far are unknown.
+- A restart whose cfg drops `mat.weak_plane_mattypes` continues without the plane and warns: its
+  frames no longer hold the normals, so no later restart can bring the plane back.
 
 ## Which yielded: the rock or the plane
 

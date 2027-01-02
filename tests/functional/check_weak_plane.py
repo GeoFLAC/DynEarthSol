@@ -22,7 +22,8 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    slip, though the rock yields, and elsewhere above zero and at most the plastic strain.
 3. The planes turn with the rock: without a remesh, each element's normal is F^-T N, normalized,
    with F from the element's start (coord0) and present corners and N from mat.ti_axis. A restart
-   from the middle frame gives the same normal and stress, bit for bit; through remeshes the normal
+   from the middle frame gives the same normal and stress, bit for bit, and warns where a restart
+   changes mat.ti_axis (the normals stay) or drops the plane; through remeshes the normal
    stays a unit vector. Two materials with planes 45 degrees apart keep their own planes
    through remeshes: a remesh averages the planes of the old elements of the same material only.
    In 2D, a thin layer with a plane at 30 degrees, shortened by about 12 % with 30 remeshes,
@@ -312,6 +313,18 @@ def main():
                       for name in ('wp', 'wpr'))
     assert all(np.array_equal(a, b) for a, b in zip(whole, resumed)), 'restart'
     print('restart from the middle frame: normal, stress and plane plastic strain bit for bit')
+    # A restart keeps the normals of the frame: a new ti_axis does not turn them, and a cfg without
+    # the plane drops them. Both say so.
+    dropped = tuple((line, '') for line in (out/'whole'/'wp.cfg').read_text().splitlines(keepends=True)
+                    if line.startswith(('weak_plane_', 'ti_axis')))
+    b = np.radians(30)
+    run(exe, out/'whole', 30, replace=halves + ((f'ti_axis = [{-np.sin(b)}, 0, {np.cos(b)}]', 'ti_axis = [0, 0, 1]'),),
+        restart=True)
+    assert 'Warning: mat.ti_axis changed at a restart' in (out/'whole'/'wp.log').read_text()
+    assert np.array_equal(read_frame(out/'whole'/'wpr.save.000002.vtkhdf', 'weak plane normal')[0], resumed[0])
+    run(exe, out/'whole', 30, replace=halves + dropped, restart=True)
+    assert 'Warning: this restart drops the planes of weakness' in (out/'whole'/'wp.log').read_text()
+    print('restart with another ti_axis keeps the normals and warns; one without the plane warns that it drops it')
     run(exe, out/'remesh', 30, replace=(('min_quality = 0.01', 'min_quality = 0.99'),
                                          ('quality_check_step_interval = 1000000', 'quality_check_step_interval = 500')))
     normal, = read_frame(max((out/'remesh').glob('wp.save.*.vtkhdf')), 'weak plane normal')

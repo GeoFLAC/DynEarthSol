@@ -2230,6 +2230,23 @@ RestartReport restart_report(const ParentRecords& parent, const std::vector<std:
 } // anonymous namespace
 
 
+// A restart of a run with planes of weakness takes their normals from the frame: a new mat.ti_axis
+// does not turn them, and a cfg without mat.weak_plane_mattypes drops them for good.
+static std::string weak_plane_restart_warnings(const Param& p, const std::vector<std::string>& replaced)
+{
+    std::string out;
+    for (const std::string& line : replaced) {
+        if (line.rfind("mat.ti_axis = ", 0) == 0 && !p.mat.has_weak_plane.empty())
+            out += "Warning: mat.ti_axis changed at a restart, but the planes of weakness keep their normals "
+                   "from the frame; it orients only TI permeability or conductivity, if any.\n";
+        if (line.rfind("mat.weak_plane_mattypes = ", 0) == 0 && p.mat.has_weak_plane.empty())
+            out += "Warning: this restart drops the planes of weakness; its frames do not hold their normals, "
+                   "so no later restart can bring them back.\n";
+    }
+    return out;
+}
+
+
 // Runs step, a read of the cfg that source names, and stops the run on its error. hint: a line
 // printed after the error, or "".
 template<class F>
@@ -4762,7 +4779,7 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
     // The warnings join those of the cfg check on stderr; the flushes keep the order in a log
     // that takes both streams of one process (mpirun forwards the two streams apart).
     std::cout << std::flush;
-    std::cerr << report.warnings << std::flush;
+    std::cerr << report.warnings << weak_plane_restart_warnings(p, replaced) << std::flush;
     std::cout << report.block;
     // After the check on rank 0: an error stops the run there, with its message, while the other
     // ranks wait; they parse the same text, so they meet no error of their own.
