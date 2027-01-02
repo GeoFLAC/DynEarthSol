@@ -23,6 +23,11 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    from the middle frame gives the same normal and stress, bit for bit; through remeshes the normal
    stays a unit vector. Two materials with planes 45 degrees apart keep their own planes
    through remeshes: a remesh averages the planes of the old elements of the same material only.
+   In 2D, a thin layer with a plane at 30 degrees, shortened by about 12 % with 30 remeshes,
+   turns its plane by up to 24 degrees; at the edge of the layer a new element that no old one of
+   its material overlaps takes the nearest plane of that material, so the median angle between
+   the planes of neighbouring layer elements stays below 1.5 degrees (0.9 to 1.0 here; 2.6 to 3.1
+   when such an element restarts from mat.ti_axis).
 4. A box stretched along the normal of a vertical plane opens at weak_plane_max_tension.
 5. A plane in one material of two leaves the other intact.
    With elasto-visco-plastic rock that keeps its viscous stress, the shear heating has the work of
@@ -324,6 +329,30 @@ def main():
     print(f"remesh, two planes 45 degrees apart: {log.count('Remeshing starts')} remeshes, "
           f"largest angle to the plane of the element's material {off.max():.2f} degree")
     assert log.count('Remeshing starts') >= 4 and off.max() < 2, off.max()
+
+    if not three_d:
+        for thickness in (0.15, 0.3):    # 0.75 and 1.5 km, in elements of 1 km
+            folder = out/f'remesh-thin-layer-{thickness}'
+            b = np.radians(30)
+            run(exe, folder, 30, push=20*SPEED, shortening=0.225, planes='1', nmat=2,
+                layers='mattype_option = 1\nnum_mattype_layers = 3\nlayer_mattypes = [0, 1, 0]\n'
+                       f'mattype_layer_depths = [0.45, {0.45 + thickness:.2f}]',
+                replace=(('min_quality = 0.01', 'min_quality = 0.99'),
+                         ('quality_check_step_interval = 1000000', 'quality_check_step_interval = 15000'),
+                         (f'ti_axis = [{-np.sin(b)}, 0, {np.cos(b)}]', f'ti_axis = [0, 0, 1, {-np.sin(b)}, 0, {np.cos(b)}]')))
+            x, conn, normal, material = read_frame(max(folder.glob('wp.save.*.vtkhdf')), 'coordinate', 'connectivity',
+                                                   'weak plane normal', 'material')
+            layer = np.flatnonzero(material == 1)
+            centre = x[conn[layer]].mean(axis=1)
+            distance2 = ((centre[:, None] - centre[None])**2).sum(-1)
+            np.fill_diagonal(distance2, np.inf)
+            neighbour = layer[distance2.argmin(axis=1)]
+            angle = np.degrees(np.arccos(np.minimum(1, np.abs(np.einsum('ki,ki->k', normal[layer], normal[neighbour])))))
+            turned = np.degrees(np.arccos(np.minimum(1, np.abs(normal[layer] @ initial_normal(30, False))))).max()
+            remeshes = (folder/'wp.log').read_text().count('Remeshing starts')
+            print(f'thin layer {thickness*HEIGHT/1e3:g} km: {remeshes} remeshes, plane turned up to {turned:.1f} degree, '
+                  f'median angle between neighbours {np.median(angle):.2f} degree')
+            assert remeshes >= 20 and turned > 10 and np.median(angle) < 1.5, (remeshes, turned, np.median(angle))
 
     run(exe, out/'tension', 90, push=-SPEED)     # normal along x, pulled
     sxx = box(out/'tension').sxx

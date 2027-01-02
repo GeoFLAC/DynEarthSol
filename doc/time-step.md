@@ -386,8 +386,11 @@ The normal of a plane of weakness then turns with the rock as the normal of a ma
 $\mathbf n \propto \mathbf F^{-\mathsf T}\mathbf N$: over the step,
 $\mathbf n \leftarrow (\mathbf n - \Delta t\,\mathbf L^{\mathsf T}\mathbf n)/|\cdot|$ with the
 velocity gradient $L_{ij} = \partial u_i/\partial x_j$ of the element
-(`update_weak_plane_normal()`). A remesh carries the sign-free $\mathbf n\mathbf n$ and takes
-its main eigenvector.
+(`update_weak_plane_normal()`). A remesh carries the sign-free $\mathbf n\mathbf n$ from the
+old elements of the same dominant material only and takes its main eigenvector; a new element
+that no old element of its material overlaps takes the normal of the nearest one, and
+`mat.ti_axis` only if the old mesh had none (`finish_weak_plane_normal()`, after the markers and
+material fractions reach the new mesh).
 
 ## 2.4 Velocity and displacement update
 

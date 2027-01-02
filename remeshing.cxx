@@ -7234,7 +7234,14 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
     transfer_markers_and_inflow(param, var, rs, old, side_inflow);
     prepare_cell_targets(param, var, donor, target);
     transfer_cell_integrals(param, var, rs, fluid_remap, old, donor, target);
-    if (var.weak_plane_normal) finish_weak_plane_normal(param, var, rs);
+    if (var.weak_plane_normal) {
+        finish_weak_plane_normal(param, var, rs);
+        rs.weak_plane_orientation.clear();
+        rs.weak_plane_weight.clear();
+        rs.weak_plane_donor_center.clear();
+        rs.weak_plane_donor_normal.clear();
+        int_vec().swap(rs.weak_plane_old_material);
+    }
     rs.old_plstrain.reset();
     rs.old_centered_stress.reset();
     rs.old_centered_stressyy.reset();

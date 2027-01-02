@@ -1,11 +1,9 @@
 #include "iostream"
 #include <algorithm>
-#include <cmath>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 
-#include "3x3-C/dsyevh3.h"
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "field_table.hpp"
@@ -18,15 +16,17 @@
 #include "remesh-scratch.hpp"
 
 
-// The centre and the normal of each old element whose dominant material has a plane of
-// weakness, by material (RemeshScratch::weak_plane_donor_center), before the normals are replaced.
+// The dominant material of each old element, and the centre and the normal of those whose material
+// has a plane of weakness (RemeshScratch::weak_plane_donor_center), before the normals are replaced.
 static void keep_weak_plane_donors(const Variables& var, const array_t& old_coord,
                                    const conn_t& old_connectivity, RemeshScratch& rs)
 {
     const array_t& old_normal = *var.weak_plane_normal;
     const int old_nelem = static_cast<int>(old_normal.size());
     const int nmat = static_cast<int>(rs.has_weak_plane.size());
-    int_vec old_material(old_nelem), count(nmat, 0);
+    int_vec& old_material = rs.weak_plane_old_material;
+    old_material.resize(old_nelem);
+    int_vec count(nmat, 0);
     for (int k = 0; k < old_nelem; ++k) ++count[old_material[k] = dominant_material(var, k)];
     rs.weak_plane_donor_center.clear();
     rs.weak_plane_donor_normal.clear();
@@ -632,8 +632,7 @@ namespace {
                 rs.weak_plane_orientation.clear();
                 rs.weak_plane_orientation.resize(nmat);
                 rs.weak_plane_weight.assign(nmat, double_vec());
-                int_vec old_material(old_nelem);
-                for (int k = 0; k < old_nelem; ++k) old_material[k] = dominant_material(var, k);
+                const int_vec& old_material = rs.weak_plane_old_material;   // keep_weak_plane_donors()
                 for (int mt = 0; mt < nmat; ++mt) {
                     if (!rs.has_weak_plane[mt]) continue;
                     tensor_t orientation(old_nelem, 0);
