@@ -70,6 +70,8 @@ struct Fixture {
     tensor_t strain_rate, strain;
     int_vec2D markers;
     int_vec etmp_int;
+    std::vector<std::pair<int,int>> boundary_facets;
+    int_vec boundary_nodes;
 
     Fixture() {}
 };
@@ -328,26 +330,25 @@ static void test_facet_pressure_moments()
     for (int i=0; i<nbdrytypes; ++i) m->param.bc.*side_vbc_code[i] = i == iboundz1 ? 0 : 1;
     convert_bc_codes(m->param);
     constexpr int facet = NDIMS;
-    std::vector<std::pair<int,int>> facets{{0,facet}};
-    int_vec nodes;
+    m->boundary_facets = {{0,facet}};
     for (int j=0; j<NODES_PER_FACET; ++j) {
         const int n = m->connectivity[0][NODE_OF_FACET[facet][j]];
-        nodes.push_back(n);
+        m->boundary_nodes.push_back(n);
         for (int d=0; d<NDIMS; ++d) m->coord[n][d] = 0.;
     }
-    m->coord[nodes[1]][NDIMS-1] = -1.;
+    m->coord[m->boundary_nodes[1]][NDIMS-1] = -1.;
 #ifdef THREED
-    m->coord[nodes[2]][1] = 1.;
+    m->coord[m->boundary_nodes[2]][1] = 1.;
 #endif
-    m->var.bfacets[iboundz1] = &facets;
-    m->var.bnodes[iboundz1] = &nodes;
+    m->var.bfacets[iboundz1] = &m->boundary_facets;
+    m->var.bnodes[iboundz1] = &m->boundary_nodes;
     m->param.mesh.force_balanced_stress_remap = true;
     m->param.bc.consistent_pressure_load = false;
     m->param.control.surf_base_level = 1.;
     array_t legacy_force(m->var.nnode, 0.);
     apply_stress_bcs(m->param, m->var, legacy_force);
     #pragma acc wait
-    for (int n : nodes) {
+    for (int n : m->boundary_nodes) {
 #ifdef THREED
         check("legacy water load with stress remap", legacy_force[n][0], -200./9.);
 #else
@@ -371,17 +372,17 @@ static void test_facet_pressure_moments()
             // Unit edge. At the lower sea level only its deepest half is wet.
             expected = sea_level > 0. ? (j == 1 ? 500. : 400.)/6. : (j == 1 ? 62.5 : 12.5)/6.;
 #endif
-            check("hydrostatic nodal pressure load",force[nodes[j]][0],expected);
+            check("hydrostatic nodal pressure load",force[m->boundary_nodes[j]][0],expected);
         }
     }
 #ifdef THREED
-    m->coord[nodes[2]][NDIMS-1] = -1.;
+    m->coord[m->boundary_nodes[2]][NDIMS-1] = -1.;
     array_t force(m->var.nnode,0.);
     apply_stress_bcs(m->param,m->var,force);
     #pragma acc wait
-    check("hydrostatic quadrilateral dry corner",force[nodes[0]][0],-75./48.);
+    check("hydrostatic quadrilateral dry corner",force[m->boundary_nodes[0]][0],-75./48.);
     for (int j=1; j<NODES_PER_FACET; ++j)
-        check("hydrostatic quadrilateral wet corners",force[nodes[j]][0],-212.5/48.);
+        check("hydrostatic quadrilateral wet corners",force[m->boundary_nodes[j]][0],-212.5/48.);
 #endif
     delete m->var.mat;
     delete m;
@@ -402,16 +403,15 @@ static void test_side_wall_above_seafloor()
     m->param.bc.sea_water_density = 100.;
     m->param.control.surf_base_level = 1.;
     constexpr int facet = NDIMS;
-    std::vector<std::pair<int,int>> facets{{0,facet}};
-    int_vec nodes;
+    m->boundary_facets = {{0,facet}};
     for (int j=0; j<NODES_PER_FACET; ++j) {
         const int n = m->connectivity[0][NODE_OF_FACET[facet][j]];
-        nodes.push_back(n);
+        m->boundary_nodes.push_back(n);
         for (int d=0; d<NDIMS; ++d) m->coord[n][d] = 0.;
     }
-    m->coord[nodes[1]][NDIMS-1] = -1.;
+    m->coord[m->boundary_nodes[1]][NDIMS-1] = -1.;
 #ifdef THREED
-    m->coord[nodes[2]][1] = 1.;
+    m->coord[m->boundary_nodes[2]][1] = 1.;
 #endif
     // The initial rock surface, flat at z = -2: below the facet and below the sea. Its rock is
     // denser than the water, so the wall's reference pressure differs from the water's.
@@ -430,8 +430,8 @@ static void test_side_wall_above_seafloor()
     rock.z = {-2., -2.};
 #endif
     for (int i : {iboundx1, iboundz1}) {
-        m->var.bfacets[i] = &facets;
-        m->var.bnodes[i] = &nodes;
+        m->var.bfacets[i] = &m->boundary_facets;
+        m->var.bnodes[i] = &m->boundary_nodes;
     }
     for (bool consistent : {false, true}) {
         m->param.bc.consistent_pressure_load = consistent;
@@ -442,7 +442,7 @@ static void test_side_wall_above_seafloor()
             apply_stress_bcs(m->param, m->var, free_side == iboundz1 ? water : wall);
             #pragma acc wait
         }
-        for (int n : nodes)
+        for (int n : m->boundary_nodes)
             for (int d=0; d<NDIMS; ++d)
                 check(consistent ? "consistent wall load above the seafloor" : "wall load above the seafloor",
                       wall[n][d], water[n][d]);
