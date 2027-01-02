@@ -1,4 +1,7 @@
 #include <algorithm>
+#if defined(ACC) && defined(_OPENACC)
+#include <cuda_runtime.h>
+#endif
 #include <numeric>
 #include <array>
 #include <cstdint>
@@ -1948,6 +1951,66 @@ static double min_projected_altitude_squared(const Variables& var, int e, int fa
 }
 #endif
 
+#if defined(ACC) && defined(_OPENACC)
+// As for the flux bound in bc.cxx, avoid NVHPC 25.7's shared-memory
+// reduction. Positive squared lengths sort in unsigned bit order.
+__device__ void atomic_surface_min(double* minimum, double h2)
+{
+    if (h2 > 0)
+        atomicMin(reinterpret_cast<unsigned long long*>(minimum),
+                  static_cast<unsigned long long>(__double_as_longlong(h2)));
+}
+#pragma acc routine seq bind(atomic_surface_min)
+#endif
+static inline void update_min_surface_height_squared(double* minimum, double h2)
+{
+    if (h2 > 0) *minimum = std::min(*minimum, h2);
+}
+
+// The pre-motion estimate uses positive lengths only. Diffusion checks
+// the actual projection after motion. Wait once for both the preceding
+// element reductions and the optional surface reduction.
+double compute_surface_diffusion_dt(const Variables& var, double surface_diffusivity)
+{
+    double surface_h2 = std::numeric_limits<double>::max();
+    if (surface_diffusivity > 0) {
+#ifdef THREED
+        const auto& top = *var.bfacets[iboundz1];
+        const int count = top.size();
+        #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector copy(surface_h2) async
+        for (int i = 0; i < count; ++i) {
+            const double h2 = min_projected_altitude_squared(var, top[i].first, top[i].second);
+            update_min_surface_height_squared(&surface_h2, h2);
+        }
+#else
+        // simple_diffusion() uses consecutive nodes in the stored profile,
+        // which need not be mesh neighbors on an overhanging surface.
+        const Variables* profile = &var;
+#ifdef USEMPI
+        if (var.mpi && var.mpi->in_kernel()) profile = var.mpi->diffusion_profile();
+#endif
+        if (profile) {
+            const auto& top = *profile->surfinfo.top_nodes;
+            const auto& coord = *profile->coord;
+            const int count = profile->surfinfo.ntop - 1;
+            const int owned = profile == &var ? mpi_node_end(var) : profile->nnode;
+            const bool offload = profile == &var && des_acc_offload_enabled();
+            #pragma acc parallel loop if(offload) gang vector copy(surface_h2) async
+            for (int i = 0; i < count; ++i) {
+                if (top[i] >= owned) continue;
+                const double dx = coord[top[i+1]][0] - coord[top[i]][0];
+                const double h2 = dx*dx;
+                update_min_surface_height_squared(&surface_h2, h2);
+            }
+        }
+#endif
+    }
+    #pragma acc wait
+    // On the current projection this limits the Euler diffusion number to one.
+    return surface_h2 < std::numeric_limits<double>::max()
+        ? (0.5 / NODES_PER_FACET) * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
+}
+
 static bool supports_local_waves(const Param &param)
 {
     // The wave correction uses the isotropic elastic or Maxwell tangent.
@@ -2017,7 +2080,7 @@ static int select_local_substep_count(const Variables &var, double cutoff, doubl
 // with an explicit local treatment may exceed their single-rate bound.
 static double schedule_local_steps(const Param &param, Variables &var, double dt,
                                    double shortest, double wave, double heat,
-                                   double surface, double state, double coupled)
+                                   double state, double coupled)
 {
     auto &plan = var.local_step;
     plan.clear_schedule();
@@ -2027,7 +2090,6 @@ static double schedule_local_steps(const Param &param, Variables &var, double dt
     const bool waves = wave < limit;
     if (heat < limit || (state < limit && param.control.has_moving_mesh)) return dt;
     const bool conduction = heat < limit;
-    const bool diffusion = surface < limit;
     const bool friction = state < limit;
     if (!std::isfinite(limit) || limit > coupled) return dt;
     // With f <= 1 an aging-law Euler substep stays on the same side of
@@ -2037,31 +2099,28 @@ static double schedule_local_steps(const Param &param, Variables &var, double dt
     if (waves && !supports_local_waves(param)) return dt;
     if (conduction && (var.mat->has_conductivity_shape || param.heat_point_sources.enabled))
         return dt;
-    if (diffusion && param.control.surface_process_option != 1) return dt;
-    if (!(waves || conduction || diffusion || friction)) return dt;
+    if (!(waves || conduction || friction)) return dt;
 
     double wave_height_cutoff = waves ? shortest*(limit/wave) : 0.;
     const double heat_height_cutoff = conduction ? shortest*std::sqrt(limit/heat) : 0.;
-    int steps = 2;
-    if (waves || conduction || friction) {
-        double factor[5] = {}, cutoff[5] = {};
-        const double fraction = param.control.dt_fraction;
-        if (waves && !param.control.use_global_velocity_scaling && fraction <= 1.) {
-            const double other = std::min({coupled,heat,surface,state});
-            for (int p=3; p<=param.control.local_wave_max_substeps; ++p) {
-                const double gain = std::min(double(p),compute_wave_stability_factor(p,plan.wave_stage_weights)/fraction);
-                if (gain*dt/fraction > other) break;
-                factor[p] = gain;
-                cutoff[p] = shortest*((gain*dt/fraction)/wave);
-            }
+    double factor[5] = {}, cutoff[5] = {};
+    const double fraction = param.control.dt_fraction;
+    if (waves && !param.control.use_global_velocity_scaling && fraction <= 1.) {
+        const double other = std::min({coupled,heat,state});
+        for (int p=3; p<=param.control.local_wave_max_substeps; ++p) {
+            const double gain = std::min(double(p),compute_wave_stability_factor(p,plan.wave_stage_weights)/fraction);
+            if (gain*dt/fraction > other) break;
+            factor[p] = gain;
+            cutoff[p] = shortest*((gain*dt/fraction)/wave);
         }
-        steps = select_local_substep_count(var,std::max(wave_height_cutoff,heat_height_cutoff),friction ? limit : 0.,
-                                      cutoff[3],cutoff[4],factor[3],factor[4]);
-        if (steps == 1) return dt;
-        if (steps > 2) {
-            interval = factor[steps]*dt;
-            wave_height_cutoff = cutoff[steps];
-        }
+    }
+    const int steps = select_local_substep_count(
+        var, std::max(wave_height_cutoff, heat_height_cutoff), friction ? limit : 0.,
+        cutoff[3], cutoff[4], factor[3], factor[4]);
+    if (steps == 1) return dt;
+    if (steps > 2) {
+        interval = factor[steps]*dt;
+        wave_height_cutoff = cutoff[steps];
     }
     if (waves) {
         plan.wave_substeps = steps;
@@ -2073,8 +2132,8 @@ static double schedule_local_steps(const Param &param, Variables &var, double dt
     plan.wave_height_cutoff = wave_height_cutoff;
     plan.heat_height_cutoff = heat_height_cutoff;
     if (param.debug.dt && mpi_reports(var))
-        std::printf("Local steps at step %d: wave=%d heat=%d surface=%d friction=%d dt=%.17g s wave_steps=%d\n",
-                    var.steps,waves,conduction,diffusion,friction,interval,plan.wave_substeps);
+        std::printf("Local steps at step %d: wave=%d heat=%d friction=%d dt=%.17g s wave_steps=%d\n",
+                    var.steps,waves,conduction,friction,interval,plan.wave_substeps);
     return interval;
 }
 
@@ -2349,46 +2408,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
                 minh / std::sqrt(inertial_modulus / dry_density) / 5.0);
     }
 
-    // Only positive projected lengths constrain the pre-motion estimate.
-    // The diffusion operator validates the actual surface after motion.
-    // A stationary production mesh has no surface update. During initial
-    // isostasy the surface integrator enforces its own explicit substeps.
+    // Fold the local surface limit into the existing MPI minimum.
     const double surface_diffusivity = fixed_step || !param.control.has_moving_mesh
         ? 0 : max_surface_diffusivity(param);
-    double surface_h2 = std::numeric_limits<double>::max();
-    if (surface_diffusivity > 0) {
-#ifdef THREED
-        const auto& top = *var.bfacets[iboundz1];
-        const int count = top.size();
-        #pragma acc parallel loop if(des_acc_offload_enabled()) reduction(min:surface_h2) async
-        for (int i = 0; i < count; ++i) {
-            const double h2 = min_projected_altitude_squared(var, top[i].first, top[i].second);
-            surface_h2 = std::min(surface_h2, h2 > 0 ? h2 : std::numeric_limits<double>::max());
-        }
-#else
-        // simple_diffusion() uses consecutive nodes in the stored profile,
-        // which need not be mesh neighbors on an overhanging surface.
-        const Variables* profile = &var;
-#ifdef USEMPI
-        if (in_op) profile = var.mpi->diffusion_profile();
-#endif
-        if (profile) {
-            const auto& top = *profile->surfinfo.top_nodes;
-            const auto& coord = *profile->coord;
-            const int count = profile->surfinfo.ntop - 1;
-            const int owned = profile == &var ? mpi_node_end(var) : profile->nnode;
-            const bool offload = profile == &var && des_acc_offload_enabled();
-            #pragma acc parallel loop if(offload) reduction(min:surface_h2) async
-            for (int i = 0; i < count; ++i) {
-                if (top[i] >= owned) continue;
-                const double dx = coord[top[i+1]][0] - coord[top[i]][0];
-                const double h2 = dx*dx;
-                surface_h2 = std::min(surface_h2, h2 > 0 ? h2 : std::numeric_limits<double>::max());
-            }
-        }
-#endif
-    }
-    #pragma acc wait
+    double dt_surface = compute_surface_diffusion_dt(var, surface_diffusivity);
 
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
@@ -2396,14 +2419,14 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
             double limits[] = {minl, dt_maxwell, dt_rsf, dt_diffusion, global_dt_min,
                                pressure_wave_length_squared, pressure_wave_time_squared,
                                min_bulk_to_dry_density_ratio, dt_thermal_advection, dt_pwave,
-                               hydro_wave_dt, hydro_wave_length, hydro_wave_floor, surface_h2};
+                               hydro_wave_dt, hydro_wave_length, hydro_wave_floor, dt_surface};
             var.mpi->minimum(limits, std::size(limits) - (surface_diffusivity == 0));
             minl=limits[0]; dt_maxwell=limits[1]; dt_rsf=limits[2]; dt_diffusion=limits[3];
             global_dt_min=limits[4]; pressure_wave_length_squared=limits[5];
             pressure_wave_time_squared=limits[6]; min_bulk_to_dry_density_ratio=limits[7]; dt_thermal_advection=limits[8];
             hydro_wave_dt=limits[10]; hydro_wave_length=limits[11]; hydro_wave_floor=limits[12];
             dt_pwave=limits[9];
-            surface_h2 = limits[13];
+            dt_surface = limits[13];
         }
         double maxima[] = {global_max_vem, hydro_bound, opening_rate, relative_mass_rate,
                            correction, normal, rate_change, rate_scale};
@@ -2498,9 +2521,6 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
         dt_hydro_wave = coupled_wave_step(dt_elastic, min_bulk_to_dry_density_ratio, pressure_wave_time_squared);
     }
 
-    // On the current projection this limits the Euler diffusion number to one.
-    const double dt_surface = surface_diffusivity > 0 && surface_h2 < std::numeric_limits<double>::max()
-        ? (0.5 / NODES_PER_FACET) * surface_h2 / surface_diffusivity : std::numeric_limits<double>::max();
     // The step is the smallest of the limits, times dt_fraction.
     // The single-rate estimate uses max D and the minimum mesh altitude.
     double dt_hydro_global = std::numeric_limits<double>::max();
@@ -2550,9 +2570,9 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     }
     
     if (schedule_local)
-        return schedule_local_steps(param,var,dt,minl,dt_elastic,dt_diffusion,dt_surface,dt_rsf,
+        return schedule_local_steps(param,var,dt,minl,dt_elastic,dt_diffusion,dt_rsf,
                                     std::min({dt_maxwell,dt_advection,dt_hydro_global,
-                                              dt_hydro_wave,dt_thermal_advection}));
+                                              dt_hydro_wave,dt_thermal_advection,dt_surface}));
     return dt;
 }
 
@@ -3341,7 +3361,7 @@ static SimplexOverlap clip(const Simplex &old, const Shape &old_shape,
 
 // Map the physical cuts to the donor reference tetrahedron. The
 // receiver uses the same basis functions in its own vertex order.
-[[maybe_unused]] static SimplexOverlap clip_matching_cell(const Simplex &old, const int *donor_index,
+static SimplexOverlap clip_matching_cell(const Simplex &old, const int *donor_index,
         Plane *planes, const Real *tolerance, int plane_count, double cell_volume,
         bool integrate_shape_products, bool integrate_first_moments)
 {
@@ -3414,16 +3434,14 @@ static std::optional<SimplexOverlap> intersect(ConstArrayIndirectAccessor source
         for (int d = 0; d < NDIMS; ++d)
             tolerance[p] += margin[d]*std::fabs(planes[p][d+1]);
     }
-    // An unchanged cell has the same barycentric frame on both sides.
-    // On 53-bit hosts a Cartesian face fan can lose the thickness of a
-    // sliver. Clip in reference coordinates and apply its Jacobian once.
-    if constexpr (std::numeric_limits<Real>::digits == std::numeric_limits<double>::digits) {
-        int donor_index[N];
-        if (match_simplex_vertices(source,target,donor_index,0)) {
-            return clip_matching_cell(old,donor_index,planes,tolerance,plane_count,
-                                      std::fabs(compute_volume(target)),integrate_shape_products,
-                                      integrate_first_moments);
-        }
+    // A Cartesian face fan can lose the thickness of a sliver even in
+    // extended precision. Unchanged cells share a reference tetrahedron
+    // even when remeshing has reordered the vertices.
+    int donor_index[N];
+    if (match_simplex_vertices(source,target,donor_index,0)) {
+        return clip_matching_cell(old,donor_index,planes,tolerance,plane_count,
+                                  std::fabs(compute_volume(target)),integrate_shape_products,
+                                  integrate_first_moments);
     }
     return clip(old,old_shape,current_shape,planes,tolerance,plane_count,scale*scale*scale,integrate_shape_products,
                 integrate_first_moments);
