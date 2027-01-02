@@ -1771,9 +1771,9 @@ static void declare_parameters(opt::Registry &cfg,
          "Positive dimensionless exponent n in k=k_ref*(phi/phi_ref)^n for permeability_evolution_option=2, "
          "and in k=k_ref*max((phi-phi_c)/(phi_ref-phi_c),0)^n for option 3. "
          "Evaluate each material at the transport porosity before taking the harmonic mean.")
-        ("mat.compaction_viscosity_ratio", opt::list()->default_value("[1e3]"),
+        ("mat.compaction_viscosity_ratio", opt::list()->default_value("[]"),
          "Compaction flow with a maxwell rheology: ratio r in zeta = r * viscosity * porosity^-m, which resists the "
-         "viscous compaction of the solid. The default is a numerical one: set that of the rock. "
+         "viscous compaction of the solid. Required there: no value suits every rock. "
          "The compaction length (McKenzie 1984) is sqrt(permeability/fluid_visc*(1-porosity)*(zeta + 4/3*viscosity)), "
          "in 2D without mat.is_plane_strain with viscosity in place of 4/3*viscosity.")
         ("mat.compaction_viscosity_exponent", opt::list()->default_value("[0]"),
@@ -3055,7 +3055,11 @@ static void read_pore_properties(const opt::Registry &vm, Param &p, const char *
 {
     get_numbers(vm, "mat.permeability_exponent", p.mat.permeability_exponent, p.mat.nmat, nmat_key, true);
     get_numbers(vm, "mat.percolation_threshold", p.mat.percolation_threshold, p.mat.nmat, nmat_key, true);
-    get_numbers(vm, "mat.compaction_viscosity_ratio", p.mat.compaction_viscosity_ratio, p.mat.nmat, nmat_key, true);
+    auto &ratio = p.mat.compaction_viscosity_ratio;
+    if (read_numbers(vm.str("mat.compaction_viscosity_ratio"), ratio, 0) == 0)
+        ratio.assign(p.mat.nmat, 0);   // not given: check_compaction_flow() refuses it where the solid creeps
+    else
+        get_numbers(vm, "mat.compaction_viscosity_ratio", ratio, p.mat.nmat, nmat_key, true);
     get_numbers(vm, "mat.compaction_viscosity_exponent", p.mat.compaction_viscosity_exponent, p.mat.nmat, nmat_key, true);
     if (p.mat.permeability_evolution_option != 3 &&
         std::any_of(p.mat.percolation_threshold.begin(), p.mat.percolation_threshold.end(),
@@ -3149,11 +3153,13 @@ static void check_compaction_flow(const opt::Registry &vm, const Param &p)
                   std::isfinite(p.ic.porosity_blob_z_center)))
         die(EXIT_CONFIG_VALUE, "The porosity blob requires a positive ic.porosity_blob_radius and a finite center.");
 
-    for (int m = 0; m < p.mat.nmat; ++m)
+    const bool creeps = p.mat.rheol_type & MatProps::rh_viscous;
+    for (int m = 0; m < p.mat.nmat && creeps; ++m)
         if (!(p.mat.compaction_viscosity_ratio[m] > 0 && std::isfinite(p.mat.compaction_viscosity_ratio[m]) &&
               p.mat.compaction_viscosity_exponent[m] >= 0 && std::isfinite(p.mat.compaction_viscosity_exponent[m])))
-            die(EXIT_CONFIG_VALUE, "Compaction flow requires a positive finite mat.compaction_viscosity_ratio and a "
-                "nonnegative finite mat.compaction_viscosity_exponent.");
+            die(EXIT_CONFIG_VALUE, "Compaction flow with mat.rheology_type = maxwell requires a positive finite "
+                "mat.compaction_viscosity_ratio, which has no default, and a nonnegative finite "
+                "mat.compaction_viscosity_exponent.");
 
     // No fallback to the initial porosity, which can lie below the threshold.
     double_vec given;

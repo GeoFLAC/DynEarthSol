@@ -49,7 +49,7 @@ COMPACTION_FLOW = {
     'mat': dict(fluid_rho0=str(RHO_FLUID), fluid_visc='10', fluid_bulk_modulus='1e-12',
                 permeability_evolution_option='3', hydraulic_perm=f'[{K_REF}]',
                 permeability_reference_porosity=f'[{PHI_REF}]', permeability_exponent=f'[{EXPONENT}]',
-                percolation_threshold=f'[{THRESHOLD}]'),
+                percolation_threshold=f'[{THRESHOLD}]', compaction_viscosity_ratio='[1e3]'),
 }
 ELEMENT_FIELDS = ('porosity', 'fluid pressure', 'permeability')
 # Of the rock and the fluid in its pores, at the porosity of the reference pressure.

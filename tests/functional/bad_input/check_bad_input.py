@@ -374,6 +374,7 @@ COMPACTION_FLOW = chain(section_lines("control", "porosity_evolution_option = 3"
                         replace("has_moving_mesh = no", "has_moving_mesh = yes"),
                         replace("is_using_mixed_stress = no", "is_using_mixed_stress = yes"))
 THRESHOLD_LAW = mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]")
+CREEP = replace("rheology_type = elastic", "rheology_type = maxwell")
 TWO_MATERIALS = replace("num_materials = 1", "num_materials = 2")
 REJECTED += [
     (f"compaction flow with {what}", chain(COMPACTION_FLOW, *edits), EXIT_CONFIG_VALUE, f"does not support {what}")
@@ -454,11 +455,15 @@ REJECTED += [
     ("a negative permeability under compaction flow",
      chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("hydraulic_perm = [-1e-14]")),
      EXIT_CONFIG_VALUE, "nonnegative finite mat.hydraulic_perm"),
+    ("a compaction viscosity that is not given",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, CREEP),
+     EXIT_CONFIG_VALUE, "positive finite mat.compaction_viscosity_ratio, which has no default"),
     ("a solid without resistance to compaction",
-     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("compaction_viscosity_ratio = [0]")),
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, CREEP, mat_lines("compaction_viscosity_ratio = [0]")),
      EXIT_CONFIG_VALUE, "positive finite mat.compaction_viscosity_ratio"),
     ("a compaction viscosity that rises with the porosity",
-     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("compaction_viscosity_exponent = [-1]")),
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, CREEP,
+           mat_lines("compaction_viscosity_ratio = [1]", "compaction_viscosity_exponent = [-1]")),
      EXIT_CONFIG_VALUE, "nonnegative finite mat.compaction_viscosity_exponent"),
 ]
 

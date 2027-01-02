@@ -90,6 +90,7 @@ TESTS = [
         --set ic.porosity_option=1 --set 'ic.porosity_by_mattype=[0.03]' --set ic.porosity_blob_amplitude=0.06
         --set ic.pore_pressure_option=3 --set mat.permeability_evolution_option=3
         --set 'mat.permeability_reference_porosity=[0.05]' --set 'mat.percolation_threshold=[0.02]'
+        --set 'mat.compaction_viscosity_ratio=[1e3]'
         --set mesh.min_quality=0.99 --set bc.hbc_z1=2 --set bc.hbc_z0=3 --set bc.hbc_val_z0=-1e-12
         --set control.hydraulic_dt_multiplier=100''' + extra)
       for nd, name, cfg, extra in (
