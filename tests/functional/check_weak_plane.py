@@ -124,11 +124,16 @@ weak_plane_max_tension = [{plane_tension}]
 """
 
 
+def is_3d(exe):
+    """Whether exe is a 3D DES: its name before a backend suffix such as .gpu or .mpi ends in 3d."""
+    return exe.name.split('.')[0].endswith('3d')
+
+
 def run(exe, folder, beta, push=SPEED, shortening=0.004, planes='0', nmat=1, layers='', extra='', replace=(),
         check=True, restart=False):
     """Run the box with the plane at beta degrees from x; return the exit code, which check requires to be 0."""
     folder.mkdir(parents=True, exist_ok=True)
-    resolution = 1e3 if exe.name.endswith('2d') else 1.25e3
+    resolution = 1e3 if not is_3d(exe) else 1.25e3
     steps = int(shortening * LENGTH / SPEED / (resolution / (2 * 1e5 * SPEED)))
     b = np.radians(beta)
     text = CFG.format(steps=steps, length=LENGTH, width=WIDTH, height=HEIGHT, resolution=resolution, push=push,
@@ -252,7 +257,7 @@ def main():
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
     exe, out = args.exe.resolve(), args.output.resolve()
-    three_d = exe.name.endswith('3d')
+    three_d = is_3d(exe)
 
     if not three_d:
         point_exe = driver(out/'point')
@@ -419,6 +424,12 @@ def main():
     assert -np.average(sxx[lower], weights=volume[lower]) > 0.9*rock
     plane_pls, material = read_frame(max((out/'layers').glob('wp.save.*.vtkhdf')), 'weak plane plastic strain', 'material')
     assert plane_pls[material == 0].max() == 0 and plane_pls[material == 1].max() > 0
+    # A restart may not give a plane to a material that had none: the remeshes did not keep its
+    # turned normals.
+    code = run(exe, out/'layers', 45, planes='0, 1', nmat=2, restart=True, check=False,
+               layers='mattype_option = 1\nnum_mattype_layers = 2\nlayer_mattypes = [1, 0]\nmattype_layer_depths = [0.5]')
+    assert code == 22 and 'which had no plane of weakness' in (out/'layers'/'wp.log').read_text(), code
+    print('a restart that gives material 0 a plane stops with exit 22')
 
     # Viscous rock, too weak in viscosity to yield, around a plane that slips: the heat is the work.
     viscous = (('rheology_type = elasto-plastic',

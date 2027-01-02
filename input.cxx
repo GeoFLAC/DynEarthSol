@@ -1,4 +1,5 @@
 #include <algorithm>  // For std::is_sorted
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -2244,6 +2245,30 @@ static std::string weak_plane_restart_warnings(const Param& p, const std::vector
                    "so no later restart can bring them back.\n";
     }
     return out;
+}
+
+
+// A restart keeps the turned normals only of materials that had a plane before: a remesh carries
+// those and starts every other element again from mat.ti_axis. So a restart may not list a material
+// that the parent run's mat.weak_plane_mattypes did not.
+static void check_weak_plane_restart(const Param& p, const ParentRecords& parent)
+{
+    if (p.mat.has_weak_plane.empty() || parent.cfg.empty()) return;
+    std::vector<char> had(p.mat.has_weak_plane.size(), 0);
+    for (const CfgLine& l : split_cfg(parent.cfg).body) {
+        if (l.key != "mat.weak_plane_mattypes") continue;
+        std::string digits;
+        for (char c : l.value + ",") {
+            if (std::isdigit(static_cast<unsigned char>(c))) { digits += c; continue; }
+            if (!digits.empty() && std::stoul(digits) < had.size()) had[std::stoul(digits)] = 1;
+            digits.clear();
+        }
+    }
+    for (std::size_t m = 0; m < had.size(); ++m)
+        if (p.mat.has_weak_plane[m] && !had[m])
+            die_error(EXIT_IO_RESTART, "mat.weak_plane_mattypes lists material ", m, ", which had no plane of weakness "
+                      "in ", parent.frame, ": the remeshes since then did not keep its turned normals. List only "
+                      "materials that had a plane, or start a new run.");
 }
 
 
@@ -4780,6 +4805,7 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
     // that takes both streams of one process (mpirun forwards the two streams apart).
     std::cout << std::flush;
     std::cerr << report.warnings << weak_plane_restart_warnings(p, replaced) << std::flush;
+    check_weak_plane_restart(p, parent);
     std::cout << report.block;
     // After the check on rank 0: an error stops the run there, with its message, while the other
     // ranks wait; they parse the same text, so they meet no error of their own.

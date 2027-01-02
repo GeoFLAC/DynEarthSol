@@ -28,7 +28,10 @@ weak_plane_max_tension = [1e6]
   keys take one value for all listed materials or one for each, in the order of the list.
 - The plane is normal to `mat.ti_axis` of its material, one triplet for all materials or one
   per material. In 2D the axis lies in the x–z plane. A normal $(-\sin a, 0, \cos a)$ gives a
-  plane at $a$ degrees from x, rising to the right where $a > 0$.
+  plane at $a$ degrees from x, rising to the right where $a > 0$. The axis sets only the start:
+  the plane then turns with the rock. TI permeability and conductivity
+  (`mat.ti_permeability_ratios`, `mat.ti_conductivity_ratios`) keep the input axis and do not turn
+  with it, so water and heat do not follow a turned cleavage or bedding.
 - Cohesion, friction angle and dilation angle soften linearly between each material's `pls0`
   and `pls1`, as those of the rock do. The dilation angle is at most the friction angle.
 - `weak_plane_max_tension` is the tensile strength of the plane, at most
@@ -99,8 +102,9 @@ change at a restart; each change is listed as a `[restart][cfg]` line.
 
 - `mat.ti_axis` sets only the start: the normals come from the frame, turned since. A restart
   that changes it warns.
-- A material added to `mat.weak_plane_mattypes` takes its elements' normals from the frame too:
-  every element keeps one, along `ti_axis` of its material at the start and turned with the rock.
+- A restart may not add a material to `mat.weak_plane_mattypes`: it stops with exit 22. A remesh
+  carries the turned normals of the materials with a plane only, and starts the others again from
+  `ti_axis`, so the history of a material without a plane is lost at each remesh.
 - A restart that turns the plane on in a run that did not have it stops with exit 22 (as does a
   frame without `weak plane plastic strain`): the normals of the run so far are unknown.
 - A restart whose cfg drops `mat.weak_plane_mattypes` continues without the plane and warns: its
