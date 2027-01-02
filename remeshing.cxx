@@ -1273,7 +1273,7 @@ void rule_repair_and_refine(const Param &param, const Variables &var,
                      "quality term (the interface must not move during the repair).\n";
 }
 
-// R3 BOUNDARY. Pinned: quiet LID nodes (top nodes on no boundary but a restored wall), the pure
+// R3 BOUNDARY. Pinned by default: quiet LID nodes (top nodes on no boundary but a restored wall), the pure
 // wall nodes of restored sides (clamp_side_bits) and the bottom nodes (R4 frees some of them in an
 // outward side's band). Movable: every other boundary node. A lid node is ACTIVE (2D only) when the
 // last surface-process dh, as a rate over one remesh interval, moves it more than 1% of resolution.
@@ -1300,6 +1300,11 @@ void rule_boundary_nodes(const Param &param, const Variables &var, int nnode,
     for (int n = 0; n < nnode; ++n) {
         const uint f = (*var.bcflag)[n];
         if (!f) continue;
+        const uint boundary = f & BOUND_ANY;
+        if (!param.mesh.mmg_remesh_pin_surface && (boundary == BOUNDZ1 || boundary == BOUNDZ0)) {
+            free_node(m, n, 3);
+            continue;
+        }
         // Quiet lid nodes stay pinned: no flatten_* restores the free surface, a collapse removes
         // top nodes only in R7's region, and R1 frees a broken surface element's nodes. Freed,
         // they let MMG re-tessellate the whole top row at every remesh (field diffusion, topography
@@ -1590,12 +1595,16 @@ void rule_size_recovery(const Param &param, const Variables &var,
         std::cout << "      [freeze] WARNING: R5 gradation envelope not converged in 512 sweeps; "
                      "size recovery may free transition elements.\n";
 
-    // Surface guard: skip an element on a top-surface node (var.top_elems), whose freeing would
+    // By default, skip an element on a top-surface node (var.top_elems), whose freeing would
     // unpin quiet lid nodes R3 pinned. R3's activity gate (2D only) still frees active surface
     // spots.
-    std::vector<char> is_top_elem(nelem, 0);
-    for (int i = 0; i < var.ntop_elems; ++i)
-        is_top_elem[(*var.top_elems)[i]] = 1;
+    const bool pin_surface = param.mesh.mmg_remesh_pin_surface;
+    std::vector<char> is_top_elem;
+    if (pin_surface) {
+        is_top_elem.resize(nelem);
+        for (int i = 0; i < var.ntop_elems; ++i)
+            is_top_elem[(*var.top_elems)[i]] = 1;
+    }
 
     // Interface guard: skip an element unless it and every element sharing its nodes have the same
     // single mattype (elem_mat: -1 if mixed or markerless). Freeing a straddling element lets MMG
@@ -1626,7 +1635,7 @@ void rule_size_recovery(const Param &param, const Variables &var,
         const bool fossil_fine = (esize[e] * ratio < ach);   // finer than envelope -> coarsen
         const bool oversized   = r5_oversized(esize[e], tgt);  // >= 2x its target -> split
         if (!fossil_fine && !oversized) continue;             // within the legal size band
-        if (is_top_elem[e]) { ++n_top_skipped; continue; }
+        if (pin_surface && is_top_elem[e]) { ++n_top_skipped; continue; }
         if (fixed_band_elem[e]) { ++n_fixed_skipped; continue; }  // wall + 4 rings of a fixed side
         bool on_interface = (elem_mat[e] < 0);
         for (int i = 0; i < NODES_PER_ELEM && !on_interface; ++i) {
@@ -1638,9 +1647,12 @@ void rule_size_recovery(const Param &param, const Variables &var,
         if (on_interface) { ++n_mat_skipped; continue; }
         if (m.elem_grade[e] != ELEM_FREE) { if (fossil_fine) ++n_freed; else ++n_oversized; }
         m.elem_grade[e] = ELEM_FREE;
-        for (int i = 0; i < NODES_PER_ELEM; ++i)
-            if (!((*var.bcflag)[conn[i]] & clamp_side_bits) && !((*var.bcflag)[conn[i]] & BOUNDZ0))
+        for (int i = 0; i < NODES_PER_ELEM; ++i) {
+            const uint f = (*var.bcflag)[conn[i]];
+            const bool pinned_bottom = (f & BOUNDZ0) && (pin_surface || (f & BOUND_ANY) != BOUNDZ0);
+            if (!(f & clamp_side_bits) && !pinned_bottom)
                 free_node(m, conn[i], 5);
+        }
     }
     const bool verbose = param.mesh.meshing_verbosity >= 0;
     if ((n_freed || n_oversized || n_top_skipped || n_mat_skipped || n_fixed_skipped) && verbose)
