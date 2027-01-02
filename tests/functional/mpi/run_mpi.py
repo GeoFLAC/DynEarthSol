@@ -211,6 +211,46 @@ def execute(command, directory, env, logname="run.log", expected_failure=False, 
     return log, elapsed
 
 
+def stop_early(command, directory, cfg, env, signum=None, delay=0.0):
+    """Run cfg in directory until signum, sent to rank zero delay seconds after the first regular
+    frame, or until its wall time ends it: exit 70. Returns the last value of each manifest field."""
+    directory.mkdir()
+    with (directory / "model.cfg").open("w") as f:
+        cfg.write(f)
+
+    def fields():
+        # A run that failed early can have no manifest.
+        manifest = directory / "result.manifest"
+        lines = manifest.read_text().splitlines() if manifest.is_file() else []
+        return dict(line.split(" = ", 1) for line in lines if " = " in line)
+
+    def failure(what):
+        return RuntimeError(f"{directory.name}: {what}; last step {fields().get('last_step', 'unknown')}, log:\n"
+                            f"{(directory / 'run.log').read_text(errors='replace')[-3000:]}")
+
+    with (directory / "run.log").open("w") as stream:
+        process = subprocess.Popen(command + ["model.cfg"], cwd=directory, env=env, stdout=stream,
+                                   stderr=subprocess.STDOUT)
+        try:
+            if signum:
+                while process.poll() is None and not (directory / "result.save.000001.vtkhdf").is_file():
+                    time.sleep(0.05)
+                time.sleep(delay)
+                if process.poll() is not None:
+                    raise failure(f"the run ended with {process.returncode} before the signal")
+                os.kill(int(fields()["pid"]), signum)
+            returncode = process.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            raise failure("the run did not end within 60 s")
+        finally:
+            process.kill()
+    reason = f"signal {signum.name}" if signum else "walltime"
+    end = fields()
+    if returncode != 70 or end.get("stopped_by") != reason or end.get("time_loop") != "passed":
+        raise failure(f"the early stop by {reason} returned {returncode}")
+    return end
+
+
 def compare_physical_hdf5(reference, current, frame, prefix="result", finite=True,
                           groups=("VTKHDF", "Checkpoint"), source_rate=0.0):
     # source_rate: the sum of absolute nodal rates in the units of the balance
@@ -1251,34 +1291,26 @@ def main():
         if signum is None:
             cfg["sim"]["max_walltime"] = "00:00:02"
         directory = work / f"early-stop-{label}"
-        directory.mkdir()
-        with (directory / "model.cfg").open("w") as f:
-            cfg.write(f)
-        manifest = directory / "result.manifest"
-
-        def field(name):
-            return [line.split(" = ")[1] for line in manifest.read_text().splitlines()
-                    if line.startswith(f"{name} = ")][-1]
-        with (directory / "run.log").open("w") as stream:
-            process = subprocess.Popen(launcher + ["-n", str(max(args.ranks)), str(executables["mpi"]), "model.cfg"],
-                                       cwd=directory, env=env, stdout=stream, stderr=subprocess.STDOUT)
-            try:
-                if signum:
-                    while process.poll() is None and not (directory / "result.save.000001.vtkhdf").is_file():
-                        time.sleep(0.05)
-                    os.kill(int(field("pid")), signum)
-                returncode = process.wait(timeout=60)
-            finally:
-                process.kill()
-        reason = f"signal {signum.name}" if signum else "walltime"
-        if returncode != 70 or field("stopped_by") != reason or field("time_loop") != "passed":
-            raise RuntimeError(f"The early stop by {reason} returned {returncode}; log: {directory / 'run.log'}")
-        cfg["sim"]["max_steps"] = field("last_step")
+        end = stop_early(launcher + ["-n", str(max(args.ranks)), str(executables["mpi"])], directory, cfg, env,
+                         signum)
+        reason = end["stopped_by"]
+        cfg["sim"]["max_steps"] = end["last_step"]
         cfg["sim"].pop("max_walltime", None)
         reference, _ = run(f"early-stop-{label}-serial", cfg, executables["serial"])
-        exact = compare(reference, directory, int(field("restart_frame")), env)
+        exact = compare(reference, directory, int(end["restart_frame"]), env)
         print(f"Early stop by {reason} on {max(args.ranks)} ranks: exit 70, frame "
               f"{'bit-exact' if exact else 'within tolerance'} with serial", flush=True)
+
+    # METIS takes SIGTERM too, and works for a short part of each remesh. Without KeepStopSignals
+    # about one in ten of these runs failed.
+    cfg = configure(2, True, 1000)
+    cfg["sim"]["max_steps"] = "100000000"
+    cfg["mesh"]["quality_check_step_interval"] = "1"
+    stops = 40
+    for i in range(stops):
+        stop_early(launcher + ["-n", str(max(args.ranks)), str(executables["mpi"])],
+                   work / f"early-stop-repartition-{i}", cfg, env, signal.SIGTERM, delay=0.1 * i / stops)
+    print(f"{stops} stops by SIGTERM at different times of a run that remeshes in each step: passed", flush=True)
 
     # A NaN velocity found by compute_dt inside the time-step op stops the run with
     # the serial error frame, which root writes, and one message. A NaN Winkler

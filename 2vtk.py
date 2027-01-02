@@ -106,7 +106,7 @@ import h5py
 from scipy import spatial
 from numpy.linalg  import eigh
 from fractions import Fraction
-from Dynearthsol import Dynearthsol, marker_filename, YEAR2SEC
+from Dynearthsol import Dynearthsol, manifest_records, marker_filename, YEAR2SEC
 
 # Fields that a frame holds only under some fluid-flow, heat-coupling or shear-heating options.
 OPTIONAL_NODE_FIELDS = ('fluid mass', 'hydraulic split buffer', 'solid mass',
@@ -630,31 +630,10 @@ def process_vtkhdf_update(args):
 
 
 def read_run_records(modelname):
-    '''[runtime.model] records of modelname.manifest, oldest first ([] without one).
-    Each restart appends one. Left out: a run that wrote no frame, whose [runtime.stages] lacks
-    "first_frame = passed", or whose record of an earlier build follows a "could not start" seam.'''
-    records, rec, failed = [], None, False
-    if not os.path.isfile(modelname + '.manifest'):
-        return records
-    with open(modelname + '.manifest') as f:
-        for line in f:
-            # headers and seams begin at column 0; no line of the embedded code diff begins with '['
-            if line.startswith('# ---- a run that could not start'):
-                failed = True
-            elif line.startswith('['):
-                rec = None
-                if line.strip() == '[runtime.model]':
-                    rec = {}
-                    if not failed:
-                        records.append(rec)
-                    failed = False
-                elif line.strip() == '[runtime.stages]' and records:
-                    rec = records[-1]
-                    rec['first_frame'] = ''
-            elif rec is not None and '=' in line:
-                key, value = line.split('=', 1)
-                rec[key.strip()] = value.strip()
-    return [r for r in records if r.get('first_frame', 'passed') == 'passed']
+    '''[runtime.model] of each run that wrote a frame, oldest first: those whose [runtime.stages], if
+    the build wrote one, has "first_frame = passed".'''
+    return [record['runtime.model'] for record in manifest_records(modelname)
+            if record.get('runtime.stages', {'first_frame': 'passed'}).get('first_frame') == 'passed']
 
 
 def restart_origin(modelname):

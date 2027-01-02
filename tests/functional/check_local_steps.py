@@ -285,7 +285,11 @@ def surface(exe, out):
     x[top,-1] += .001*np.sin(np.pi*x[top,0])
     edit_checkpoint(out/'seed.save.000000', replace={'coordinate':x})
     m = run_model(exe, out, cfg, 'local')
-    assert 'surface=1' in (out/'local.log').read_text()
+    # Local elevation updates alone cannot refresh mechanical loads.
+    cfg['control']['has_local_time_stepping'] = 'false'
+    reference = run_model(exe, out, cfg, 'global')
+    np.testing.assert_equal(m.time[-1], reference.time[-1])
+    np.testing.assert_array_equal(m.read_field(1,'coordinate'), reference.read_field(1,'coordinate'))
     y = m.read_field(1,'coordinate')
     assert np.max(abs(y[top]-x[top])) > 0
     np.testing.assert_array_equal(y[~top], x[~top])

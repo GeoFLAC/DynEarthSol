@@ -488,6 +488,9 @@ small examples and expected results for CPU MPI and multiple GPUs.
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
   [doc/provenance.md](doc/provenance.md).
+* **State of a run**: `python utils/inspect_run.py <modelname>` (NumPy and h5py) says how a run ended or
+  how far it is, whether its last frame holds NaN, and the frame to restart from; `--json` prints one line
+  for a script ([doc/provenance.md](doc/provenance.md#the-state-of-a-run-in-one-line)).
 * **Fields**: `dynearthsol2d --list-fields` prints every field with the file that saves it
   and how a restart gets it back. To add a field, follow
   [doc/field-table.md](doc/field-table.md).
