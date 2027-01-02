@@ -1265,8 +1265,12 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         const double_vec old_plstrain(*var.plstrain);
         initial_weak_zone(param, var, *var.plstrain);
         // Shift the R2 baseline by the re-seed only; growth since the last remesh still counts.
-        for (int e = 0; e < var.nelem; ++e)
+        // A re-seeded element's plastic strain is the rock's: its plane's share starts again.
+        for (int e = 0; e < var.nelem; ++e) {
             (*var.plstrain_remesh)[e] += (*var.plstrain)[e] - old_plstrain[e];
+            if (var.weak_plane_plstrain && (*var.plstrain)[e] != old_plstrain[e])
+                (*var.weak_plane_plstrain)[e] = 0;
+        }
     }
 
     // Restore the RSF state, the friction and the earthquake. A frame of a run without RSF holds none

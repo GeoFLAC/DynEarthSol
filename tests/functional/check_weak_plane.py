@@ -21,7 +21,8 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    plane's share of the plastic strain, 'weak plane plastic strain': zero where the plane cannot
    slip, though the rock yields, and elsewhere above zero and at most the plastic strain. It stays
    at most the plastic strain where rock enters the mesh: at a bottom restored every step, at a
-   side that remeshing option 13 rebuilds for inflow, and with the overlap remap of plastic strain.
+   side that remeshing option 13 rebuilds for inflow, with the overlap remap of plastic strain, and
+   where a restart seeds a new weak zone.
 3. The planes turn with the rock: without a remesh, each element's normal is F^-T N, normalized,
    with F from the element's start (coord0) and present corners and N from mat.ti_axis. A restart
    from the middle frame gives the same normal and stress, bit for bit, and warns where a restart
@@ -327,6 +328,13 @@ def main():
     run(exe, out/'whole', 30, replace=halves + dropped, restart=True)
     assert 'Warning: this restart drops the planes of weakness' in (out/'whole'/'wp.log').read_text()
     print('restart with another ti_axis keeps the normals and warns; one without the plane warns that it drops it')
+    # A restart that seeds a new weak zone replaces the plastic strain there with the rock's: the
+    # plane's share starts again, and stays at most the plastic strain.
+    run(exe, out/'whole', 30, replace=halves + (('weakzone_option = 0', 'weakzone_option = 1\nis_restarting_weakzone = yes\n'
+                                                 'weakzone_plstrain = 0.001'),), restart=True)
+    share, pls = read_frame(out/'whole'/'wpr.save.000002.vtkhdf', 'weak plane plastic strain', 'plastic strain')
+    assert share.max() > 0 and np.all(share <= pls), (share - pls).max()
+    print('restart with a new weak zone: the plane share stays at most the plastic strain')
     run(exe, out/'remesh', 30, replace=(('min_quality = 0.01', 'min_quality = 0.99'),
                                          ('quality_check_step_interval = 1000000', 'quality_check_step_interval = 500')))
     normal, = read_frame(max((out/'remesh').glob('wp.save.*.vtkhdf')), 'weak plane normal')

@@ -115,7 +115,8 @@ zero although the rock yields; where the plane carries the deformation, it is ne
 plastic strain. The share follows the plastic strain wherever that changes without slip: it is
 diluted by deposition, scaled where a restored bottom adds rock, zeroed with it in the rock that a
 side of remeshing option 13 lets in, and carried through a remesh (with the overlap pass of
-`mesh.conservative_plstrain_remap` when that is on) and a restart. So it never exceeds the plastic
+`mesh.conservative_plstrain_remap` when that is on) and a restart, and starts again where a
+restart seeds a new weak zone (`ic.is_restarting_weakzone`). So it never exceeds the plastic
 strain, and the rock's part is never negative.
 
 ## What it shows and what it does not
