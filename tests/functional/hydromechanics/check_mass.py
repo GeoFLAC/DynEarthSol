@@ -3468,6 +3468,9 @@ def surface_checks(exe, out, timeout=600):
                         message='requires conservative material fractions')
             del cfg['mesh']['conservative_material_remap']
         model = run_model(exe, folder, cfg, 'slope', timeout=timeout)
+        if name == 'explicit':
+            results['surface-coupling'] = surface_coupling_check(
+                exe, folder, copy.deepcopy(cfg), model.ndims, timeout)
         phi = np.full(len(c), initial)
         for frame in model.frames[1:]:
             get = lambda key: model.read_field(frame, key)
@@ -3510,6 +3513,36 @@ def surface_checks(exe, out, timeout=600):
     results['created-pores-pressure-temperature'] = surface_opening_check(
         exe, out/'created-pores-pressure-temperature', timeout)
     return write_summary(out, results)
+
+
+def surface_coupling_check(exe, folder, cfg, dim, timeout):
+    """Compress the sloping column while sediment and pore water move."""
+    cfg['bc']['vbc_val_z1'] = '-.01'
+    cfg['mat']['hydraulic_perm'] = '[1e-10]'
+    # On the projected half-unit grid these rates give a 1 ms coupling
+    # interval in both dimensions. The mechanical limit exceeds 8 ms.
+    cfg['control']['surface_diffusivity'] = str(12.5 if dim == 2 else 12.5/3)
+
+    def solve(name, dt, steps):
+        cfg['control']['fixed_dt'] = str(dt)
+        cfg['sim'].update(max_steps=str(steps), output_step_interval=str(steps))
+        model = run_model(exe, folder, cfg, name, timeout=timeout)
+        np.testing.assert_allclose(scan_frames(model.modelname)[-1]['time'], .008, rtol=1e-7)
+        last = model.frames[-1]
+        assert abs(model.read_field(last, 'fluid mass balance')[-1]) < 1e-10
+        return {field: model.read_field(last, field)
+                for field in ('coordinate', 'stress', 'pore pressure', 'fluid mass')}
+
+    coarse = solve('surface-only-substeps', .008, 1)
+    coupled = solve('automatic-coupling', 0, 8)
+    reference = solve('fine-coupling', .008/256, 256)
+    errors = {}
+    for field, target in reference.items():
+        large = float(np.max(np.abs(coarse[field] - target)))
+        small = float(np.max(np.abs(coupled[field] - target)))
+        assert small < large, (field, small, large)
+        errors[field] = [large, small]
+    return errors
 
 
 def surface_opening_check(exe, folder, timeout):
