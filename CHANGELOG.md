@@ -17,6 +17,9 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- MMG can refine by temperature difference and bulk density contrast, alone
+  or together with plastic strain. Size recovery allows coarsening after a
+  front passes. Plastic strain remains the default.
 - `compare.py --all` and `make cmp FRAME=--all` in `benchmarks-cores/` compare
   every number of every output file of two runs, and any difference is a
   failure. `doc/cpu-gpu-comparison.md` shows how to compare a CPU and a GPU
