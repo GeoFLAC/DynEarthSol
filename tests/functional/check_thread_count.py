@@ -30,6 +30,15 @@ HEAT = {
     'bc': dict(WATER['bc'], surface_temperature='273', mantle_temperature='573'),
     'mat': WATER['mat'],
 }
+COMPACTION = {   # the walls stretch creeping rock, and the surface moves pores
+    'control': dict(porosity_evolution_option='3', surface_process_option='1', surface_diffusivity='1e-6',
+                    hydraulic_dt_multiplier='100'),
+    'bc': dict(hbc_z1='2', hbc_z0='3', hbc_val_z0='-1e-12', has_water_loading='no'),
+    'ic': dict(porosity_option='1', porosity_by_mattype='[0.03]', porosity_blob_amplitude='0.06',
+               pore_pressure_option='3'),
+    'mat': dict(rheology_type='maxwell', permeability_evolution_option='3', permeability_reference_porosity='[0.05]',
+                compaction_viscosity_ratio='[1e3]'),
+}
 PLATE = {   # much wider than high, so that each thread holds some of the top nodes
     'sim': dict(max_steps='200', output_step_interval='100'),
     'mesh': dict(quality_check_step_interval='100'),
@@ -39,6 +48,7 @@ CASES = {
     'adaptive damping': ('pt_remesh_restart.cfg', {'control': dict(PT_option='1', PT_relative_tolerance='1e-4')}),
     'linear water': ('2d-ep-irregular.cfg', WATER),
     'finite-density water and heat': ('2d-ep-irregular.cfg', HEAT),
+    'compaction flow': ('2d-ep-irregular.cfg', COMPACTION),
     'rigid top plate': ('2d-ep-irregular.cfg', PLATE),
     'earthquake with its seismic moment': ('2d-ep-irregular.cfg', earthquake()),
 }

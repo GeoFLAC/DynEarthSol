@@ -49,27 +49,12 @@ enum NodeSlot {
 };
 static_assert(std::is_same_v<flow_cache, Array2D<double,node_slots>>, "flow_nodes has another number of slots");
 
-// The sum of etmp[first] to etmp[last-1], after the queued kernels. By blocks of a fixed size, in ntmp: the last digits
-// then do not depend on the number of threads, and the host reads few of the memory pages that the GPU uses.
+// The sum of etmp[first] to etmp[last-1], after the queued kernels.
 double sum_of_terms(const Variables &var, int first, int last)
 {
-    constexpr int block = 64;   // untuned
-    const int nblocks = (last - first + block - 1) / block;
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(first, last, block, nblocks)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async firstprivate(first, last, block, nblocks)
-    for (int b = 0; b < nblocks; ++b) {
-        const int end = std::min(first + (b+1)*block, last);
-        double sum = 0;
-        #pragma acc loop seq
-        for (int i = first + b*block; i < end; ++i) sum += (*var.etmp)[i];
-        (*var.ntmp)[b] = sum;
-    }
-    #pragma acc wait
-    double total = 0;
-    for (int b = 0; b < nblocks; ++b) total += (*var.ntmp)[b];
-    return total;
+    ReproducibleSum sum;
+    add_terms(&sum, 1, var.etmp->data() + first, last - first);
+    return sum;
 }
 
 #pragma acc routine seq
