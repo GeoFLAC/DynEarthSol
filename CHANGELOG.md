@@ -493,6 +493,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** Surface diffusion reports a mesh error (exit 42) if, after
+  mesh motion, a segment has zero horizontal width in 2D or a triangle
+  has nonpositive oriented projected area in 3D. An initially vertical
+  segment can open during the first step ([#247]).
 - `make nofma=1` is now a debug build that gives the same bits on the CPU and the
   GPU. It also works with g++ and clang++, is slower than before, and refuses
   `opt=3`. Before, it only turned off fused multiply-add in nvc++ builds
@@ -1012,6 +1016,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   six steps of a test model ([#221]).
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
+- The adaptive time step accounts for explicit surface diffusion on the
+  horizontal projection. If the surface shrinks or a prescribed interval
+  is too large, only diffusion takes smaller steps so short waves decay
+  without reversing sign. Old checkpoints keep a saved interval shorter
+  than the new limit ([#247]).
 - Basal restoration continues capillary pressure into newly added material
   that is unsaturated at the donor pressure. Saturated extensions retain the
   hydrostatic pressure increase. Prescribed face pressure is applied

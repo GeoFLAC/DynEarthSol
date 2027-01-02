@@ -3304,7 +3304,7 @@ static void create_support_surf(SurfaceInfo& surfinfo, int ntop, size_t etop)
     sup.arr_data.resize(sup.idx_data[ntop]);
 
     // Pass 2: fill, in the same facet order as pass 1, so each node's patch comes
-    // out ascending in facet id -- the order the total_dx gather sums in.
+    // out ascending in facet id -- the order the surface gather sums in.
     {
         int_vec cursor(sup.idx_data.begin(), sup.idx_data.end() - 1);
         for (size_t i=0; i<etop; i++)
@@ -3347,9 +3347,6 @@ void update_surface_info(const Variables& var, SurfaceInfo& surfinfo)
     renew(surfinfo.dhacc, var.nnode,0);
     renew(surfinfo.top_facet_elems, etop,0);
     renew(surfinfo.elem_and_nodes, etop);
-
-    renew(surfinfo.total_dx, var.nnode,0.);
-    renew(surfinfo.total_slope, var.nnode,0.);
 
     index_surface(var, surfinfo);
 }
@@ -3450,9 +3447,6 @@ void create_surface_info(const Param& param, const Variables& var, SurfaceInfo& 
     surfinfo.src_locs = new double_vec(2,0.);
     surfinfo.basin_work = new double_vec;
     surfinfo.basin_report = new int_vec(6);
-
-    surfinfo.total_dx = new double_vec(var.nnode,0.);
-    surfinfo.total_slope = new double_vec(var.nnode,0.);
 
     index_surface(var, surfinfo);
 
