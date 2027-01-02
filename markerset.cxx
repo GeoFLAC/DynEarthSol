@@ -1704,14 +1704,12 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
         delete_marker.reserve(nchange);
 
         EMI_vec markers_in_elem_info(n);
-        MU_vec updates;
+        std::vector<MU_vec> updates(n);   // of each element, so that their order does not depend on the threads
 
         #pragma omp parallel default(none) shared(param, var, elems, coord0s, markers_in_elem, \
                 updates, elemmarkers, markers_in_elem_info) firstprivate(n)
         {
-            MU_vec local_updates;
-
-            #pragma omp for nowait
+            #pragma omp for
             for (int i=0; i<n;i++) {
                 int e = elems[i];
                 int_vec &markers = markers_in_elem[e];
@@ -1732,7 +1730,7 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
                     // find new element of the marker, unless its rock has left
                     if ((*_tmp)[m] < 2.) remap_marker(var,m_coord,e,new_elem,new_eta,inc);
 
-                    local_updates.emplace_back(m, e, new_elem, inc);
+                    updates[i].emplace_back(m, e, new_elem, inc);
 
                     if (inc) {
                         set_eta(m, new_eta);
@@ -1760,13 +1758,11 @@ void MarkerSet::correct_boundary_marker(const Param& param, const Variables& var
                     }
                 }
             }
-
-            #pragma omp critical
-            updates.insert(updates.end(), local_updates.begin(), local_updates.end());
         }
 
         // vector operations cannot be parallelized
-        for (const auto& u : updates) {
+        for (const MU_vec& element_updates : updates)
+        for (const auto& u : element_updates) {
             int_vec& old_markers = markers_in_elem[u.src_elem];
             old_markers.erase(std::find(old_markers.begin(), old_markers.end(), u.m));
 

@@ -119,11 +119,11 @@ and convergence therefore make the same decision on every rank, including empty
 partitions. The accepted diagnostic, running-scale history and post-remesh exclusion
 are retained for output/restart. Iterations do not gather the global mesh.
 
-ADR changes floating-point summation order across partitions. Parent comparisons
-must measure field error with an explicit tolerance; byte-exact agreement is
-reported only when observed. One thread per rank avoids an additional source of
-reduction-order changes. This does not guarantee that every nonlinear PT problem
-converges; the physical and numerical limits in [pt-solver.md](pt-solver.md) apply.
+These sums are exact (`add_terms()` in `utils.hpp`), so the iterations are the same for
+any number of ranks and threads. A CPU build without MPI rounds within small blocks of nodes
+(`sum_block()`), which is faster, so its last digits can differ. This does not guarantee
+that every nonlinear PT problem converges; the physical and numerical limits in
+[pt-solver.md](pt-solver.md) apply.
 
 The MPI PT regression reuses upstream's independent force, Maxwell creep, initial
 equilibrium and restart checks. See [the test guide](../tests/functional/mpi/README.md#pt-mechanics).
@@ -191,8 +191,9 @@ Distributed kernels include temperature/pore-pressure updates, strain rate,
 constitutive stress/strain/plasticity and friction, force, velocity, coordinates,
 stress rotation, volumes, volume-change rates, mixed discretization, masses and
 timestep bounds. Boundary conditions use global wall extents; node owners supply
-authoritative values. Residual norms use a global sum, whose rounding can vary
-with process count.
+authoritative values. Global sums, such as residual norms and the fluid balance,
+are exact (`add_terms()` in `utils.hpp`): they do not depend on the number of
+ranks, threads or GPUs.
 
 Each rank advances porosity, permeability, pore recovery, shear heating and
 coupled heat and water transport on its compact mesh. With finite-density
@@ -203,7 +204,7 @@ when coupled, the new nodal volumes of a moving mesh, and donor mass or final
 filling fraction for opening pores.
 The owner of a draining node also shares its total outflow when the
 water supply limits the flux. Water and energy budgets count each owned
-node once. Only the sums can differ by reduction order. Element corners
+node once, in exact sums. Element corners
 stay in simplex order across redistribution, remeshing and restart.
 The [pore storage model](../benchmarks/poromechanics/pore-storage.md#inputs-and-diagnostics)
 has the same physical input restrictions for serial and distributed runs.
@@ -289,7 +290,7 @@ them into each rank's variables. A new scalar
 that the kernel reads goes into both. A global scalar result comes from a
 reduction (`minimum()`, `sum()`, `maximum()`). If rank 0's time loop reads it
 afterwards, copy it to `master` in the case (`if (rank == 0) master->... = ...`),
-as `TimeStep` and `Residual` do.
+as `TimeStep` does.
 
 **4. Work that only rank 0 can do.** Operations that need the global mesh,
 markers or MMG are listed in `management()`. Their case first brings rank 0's
@@ -303,7 +304,7 @@ when only material counts changed. OpenACC offload is off during these operation
 
 **5. The version rule.** After every operation, `execute()` advances `version`
 unless the operation is on the list at its end (`Collect`, `Geometry`,
-`Boundary`, `Sample`, `Average`, `Metrics`, `TimeStep`, `Residual`, `Report`).
+`Boundary`, `Sample`, `Average`, `Metrics`, `TimeStep`, `Report`).
 `full()`, `geometry()`, `boundary()` and `surface_coordinates()` gather again
 only when the version has moved since their last gather. An operation that
 changes any field must therefore not be on the list; one that only reads

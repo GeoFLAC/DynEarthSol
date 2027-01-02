@@ -14,16 +14,18 @@ permissions:
 
 on:
   workflow_run:
-    # Not Nightly: its next night runs again after a failure. These are glob
-    # patterns: a literal `+` needs a `\`, or GitHub cannot start the workflow.
-    workflows: ['macOS build', 'Compile']
+    # These are glob patterns: a literal `+` needs a `\`, or GitHub cannot start
+    # the workflow.
+    workflows: ['macOS build', 'Compile', 'Nightly']
     types: [completed]
 
 jobs:
   rerun:
-    # Four attempts, about an hour of 15-minute waits: untuned. GitHub may not start
-    # this workflow for a rerun that its own token started; then one rerun is all.
-    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 4
+    # Four attempts, about an hour of 15-minute waits, and eight for Nightly, for
+    # which nobody waits: untuned.
+    if: >-
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.run_attempt < (github.event.workflow_run.name == 'Nightly' && 8 || 4)
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
@@ -31,18 +33,22 @@ jobs:
       RUN_ID: ${{ github.event.workflow_run.id }}
       ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
       WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+      WORKFLOW: ${{ github.event.workflow_run.name }}
       # A fork's author names this branch: pass it in env, never into the script.
       BRANCH: ${{ github.event.workflow_run.head_branch }}
       EVENT: ${{ github.event.workflow_run.event }}
     steps:
       # A full rerun, not --failed: the docs do not say that --failed reruns a
-      # cancelled job, and a job that no runner took ends cancelled.
+      # cancelled job, and a job that no runner took ends cancelled. Nightly has too
+      # many jobs for that. Its macOS build is rerun through pick-runner, which it
+      # needs, so that it can move to a self-hosted runner that is back.
       - name: rerun a run that only a runner or a container pull failed
         run: |
-          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate \
-            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | .id')
-          [ -n "$jobs" ] || exit 0
-          for job in $jobs; do
+          attempt="repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT"
+          failed=$(gh api "$attempt/jobs" --paginate \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled") | "\(.id) \(.name)"')
+          [ -n "$failed" ] || exit 0
+          for job in $(cut -d ' ' -f 1 <<< "$failed"); do
             gh api "repos/$GH_REPO/check-runs/$job/annotations" \
                 --jq '.[] | select(.annotation_level == "failure") | .message' \
               | grep -q -E 'not acquired by Runner|Docker pull failed' \
@@ -60,4 +66,12 @@ jobs:
           [ "$now" = "completed $ATTEMPT" ] \
             || { echo "Run $RUN_ID has moved on from attempt $ATTEMPT (now: $now): it is not rerun."; exit 0; }
           echo "Every failed job of attempt $ATTEMPT failed on GitHub's side: rerunning run $RUN_ID."
-          gh run rerun "$RUN_ID"
+          if [ "$WORKFLOW" != Nightly ]; then
+            gh run rerun "$RUN_ID"
+          elif grep -qv ' macos-build / build$' <<< "$failed"; then
+            gh run rerun "$RUN_ID" --failed
+          else
+            pick=$(gh api "$attempt/jobs" --paginate \
+              --jq '.jobs[] | select(.name == "macos-build / pick-runner") | .id')
+            gh run rerun --job "$pick"
+          fi

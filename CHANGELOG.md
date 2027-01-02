@@ -498,6 +498,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Changed
 
+- **Breaking.** Surface diffusion reports a mesh error (exit 42) if, after
+  mesh motion, a segment has zero horizontal width in 2D or a triangle
+  has nonpositive oriented projected area in 3D. An initially vertical
+  segment can open during the first step ([#247]).
 - `make nofma=1` is now a debug build that gives the same bits on the CPU and the
   GPU. It also works with g++ and clang++, is slower than before, and refuses
   `opt=3`. Before, it only turned off fused multiply-add in nvc++ builds
@@ -510,6 +514,7 @@ For a release, the full auto-generated list of merged pull requests is in its
   `OPENBLAS_NUM_THREADS`: GoSPL's only threads are OpenBLAS's, which by default
   start as many as `OMP_NUM_THREADS`, and on the GoSPL example one BLAS thread
   was as fast as four ([#199]).
+- Conservative remapping skips disjoint cells before computing intersections.
 - Automatic explicit mechanics now uses the dry elastic timestep with a
   correction for pore pressure stiffness and inertia. As porosity and Biot
   coupling vanish, the wave limit approaches the dry value. Coupled runs
@@ -893,6 +898,10 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Fixed
 
+- A run gives the same bits with any number of OpenMP threads, and when it is
+  repeated, also with pore water and with `control.PT_option = 1`. Results
+  change with `PT_option = 1`; with a rigid top plate (`bc.vbc_z1 = 8`) and in
+  the water and heat balances they change by round-off ([#290]).
 - In runs with created pores, a remesh no longer leaves an element a trace of
   a rock that it only touches. Runs with a conservative remap change by
   round-off ([#276]).
@@ -903,10 +912,19 @@ For a release, the full auto-generated list of merged pull requests is in its
   it when it is complete ([#278]).
 - A run that fails while it builds the mesh or the initial fields no longer
   replaces frame 0, `.info` and `.manifest` of an earlier run ([#278]).
+- Small tetrahedra inside larger donors no longer trigger a false excess-volume
+  error from face tolerances during conservative remapping. Overlapping donors
+  still produce an error with the coordinates of the affected cells.
 - OpenACC builds run finite-density water (`control.fluid_mass_option = 1`)
   instead of stopping with exit 1 in the first step ([#282]).
 - After remeshing, DES checks unresolved markers and nodes against the
   mesh before dropping markers or copying a nearby node in stretched cells.
+
+- **Breaking change** ([#277](https://github.com/GeoFLAC/DynEarthSol/issues/277)).
+  Surface diffusion now uses the specified diffusivity. To recover the old
+  rate, divide `control.surface_diffusivity` by 2 in 2D or 3 in 3D.
+  Recheck explicit time steps if retaining the original input.
+
 - With `ic.temperature_option = 3`, a fixed adiabatic boundary
   (`bc.tbc_adiabatic_*`) now starts with the properties of the asthenosphere
   where the initial geotherm placed it. The start temperature changes at a
@@ -1003,6 +1021,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   six steps of a test model ([#221]).
 - GPU remeshing now checks node coincidence in mesh precision. Nearby
   distinct nodes use the same interpolation as on the CPU ([#209]).
+- The adaptive time step accounts for explicit surface diffusion on the
+  horizontal projection. If the surface shrinks or a prescribed interval
+  is too large, only diffusion takes smaller steps so short waves decay
+  without reversing sign. Old checkpoints keep a saved interval shorter
+  than the new limit ([#247]).
 - Basal restoration continues capillary pressure into newly added material
   that is unsaturated at the donor pressure. Saturated extensions retain the
   hydrostatic pressure increase. Prescribed face pressure is applied

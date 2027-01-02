@@ -7,10 +7,18 @@ OMP_NUM_THREADS=1 python3 tests/functional/check_restart_dt.py EXE OUT --legacy-
 ```
 
 Use a fresh output directory and executables of the same dimension and
-container. Twelve tiny-cell cases check exact unchanged PT/explicit
+container. The tiny-cell cases check exact unchanged PT/explicit
 continuation and the first interval after changing method, physical
 inertia, scaling, characteristic speed, step fraction or fixed timestep.
 The explicit velocity increment also checks the mass actually used.
+
+For surface diffusion the first interval is checked against the horizontal
+segment lengths in 2D or the projected triangle altitudes in 3D. Version 3
+adds the maximum effective surface diffusivity to the time step controls.
+The test changes it on restart, then repeats the restart with the shorter
+records of versions 2 and 1. Each old version must also retain a saved
+interval shorter than the new limit. It also checks a prescribed step, an inactive
+surface, a stationary mesh and 2D diffusion with deposition.
 
 New checkpoints retain a versioned record of the timestep controls.
 Unchanged controls preserve the saved next interval; changed controls
@@ -44,12 +52,8 @@ backends; the default is 240 seconds. This does not change solver tolerances or
 the iteration cap.
 
 To exercise adaptive dynamic relaxation, add `PT_option = 1` to the fixture's
-`[control]` section. Use `OMP_NUM_THREADS=1` for its byte-exact restart check:
-the adaptive damping uses floating-point reductions whose OpenMP summation
-order is not deterministic. In the 2026-10-06 four-thread remesh/hydrostatic
-fixtures, exact comparisons failed while the largest field-relative difference
-was 1.36e-14. Keep the exact checker strict; do not interpret that measurement as
-a guarantee for other models or thread counts. See the finalization record in
+`[control]` section. The sums of the adaptive damping do not depend on the threads, so its restart
+check is byte-exact with any number of threads. See the finalization record in
 `../../doc/pt-validation-20261006.md` for the tested scope.
 
 The test checks the restored velocity before the next solve and compares every

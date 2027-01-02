@@ -83,9 +83,9 @@ const int NODE_OF_FACET[FACETS_PER_ELEM][NODES_PER_FACET] =
      {2,0},
      {0,1}};
 #endif
-#if defined(ACC) && defined(USEMPI)
-// The compact GPU MPI kernels index this static lookup on the device; managed heap
-// allocation does not make a host-side const/global array device-accessible.
+#ifdef ACC
+// The surface time step and MPI kernels both index this static table.
+// Managed allocation only covers heap storage.
 #pragma acc declare copyin(NODE_OF_FACET)
 #endif
 

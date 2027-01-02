@@ -3407,20 +3407,24 @@ def surface_checks(exe, out, timeout=600):
     """Surface diffusion exchanges sediment and water without straining stationary rock."""
     out.mkdir()
     results = {}
-    for method, thermal, initial, sediment in [('explicit', False, .25, .25),
-                                              ('explicit', True, .25, .25),
-                                              ('pt', True, .25, .35),
-                                              ('explicit', False, 0., .35),
-                                              ('explicit', False, .25, 0.)]:
+    # The fast case exceeds the projected Euler interval on both meshes.
+    # The conserved inventories below must see only the net displacement.
+    cases = [('explicit', 'explicit', False, .25, .25, 8.),
+             ('layered', 'explicit', True, .25, .25, 8.),
+             ('fast-layered', 'explicit', True, .25, .25, 375.),
+             ('pt', 'pt', True, .25, .35, 8.),
+             ('intact', 'explicit', False, 0., .35, 8.),
+             ('deposit', 'explicit', False, .25, 0., .5)]
+    for name, method, thermal, initial, sediment, diffusivity in cases:
         layered = thermal and initial == sediment
-        folder = out/('layered' if layered else 'deposit' if sediment == 0 else 'intact' if initial == 0 else method)
+        folder = out/name
         folder.mkdir()
         cfg = cell_tests.moving_surface_configuration(method, 0)
         cfg['sim'].update(max_steps='4', output_step_interval='1')
         cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5',
                            conservative_material_remap='true')
         cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2',
-                              surface_diffusivity='8', gravity='0', fixed_dt='.001',
+                              surface_diffusivity=str(diffusivity), gravity='0', fixed_dt='.001',
                               has_thermal_diffusion=str(thermal), has_darcy_heat_advection=str(thermal),
                               has_thermal_pressurization=str(thermal))
         reset_boundaries(cfg['bc'], tbc='0', hbc='0')
@@ -3443,7 +3447,6 @@ def surface_checks(exe, out, timeout=600):
             # Deposit on only part of the mesh between full MPI redistributions.
             cfg['mesh'].update(resolution='.125', smallest_size='.125', largest_size='.125',
                                quality_check_step_interval='10')
-            cfg['control']['surface_diffusivity'] = '.5'
         seed = run_model(exe, folder, cfg, 'seed', timeout=timeout)
         x, c = (seed.read_field(0, name) for name in ('coordinate', 'connectivity'))
         x[:, -1] += .15*x[:, 0]*(x[:, -1]+1)
@@ -3465,6 +3468,9 @@ def surface_checks(exe, out, timeout=600):
                         message='requires conservative material fractions')
             del cfg['mesh']['conservative_material_remap']
         model = run_model(exe, folder, cfg, 'slope', timeout=timeout)
+        if name == 'explicit':
+            results['surface-coupling'] = surface_coupling_check(
+                exe, folder, copy.deepcopy(cfg), model.ndims, timeout)
         phi = np.full(len(c), initial)
         for frame in model.frames[1:]:
             get = lambda key: model.read_field(frame, key)
@@ -3507,6 +3513,36 @@ def surface_checks(exe, out, timeout=600):
     results['created-pores-pressure-temperature'] = surface_opening_check(
         exe, out/'created-pores-pressure-temperature', timeout)
     return write_summary(out, results)
+
+
+def surface_coupling_check(exe, folder, cfg, dim, timeout):
+    """Compress the sloping column while sediment and pore water move."""
+    cfg['bc']['vbc_val_z1'] = '-.01'
+    cfg['mat']['hydraulic_perm'] = '[1e-10]'
+    # On the projected half-unit grid these rates give a 1 ms coupling
+    # interval in both dimensions. The mechanical limit exceeds 8 ms.
+    cfg['control']['surface_diffusivity'] = str(12.5 if dim == 2 else 12.5/3)
+
+    def solve(name, dt, steps):
+        cfg['control']['fixed_dt'] = str(dt)
+        cfg['sim'].update(max_steps=str(steps), output_step_interval=str(steps))
+        model = run_model(exe, folder, cfg, name, timeout=timeout)
+        np.testing.assert_allclose(scan_frames(model.modelname)[-1]['time'], .008, rtol=1e-7)
+        last = model.frames[-1]
+        assert abs(model.read_field(last, 'fluid mass balance')[-1]) < 1e-10
+        return {field: model.read_field(last, field)
+                for field in ('coordinate', 'stress', 'pore pressure', 'fluid mass')}
+
+    coarse = solve('surface-only-substeps', .008, 1)
+    coupled = solve('automatic-coupling', 0, 8)
+    reference = solve('fine-coupling', .008/256, 256)
+    errors = {}
+    for field, target in reference.items():
+        large = float(np.max(np.abs(coarse[field] - target)))
+        small = float(np.max(np.abs(coupled[field] - target)))
+        assert small < large, (field, small, large)
+        errors[field] = [large, small]
+    return errors
 
 
 def surface_opening_check(exe, folder, timeout):

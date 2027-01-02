@@ -39,7 +39,7 @@ void provenance_fields(Sink& sink, const BuildInfo& build, const CpuInfo& cpu,
     sink("cpu_model", cpu.model);
     sink("logical_cores", cpu.logical_cores);
     sink("mem_total_gib", cpu.mem_total_gib);
-    // Sampled per frame: the PT loop's reduction order, so its results, follow the team size.
+    // Sampled per frame: the size of the team can change during a run.
     sink("omp_threads", omp_team_size_now());
 
     sink("kernel", dev.kernel);

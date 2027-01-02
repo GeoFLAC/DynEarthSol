@@ -90,7 +90,25 @@ int main(int argc, char **argv)
             continue;
         }
         SimplexOverlap result;
-        if (mode == "--visit") {
+        if (mode == "--duplicate" || mode == "--split") {
+            conn_t cell(1), donors(2);
+            array_t source(NODES_PER_ELEM+1);
+            for (int j=0; j<NODES_PER_ELEM; ++j) {
+                cell[0][j] = donors[0][j] = donors[1][j] = j;
+                for (int d=0; d<NDIMS; ++d) source[j][d] = old[j][d];
+            }
+            if (mode == "--split") {
+                for (int d=0; d<NDIMS; ++d)
+                    source[NODES_PER_ELEM][d] = .5*(old[0][d]+old[1][d]);
+                donors[0][1] = donors[1][0] = NODES_PER_ELEM;
+            }
+            visit_cell_overlaps(source,donors,current,cell,true,true,
+                [](int, const std::vector<CellOverlap> &rows, double covered) {
+                    std::printf("%zu %.17g\n",rows.size(),covered);
+                });
+            continue;
+        }
+        if (mode == "--visit" || mode == "--partition") {
             conn_t cell(1);
             array_t mesh(NODES_PER_ELEM+1);
             for (int j=0; j<NODES_PER_ELEM; ++j) {
@@ -101,8 +119,30 @@ int main(int argc, char **argv)
             for (int d=0; d<NDIMS; ++d) mesh[NODES_PER_ELEM][d] = argc > 2 ? std::atof(argv[2]) : old[0][d];
             visit_cell_overlaps(mesh,cell,current,cell,products,first_moments,
                 [&](int, const std::vector<CellOverlap> &rows, double) {
-                    if (!rows.empty()) result = rows.front().intersection;
+                    if (rows.empty()) return;
+                    result = rows.front().intersection;
+                    if (!result.pad_faces || mode == "--partition") {
+                        HalfSpace cut = {};
+                        cut.origin[0] = .5*(current[0][0]+current[1][0]);
+                        double sum = 0;
+                        for (int sign : {-1, 1}) {
+                            cut.normal[0] = sign;
+                            sum += clipped_simplex_volume(old.view_const(nodes), current.view_const(nodes),
+                                                          &cut, 1, nullptr, result.pad_faces);
+                        }
+                        if (mode == "--partition") {
+                            cut.origin[0] = current[0][0];
+                            cut.normal[0] = -1;
+                            const double left = clipped_simplex_volume(old.view_const(nodes), current.view_const(nodes),
+                                                                       &cut, 1, nullptr, result.pad_faces);
+                            std::printf("%d %.17g %.17g %.17g\n", int(result.pad_faces), result.volume, sum, left);
+                        } else if (std::abs(sum-result.volume) > 2e-11*result.volume) {
+                            std::fprintf(stderr,"Cut sum %.17g, overlap %.17g\n",sum,result.volume);
+                            std::exit(1);
+                        }
+                    }
                 });
+            if (mode == "--partition") continue;
         } else {
             result = simplex_overlap(old.view_const(nodes),current.view_const(nodes),products,first_moments);
         }

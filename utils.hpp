@@ -6,8 +6,11 @@
 #include <algorithm>
 #include <cmath>
 #include <csignal>
+#include <cstdint>
+#include <cstring>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -436,6 +439,109 @@ static void check_nan(const Variables& var, const char* func_name = nullptr) {
         die_error(EXIT_RUNTIME_NAN, msg.str());
     }
 }
+
+// A sum of doubles that is exact, so that it does not depend on the order of its terms: a rounded sum does,
+// and threads, the threads of a GPU and MPI ranks each add in an order of their own. It adds the bits of each
+// term to a number with 32-bit digits, which 64-bit integers hold, and rounds only at the end,
+// to within one unit in the last place.
+// add_terms() sums an array on all threads or on the GPU; MpiSimulation::sum() adds the ranks.
+struct ReproducibleSum {
+    // Digit d counts units of 2^(32*d-1152), so that every finite double fits.
+    static constexpr int digits = 70;
+    static constexpr std::int64_t not_finite = std::int64_t(1) << 40;   // in the last digit, else 0 or -1
+    static constexpr int max_additions = 900;   // each adds less than 2^53 to a digit, which holds 1024 of them
+    std::int64_t digit[digits] = {};
+    int additions = 0;   // since the last carry
+
+    ReproducibleSum(double x = 0) { *this += x; }
+
+    // The part of x in its lowest digit and in the one after it. Returns the lowest digit, -1 if x is not finite.
+    #pragma acc routine seq
+    static int split(double x, std::int64_t &low, std::int64_t &high)
+    {
+        std::uint64_t bits;
+        std::memcpy(&bits, &x, sizeof bits);
+        const int exponent = bits >> 52 & 0x7ff;
+        const std::uint64_t mantissa = (bits & 0xfffffffffffffULL) | (exponent ? 1ULL << 52 : 0);
+        const int position = std::max(exponent, 1) - 1075 + 1152, shift = position%32;
+        const std::uint64_t first = (mantissa & 0xffffffffULL) << shift, second = (mantissa >> 32) << shift;
+        const std::int64_t sign = bits >> 63 ? -1 : 1;
+        low = sign*std::int64_t(first & 0xffffffffULL);
+        high = sign*std::int64_t((first >> 32) + second);
+        return exponent == 0x7ff ? -1 : position/32;
+    }
+
+    ReproducibleSum& operator+=(double x)
+    {
+        if (x == 0) return *this;
+        std::int64_t low, high;
+        const int d = split(x, low, high);
+        if (d < 0) {
+            digit[digits-1] = not_finite;
+            return *this;
+        }
+        digit[d] += low;
+        digit[d+1] += high;
+        if (++additions >= max_additions) carry();
+        return *this;
+    }
+
+    ReproducibleSum& operator+=(const ReproducibleSum& other)
+    {
+        if (additions + other.additions >= max_additions) carry();
+        for (int d = 0; d < digits; ++d) digit[d] += other.digit[d];
+        additions += other.additions + 1;
+        return *this;
+    }
+
+    // Bring every digit but the last into [0, 2^32).
+    void carry()
+    {
+        for (int d = 0; d+1 < digits; ++d) {
+            const std::int64_t excess = digit[d] >> 32;
+            digit[d] -= excess*(std::int64_t(1) << 32);
+            digit[d+1] += excess;
+        }
+        additions = 0;
+    }
+
+    operator double() const
+    {
+        ReproducibleSum sum = *this;
+        sum.carry();
+        if (std::abs(sum.digit[digits-1]) > not_finite/2) return std::numeric_limits<double>::quiet_NaN();
+        const bool negative = sum.digit[digits-1] < 0;
+        if (negative) {
+            for (std::int64_t& value : sum.digit) value = -value;
+            sum.carry();
+        }
+        double value = 0;
+        for (int d = digits-1; d >= 0; --d)
+            if (sum.digit[d] != 0) value += std::ldexp(double(sum.digit[d]), 32*d-1152);
+        return negative ? -value : value;
+    }
+};
+
+// Add terms[s*count] to terms[s*count+count-1] to sum[s], for each of the sums. Kernels that write the terms
+// can still be queued.
+void add_terms(ReproducibleSum* sum, int sums, const double* terms, int count);
+
+// Storing a term for each node or element costs a few percent of a PT iteration. So a loop in every step
+// may store one rounded sum for each block of sum_block(count) consecutive nodes or elements instead: a
+// block is the same for any number of threads. It is not for MPI ranks, and a compiler may order the
+// additions in a block in its own way, so MPI, GPU and nofma=1 builds store every term.
+// At least 32 terms: blocks of 512 left some of 8 threads idle with 7000 nodes. At most 4096 blocks: one
+// thread adds those faster than 72 threads can merge their parts, and 144 threads still share them evenly.
+constexpr int max_sum_blocks = 4096;
+constexpr int sum_block(int count)
+{
+#if defined(USEMPI) || defined(ACC) || defined(PORTABLE_MATH)
+    return 1;
+#else
+    return std::max(32, (count + max_sum_blocks - 1)/max_sum_blocks);
+#endif
+}
+constexpr int sum_blocks(int count) { return (count + sum_block(count) - 1)/sum_block(count); }
 
 static std::string format_with_commas(unsigned long value) {
     std::string s = std::to_string(value);

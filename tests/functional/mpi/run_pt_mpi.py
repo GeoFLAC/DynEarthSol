@@ -3,8 +3,7 @@
 
 All process commands, logs, configs and field comparisons are retained. Serial
 and MPI builds must enable HDF5 (and MMG for --cases mmg-remesh). Comparisons use
-an explicit tolerance because ADR scalar reductions can change floating-point
-summation order; the report also records whether every dataset matches exactly.
+an explicit tolerance; the report also records whether every dataset matches exactly.
 """
 import argparse
 import json

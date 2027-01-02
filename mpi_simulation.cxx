@@ -338,8 +338,6 @@ void release(Variables& var) {
     RELEASE(surfinfo.edvacc_surf)
     RELEASE(surfinfo.top_facet_elems)
     RELEASE(surfinfo.elem_and_nodes)
-    RELEASE(surfinfo.total_dx)
-    RELEASE(surfinfo.total_slope)
     RELEASE(fluid_balance)
     RELEASE(energy_balance)
     RELEASE(connectivity_surface)
@@ -557,7 +555,6 @@ const char* op_name(MpiOp op) {
         OP_NAME(TimeStep);
         OP_NAME(OldMeanStress);
         OP_NAME(VelocityBC);
-        OP_NAME(Residual);
         OP_NAME(PhysicalPT);
         OP_NAME(InitialPT);
         OP_NAME(Surface);
@@ -692,6 +689,8 @@ struct MpiSimulation::Impl {
     mpi_host_vector<unsigned char> bytes;
     mpi_host_vector<double> send, recv, scatter, reduced;
     mpi_host_vector<int> reduced_int, send_int, recv_int;
+    mpi_host_vector<std::int64_t> reduced_digits;
+    std::vector<std::int64_t> packed_digits;
     int_vec counts, offsets, queries_n, queries_e;
     array_t average_coord;
     tensor_t average_strain, average_stress;
@@ -1208,8 +1207,6 @@ struct MpiSimulation::Impl {
         create_surface_connectivity(var);
         renew(surf.top_facet_elems, surf.etop, 0);
         renew(surf.elem_and_nodes, surf.etop);
-        renew(surf.total_dx, var.nnode, 0.);
-        renew(surf.total_slope, var.nnode, 0.);
         index_surface(var, surf);
         surf.surf_diff = param.control.surface_diffusivity;
         surf.base_level = param.control.surf_base_level;
@@ -1437,17 +1434,12 @@ struct MpiSimulation::Impl {
                 master->global_dt_min = var.global_dt_min;
             }
             break;
-        case MpiOp::Residual:
-            scalar = calculate_residual_force(var, *var.force_residual);
-            if (rank == 0) master->l2_residual = scalar;
-            break;
         case MpiOp::PhysicalPT:
         case MpiOp::InitialPT:
             var.slip_step_increment = arg;
             pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) :
                                           run_physical_step_pt(param, var, &hydraulic_step);
             if (rank == 0) {
-                master->l2_residual = var.l2_residual;
                 master->PT_initial_residual_max = var.PT_initial_residual_max;
                 master->PT_skip_scale_update = var.PT_skip_scale_update;
                 master->PT_force_residual_valid = var.PT_force_residual_valid;
@@ -1464,29 +1456,21 @@ struct MpiSimulation::Impl {
                 if (rank == 0) {
                     root_coord.add(master->coord);
                     AccOffloadScope host(false);
-                    compute_surface_dh(param, *master);
-                    correct_boundary_nodes(*master, *master->coord);
-                    update_max_surface_speed(param, *master, master->dt, master->surfinfo);
+                    update_surface_topography(param, *master, *master->coord, master->surfinfo);
                 }
                 scatter_rows(true, true, root_coord, local_coord);
             } else {
                 // Each rank moves its own top nodes, ghosts by their owners' dh, and keeps the
                 // accumulators until root collects them. A rank with no top facet (3D) or segment
                 // (2D) holds only ghost top nodes and has nothing to diffuse over.
-                if (!surface_etmp.empty()) {
-                    double_vec* etmp = var.etmp;
-                    elem_cache* terms = var.tmp_result;
-                    var.etmp = &surface_etmp;
-                    var.tmp_result = &surface_terms;
-                    compute_surface_dh(param, var);
-                    #pragma acc wait
-                    var.etmp = etmp;
-                    var.tmp_result = terms;
-                }
-                share_surface_dh();
-                correct_boundary_nodes(var, *var.coord);
-                update_max_surface_speed(param, var, var.dt, var.surfinfo);
-                allreduce(&var.surfinfo.max_surf_vel, 1, MPI_DOUBLE, MPI_MAX, reduced);
+                // Ranks without surface nodes also participate in the step decision.
+                double_vec* etmp = var.etmp;
+                elem_cache* terms = var.tmp_result;
+                var.etmp = &surface_etmp;
+                var.tmp_result = &surface_terms;
+                update_surface_topography(param, var, *var.coord, var.surfinfo, true);
+                var.etmp = etmp;
+                var.tmp_result = terms;
                 if (rank == 0) master->surfinfo.max_surf_vel = var.surfinfo.max_surf_vel;
                 surface_on_ranks = true;
                 // update_mesh() reads the restored side walls' new tops on root's mesh.
@@ -1621,7 +1605,6 @@ struct MpiSimulation::Impl {
         case MpiOp::Average:
         case MpiOp::Metrics:
         case MpiOp::TimeStep:
-        case MpiOp::Residual:
         case MpiOp::Report:
             break;
         default:
@@ -1841,6 +1824,18 @@ bool MpiSimulation::in_kernel() const {
     return impl_->inside && !management(impl_->current);
 }
 
+#ifndef THREED
+// The owner of a top node has its right neighbor on a distributed profile.
+// Otherwise the surface update already keeps the complete profile on root.
+const Variables* MpiSimulation::diffusion_profile() const {
+    if (impl_->surface_on_root || impl_->param.control.surface_process_option == 102)
+        return is_root() ? impl_->master : nullptr;
+    return &impl_->local;
+}
+#endif
+
+void MpiSimulation::share_surface_dh() { impl_->share_surface_dh(); }
+
 int MpiSimulation::owned_nodes() const {
     return impl_->part.owned_nodes;
 }
@@ -1862,10 +1857,6 @@ int MpiSimulation::local_element(int global) const {
         if (at != range.second && *at == global) return int(at - rows.begin());
     }
     return -1;
-}
-
-int MpiSimulation::global_nodes() const {
-    return impl_->global_n;
 }
 
 double MpiSimulation::result() const {
@@ -2152,6 +2143,21 @@ double MpiSimulation::sum(double value) {
 
 void MpiSimulation::sum(double* data, int count) {
     impl_->allreduce(data, count, MPI_DOUBLE, MPI_SUM, impl_->reduced);
+}
+
+void MpiSimulation::sum(ReproducibleSum* data, int count) {
+    constexpr int digits = ReproducibleSum::digits;
+    std::vector<std::int64_t>& values = impl_->packed_digits;
+    values.resize(count*digits);
+    for (int i=0; i<count; ++i) {
+        data[i].carry();
+        std::copy_n(data[i].digit, digits, &values[i*digits]);
+    }
+    impl_->allreduce(values.data(), int(values.size()), MPI_INT64_T, MPI_SUM, impl_->reduced_digits);
+    for (int i=0; i<count; ++i) {
+        std::copy_n(&values[i*digits], digits, data[i].digit);
+        data[i].carry();
+    }
 }
 
 void MpiSimulation::maximum(double* data, int count) {

@@ -118,3 +118,86 @@ void die_together(ExitCode code, const char* msg)
     if (msg) die(code, msg);
     die(code);
 }
+
+#ifdef ACC
+void add_terms(ReproducibleSum* sum, int sums, const double* terms, int count)
+{
+    constexpr int digits = ReproducibleSum::digits, max_sums = 16;
+    constexpr int block = 512;   // terms below 2^53 cannot overflow its sums
+    constexpr int window = 4;    // digits that one pass over a block adds up
+    if (sums > max_sums) die(EXIT_INTERNAL_ASSERT, "Too many sums at once.");
+    const int blocks = (count + block - 1)/block;
+    std::int64_t total[max_sums*digits] = {};
+    int not_finite = 0;
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang collapse(2) vector_length(128) async \
+        deviceptr(terms) copy(total, not_finite)
+    for (int s = 0; s < sums; ++s)
+        for (int b = 0; b < blocks; ++b) {
+            const double* const term = terms + std::size_t(s)*count;
+            const int begin = b*block, end = std::min(begin + block, count);
+            int first = digits, last = -1, invalid = 0;   // the digits that these terms touch
+            #pragma acc loop vector reduction(min:first) reduction(max:last) reduction(|:invalid)
+            for (int i = begin; i < end; ++i) {
+                if (term[i] == 0) continue;
+                std::int64_t low, high;
+                const int d = ReproducibleSum::split(term[i], low, high);
+                if (d < 0) {
+                    invalid |= 1;
+                } else {
+                    first = std::min(first, d);
+                    last = std::max(last, d+1);
+                }
+            }
+            if (invalid) {   // not a gang reduction: Racecheck reports the one that nvc++ 25.7 makes
+                #pragma acc atomic update
+                not_finite |= 1 << s;
+            }
+            #pragma acc loop seq
+            for (int w = first; w <= last; w += window) {
+                std::int64_t part0 = 0, part1 = 0, part2 = 0, part3 = 0;
+                #pragma acc loop vector reduction(+:part0,part1,part2,part3)
+                for (int i = begin; i < end; ++i) {
+                    if (term[i] == 0) continue;
+                    std::int64_t low, high;
+                    const int d = ReproducibleSum::split(term[i], low, high) - w;
+                    part0 += d == 0 ? low : d == -1 ? high : 0;
+                    part1 += d == 1 ? low : d == 0 ? high : 0;
+                    part2 += d == 2 ? low : d == 1 ? high : 0;
+                    part3 += d == 3 ? low : d == 2 ? high : 0;
+                }
+                const std::int64_t part[window] = {part0, part1, part2, part3};
+                #pragma acc loop seq
+                for (int k = 0; k < window; ++k) {
+                    if (part[k] == 0) continue;
+                    // Integers: the order in which the blocks come does not matter.
+                    const int at = s*digits + w + k;
+                    #pragma acc atomic update
+                    total[at] += part[k] & 0xffffffffLL;
+                    #pragma acc atomic update
+                    total[at+1] += part[k] >> 32;
+                }
+            }
+        }
+    #pragma acc wait
+    for (int s = 0; s < sums; ++s) {
+        sum[s].carry();
+        for (int d = 0; d < digits; ++d) sum[s].digit[d] += total[s*digits + d];
+        sum[s].carry();
+        if (not_finite >> s & 1) sum[s] += std::numeric_limits<double>::quiet_NaN();
+    }
+}
+#else
+void add_terms(ReproducibleSum* sum, int sums, const double* terms, int count)
+{
+    #pragma omp parallel default(none) shared(sum) firstprivate(sums, terms, count) if(count > max_sum_blocks)
+    {
+        std::vector<ReproducibleSum> part(sums);
+        for (int s = 0; s < sums; ++s) {
+            #pragma omp for nowait
+            for (int i = 0; i < count; ++i) part[s] += terms[std::size_t(s)*count + i];
+        }
+        #pragma omp critical
+        for (int s = 0; s < sums; ++s) sum[s] += part[s];
+    }
+}
+#endif

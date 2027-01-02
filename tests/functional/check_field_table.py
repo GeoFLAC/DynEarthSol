@@ -46,7 +46,7 @@ WITHOUT_ROW = set("""
     run_physical_step_explicit update_explicit_motion update_mesh remesh_if_needed
     prepare_next_coupled_step compute_mass refresh_materials build_serpentinization_grid
 
-    calculate_residual_force warn_of_open_balance monitor_write_if_due handle_ats_output write
+    warn_of_open_balance monitor_write_if_due handle_ats_output write
     regular_output_is_due last_frame_step warn print_time_ns get_nanoseconds
 
     mark_due check_calls check_early_stop require_pt_convergence check_saturation_phase_change

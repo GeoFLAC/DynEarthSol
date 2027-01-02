@@ -1298,6 +1298,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     if (var.gospl_coupling) read_gospl_coupling(param, bin, var.steps, *var.gospl_coupling);
 
     bool dt_controls_changed = false;
+    bool missing_surface_limit = false;
     const int control_fields = bin.has_array("dt controls version") +
                                bin.has_array("dt controls");
     if (control_fields) {
@@ -1305,18 +1306,27 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
             die(EXIT_IO_RESTART, "Incomplete timestep controls in checkpoint.");
         int version = 0;
         bin.read_scalar(version, "dt controls version");
-        if (version != 1 && version != dt_controls_version)
+        if (version < 1 || version > dt_controls_version)
             die(EXIT_IO_RESTART, "Unsupported timestep-controls checkpoint version.");
         const double_vec current = dt_controls(param);
-        double_vec saved(version == 1 ? dt_controls_v1_size : current.size());
+        double_vec saved(version == 1 ? dt_controls_v1_size :
+                         version == 2 ? dt_controls_v2_size : current.size());
         bin.read_array(saved, "dt controls");
         saved.resize(current.size(), 0.0);
         if (std::any_of(saved.begin(), saved.end(), [](double v) { return !std::isfinite(v); }))
             die(EXIT_IO_RESTART, "Invalid timestep controls in checkpoint.");
+        // Old checkpoints have no surface bound. Preserve any tighter
+        // interval selected from transient rates before the checkpoint.
+        if (version < 3 && current.back() > 0) {
+            missing_surface_limit = true;
+            saved.back() = current.back();
+        }
         dt_controls_changed = saved != current;
     } else {
         // The old PT clock identifies PT checkpoints without saved dt controls.
-        dt_controls_changed = (!param.control.has_PT && bin.has_array("PT output start time")) ||
+        missing_surface_limit = param.control.has_moving_mesh && max_surface_diffusivity(param) > 0;
+        dt_controls_changed =
+            (!param.control.has_PT && bin.has_array("PT output start time")) ||
             (param.control.fixed_dt != 0 && param.control.fixed_dt != var.dt);
     }
     if (!param.control.is_quasi_static && param.control.fixed_dt == 0) {
@@ -1365,8 +1375,13 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         var.dt = hydraulic_adaptive_step(param,var) ? std::min(var.dt,limit) : limit;
     }
     else if ((!has_saved_speed || old_mixture) && param.control.fixed_dt == 0) {
-        // The velocity scale or the mixed stiffness may have changed.
+        // Apply any missing stability bound without undoing a saved cutback.
         var.dt = std::min(var.dt, compute_dt(param, var));
+    }
+    else if (missing_surface_limit && param.control.fixed_dt == 0) {
+        // The full mesh is still on root. Keep the saved PT velocity scale.
+        const double limit = compute_surface_diffusion_dt(var, max_surface_diffusivity(param));
+        var.dt = std::min(var.dt, param.control.dt_fraction * limit);
     }
     clear_inactive_pressure_nodes(var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
@@ -1703,7 +1718,6 @@ static inline void update_explicit_motion(const Param &param, Variables &var, bo
     apply_platen_velocity(param, var, *var.vel);
     if (apply_velocity_bc)
         apply_vbcs(param, var, *var.vel);
-    var.l2_residual = calculate_residual_force(var, *var.force_residual);
 }
 
 static void run_physical_step_explicit(const Param &param, Variables &var,
