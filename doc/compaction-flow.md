@@ -42,6 +42,9 @@ around it. The run has 1,581 elements and takes 10 to 20 s. The highest porosity
 2. **Set the fluid and the pores.** By default `mat.fluid_rho0`, `mat.fluid_visc` and `mat.fluid_bulk_modulus` are those
    of water. The weight of the fluid is that of `mat.fluid_rho0` at any temperature: `mat.fluid_alpha` has no effect.
    `ic.porosity_by_mattype` is the porosity of each material, 0 by default.
+   Start rock whose pores matter well above 0.001. Below that porosity, a constant of the code, the fluid lets go of
+   the rock: at 1e-4 the rock feels a tenth of the fluid pressure, and its pores open and close by a tenth of its
+   volume strain. At 0 nothing is left of either.
 3. **Set the resistance of the rock to compaction.** The compaction viscosity is
    `zeta = compaction_viscosity_ratio * viscosity / porosity^compaction_viscosity_exponent`. The ratio has no default:
    choose that of your rock. A run with `maxwell` stops without it.
