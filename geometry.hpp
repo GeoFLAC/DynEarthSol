@@ -234,6 +234,7 @@ constexpr int dt_controls_v1_size = 11;
 constexpr int dt_controls_v2_size = 13;
 double_vec dt_controls(const Param& param);
 double max_surface_diffusivity(const Param& param);
+double compute_surface_diffusion_dt(const Variables& var, double surface_diffusivity);
 
 // The inputs that set an automatic dynamic step through the P-wave cap and the reference
 // material: mat.mattype_ref, then K, G, rho0 and alpha of each material.

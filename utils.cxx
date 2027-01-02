@@ -85,6 +85,22 @@ void hold_stop_signals(bool on)
     pthread_sigmask(on ? SIG_BLOCK : SIG_UNBLOCK, &held, nullptr);
 }
 
+KeepStopSignals::KeepStopSignals()
+{
+    #pragma omp parallel default(none)
+    hold_stop_signals(true);
+    sigaction(SIGTERM, nullptr, &term);
+    sigaction(SIGINT, nullptr, &interrupt);
+}
+
+KeepStopSignals::~KeepStopSignals()
+{
+    sigaction(SIGTERM, &term, nullptr);
+    sigaction(SIGINT, &interrupt, nullptr);
+    #pragma omp parallel default(none)
+    hold_stop_signals(false);
+}
+
 void die_together(ExitCode code, const char* msg)
 {
 #ifdef USEMPI
