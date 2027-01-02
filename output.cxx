@@ -32,6 +32,9 @@
 #include "mpi_simulation.hpp"
 #include "monitor.hpp"
 #include "point_sources.hpp"
+#ifdef HAS_GOSPL_CPP_INTERFACE
+#include "gospl_driver/gospl-driver.hpp"
+#endif
 #include "utils.hpp"
 #include "mesh.hpp"
 #include "3x3-C/dsyevh3.h"
@@ -1195,7 +1198,7 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
     bin.write_point_array(*var.bcflag, "bcflag");
 
     if (is_checkpoint)
-        write_checkpoint_arrays(bin, var, stage);
+        write_checkpoint_arrays(bin, var, stage, filename);
     std::set<std::string> names;
 
     const std::string marker_filename = frame_filename(modelname, "marker", frame);
@@ -1506,7 +1509,7 @@ static void write_pore_history(HDF5Output &bin, const Param &param, const Variab
 
 // The state a restart needs beyond the fields of every frame, into the frame's /Checkpoint group.
 void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
-                                     CheckpointStage stage) const
+                                     CheckpointStage stage, const std::string& filename) const
 {
     const HDF5Output::CheckpointScope checkpoint(bin);
     if (var.material_fractions) {
@@ -1542,6 +1545,15 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
         bin.write_scalar(var.gospl_coupling->years, "gospl coupling years");
         bin.write_scalar(var.gospl_coupling->remeshes, "gospl coupling remeshes");
         bin.write_aux_array(var.gospl_coupling->surface, "gospl coupling surface");
+        // The number of GoSPL's own state in the folder beside this frame; 0: not saved.
+        int state = 0;
+#ifdef HAS_GOSPL_CPP_INTERFACE
+        if (var.gospl_driver && var.gospl_driver->keeps_state()) {
+            state = var.gospl_driver->save_state(filename);
+            if (state == 0) die_error(EXIT_IO_RW, "GoSPL's state was not saved for ", filename, ".");
+        }
+#endif
+        bin.write_scalar(state, "gospl state");
     }
 
     bin.write_scalar(var.last_remesh_time, "last_remesh_time");

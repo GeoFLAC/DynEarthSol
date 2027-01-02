@@ -14,6 +14,10 @@ This file is the reference kept with the code.
 
 - `gospl-driver.hpp` - Header file for the GoSPL C++ interface wrapper
 - `gospl-driver.cxx` - Implementation of the GoSPL C++ interface wrapper
+- `gospl-remote.hpp`, `gospl-remote.cxx` - How an MPI build of DES reaches GoSPL
+- `run_coupled.py` - Starts an MPI build of DES together with GoSPL
+- `gospl_worker.py`, `gospl_surface.py`, `gospl_state.py` - GoSPL's processes in such a
+  run: the calls of DES, the exchange with several GoSPL ranks, and the state for a restart
 - `examples/` - A ready-to-run Gaussian weak zone rift, a DES cfg and its GoSPL YAML
 
 ## Prerequisites
@@ -225,6 +229,56 @@ docker run --rm -it --network none -v "$PWD/runs":/home/human/DynEarthSol/runs \
   dynearthsol/gcc-11-gospl bash -lc 'cd runs && ../dynearthsol-gospl your_input.cfg'
 ```
 
+### Run with MPI
+
+An MPI build of DES runs GoSPL in processes of its own, with their own number of
+MPI ranks. DES then loads neither Python nor GoSPL's libraries, so the two may use
+different MPI libraries. The build needs METIS (see `doc/mpi.md`), but neither GoSPL
+nor gospl_extensions:
+
+```bash
+make ndims=3 usempi=1 usegospl=1 -j4      # MPI_CXX=/path/to/mpicxx for another MPI
+```
+
+Start the run with `run_coupled.py`, with the gospl environment active, from the
+directory that holds the GoSPL YAML. What follows `--` is the command that starts DES:
+
+```bash
+conda activate gospl
+python ../run_coupled.py -n 2 -- /usr/bin/mpirun -n 4 ../../dynearthsol3d.mpi ./my-case.cfg
+```
+
+Name DES's `mpirun` by its path: in the active environment, plain `mpirun` is that of
+GoSPL's MPI. `-n` is the number of GoSPL ranks, 1 by default, and `--help` lists the
+other options. GoSPL's output goes to `gospl-worker.log`.
+
+- **Cores.** Allocate one for each rank of both. DES and GoSPL take turns, but the ranks of
+  most MPI libraries wait at full load, and those of DES do so while GoSPL works. GoSPL's
+  ranks sleep while DES works. GoSPL's ranks are not bound to cores
+  (`--gospl-mpiexec` changes that); if DES's are, bind them to others.
+- **Hosts.** DES's rank 0 must run on the host of `run_coupled.py`, since they meet at a local
+  socket. Other ranks can run on other hosts if all see the working directory.
+- **Results.** They do not depend on the number of DES ranks. With one GoSPL rank they are those
+  of the serial build. GoSPL's own result depends a little on its number of ranks: in the case of
+  `tests/functional/check_gospl_mpi.py`, two ranks for one changed the surface by up to
+  3 mm of 43 m of relief after one coupling, and by 35 mm of 424 m after six without a remesh.
+- **Restart.** A run continues exactly. Beside each frame `x.save.000003.vtkhdf` GoSPL
+  keeps its state in the folder `x.save.000003.gospl`; move or delete the two together. The
+  restart needs the same number of GoSPL ranks, the same GoSPL and PETSc versions, and the
+  same YAML but for the `output` section and `time: end`, which stay as they were in the run.
+  Otherwise it stops with exit 22. The number of DES ranks may change.
+  With `gospl_allow_inexact_restart = yes`, GoSPL starts again instead (see
+  [Known Limitations](#known-limitations)). The state is a Python pickle, which can run code when
+  it is read: restart only from frames that you trust.
+- **Early stop.** `sim.max_walltime` ends the run with a frame and exit code 70, and a restart from it
+  goes on exactly. So does SIGUSR1 to `run_coupled.py`, if the MPI launcher of DES passes it on, as Open
+  MPI's does. Ctrl-C and SIGTERM to `run_coupled.py` end both programs at once, without a frame.
+- **Failures.** If GoSPL's processes stop, DES stops with exit 53, and the reason is in
+  `gospl-worker.log`. `run_coupled.py` returns DES's exit code.
+
+`python tests/functional/check_gospl_mpi.py dynearthsol3d.mpi OUT --serial dynearthsol3d`
+repeats the comparisons above.
+
 ## Coupling Details
 
 DES and GoSPL exchange data following the ASPECT-FastScape simple coupling
@@ -257,8 +311,9 @@ scheme.
 
 ### Performance note: GoSPL's threads
 
-DES and GoSPL never run at the same time. `use_gospl()` is one blocking call from
-DES's main loop, so the two take turns on the same cores.
+This is about the serial build; `run_coupled.py` gives each GoSPL rank one BLAS thread unless
+`OPENBLAS_NUM_THREADS` is set. DES and GoSPL never run at the same time. `use_gospl()` is one
+blocking call from DES's main loop, so the two take turns on the same cores.
 
 GoSPL's own Python and Fortran code runs on one thread. The only part of a GoSPL
 step that uses more threads is the BLAS library underneath numpy and PETSc. In the
@@ -300,13 +355,15 @@ is a quick way to check.
 
 ### Known Limitations
 
+- **Same interval, other velocity.** GoSPL 2026.7.14 keeps the matrix of its horizontal advection as long as the interval is the same, and gospl_extensions does not drop it when the velocity changes. So with one GoSPL rank, two couplings in a row over exactly the same interval, as with `fixed_dt`, both move the topography with the velocity of the first.
+
 - **Coupling interval is a trigger, not a clamp.** In `gospl_coupling_mode = time`, `gospl_coupling_interval_in_yr` only gates *when* coupling fires (the time since the last coupling reaches it); the `dt` actually passed to GoSPL is that time itself. If DES's adaptive `dt` exceeds the configured interval, coupling fires every DES step and GoSPL's Δt silently becomes DES's `dt` instead of the configured value — there is no sub-stepping or truncation back to the nominal interval.
 
 - **An older gospl_extensions keeps GoSPL's first hillslope operator.** GoSPL 2026.7.14 builds the operator for the interval of the first coupling event and rebuilds it only when the coastline moves (`_hillMat` in `gospl/sed/hillslope.py`). gospl_extensions drops it whenever the interval changes, since [GeoFLAC/gospl_extensions#3](https://github.com/GeoFLAC/gospl_extensions/pull/3). With a checkout from before that, each later event diffuses for the length of the first; in `steps` mode, with `hillslopeKa` of 100 m²/yr or more, the timestep then ran down to zero in tests. Run `git pull` in the checkout: the fix is in Python, which DES loads from the checkout, so nothing needs to be rebuilt.
 
 - **Remeshing mid-interval.** The coupling clock (`GoSPLCoupling`) is time-based and unaffected by DES remeshing — a remesh occurring between two coupling events does not skip or reset the coupling schedule, and GoSPL's elevation state is not reseeded from DES after a remesh (consistent with "GoSPL owns the topography" above). A remesh renumbers the nodes, so the coupling event after one uses the instantaneous velocity instead of the time-averaged one, and the log says so: `GoSPL: instantaneous velocity at t=... yr: remeshed since the last coupling (surface nodes N0 -> N1)`.
 
-- **A restart does not restore GoSPL's own surface.** GoSPL itself starts again: its sediment is lost, its time is `time.start` of its configuration file, so that a climate or a sea level that changes with time starts again too, and at the first coupling its surface is set to the DES surface, as in a new run. So the run would continue in another way, and DES stops such a restart with exit 22. It also stops one from a frame that does not say whether GoSPL coupled before: a frame of an earlier revision, or of a run without GoSPL, unless it is of step 0. To continue a long run anyway, or to start GoSPL at a later frame, set `gospl_allow_inexact_restart = yes`: DES then only warns. Remove the setting after that restart, or later ones only warn too. A frame saves the time since the last coupling and the DES surface at its end, so the coupling keeps its schedule, its interval and the velocity over it. A restart from a frame before the first coupling needs no setting. It is exact if the `gospl_mesh.npz` of the run is in the folder. DES cannot tell whether the file is of this run, so it warns of it at every restart; without the file, it makes another mesh from the present surface.
+- **In the serial build, a restart does not restore GoSPL's own surface.** (An MPI build does, see [Run with MPI](#run-with-mpi).) GoSPL itself starts again: its sediment is lost, its time is `time.start` of its configuration file, so that a climate or a sea level that changes with time starts again too, and at the first coupling its surface is set to the DES surface, as in a new run. So the run would continue in another way, and DES stops such a restart with exit 22. It also stops one from a frame that does not say whether GoSPL coupled before: a frame of an earlier revision, or of a run without GoSPL, unless it is of step 0. To continue a long run anyway, or to start GoSPL at a later frame, set `gospl_allow_inexact_restart = yes`: DES then only warns. Remove the setting after that restart, or later ones only warn too. A frame saves the time since the last coupling and the DES surface at its end, so the coupling keeps its schedule, its interval and the velocity over it. A restart from a frame before the first coupling needs no setting. It is exact if the `gospl_mesh.npz` of the run is in the folder. DES cannot tell whether the file is of this run, so it warns of it at every restart; without the file, it makes another mesh from the present surface.
 
 - **GoSPL mesh domain is fixed at initialization.** `generate_mesh()` runs once, at startup, sized to the DES model's *initial* top-surface extent plus `gospl_mesh_padding` (default 10%) on each side. It is never regenerated during the run (and on restart, an existing mesh file is reused as-is rather than rebuilt). There is currently no mechanism to re-center or resize the GoSPL domain as the DES model deforms. Consequently, the padding fraction effectively upper-bounds the lateral extension the DES model can accumulate before its surface nodes migrate out of the padded domain's interior and approach the GoSPL mesh boundary, where the truncated-drainage-basin / BC-enforcement artifacts the padding was meant to avoid can reappear. No runtime check warns when this happens, so choose a generous `gospl_mesh_padding` for strongly extensional models.
 
@@ -344,6 +401,8 @@ Makefile or by changing directory before running.
 | macOS: `OMP: Error #15: ... libomp.dylib already initialized` | DES was built with another `libomp` than the gospl environment's. Rebuild with `CONDA_ENV_PATH` pointing at that environment |
 | `No module named 'gospl_python_interface'` | `PYTHONPATH` lacks `gospl_extensions/cpp_interface`. Use the `dynearthsol-gospl` wrapper, or export it as in [Run](#run) |
 | `The input file is not found`, `Unable to open file` | The YAML path is resolved from the working directory. Run from the YAML's directory or use an absolute path |
+| `Start DES with gospl_driver/run_coupled.py` | An MPI build was started without GoSPL's processes. See [Run with MPI](#run-with-mpi) |
+| `GoSPL's processes stopped` (exit 53) | The error is at the end of `gospl-worker.log` |
 | `Error in run_and_get_erosion: error code 77` ... `bad hmax in TSAdaptChoose()` | Intermittent PETSc error in marine deposition; the run recovers. See `examples/README.md` |
 | Run is slow | GoSPL is called every step (`gospl_coupling_frequency = 1` by default). Raise it, or use `time` mode |
 

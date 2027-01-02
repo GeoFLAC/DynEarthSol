@@ -52,6 +52,18 @@ public:
     int    coupling_frequency;   // Run GoSPL every N steps (used when coupling_by_time=false)
     double coupling_interval_in_yr;    // Run GoSPL every T years  (used when coupling_by_time=true)
 
+    // Whether GoSPL runs in a step, given the steps and years since it last did, this step included.
+    bool coupling_due(int steps, double years) const;
+
+    // GoSPL's whole state in a folder beside a frame of DES. Only the processes of an MPI build
+    // save it (keeps_state()). Saving returns the number that the frame keeps, 0 on error.
+    // Loading returns whether it succeeded: first the mesh, before initialize(), then the state.
+    static bool keeps_state();
+    static std::string state_folder(const std::string& frame_file);
+    int save_state(const std::string& frame_file) const;
+    bool load_mesh(const std::string& frame_file, int state, const std::string& mesh_file) const;
+    bool load_state(const std::string& frame_file, int state);
+
     // Simple coupling scheme (ASPECT–FastScape style)
     bool needs_elevation_reset;  // true only at init (GoSPL re-inits hGlobal from DES once);
                                   // never re-armed after remeshing in the current implementation

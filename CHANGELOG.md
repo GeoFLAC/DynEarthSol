@@ -171,6 +171,12 @@ For a release, the full auto-generated list of merged pull requests is in its
   Root CPU mesh management handles MMG and remapping. GPU identity, full-field,
   checkpoint and restart checks accompany the backend;
   scientific equivalence and speedup must be verified for each workload.
+- GoSPL coupling in MPI builds (`usempi=1 usegospl=1`, 3D).
+  `gospl_driver/run_coupled.py` starts DES together with GoSPL, which runs on its
+  own number of MPI ranks. The result does not depend on the number of DES
+  ranks, and with one GoSPL rank it is that of the serial build. Each frame
+  also keeps GoSPL's state, in a folder beside it, so a restart continues
+  exactly on the same number of GoSPL ranks ([#287]).
 - MPI interior-node/halo overlap for thermal, force and mass assembly. Mesh
   checks collect geometry only, and inactive serpentinization/monitor paths
   avoid unused collections. Per-rank operation and
@@ -930,6 +936,9 @@ For a release, the full auto-generated list of merged pull requests is in its
   image takes gospl_extensions with the fix, and a source build needs a
   gospl_extensions checkout from Dec 28, 2026 or later. Results of such runs
   change ([#235]).
+- GoSPL counts time in the same year as the rest of DES, 365.2422 days; it was
+  365 days. The coupling interval that GoSPL gets, and the velocities in m/yr,
+  change by 0.07 %, and results of coupled runs with them ([#287]).
 - Mixed isotropic cells now compute bulk and shear stiffness together
   with a spherical self-consistent model. This changes dry and hydraulic
   results. Pressure coupling and reversible pore volume use the same

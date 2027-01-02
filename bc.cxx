@@ -1683,6 +1683,15 @@ namespace {
     }
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
+    // Whether the top nodes still have the numbers of the last coupling, so that their velocity since then
+    // follows from their coordinates. A remesh renumbers the nodes (renumbering_mesh), so a node may have
+    // another number afterwards even if the surface has as many nodes as before.
+    bool has_surface_history(const Variables& var)
+    {
+        const GoSPLCoupling& coupling = *var.gospl_coupling;
+        return !coupling.surface.empty() && coupling.remeshes == var.nremesh_prior + var.nremesh;
+    }
+
     // Returns the coupling interval that dh covers (s), 0 in a step without coupling.
     double use_gospl(const Param& param, const Variables& var)
     {
@@ -1692,20 +1701,12 @@ namespace {
         }
 
         // Accumulate time and steps since last coupling
-        const double SEC_PER_YR = 3.1536e7;
-        double dt_years = var.dt / SEC_PER_YR;
+        double dt_years = var.dt / YEAR2SEC;
         GoSPLCoupling& coupling = *var.gospl_coupling;
         coupling.years += dt_years;
         coupling.steps++;
 
-        // Check whether it's time to couple
-        bool do_couple;
-        if (var.gospl_driver->coupling_by_time)
-            do_couple = (coupling.years >= var.gospl_driver->coupling_interval_in_yr);
-        else
-            do_couple = (coupling.steps >= var.gospl_driver->coupling_frequency);
-
-        if (!do_couple)
+        if (!var.gospl_driver->coupling_due(coupling.steps, coupling.years))
             return 0;  // GoSPL idle this step
 
         // ===== COUPLING STEP =====
@@ -1761,10 +1762,7 @@ namespace {
         // coupling event or after remeshing.
         if (var.gospl_driver->velocity_coupling) {
             std::vector<double> vx_yr(ntop), vy_yr(ntop), vz_yr(ntop);
-            // A remesh renumbers the nodes (renumbering_mesh), so top_nodes[i] may name a different
-            // node afterwards even when the surface node count is unchanged.
-            bool use_time_avg = !coupling.surface.empty() &&
-                                coupling.remeshes == var.nremesh_prior + var.nremesh;
+            const bool use_time_avg = has_surface_history(var);
             std::vector<double> surface_coords_start(use_time_avg ? coords.size() : 0);
             for (std::size_t i = 0; i < surface_coords_start.size(); ++i)
                 surface_coords_start[by_number[i/3]*3 + i%3] = coupling.surface[i];
@@ -1779,13 +1777,13 @@ namespace {
 #endif
                     vz_yr[i] = (coords[i*3+NDIMS-1] - surface_coords_start[i*3+NDIMS-1]) / total_dt;
                 } else {
-                    vx_yr[i] = (*var.vel)[n][0]       * SEC_PER_YR;
+                    vx_yr[i] = (*var.vel)[n][0]       * YEAR2SEC;
 #ifdef THREED
-                    vy_yr[i] = (*var.vel)[n][1]        * SEC_PER_YR;
+                    vy_yr[i] = (*var.vel)[n][1]        * YEAR2SEC;
 #else
                     vy_yr[i] = 0.0;
 #endif
-                    vz_yr[i] = (*var.vel)[n][NDIMS-1]  * SEC_PER_YR;
+                    vz_yr[i] = (*var.vel)[n][NDIMS-1]  * YEAR2SEC;
                 }
             }
             int r = var.gospl_driver->set_surface_velocity(
@@ -1856,7 +1854,7 @@ namespace {
         if (log_event)
             std::cout << "GoSPL: dh [" << min_dh << ", " << max_dh << "]"
                       << " mean=" << sum_dh / ntop << std::endl;
-        return total_dt * SEC_PER_YR;
+        return total_dt * YEAR2SEC;
     }
 #endif
 
@@ -2418,6 +2416,16 @@ void restore_surface_porosity(const Variables& var, const double_vec& surface_po
     }
 }
 
+#ifdef HAS_GOSPL_CPP_INTERFACE
+bool gospl_reads_velocity(const Variables& var)
+{
+    const GoSPLDriver& driver = *var.gospl_driver;
+    const GoSPLCoupling& coupling = *var.gospl_coupling;
+    return driver.velocity_coupling && !has_surface_history(var) &&
+           driver.coupling_due(coupling.steps + 1, coupling.years + var.dt / YEAR2SEC);
+}
+#endif
+
 double compute_surface_dh(const Param& param, const Variables& var)
 {
     double dh_time = var.dt;
@@ -2629,6 +2637,11 @@ void update_max_surface_speed(const Param& param, const Variables& var, double d
     #pragma acc wait
 
     surfinfo.max_surf_vel = maxdh / dh_time;
+
+    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
+    // remesh takes dh / dt for the speed of the surface.
+    if (param.control.surface_process_option == 11)
+        std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
 }
 
 // The elements that touch a boundary whose nodes move apart from the rock.
@@ -2799,10 +2812,6 @@ void surface_processes(const Param& param, const Variables& var, array_t& coord,
     correct_boundaries(param, var, coord, stress, strain, strain_rate, plstrain, volume,
                        markersets, elemmarkers, markers_in_elem, pore_volume_fractions);
     update_max_surface_speed(param, var, dh_time, surfinfo);
-    // GoSPL's dh is the change of a whole coupling interval, not of this step: clear it, as the
-    // remesh takes dh / dt for the speed of the surface.
-    if (param.control.surface_process_option == 11)
-        std::fill(surfinfo.dh->begin(), surfinfo.dh->end(), 0.);
 #ifndef THREED
     if (param.control.is_reporting_terrigenous_info && var.steps%10000 == 0 && var.steps != 0)
         report_terrigenous_rates(var);

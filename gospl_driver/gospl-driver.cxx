@@ -2,14 +2,30 @@
 
 #ifdef HAS_GOSPL_CPP_INTERFACE
 
+#ifdef USEMPI
+#include "gospl-remote.hpp"
+#else
 #include "gospl_extensions.h"
 #include <Python.h>
+#endif
 #include <iostream>
 #include <iomanip>
 #include <cmath>
 #include <algorithm>
 #include <limits>
 #include <sstream>
+
+// Runs Python code where GoSPL runs. An MPI build of DES runs GoSPL in other processes, on several
+// ranks: every_rank asks for all of them, as only rank 0 may write a file.
+static int run_python(const std::string& source, bool every_rank)
+{
+#ifdef USEMPI
+    return run_remote_python(source, every_rank);
+#else
+    (void)every_rank;
+    return PyRun_SimpleString(source.c_str());
+#endif
+}
 
 // Constructor
 GoSPLDriver::GoSPLDriver() : model_handle(-1), initialized(false), python_initialized(false),
@@ -30,7 +46,8 @@ bool GoSPLDriver::init_python() {
     if (python_initialized) {
         return true;  // Already initialized
     }
-    
+
+#ifndef USEMPI
     // On Linux an h5py that brings its own libhdf5 (a pip wheel) loads with RTLD_DEEPBIND,
     // so it takes symbols from its own libraries, not DES's libhdf5.
     //
@@ -53,13 +70,16 @@ bool GoSPLDriver::init_python() {
         std::cerr << "Failed to load h5py for GoSPL" << std::endl;
         return false;
     }
+#endif
 
-    // Imports GoSPL; Python is already running, so it skips Py_Initialize()
+    // Imports GoSPL; Python is already running, so it skips Py_Initialize().
+    // With MPI, reaches GoSPL's own processes, whose Python the rest does not concern.
     if (initialize_gospl_extensions() != 0) {
         std::cerr << "Failed to initialize gospl extensions" << std::endl;
         return false;
     }
 
+#ifndef USEMPI
     // GoSPL prints "--- step done in ..." after every runProcesses() step, which
     // here is once per coupling event; DES summarises the coupling at its own
     // display frequency instead (print_coupling_summary). Drop only those lines:
@@ -95,6 +115,7 @@ bool GoSPLDriver::init_python() {
         "        return getattr(self._stream, name)\n"
         "if not isinstance(sys.stdout, _DropGosplStepLines):\n"
         "    sys.stdout = _DropGosplStepLines(sys.stdout)\n");
+#endif
 
     python_initialized = true;
     std::cout << "GoSPL Driver: Python/gospl_extensions initialized" << std::endl;
@@ -214,6 +235,42 @@ void GoSPLDriver::print_coupling_summary() {
     reset_coupling_summary();
 }
 
+bool GoSPLDriver::coupling_due(int steps, double years) const {
+    return coupling_by_time ? years >= coupling_interval_in_yr : steps >= coupling_frequency;
+}
+
+bool GoSPLDriver::keeps_state() {
+#ifdef USEMPI
+    return true;
+#else
+    return false;
+#endif
+}
+
+// "x.save.000003.vtkhdf" -> "x.save.000003.gospl"
+std::string GoSPLDriver::state_folder(const std::string& frame_file) {
+    return frame_file.substr(0, frame_file.rfind('.')) + ".gospl";
+}
+
+#ifdef USEMPI
+int GoSPLDriver::save_state(const std::string& frame_file) const {
+    return save_gospl_state(state_folder(frame_file));
+}
+
+bool GoSPLDriver::load_mesh(const std::string& frame_file, int state, const std::string& mesh_file) const {
+    return load_gospl_mesh(state_folder(frame_file), state, mesh_file);
+}
+
+bool GoSPLDriver::load_state(const std::string& frame_file, int state) {
+    return load_gospl_state(state_folder(frame_file), state);
+}
+#else
+int GoSPLDriver::save_state(const std::string&) const { return 0; }
+bool GoSPLDriver::load_mesh(const std::string&, int, const std::string&) const { return false; }
+bool GoSPLDriver::load_state(const std::string&, int) { return false; }
+#endif
+
+#ifndef USEMPI   // DES does not call these, and gospl-remote.cxx has no counterpart
 double GoSPLDriver::run_processes_for_dt(double dt, bool verbose, bool skip_tectonics) {
     if (!initialized) return -1.0;
 
@@ -239,6 +296,8 @@ int GoSPLDriver::run_processes_until_time(double target_time, double dt, bool ve
     return ::run_processes_until_time(model_handle, target_time, dt, verbose ? 1 : 0, 0);
 }
 
+#endif
+
 int GoSPLDriver::apply_elevation_data(const double* coords, const double* elevations,
                                       int num_points, int k, double power) {
     if (!initialized) return -1;
@@ -247,11 +306,13 @@ int GoSPLDriver::apply_elevation_data(const double* coords, const double* elevat
     return ::apply_elevation_data(model_handle, coords, elevations, num_points, k, power);
 }
 
+#ifndef USEMPI
 int GoSPLDriver::interpolate_elevation_to_points(const double* coords, int num_points,
                                                 double* elevations, int k, double power) {
     if (!initialized) return -1;
     return ::interpolate_elevation_to_points(model_handle, coords, num_points, elevations, k, power);
 }
+#endif
 
 double GoSPLDriver::get_current_time() {
     if (!initialized) return -1.0;
@@ -263,6 +324,7 @@ double GoSPLDriver::get_time_step() {
     return ::get_time_step(model_handle);
 }
 
+#ifndef USEMPI
 ElevationStats GoSPLDriver::calculate_elevation_stats(const std::vector<double>& elevations) {
     ElevationStats stats;
     
@@ -553,6 +615,8 @@ void GoSPLDriver::print_final_analysis(int num_steps) {
               << " time units in " << num_steps << " steps" << std::endl;
 }
 
+#endif
+
 int GoSPLDriver::set_verbose(bool verbose) {
     if (!initialized) {
         std::cerr << "Error: GoSPL driver not initialized" << std::endl;
@@ -566,7 +630,7 @@ int GoSPLDriver::set_verbose(bool verbose) {
        << "if model is not None:\n"
        << "    model.verbose = " << (verbose ? "True" : "False") << "\n";
 
-    int result = PyRun_SimpleString(ss.str().c_str());
+    int result = run_python(ss.str(), true);
     
     if (result != 0) {
         std::cerr << "Error: Failed to set verbose mode" << std::endl;
@@ -688,7 +752,7 @@ int GoSPLDriver::generate_mesh(const std::vector<double>& x_coords,
        << "np.savez('" << output_file << "', v=vertices, c=cells, z=z_flat)\n"
        << "print(f'Successfully generated mesh: " << output_file << " with {len(vertices)} vertices and {len(cells)} cells.')\n";
     
-    int result = PyRun_SimpleString(ss.str().c_str());
+    int result = run_python(ss.str(), false);
     
     if (result != 0) {
         std::cerr << "Error: Failed to generate mesh" << std::endl;

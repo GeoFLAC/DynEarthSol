@@ -41,6 +41,9 @@
 #include "rheology.hpp"
 #include "runtime_info.hpp"
 #include "pseudo_transient.hpp"
+#ifdef HAS_GOSPL_CPP_INTERFACE
+#include "gospl_driver/gospl-driver.hpp"
+#endif
 
 namespace {
 #ifdef ACC
@@ -749,7 +752,8 @@ struct MpiSimulation::Impl {
                 report_partitions();
             }
         }
-        int extent[] = {global_n, global_e, rank == 0 && !ranks_hold_top_neighbors(),
+        const bool gospl = param.control.surface_process_option == 11;   // works on the whole surface
+        int extent[] = {global_n, global_e, rank == 0 && (gospl || !ranks_hold_top_neighbors()),
                         rank == 0 && master->mat->has_opening_material, rank == 0 && master->old_temperature,
                         rank == 0 && master->mat->active_retention};
         MPI_Bcast(extent, 6, MPI_INT, 0, MPI_COMM_WORLD);
@@ -1171,11 +1175,14 @@ struct MpiSimulation::Impl {
         topography_version = version;
     }
 
-    void gather_strip_coordinates() {
-        Fields root_coord, local_coord;
-        local_coord.add(local.coord);
-        if (rank == 0) root_coord.add(master->coord);
-        gather_rows(true, local_coord, root_coord, true);
+    void gather_strip_coordinates() { gather_strip(local.coord, master ? master->coord : nullptr); }
+
+    // One nodal field of the strip; ON_ROOT is null on the other ranks.
+    void gather_strip(array_t* on_rank, array_t* on_root) {
+        Fields from, to;
+        from.add(on_rank);
+        if (rank == 0) to.add(on_root);
+        gather_rows(true, from, to, true);
     }
 
     // Whether each top node's owner holds the neighbors that option 1 diffuses it with. In 3D
@@ -1459,14 +1466,15 @@ struct MpiSimulation::Impl {
             if (surface_on_root) {
                 // Root moves the top nodes on its mesh and returns the strip's coordinates.
                 surface_coordinates();
+                if (arg != 0) gather_strip(local.vel, master ? master->vel : nullptr);
                 Fields root_coord, local_coord;
                 local_coord.add(local.coord);
                 if (rank == 0) {
                     root_coord.add(master->coord);
                     AccOffloadScope host(false);
-                    compute_surface_dh(param, *master);
+                    const double dh_time = compute_surface_dh(param, *master);
                     correct_boundary_nodes(*master, *master->coord);
-                    update_max_surface_speed(param, *master, master->dt, master->surfinfo);
+                    update_max_surface_speed(param, *master, dh_time, master->surfinfo);
                 }
                 scatter_rows(true, true, root_coord, local_coord);
             } else {
@@ -1895,8 +1903,9 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
     if (!distributed() || impl.inside || impl.master != &var) return false;
     // Keep marker maintenance and requested surface reports on root. On other
     // steps option 1 moves the top nodes on the ranks, or on root when a 2D
-    // partition leaves a top node's owner without its neighbors in x, and the
-    // ranks correct their own surface elements. With material volume fractions
+    // partition leaves a top node's owner without its neighbors in x, and option
+    // 11 moves them on root, which reaches GoSPL. The ranks correct their own
+    // surface elements. With material volume fractions
     // root mixes the deposited material in the surface strip.
     if (op == MpiOp::Surface && !whole_surface_step(impl.param, var)) {
         bool idle = impl.param.control.surface_process_option == 0;
@@ -1907,10 +1916,27 @@ bool MpiSimulation::dispatch(MpiOp op, const Variables& var, double arg) {
             // nothing on the ranks, and the next command gives them the zero surface speed.
             return true;
         }
-        else if (impl.param.control.surface_process_option == 1 && !impl.master->material_fractions) {
+#ifdef HAS_GOSPL_CPP_INTERFACE
+        // Between two couplings GoSPL only counts the time. Its surface speed holds until the next one.
+        // Finite-density flow exchanges water at the surface in every step, so it goes on below.
+        GoSPLCoupling* coupling = impl.master->gospl_coupling;
+        if (coupling && !impl.param.control.has_hydraulic_diffusion) {
+            const double years = coupling->years + var.dt / YEAR2SEC;
+            if (!impl.master->gospl_driver->coupling_due(coupling->steps + 1, years)) {
+                coupling->years = years;
+                ++coupling->steps;
+                return true;
+            }
+        }
+#endif
+        const int option = impl.param.control.surface_process_option;
+        if ((option == 1 || option == 11) && !impl.master->material_fractions) {
             // Root keeps the material volume fractions, so with them deposition
             // mixes the surface cells there every step.
             op = MpiOp::SurfaceTopography;
+#ifdef HAS_GOSPL_CPP_INTERFACE
+            if (option == 11) arg = gospl_reads_velocity(var);
+#endif
         }
     }
     Command command{};

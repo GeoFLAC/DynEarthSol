@@ -94,7 +94,7 @@ jobs:
           done
 
       - name: parse the MPI code as C++20
-        run: bash .github/workflows/scripts/parse-check.sh c++20 usempi=1 openmp=1
+        run: bash .github/workflows/scripts/parse-check.sh c++20 usempi=1 openmp=1 usegospl=1
 
       - name: compare MPI with the serial solver
         run: |

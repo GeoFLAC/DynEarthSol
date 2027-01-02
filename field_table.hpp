@@ -425,7 +425,7 @@ constexpr int slow_updates_interval = 10;
  F(earthquake,                   state(STEP, "update_earthquake_tracking, main", CHKPT, KEPT),        var.earthquake,                   "earthquake in progress, earthquake last output step, " \
                                                                                                                                         "earthquake moment") \
  F(gospl_coupling,               state(SURFACE, "surface_processes", CHKPT, KEPT),                    var.gospl_coupling,               "gospl coupling steps, gospl coupling years, " \
-                                                                                                                                        "gospl coupling remeshes, gospl coupling surface") \
+                                                                                                                                        "gospl coupling remeshes, gospl coupling surface, gospl state") \
  F(noutput,                      output(WRITE, "main", NONE, KEPT),                                   ALWAYS,                           "") \
  F(nphasechange,                 output(SLOW, "phase_changes", NONE, KEPT),                           ALWAYS,                           "") \
  F(nsurface,                     output(STEP, "main", NONE, KEPT),                                    ALWAYS,                           "") \
@@ -464,8 +464,8 @@ constexpr int slow_updates_interval = 10;
  /* state outside Variables */ \
  F("mpi",                                             derived("main", INIT, KEPT),               ALWAYS,                                        "") \
  F("gospl_driver",                                    derived("main", INIT, KEPT),               param.control.surface_process_option == 11,    "") \
- F("gospl_mesh.npz",                                  lost(INIT),                                param.control.surface_process_option == 11,    "") \
- F("GoSPL's own surface",                             lost(STEP),                                var.gospl_coupling && !var.gospl_coupling->surface.empty(), "") \
+ F("gospl_mesh.npz",                                  lost(INIT),                                var.gospl_coupling && !var.gospl_coupling->restored_state, "") \
+ F("GoSPL's own surface",                             lost(STEP),                                var.gospl_coupling && !var.gospl_coupling->restored_state && !var.gospl_coupling->surface.empty(), "") \
  F("Output, the open averaging window",               state(STEP, NONE, RESET).holds(WINDOW),    param.sim.is_outputting_averaged_fields,       "") \
  F("Output, the last averaged velocity",              output(CHECK, FRAME, LINEAR),              param.sim.is_outputting_averaged_fields && param.mesh.quality_check_step_interval > 1, \
                                                                                                                                                 "velocity averaged") \

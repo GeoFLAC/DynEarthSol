@@ -62,6 +62,10 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 // This step's change of each top node by the surface process (surfinfo.dh). Returns the time that
 // the change covers (s): the step, or GoSPL's coupling interval, or 0 in a step without coupling.
 double compute_surface_dh(const Param& param, const Variables& var);
+#ifdef HAS_GOSPL_CPP_INTERFACE
+// Whether compute_surface_dh() will read var.vel in this step: only for a coupling without a history of the surface.
+bool gospl_reads_velocity(const Variables& var);
+#endif
 // Moves the top nodes by surfinfo.dh and accumulates what the marker correction reads.
 void correct_boundary_nodes(const Variables& var, array_t& coord);
 // surfinfo.max_surf_vel, which compute_dt reads: the largest surfinfo.dh over the time DH_TIME that
