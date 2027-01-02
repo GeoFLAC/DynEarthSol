@@ -4297,8 +4297,10 @@ void restore_inflow_profiles(const Param &param, Variables &var, const SideInflo
             const bool in_band = lower ? (cw <= old_in + tol) : (cw >= old_in - tol);
             if (!in_band) continue;
             // Overlap transfer already assigns zero strain to the incoming part of the cell.
-            if (!param.mesh.conservative_plstrain_remap)
+            if (!param.mesh.conservative_plstrain_remap) {
                 (*var.plstrain)[e] = 0.;
+                if (var.weak_plane_plstrain) (*var.weak_plane_plstrain)[e] = 0.;
+            }
             (*var.delta_plstrain)[e] = 0.;
             if (averages) averages->plastic_strain_rate[e] = 0.;
             for (int d = 0; d < NSTR; ++d)
@@ -7194,6 +7196,9 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
                     bulk, fluid_remap, pores);
             if (rs.old_plstrain)
                 (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
+            if (rs.old_weak_plane_plstrain)
+                (*var.weak_plane_plstrain)[e] = project_cell_average(overlaps, *rs.old_weak_plane_plstrain,
+                                                                     covered, uncovered, 0);
             if (!donor.radiogenic_power.empty())
                 project_radiogenic_power(param, var, e, donor, target, overlaps, covered, uncovered,
                                          side_plane, bottom_plane);
@@ -7243,6 +7248,7 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
         int_vec().swap(rs.weak_plane_old_material);
     }
     rs.old_plstrain.reset();
+    rs.old_weak_plane_plstrain.reset();
     rs.old_centered_stress.reset();
     rs.old_centered_stressyy.reset();
 }

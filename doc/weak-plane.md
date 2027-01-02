@@ -112,10 +112,11 @@ The slip and opening of the plane add to the element's plastic strain, and frame
 own share of it as `weak plane plastic strain`. The rest, `plastic strain` minus that, is the
 rock's own. Where the plane cannot slip, as with the load along or across it, the share stays
 zero although the rock yields; where the plane carries the deformation, it is nearly all of the
-plastic strain. The share is diluted by deposition and carried through a remesh and a restart as
-the plastic strain is, without the overlap pass of `mesh.conservative_plstrain_remap`, so after a
-remesh with that option it can differ slightly from the plane's part of the remapped plastic
-strain.
+plastic strain. The share follows the plastic strain wherever that changes without slip: it is
+diluted by deposition, scaled where a restored bottom adds rock, zeroed with it in the rock that a
+side of remeshing option 13 lets in, and carried through a remesh (with the overlap pass of
+`mesh.conservative_plstrain_remap` when that is on) and a restart. So it never exceeds the plastic
+strain, and the rock's part is never negative.
 
 ## What it shows and what it does not
 

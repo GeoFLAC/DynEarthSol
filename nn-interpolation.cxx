@@ -610,13 +610,18 @@ namespace {
             double_vec *new_delta_pls = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.delta_plstrain, *new_delta_pls, e);
 
-            // The plane's share of plstrain, remapped as plstrain is without its overlap pass.
+            // The plane's share of plstrain, remapped as plstrain is, so that it stays at most
+            // plstrain: here, or in the overlap pass of conservative_plstrain_remap.
             if (var.weak_plane_plstrain) {
                 double_vec *mapped = new double_vec(e);
-                inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.weak_plane_plstrain, *mapped, e);
-                boundary_field(is_changed, idx_changed, empty_vec, 0.0, *mapped, e);
-                #pragma acc wait
-                delete var.weak_plane_plstrain;
+                if (rs.conservative_plstrain_remap) {
+                    rs.old_weak_plane_plstrain.reset(var.weak_plane_plstrain);
+                } else {
+                    inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.weak_plane_plstrain, *mapped, e);
+                    boundary_field(is_changed, idx_changed, empty_vec, 0.0, *mapped, e);
+                    #pragma acc wait
+                    delete var.weak_plane_plstrain;
+                }
                 var.weak_plane_plstrain = mapped;
                 mark_carried(var, {FIELD(weak_plane_plstrain)});
             }

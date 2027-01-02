@@ -19,7 +19,9 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    (control.is_using_mixed_stress) moves it off by up to 2 % of the load (0.00005 MPa without it).
    The planes turn with the rock, by a few degrees here, where the bands slip. Frames hold the
    plane's share of the plastic strain, 'weak plane plastic strain': zero where the plane cannot
-   slip, though the rock yields, and elsewhere above zero and at most the plastic strain.
+   slip, though the rock yields, and elsewhere above zero and at most the plastic strain. It stays
+   at most the plastic strain where rock enters the mesh: at a bottom restored every step, at a
+   side that remeshing option 13 rebuilds for inflow, and with the overlap remap of plastic strain.
 3. The planes turn with the rock: without a remesh, each element's normal is F^-T N, normalized,
    with F from the element's start (coord0) and present corners and N from mat.ti_axis. A restart
    from the middle frame gives the same normal and stress, bit for bit, and warns where a restart
@@ -352,6 +354,22 @@ def main():
     assert log.count('Remeshing starts') >= 4 and off.max() < 2, off.max()
 
     if not three_d:
+        remeshes = (('min_quality = 0.01', 'min_quality = 0.99'),)
+        for name, shortening, replace in (
+                ('bottom', 0.008, (('gravity = 0', 'gravity = 10'), ('has_winkler_foundation = no', 'has_winkler_foundation = yes'),
+                                   ('vbc_z0 = 1\n', 'vbc_z0 = 0\n'),
+                                   ('[mesh]', '[mesh]\nis_restoring_bottom_every_step = yes\nremeshing_option = 1'))),
+                # The wall moves by about half an element between the two remeshes.
+                ('side-inflow', 0.12, remeshes + (('quality_check_step_interval = 1000000', 'quality_check_step_interval = 120000'),
+                                                  ('[mesh]', '[mesh]\nremeshing_option = 13'))),
+                ('overlap-remap', 0.008, remeshes + (('quality_check_step_interval = 1000000', 'quality_check_step_interval = 500'),
+                                                     ('[mesh]', '[mesh]\nconservative_plstrain_remap = yes')))):
+            run(exe, out/f'share-{name}', 45, shortening=shortening, replace=replace)
+            share, pls = read_frame(max((out/f'share-{name}').glob('wp.save.*.vtkhdf')), 'weak plane plastic strain',
+                                    'plastic strain')
+            assert share.max() > 0 and np.all(share <= pls), (name, (share - pls).max())
+            print(f'plane share with {name}: {share.sum()/pls.sum():.3f} of the plastic strain, at most it in every element')
+
         for thickness in (0.15, 0.3):    # 0.75 and 1.5 km, in elements of 1 km
             folder = out/f'remesh-thin-layer-{thickness}'
             b = np.radians(30)
