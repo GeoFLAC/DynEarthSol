@@ -298,8 +298,12 @@ def chain(*edits):
     return edit
 
 
+def section_lines(section: str, *lines: str):
+    return replace(f"[{section}]\n", f"[{section}]\n" + "".join(line + "\n" for line in lines))
+
+
 def mat_lines(*lines: str):
-    return replace("[mat]\n", "[mat]\n" + "".join(line + "\n" for line in lines))
+    return section_lines("mat", *lines)
 
 
 # Love's A, C, L, N, F in Pa with positive elastic energy.
@@ -365,6 +369,104 @@ REJECTED.append(("mesh.is_restoring_bottom_every_step with one layer of elements
                  bottom_restore(("resolution = 0.25", "resolution = 1")),
                  EXIT_MESH_QUALITY, "touches the top and the bottom"))
 
+# Compaction flow: what it cannot run with, and what its fluid, its permeability law and its start need.
+COMPACTION_FLOW = chain(section_lines("control", "porosity_evolution_option = 3"),
+                        replace("has_moving_mesh = no", "has_moving_mesh = yes"),
+                        replace("is_using_mixed_stress = no", "is_using_mixed_stress = yes"))
+THRESHOLD_LAW = mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05]")
+CREEP = replace("rheology_type = elastic", "rheology_type = maxwell")
+TWO_MATERIALS = replace("num_materials = 1", "num_materials = 2")
+REJECTED += [
+    (f"compaction flow with {what}", chain(COMPACTION_FLOW, *edits), EXIT_CONFIG_VALUE, f"does not support {what}")
+    for what, *edits in [
+        ("control.has_PT", replace("has_PT = no", "has_PT = yes")),
+        ("control.has_hydraulic_diffusion",
+         replace("has_hydraulic_diffusion = no", "has_hydraulic_diffusion = yes")),
+        ("control.fluid_mass_option = 1", section_lines("control", "fluid_mass_option = 1")),
+        ("control.has_highpass_damping",
+         section_lines("control", "has_highpass_damping = yes", "highpass_averaging_time = 1e9")),
+        ("control.has_shear_heating", section_lines("control", "has_shear_heating = yes")),
+        ("mesh.force_balanced_stress_remap", section_lines("mesh", "force_balanced_stress_remap = yes")),
+        ("control.is_using_mixed_stress = no",
+         replace("is_using_mixed_stress = yes", "is_using_mixed_stress = no")),
+        ("control.is_quasi_static = no", section_lines("control", "is_quasi_static = no")),
+        ("ic.isostasy_adjustment_time_in_yr", section_lines("ic", "isostasy_adjustment_time_in_yr = 1")),
+        ("control.has_moving_mesh = no", replace("has_moving_mesh = yes", "has_moving_mesh = no")),
+        ("mat.ti_permeability_ratios", mat_lines("ti_permeability_ratios = [2, 1]")),
+        ("bc.hbc_reference_depth_*", section_lines("bc", "hbc_z1 = 2", "hbc_reference_depth_z1 = 0")),
+        *(("a plastic mat.rheology_type", replace("rheology_type = elastic", f"rheology_type = {law}"))
+          for law in ("elasto-plastic", "elasto-visco-plastic", "elasto-plastic-rate-state-friction",
+                      "elasto-duvautlions")),
+        ("mat.rheology_type = viscous", replace("rheology_type = elastic", "rheology_type = viscous")),
+        ("mat.biot_coeff other than 1", mat_lines("biot_coeff = [0.8]")),
+        ("mat.biot_coeff other than 1 or mat.bulk_modulus_s", mat_lines("bulk_modulus_s = [4e10]")),
+    ]
+]
+REJECTED += [
+    ("a porosity option that has no code", section_lines("control", "porosity_evolution_option = 4"),
+     EXIT_CONFIG_VALUE, "control.porosity_evolution_option must be 0, 1, 2 or 3"),
+    ("a prescribed pressure at a side of compaction flow",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("bc", "hbc_x1 = 2")),
+     EXIT_CONFIG_VALUE, "Compaction flow takes bc.hbc_x1 = 0, 3, not 2"),
+    ("an open top of compaction flow that holds its first pressure",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("bc", "hbc_z1 = 1")),
+     EXIT_CONFIG_VALUE, "Compaction flow takes bc.hbc_z1 = 0, 3 or 2, not 1"),
+    ("a fluid without weight under compaction flow",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("fluid_rho0 = 0")),
+     EXIT_CONFIG_VALUE, "requires positive finite mat.fluid_rho0"),
+    ("a porosity blob that reaches 1",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW,
+           section_lines("ic", "porosity_option = 1", "porosity_by_mattype = [0.2]", "porosity_blob_amplitude = 0.8")),
+     EXIT_CONFIG_VALUE, "in [0, 1)"),
+    ("a porosity blob without a size",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("ic", "porosity_option = 1", "porosity_blob_radius = 0")),
+     EXIT_CONFIG_VALUE, "requires a positive ic.porosity_blob_radius"),
+    ("a porosity blob without compaction flow", section_lines("ic", "porosity_option = 1"),
+     EXIT_CONFIG_VALUE, "ic.porosity_option must be 0"),
+    ("the lithostatic pressure start without compaction flow", section_lines("ic", "pore_pressure_option = 3"),
+     EXIT_CONFIG_VALUE, "ic.pore_pressure_option 0 and 3, and only it takes 3"),
+    ("a uniform pressure start under compaction flow",
+     chain(COMPACTION_FLOW, section_lines("ic", "pore_pressure_option = 2")),
+     EXIT_CONFIG_VALUE, "ic.pore_pressure_option 0 and 3, and only it takes 3"),
+    ("a permeability law that has no code", mat_lines("permeability_evolution_option = 4"),
+     EXIT_CONFIG_VALUE, "mat.permeability_evolution_option must be 0, 1, 2 or 3"),
+    ("compaction flow without its permeability law", COMPACTION_FLOW,
+     EXIT_CONFIG_VALUE, "Compaction flow requires mat.permeability_evolution_option = 3 and"),
+    ("compaction flow with the power law",
+     chain(COMPACTION_FLOW, mat_lines("permeability_evolution_option = 2")),
+     EXIT_CONFIG_VALUE, "Compaction flow requires mat.permeability_evolution_option = 3 and"),
+    ("the threshold permeability law without compaction flow", THRESHOLD_LAW,
+     EXIT_CONFIG_VALUE, "mat.permeability_evolution_option = 3 requires compaction flow"),
+    ("a percolation threshold without the threshold law", mat_lines("percolation_threshold = [0.02]"),
+     EXIT_CONFIG_VALUE, "mat.percolation_threshold requires mat.permeability_evolution_option = 3"),
+    ("the threshold law without its reference porosity",
+     chain(COMPACTION_FLOW, mat_lines("permeability_evolution_option = 3")),
+     EXIT_CONFIG_VALUE, "mat.permeability_reference_porosity, the porosity at which"),
+    ("the threshold law with an empty reference porosity",
+     chain(COMPACTION_FLOW, mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = []"),
+           section_lines("ic", "porosity_by_mattype = [0.03]")),
+     EXIT_CONFIG_VALUE, "mat.permeability_reference_porosity, the porosity at which"),
+    ("a reference porosity at the percolation threshold",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("percolation_threshold = [0.05]")),
+     EXIT_CONFIG_VALUE, "0 <= mat.percolation_threshold < mat.permeability_reference_porosity < 1"),
+    ("a reference porosity of 1",
+     chain(COMPACTION_FLOW, mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [1]")),
+     EXIT_CONFIG_VALUE, "0 <= mat.percolation_threshold < mat.permeability_reference_porosity < 1"),
+    ("a negative permeability under compaction flow",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, mat_lines("hydraulic_perm = [-1e-14]")),
+     EXIT_CONFIG_VALUE, "nonnegative finite mat.hydraulic_perm"),
+    ("a compaction viscosity that is not given",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, CREEP),
+     EXIT_CONFIG_VALUE, "positive finite mat.compaction_viscosity_ratio, which has no default"),
+    ("a solid without resistance to compaction",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, CREEP, mat_lines("compaction_viscosity_ratio = [0]")),
+     EXIT_CONFIG_VALUE, "positive finite mat.compaction_viscosity_ratio"),
+    ("a compaction viscosity that rises with the porosity",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, CREEP,
+           mat_lines("compaction_viscosity_ratio = [1]", "compaction_viscosity_exponent = [-1]")),
+     EXIT_CONFIG_VALUE, "nonnegative finite mat.compaction_viscosity_exponent"),
+]
+
 # (name, edit, check on the files the run leaves in its directory)
 ACCEPTED = [
     ("mesh.is_restoring_bottom_every_step", bottom_restore(), None),
@@ -399,6 +501,15 @@ ACCEPTED = [
      mesh_options(smallest_size="1e-6", min_quality="1", min_angle="34", mmg_init_coarsening_factor="1",
                   mmg_remesh_defensive_tiny_ratio="1", mmg_aniso_wall_ratio="1"), None),
     ("TI stiffness in place of bulk_modulus and shear_modulus", TI_ELASTIC, None),
+    ("compaction flow", chain(COMPACTION_FLOW, THRESHOLD_LAW), None),
+    ("compaction flow through the top and the base",
+     chain(COMPACTION_FLOW, THRESHOLD_LAW, section_lines("bc", "hbc_z1 = 2", "hbc_z0 = 3", "hbc_val_z0 = -1e-12")),
+     None),
+    ("compaction flow with a reference porosity and a threshold for each material",
+     chain(COMPACTION_FLOW, TWO_MATERIALS,
+           mat_lines("permeability_evolution_option = 3", "permeability_reference_porosity = [0.05, 0.1]",
+                     "percolation_threshold = [0, 0.02]"),
+           section_lines("ic", "porosity_by_mattype = [0.01, 0]")), None),
     ("TI transport ratios about a tilted axis",
      mat_lines("ti_axis = [0.6, 0, 0.8]", "ti_permeability_ratios = [1, 3]",
                "conductivity_factor_tensor = [1, 1, 3, 0, 0.5, 0]"), None),

@@ -23,6 +23,7 @@
 #include "ats_output_scheduler.hpp"
 #include "bc.hpp"
 #include "binaryio.hpp"
+#include "compaction_flow.hpp"
 #include "earthquake_state.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
@@ -138,8 +139,10 @@ void init_var(const Param& param, Variables& var)
 // Bind its continuous fractions when MatProps is constructed, also on a staged restart.
 static void initialize_surface_fractions(const Param &param, Variables &var)
 {
-    if (!var.material_fractions && param.mat.nmat > 1 && param.control.has_hydraulic_diffusion &&
-        has_surface_exchange(param)) {
+    const bool deposits = param.control.is_compaction_flow() ?
+        param.control.surface_process_option != 0 && param.mesh.conservative_material_remap :
+        param.control.has_hydraulic_diffusion && has_surface_exchange(param);
+    if (!var.material_fractions && param.mat.nmat > 1 && deposits) {
         var.material_fractions = new double_vec2D;
         seed_material_fractions(param,var,*var.material_fractions);
     }
@@ -190,6 +193,7 @@ void init(const Param& param, Variables& var)
     // and the boundary temperatures follow the final materials.
     if (var.material_fractions) seed_material_fractions(param,var,*var.material_fractions);
     if (refresh_materials(var)) initialize_porosity(param, var);
+    if (param.ic.porosity_option == 1) initial_porosity_blob(param, var, *var.porosity);
     validate_temperature_bcs(param, var, var.temperature);
     if (var.old_temperature) *var.old_temperature = *var.temperature;
     if (var.structural_porosity)
@@ -199,6 +203,7 @@ void init(const Param& param, Variables& var)
         SurfaceReference surface;
         surface.build(param, var);
         update_ref_pressure_e(param, var, surface, *var.ref_pressure_e);
+        if (var.fluid_pressure) initial_fluid_pressure(param, var, surface, *var.fluid_pressure);
         // A free-normal side wall is supported by the reference the interior starts on, kept
         // under gravity whether or not a wall is free, as a restart may free one.
         if (param.control.gravity != 0)
@@ -775,7 +780,7 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         }
     }
 
-    if (!param.control.porosity_evolution_option && bin.has_array("porosity")) {
+    if (!param.control.hydraulic_porosity_evolves() && bin.has_array("porosity")) {
         var.porosity = new double_vec(var.nelem);
         bin.read_array(*var.porosity, "porosity");
         if (!std::all_of(var.porosity->begin(), var.porosity->end(),
@@ -1014,6 +1019,15 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.radiogenic_source, "radiogenic source");
         read_pending_shear_heat(bin, var);
         bin.read_array(*var.ppressure, "pore pressure");
+        if (var.fluid_pressure) {
+            read_required(bin, *var.fluid_pressure, "fluid pressure",
+                          "The frame holds no fluid pressure, as its run had no compaction flow.",
+                          "Invalid fluid pressure in the restart frame.", finite_pore_value);
+            bin.read_array(*var.liquid_balance, "liquid balance");
+        } else if (bin.has_array("fluid pressure")) {
+            die(EXIT_IO_RESTART, "The frame is of a run with compaction flow: its stress is that of the solid without "
+                "the fluid, which this run lacks. Set control.porosity_evolution_option = 3.");
+        }
         if (!var.matrix_pressure && bin.has_array("matrix pressure"))
             die(EXIT_IO_RESTART, "Cannot disable matrix exchange on restart with saved matrix pressure.");
         if (param.control.has_hydraulic_diffusion) {
@@ -1438,6 +1452,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
 #endif
     if (var.pore_strain && param.control.surface_process_option != 0)
         surface_pores.resize(2 * var.ntop_elems);
+    const BoundaryLiquid liquid = var.fluid_pressure ? boundary_liquid_volume(var, *var.volume) : BoundaryLiquid();
     {
         // Surface processes are timed whole: under MPI, with the boundary gather below
         // and the op's own gather to rank zero and redistribution.
@@ -1465,6 +1480,7 @@ static MeshUpdate update_mesh(const Param& param, Variables& var, HydraulicStep 
     }
 
     if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);
+    if (var.fluid_pressure) keep_liquid_volume(var, liquid);
 
     const bool deposits_fractions = var.material_fractions && param.control.surface_process_option != 0;
     if (deposits_fractions || (var.steps != 0 && can_deposit(param, var, var.steps))) {
@@ -1719,6 +1735,7 @@ static void run_physical_step_explicit(const Param &param, Variables &var,
             compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                          *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result, false);
     }
+    if (var.fluid_pressure) advance_compaction_flow(param, var);
     update_stress(param, var, *var.stress, *var.stressyy, *var.dpressure,
         *var.viscosity, *var.strain, *var.plstrain, *var.delta_plstrain,
         *var.strain_rate,
@@ -1726,9 +1743,11 @@ static void run_physical_step_explicit(const Param &param, Variables &var,
         *var.dyn_fric_coeff, *var.state_variable);
 
     // With finite density, smooth the corrected stress after flow.
-    if (param.control.is_using_mixed_stress && !correct_motion_after_flow)
+    if (param.control.is_using_mixed_stress && !correct_motion_after_flow && !var.fluid_pressure)
         NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                    param.mat.is_plane_strain ? var.stressyy : nullptr);
+
+    if (var.fluid_pressure) compact_solid(param, var);
 
     // Finite-density flow corrects the motion after pressure recovery.
     // A moving mesh still needs a velocity before that correction.
@@ -2031,6 +2050,7 @@ int main(int argc, const char* argv[])
 
     const int first_step = var.steps;  // a restart resumes the step count
     ShearHeatReport heat_report;
+    int open_balance_frames = 0;
     HydraulicStep hydraulic_step;
     const bool finite_density = param.control.fluid_mass_option == 1;
 
@@ -2209,6 +2229,7 @@ int main(int argc, const char* argv[])
                     following = std::max(following, static_cast<int>(
                         (var.steps - var.output_start_step) / param.sim.output_step_interval + 1));
                 var.output_next_regular_frame = following;
+                if (var.fluid_pressure) warn_of_open_balance(param, var, open_balance_frames);
                 var.output->write(var);
 
                 next_regular_frame = following;

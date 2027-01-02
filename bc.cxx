@@ -1125,7 +1125,7 @@ void apply_stress_bcs(const Param& param, const Variables& var, array_t& force,
                 // or advance surface processes while testing a mechanical trial.
                 const bool winkler = i==iboundz0 && param.bc.has_winkler_foundation;
                 const bool water = i==iboundz1 && param.bc.has_water_loading;
-                const double density = !winkler ? 0. : param.control.has_hydraulic_diffusion
+                const double density = !winkler ? 0. : param.control.has_pore_fluid()
                     ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
                 // c: a point of the facet, at its candidate height.
                 const auto pressure = [&](const double* c) {
@@ -2197,7 +2197,7 @@ static inline bool uses_updated_surface_volume(const Param& param, const Variabl
 #pragma acc routine seq
 static inline void mix_surface_sediment(const Variables& var, int i, int e, double rdv,
                                  double *pore_volume_fractions, bool mix_porosity, double sediment_phi,
-                                 bool mix_fractions, int sediment, int nmat, bool hydraulic)
+                                 bool mix_fractions, int sediment, int nmat, bool porous)
 {
     // Only volume added by the surface process contributes new pores and sediment.
     const double added = rdv > 1. ? (rdv - 1.) / rdv : 0.;
@@ -2226,8 +2226,8 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
             // Material fractions count solid only. Exclude both host and created
             // pores from the retained solid when a hydraulic pore inventory exists.
             const double porosity = pore_volume_fractions ? var.mat->phi(e) : host_porosity;
-            const double kept = (hydraulic ? 1 - porosity : 1.) * (1 - added);
-            const double deposited = (hydraulic ? 1 - sediment_phi : 1.) * added;
+            const double kept = (porous ? 1 - porosity : 1.) * (1 - added);
+            const double deposited = (porous ? 1 - sediment_phi : 1.) * added;
             if (kept + deposited > 0) {
                 double* f = (*var.material_fractions)[e].data();
                 double total = deposited;
@@ -2245,9 +2245,11 @@ static inline void mix_surface_sediment(const Variables& var, int i, int e, doub
 // Element E, the I-th that touches the bottom, whose volume restore_bottom_nodes scaled by RDV. The
 // rock that left or entered was at the pressure of its depth, by the density that the Winkler
 // traction takes (apply_stress_bcs), so the pressure follows the depth of the centroid; the
-// deviatoric stress stays. The rock that entered is unstrained.
+// deviatoric stress stays. The rock that entered is unstrained. With compaction flow it has the porosity of
+// the element, and the fluid pressure takes the same change as that of the solid: the rock enters as compacted as
+// the element is.
 #pragma acc routine seq
-static inline void correct_bottom_rock(const Variables& var, int i, int e, double rdv, double gravity,
+static inline void correct_bottom_rock(const Variables& var, int i, int e, double rdv, double gravity, bool has_pores,
                                        bool plane_strain, tensor_t& stress, tensor_t& strain, double_vec& plstrain)
 {
     double rise = 0;    // of the centroid
@@ -2255,9 +2257,11 @@ static inline void correct_bottom_rock(const Variables& var, int i, int e, doubl
         const int n = (*var.connectivity)[e][k];
         if ((*var.bcflag)[n] & BOUNDZ0) rise += (*var.ntmp)[n] / NODES_PER_ELEM;
     }
-    const double pressure_drop = var.mat->rho(e) * gravity * rise;
+    const double density = has_pores ? hydraulic_bulk_density(*var.mat, e) : var.mat->rho(e);
+    const double pressure_drop = density * gravity * rise;
     for (int d = 0; d < NDIMS; ++d) stress[e][d] += pressure_drop;
     if (plane_strain) (*var.stressyy)[e] += pressure_drop;
+    if (var.fluid_pressure) (*var.fluid_pressure)[e] -= pressure_drop;
 
     const double kept = rdv > 1. ? 1. / rdv : 1.;   // share of the volume
     plstrain[e] *= kept;
@@ -2293,7 +2297,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
     // The pore index, the sediment mixing and the water load below hold for the top elements only.
     if (&elems != var.top_elems)
         die(EXIT_INTERNAL_ASSERT, "correct_boundary_elements() has no rule for elements other than top_elems.");
-    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    const bool hydraulic = param.control.has_hydraulic_diffusion, has_pores = param.control.has_pore_fluid();
     const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
     const bool viscous = hydraulic && param.mat.rheol_type == MatProps::rh_viscous;
     const bool lagged = !hydraulic_strain_form(param);
@@ -2310,13 +2314,13 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 #ifndef ACC
     #pragma omp parallel for default(none) if(n >= min_threaded_loop) \
         shared(var, elems, volume, stress, strain, strain_rate, plstrain, pore_volume_fractions) \
-        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, has_pores, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
         deviceptr(pore_volume_fractions) \
-        firstprivate(n, hydraulic, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
+        firstprivate(n, hydraulic, has_pores, plane_strain, viscous, lagged, mix_porosity, sediment_phi, \
                      use_updated_surface_volume, \
                      water_load, sea_level, water_weight, mix_fractions, sediment, nmat)
     for (int i=0; i<n; i++) {
@@ -2324,12 +2328,13 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
 
         const double rdv = boundary_growth(var, e, volume, use_updated_surface_volume);
         mix_surface_sediment(var, i, e, rdv, pore_volume_fractions, mix_porosity, sediment_phi,
-                             mix_fractions, sediment, nmat, hydraulic);
+                             mix_fractions, sediment, nmat, has_pores);
         if (rdv <= 1.0) continue;
 
         // The element now holds its old material and the deposited share (rdv - 1)/rdv, which
         // settles unsheared and unstrained at the load of the surface: an isotropic stress
-        // -load. Its stress, strain and plastic strain become the volume averages of the two.
+        // -load, with the fluid of compaction flow at that load. Its stress, strain, plastic strain and
+        // fluid pressure become the volume averages of the two.
         // A viscous element rebuilds its stress from its strain in each step, so there the load
         // lasts only as the pore load of a porous element.
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
@@ -2369,6 +2374,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
         const double shift = load * ((rdv - 1) / rdv);   // the deposited share carries -load
         for (int d = 0; d < NDIMS; ++d) stress[e][d] -= shift;
         if (plane_strain) (*var.stressyy)[e] -= shift;
+        if (var.fluid_pressure) (*var.fluid_pressure)[e] = (*var.fluid_pressure)[e] / rdv + shift;
     }
 
 }
@@ -2770,17 +2776,18 @@ static void correct_boundaries(const Param& param, const Variables& var, array_t
     if (restore_bottom) {
         const int first = var.ntop_elems;
         const double gravity = param.control.gravity;
+        const bool has_pores = param.control.has_pore_fluid();
         const bool plane_strain = NDIMS == 2 && param.mat.is_plane_strain;
 #ifndef ACC
         #pragma omp parallel for default(none) shared(var, elems, volume, stress, strain, plstrain) \
-            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted) if(n - first >= min_threaded_loop)
+            firstprivate(first, n, gravity, has_pores, plane_strain) reduction(max:inverted) if(n - first >= min_threaded_loop)
 #endif
         #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async \
-            firstprivate(first, n, gravity, plane_strain) reduction(max:inverted)
+            firstprivate(first, n, gravity, has_pores, plane_strain) reduction(max:inverted)
         for (int i = first; i < n; ++i) {
             const int e = elems[i];
             const double rdv = boundary_growth(var, e, volume, false);
-            correct_bottom_rock(var, i-first, e, rdv, gravity, plane_strain, stress, strain, plstrain);
+            correct_bottom_rock(var, i-first, e, rdv, gravity, has_pores, plane_strain, stress, strain, plstrain);
             if (is_inverted(var.coord->view_const((*var.connectivity)[e]))) inverted = std::max(inverted, e);
         }
     }

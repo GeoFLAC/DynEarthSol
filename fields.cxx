@@ -6,6 +6,7 @@
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
+#include "compaction_flow.hpp"
 #include "matprops.hpp"
 #include "field_table.hpp"
 #include "fields.hpp"
@@ -53,18 +54,24 @@ static void allocate_pore_fields(const Param &param, Variables &var, bool saved_
                     [](double h) { return h > 0; }))
         var.matrix_pressure = new double_vec(e, 0);
     if (param.control.has_thermal_pressurization ||
-        (param.control.porosity_evolution_option && param.control.fluid_mass_option == 0 &&
+        (param.control.hydraulic_porosity_evolves() && param.control.fluid_mass_option == 0 &&
          has_temperature_transport(param)))
         var.old_temperature = new double_vec(var.nnode);
     if (param.control.has_shear_heating) {
         var.shear_heating_rate = new double_vec(e, 0);
         var.pending_shear_heat = new double_vec(e, 0);
     }
-    if (param.control.porosity_evolution_option)
+    if (param.control.is_compaction_flow()) {
+        var.fluid_pressure = new double_vec(e, 0);
+        var.liquid_balance = new double_vec(nliquid_balance, 0);
+        var.flow_nodes = new flow_cache(n);
+        var.flow_weights = new flow_weight_cache(e);
+    }
+    if (param.control.hydraulic_porosity_evolves())
         var.pore_strain = new double_vec(e, 0);
     if (saved_structure || param.control.porosity_evolution_option == 2 || !param.mat.critical_state_porosity.empty())
         var.structural_porosity = new double_vec(e,0);
-    if (param.control.porosity_evolution_option &&
+    if (param.control.hydraulic_porosity_evolves() &&
         std::find(param.ic.porosity.begin(),param.ic.porosity.end(),0.) != param.ic.porosity.end()) {
         var.new_porosity_at_vertex = new double_vec(e*NODES_PER_ELEM,0);
         var.water_saturation_in_new_pores = new double_vec(n,0);
@@ -161,6 +168,10 @@ void reallocate_tmp(const Param& param, Variables& var)
     renew(var.tmp_result, e);
     renew(var.etmp, e);
     renew(var.etmp_int, e);
+    if (var.flow_nodes) {
+        renew(var.flow_nodes, n);
+        renew(var.flow_weights, e);
+    }
 }
 
 
@@ -1056,7 +1067,9 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             double shpdx[NODES_PER_ELEM], shpdz[NODES_PER_ELEM];
             get_local_shape_fn(var, e, shpdx, shpdz);
 #endif
-            TensorAccessor s = (*var.stress)[e];
+            double s[NSTR];
+            for (int i=0; i<NSTR; ++i) s[i] = (*var.stress)[e][i];
+            if (var.fluid_pressure) mixture_stress(var, e, s);
             double vol = (*var.volume)[e];
             ElemCacheAccessor tr = tmp_result[e];
 
@@ -1064,7 +1077,7 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
             if (param.control.gravity != 0) {
                 // Unsaturated pores carry only S of their water weight.
                 const double density = partial ? partial_bulk_density(var, e)
-                    : param.control.has_hydraulic_diffusion ? hydraulic_bulk_density(param, var, e)
+                    : param.control.has_pore_fluid() ? hydraulic_bulk_density(param, var, e)
                     : var.mat->rho(e);
                 buoy = density * param.control.gravity / NODES_PER_ELEM;
             }

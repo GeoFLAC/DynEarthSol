@@ -20,6 +20,7 @@
 #include "barycentric-fn.hpp"
 #include "bc.hpp"
 #include "brc-interpolation.hpp"
+#include "compaction_flow.hpp"
 #include "fields.hpp"
 #include "geometry.hpp"
 #include "hydraulics.hpp"
@@ -5763,7 +5764,7 @@ std::optional<double> transfer_material_fractions(
 {
     auto &fractions = (*var.material_fractions)[e];
     const int nmat = fractions.size();
-    const bool hydraulic = param.control.has_hydraulic_diffusion;
+    const bool hydraulic = param.control.has_pore_fluid();
     // A cell that repeats an old cell takes that cell's fractions and porosity.
     const auto target = var.coord->view_const((*var.connectivity)[e]);
     const int whole = matching_cell_donor(overlaps,target,*interfaces.coord,*interfaces.connectivity);
@@ -7447,6 +7448,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
               << ", step " << var.steps << ", t = " << var.time / YEAR2SEC << " yr)...\n";
 
+    const double liquid = var.fluid_pressure ? liquid_volume(var) : 0;
     RemeshScratch rs;
     RemapTargets target;
     transfer_to_new_mesh(param, var, rs, fluid_remap, target, bad_quality);
@@ -7460,6 +7462,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     restore_pore_volume_and_temperature(param, var, fluid_remap, target);
     if (rs.force_balanced_stress_remap) apply_vbcs(param, var, *var.vel);
     restore_fluid_and_inertia(param, var, rs, fluid_remap);
+    if (var.fluid_pressure) (*var.liquid_balance)[liquid_restoration] += liquid_volume(var) - liquid;
 
     if (rs.force_balanced_stress_remap)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,target.stress_rebuilt,

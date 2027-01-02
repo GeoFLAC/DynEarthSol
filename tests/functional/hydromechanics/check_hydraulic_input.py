@@ -210,7 +210,7 @@ def main():
         cfg['control']['has_hydraulic_diffusion'] = 'false'
         cfg['sim'].update(has_derived_fields='yes', derived_fields='[darcy-flux]')
         expect_exit(exe, tmp, 'invalid', cfg, 11, timeout=10,
-                    message='sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true.')
+                    message='sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true or compaction flow.')
         fluid_cases = len(bad_scalars)*(len(lists)+1)
         count = len(cases) + len(extra) + len(invalid_keys) + 9 + fluid_cases
         print(f'PASS: {count} invalid hydraulic inputs rejected before initialization')

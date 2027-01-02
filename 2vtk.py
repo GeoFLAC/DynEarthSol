@@ -111,7 +111,7 @@ from Dynearthsol import Dynearthsol, manifest_records, marker_filename, YEAR2SEC
 # Fields that a frame holds only under some fluid-flow, heat-coupling or shear-heating options.
 OPTIONAL_NODE_FIELDS = ('fluid mass', 'hydraulic split buffer', 'solid mass',
                         'solid heat capacity', 'pending temperature increment')
-OPTIONAL_ELEM_FIELDS = ('porosity', 'permeability', 'matrix pressure', 'pore saturation',
+OPTIONAL_ELEM_FIELDS = ('porosity', 'permeability', 'fluid pressure', 'matrix pressure', 'pore saturation',
                         'pore dilation', 'plastic volume increment',
                         'effective pore saturation', 'relative permeability', 'bulk density',
                         'shear heating', 'pending shear heat')

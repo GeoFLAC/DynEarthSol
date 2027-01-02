@@ -46,6 +46,8 @@ using tensor_t = Array2D<double,NSTR>;
 using shapefn = Array2D<double,NODES_PER_ELEM>;
 using regattr_t = Array2D<double,1>;
 using elem_cache = Array2D<double,NODES_PER_ELEM*3>;
+using flow_cache = Array2D<double,7>;
+using flow_weight_cache = Array2D<double,NODES_PER_ELEM+1>;
 
 using conn_t = Array2D<int,NODES_PER_ELEM>;
 using segment_t = Array2D<int,NDIMS>;
@@ -287,6 +289,14 @@ struct Control {
     bool has_hydraulic_diffusion;
     int fluid_mass_option = 0;
     int porosity_evolution_option = 0;
+    // A fluid at its own element pressure (Variables::fluid_pressure) in a solid that can compact.
+    // It has none of the Biot pore state.
+    bool is_compaction_flow() const { return porosity_evolution_option == 3; }
+    // The pores hold a fluid that adds to the weight and loads the solid.
+    bool has_pore_fluid() const { return has_hydraulic_diffusion || is_compaction_flow(); }
+    // The Biot pore volume evolves (Variables::pore_strain).
+    bool hydraulic_porosity_evolves() const
+    { return porosity_evolution_option == 1 || porosity_evolution_option == 2; }
     int hydraulic_dt_multiplier = 1;
     bool has_poroelastic_pressure_feedback = true;
     bool has_thermal_pressurization;
@@ -566,7 +576,11 @@ struct IC {
     int pore_pressure_option;
     double pore_pressure_value;
     double hydrostatic_head;
+    int porosity_option = 0;    // 0 by material, 1 with a Gaussian blob on top (initial_porosity_blob)
     double_vec porosity = {0.0};
+    // Fractions of the mesh extents, the radius of the vertical one.
+    double porosity_blob_amplitude, porosity_blob_radius;
+    double porosity_blob_x_center, porosity_blob_y_center, porosity_blob_z_center;
     bool has_body_force_adjustment;
     int initial_stress_option;
     double_vec initial_stress;
@@ -693,6 +707,9 @@ struct Mat {
     // hydraulic parameters
     int permeability_evolution_option;
     double_vec permeability_exponent, permeability_reference_porosity;
+    double_vec percolation_threshold;   // at or below it the pores are disconnected: no permeability
+    // zeta = ratio * viscosity * porosity^-exponent resists the viscous compaction of compaction flow.
+    double_vec compaction_viscosity_ratio, compaction_viscosity_exponent;
     double_vec pore_recovery_time, pore_recovery_temperature, pore_recovery_energy;
     double_vec hydraulic_perm;
     std::vector<double_vec> permeability_shapes; // Factors of hydraulic_perm, as conductivity_shapes.
@@ -1261,6 +1278,12 @@ struct Variables {
     // For hydraulic processes
     double_vec *porosity = nullptr; // pore volume fraction in each element
     double_vec *ppressure = nullptr; // pore pressure
+    // Element fluid pressure of compaction flow [Pa], positive in compression. Null otherwise: the
+    // nodal ppressure belongs to the Biot model, which compaction flow excludes.
+    double_vec *fluid_pressure = nullptr;
+    double_vec *liquid_balance = nullptr;       // its gains by cause since the start, enum LiquidBalance
+    flow_cache *flow_nodes = nullptr;           // scratch of its step at the nodes
+    flow_weight_cache *flow_weights = nullptr;  // and in the elements
     double_vec *pending_pressure_drop = nullptr; // previous minus current pore pressure
     double_vec *plastic_pore_content = nullptr; // integrated excess fluid content per bulk volume
     double_vec *pending_plastic_pore_content = nullptr; // accepted contribution awaiting the pressure step

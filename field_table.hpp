@@ -228,7 +228,7 @@ constexpr int slow_updates_interval = 10;
                                                                                                                      ALWAYS,                                     "plastic strain") \
  F(delta_plstrain,                   output(STEP, "run_physical_step_pt, update_stress", CHKPT, NEAREST),            ALWAYS,                                     "plastic strain increment") \
  F(plstrain_remesh,                  state(INIT|REMESH|SURFACE, "surface_processes", CHKPT, REBUILT),                ALWAYS,                                     "plstrain_remesh") \
- F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
+ F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, compact_solid, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
  F(viscosity,                        output(STEP, "run_physical_step_pt, update_stress", FRAME, REBUILT),            ALWAYS,                                     "viscosity") \
@@ -236,7 +236,8 @@ constexpr int slow_updates_interval = 10;
  F(radiogenic_source,                state(INIT|REMESH, FRAME, NEAREST),                                             ALWAYS,                                     "radiogenic source") \
  F(dyn_fric_coeff,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "dynamic friction coefficient") \
  F(state_variable,                   state(STEP, "run_physical_step_pt, update_stress", FRAME, NEAREST),             param.mat.rheol_type & MatProps::rh_rsf,    "friction state variable") \
- F(porosity,                         state(SURFACE, "surface_processes", FRAME, INTEGRAL),                           var.porosity && !var.pore_strain,           "porosity") \
+ F(porosity,                         state(STEP, "advance_compaction_flow, surface_processes, keep_liquid_volume", FRAME, INTEGRAL), \
+                                                                                                                     var.porosity && !var.pore_strain,           "porosity") \
  F(pending_shear_heat,               state(STEP, "update_temperature, accumulate_shear_heat, HydraulicStep::advance", FRAME|CHKPT, INTEGRAL), \
                                                                                                                      var.pending_shear_heat,                     "pending shear heat, shear heat version") \
  F(shear_heating_rate,               state(STEP, "run_physical_step_pt, update_stress, accumulate_shear_heat", FRAME, NEAREST), \
@@ -263,7 +264,7 @@ constexpr int slow_updates_interval = 10;
 
 #define MPI_ELEMENT_ARRAYS(F) \
  /* field            kind                               held when             datasets */ \
- F(stress,           state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance, rotate_stress", FRAME, RECOVERED), \
+ F(stress,           state(STEP, "run_physical_step_pt, update_stress, NMD_stress, compact_solid, surface_processes, HydraulicStep::advance, rotate_stress", FRAME, RECOVERED), \
                                                         ALWAYS,               "stress") \
  F(strain,           state(STEP, "run_physical_step_pt, update_stress, surface_processes, rotate_stress", FRAME, NEAREST), \
                                                         ALWAYS,               "strain") \
@@ -365,7 +366,7 @@ constexpr int slow_updates_interval = 10;
  F(tmp_result,                  scratch(STEP, RESET),                                                      ALWAYS,                                "")
 
 // Rank zero alone: mesh management, markers, surface processes, output and the run's record.
-// An MPI build refuses high-pass damping, mesh.is_restoring_bottom_every_step and NPROF.
+// An MPI build refuses high-pass damping, compaction flow, mesh.is_restoring_bottom_every_step and NPROF.
 #define RANK_ZERO_FIELDS(F) \
  /* field                        kind                                                                 held when                         datasets */ \
  /* mesh */ \
@@ -408,6 +409,13 @@ constexpr int slow_updates_interval = 10;
                                                                                                                                         "") \
  F(bottom_inflow,                state(SURFACE, "surface_processes", CHKPT, RESET),                   param.mesh.is_restoring_bottom_every_step, \
                                                                                                                                         "bottom inflow") \
+ /* compaction flow */ \
+ F(fluid_pressure,               state(STEP, "advance_compaction_flow, surface_processes", FRAME, RECOVERED), \
+                                                                                                      param.control.is_compaction_flow(), "fluid pressure") \
+ F(liquid_balance,               state(STEP|REMESH, "advance_compaction_flow, keep_liquid_volume", FRAME, KEPT), \
+                                                                                                      param.control.is_compaction_flow(), "liquid balance") \
+ F(flow_nodes,                   scratch(STEP, RESET),                                                param.control.is_compaction_flow(), "") \
+ F(flow_weights,                 scratch(STEP, RESET),                                                param.control.is_compaction_flow(), "") \
  /* run and output */ \
  F(last_step_dt,                 state(STEP, "main", CHKPT, KEPT),                                    ALWAYS,                           "last step dt") \
  F(initial_equilibrium_done,     state(INIT, CHKPT, KEPT),                                            param.control.has_PT,             "initial equilibrium done") \
@@ -509,15 +517,15 @@ constexpr int slow_updates_interval = 10;
  F("density",                                         computed(FRAME),                           ALWAYS,                                        "density") \
  F("dominant material",                               computed(FRAME),                           ALWAYS,                                        "material") \
  F("mesh quality",                                    computed(FRAME),                           ALWAYS,                                        "mesh quality") \
- F("porosity from the pore strain",                   computed(FRAME),                           var.pore_strain || param.mat.permeability_evolution_option, \
+ F("porosity from the pore strain",                   computed(FRAME),                           var.pore_strain, \
                                                                                                                                                 "porosity") \
- F("permeability",                                    computed(FRAME),                           var.pore_strain || param.mat.permeability_evolution_option, \
+ F("permeability",                                    computed(FRAME),                           var.pore_strain || var.fluid_pressure, \
                                                                                                                                                 "permeability") \
  F("saturation",                                      computed(FRAME),                           param.control.has_hydraulic_diffusion && (var.mat->has_partial_saturation || var.new_porosity_at_vertex), \
                                                                                                                                                 "pore saturation, effective pore saturation, " \
                                                                                                                                                 "relative permeability, bulk density") \
  F("fluid mass",                                      computed(FRAME),                           var.fixed_stress_buffer,                       "fluid mass") \
- F("drained moduli",                                  computed(FRAME),                           (var.pore_strain || param.mat.permeability_evolution_option) && (var.new_porosity_at_vertex || var.mat->evolving_frame()), \
+ F("drained moduli",                                  computed(FRAME),                           var.pore_strain && (var.new_porosity_at_vertex || var.mat->evolving_frame()), \
                                                                                                                                                 "Biot coefficient, drained bulk modulus, drained shear modulus") \
  F("initial position",                                computed(FRAME),                           param.sim.derived_fields & derived_initial_position, \
                                                                                                                                                 "horizon, location_x, location_y?") \
@@ -642,6 +650,8 @@ constexpr bool names_members(const FieldList& list)
  F(create_boundary_normals,    INIT,           true) \
  F(apply_vbcs,                 INIT,           true) \
  F(initial_temperature,        INIT,           true) \
+ F(initial_porosity_blob,      INIT,           param.ic.porosity_option == 1) \
+ F(initial_fluid_pressure,     INIT,           param.control.is_compaction_flow()) \
  F(initial_stress_state,       INIT,           true) \
  F(initial_hydrostatic_state,  INIT,           param.control.has_hydraulic_diffusion) \
  F(initial_weak_zone,          INIT,           true) \
@@ -659,10 +669,12 @@ constexpr bool names_members(const FieldList& list)
  F(compute_dvoldt,             STEP|ISOSTASY,  !param.control.has_PT) \
  F(compute_edvoldt,            STEP|ISOSTASY,  !param.control.has_PT) \
  F(update_pore_pressure,       STEP,           hydraulic_strain_form(param)) \
+ F(advance_compaction_flow,    STEP,           param.control.is_compaction_flow()) \
  F(update_stress,              STEP|ISOSTASY,  !param.control.has_PT) \
  F(NMD_stress,                 ISOSTASY,       !param.control.has_PT && param.control.is_using_mixed_stress) \
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.is_using_mixed_stress && \
-                                               param.control.fluid_mass_option == 0) \
+                                               param.control.fluid_mass_option == 0 && !param.control.is_compaction_flow()) \
+ F(compact_solid,              STEP,           param.control.is_compaction_flow()) \
  F(update_force,               STEP|ISOSTASY,  !param.control.has_PT && \
                                                (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
  F(update_velocity,            STEP|ISOSTASY,  !param.control.has_PT && \
@@ -682,6 +694,7 @@ constexpr bool names_members(const FieldList& list)
  F(surface_processes,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
  F(update_element_volumes,     STEP,           param.control.has_moving_mesh && !has_surface_exchange(param)) \
  F(update_element_volumes,     ISOSTASY,       param.control.has_moving_mesh) \
+ F(keep_liquid_volume,         STEP,           param.control.is_compaction_flow()) \
  F(restore_surface_porosity,   EVENT,          false) \
  F(compute_dt,                 STEP,           chooses_dt_every_step(param) && param.control.fluid_mass_option == 0) \
  F(HydraulicStep::surface_exchange, STEP,      has_surface_exchange(param)) \

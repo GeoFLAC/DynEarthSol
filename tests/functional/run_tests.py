@@ -83,6 +83,27 @@ TESTS = [
         --set mesh.meshing_option=90 --set mesh.poly_filename=2d-ridge.poly
         --set mesh.quality_check_step_interval=1000 --set mesh.min_quality=0.99
         --set control.surface_diffusivity=1e-3'''),
+    # The fluid pressure and the porosity of compaction flow cross a restart and a remesh.
+    *((nd, name, f'''python3 restart_every_frame.py {{exe}} {cfg} {{out}}
+        --jobs 1 --restarts-only --set sim.has_output_during_remeshing=yes
+        --set control.porosity_evolution_option=3 --set mat.rheology_type=maxwell
+        --set ic.porosity_option=1 --set 'ic.porosity_by_mattype=[0.03]' --set ic.porosity_blob_amplitude=0.06
+        --set ic.pore_pressure_option=3 --set mat.permeability_evolution_option=3
+        --set 'mat.permeability_reference_porosity=[0.05]' --set 'mat.percolation_threshold=[0.02]'
+        --set 'mat.compaction_viscosity_ratio=[1e3]'
+        --set mesh.min_quality=0.99 --set bc.hbc_z1=2 --set bc.hbc_z0=3 --set bc.hbc_val_z0=-1e-12
+        --set control.hydraulic_dt_multiplier=100''' + extra)
+      for nd, name, cfg, extra in (
+          ('2', 'restart from every frame of compaction flow', '2d-ep-irregular.cfg', '''
+              --set sim.max_steps=20000 --set sim.output_step_interval=5000
+              --set mesh.quality_check_step_interval=10000 --set mesh.is_restoring_bottom_every_step=yes'''),
+          ('3', 'restart from every frame of compaction flow', '3d-evp-regular.cfg',
+           ' --set mesh.quality_check_step_interval=200 --set mesh.resolution=10e3'),
+          # The first steps on a wide top. Its nodes start in rows of equal x and then part, so a restart lists
+          # them in another order, and the liquid balance is still small enough to show its last digits.
+          ('3', 'restart from the first steps of compaction flow', '3d-evp-regular.cfg', '''
+              --set mesh.quality_check_step_interval=100000 --set mesh.resolution=10e3
+              --set mesh.ylength=60e3 --set sim.max_steps=40 --set sim.output_step_interval=10'''))),
     # The temperature dome from each frame, including both sides of a remesh. The marker, converter
     # and reader checks do not depend on the dimension: they run in 2D.
     ('3', 'restart from every frame', '''python3 restart_every_frame.py {exe} 3d-evp-regular.cfg {out}
@@ -115,6 +136,13 @@ TESTS = [
 
     ('23', 'hydraulic subcycling', 'python3 hydromechanics/check_hydraulic_multirate.py {exe} {out} {nd}'),
     ('23', 'Darcy flux output', 'python3 hydromechanics/check_darcy_flux.py {exe}'),
+
+    ('23', 'start, permeability and remesh of compaction flow',
+     'python3 check_compaction_flow.py {exe} {out} --ndims {nd}'),
+    ('23', 'flow and liquid balance of compaction flow',
+     'python3 check_compaction_transport.py {exe} {out} --ndims {nd}'),
+    ('23', 'compaction and its exact solutions',
+     'python3 check_compaction_mechanics.py {exe} {out} --ndims {nd}'),
 
     ('2', 'RSF ATS benchmark subset', 'bash 2d-rsf-ats.sh'),
     ('2', 'restart in an earthquake', 'python3 check_earthquake_restart.py {exe} {out}'),
@@ -170,7 +198,9 @@ TESTS = [
 
 def run(command):
     start = time.time()
-    env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1')
+    # A few tests set more threads. With more of them than cores, threads that spin while they wait keep the others from
+    # a core: on 4 cores beside 3 other tests a step took 0.3 s instead of 0.1 ms. Passive ones sleep.
+    env = dict(os.environ, OMP_NUM_THREADS='1', OPENBLAS_NUM_THREADS='1', OMP_WAIT_POLICY='passive')
     done = subprocess.run(['bash', '-c', command], cwd=HERE, env=env, text=True, errors='replace',
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     return done.returncode, done.stdout, time.time() - start

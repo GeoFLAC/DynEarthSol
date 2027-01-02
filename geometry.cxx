@@ -24,6 +24,7 @@
 #include "fields.hpp"
 #include "hydraulics.hpp"
 #include "bc.hpp"
+#include "compaction_flow.hpp"
 #include "mesh.hpp"
 #include "output.hpp"
 
@@ -1546,6 +1547,8 @@ void center_stress_to_ref(const Param &param, const Variables &var,
         if (param.mat.is_plane_strain)
             (*var.stressyy)[e] += p_ref_old;
 
+        if (var.fluid_pressure) (*var.fluid_pressure)[e] -= reference;   // positive in compression
+
         // The new topo table can change the reference even at untouched elements.
         (*spr_p_ref_old)[e] = reference;
     }
@@ -1745,6 +1748,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
     // With a force-balanced remap, correct_remapped_stress() finishes the stress.
     if (!averaged && !rs.force_balanced_stress_remap)
         mark_carried(var, {FIELD(stress), FIELD(stressyy)});
+    if (!averaged) mark_carried(var, {FIELD(fluid_pressure)});
     PROFILE_RANGE_DETAIL(__FUNCTION__);
     // Restore total stress using the reference loads of the receiving elements.
     // The window average already contains the pore load of each sample in time.
@@ -1756,8 +1760,9 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
 
     const int_vec *remesh_is_changed = rs.remesh_is_changed.get();
     const double_vec *spr_p_ref_old = rs.spr_p_ref_old.get();
+    double_vec *fluid_pressure = averaged ? nullptr : var.fluid_pressure;
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, surface, \
+    #pragma omp parallel for default(none) shared(param, var, stress, stressyy, fluid_pressure, surface, \
             remesh_is_changed, spr_p_ref_old, pore_excess)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
@@ -1776,6 +1781,7 @@ void restore_stress_from_ref(const Param &param, const Variables &var,
                 c[d] /= NODES_PER_ELEM;
             p_ref = surface.pressure(param, c);
         }
+        if (fluid_pressure) (*fluid_pressure)[e] += p_ref;
         if (pore_excess) p_ref += remesh_pore_load<false>(var, *pore_excess, e);
         TensorAccessor s = (*stress)[e];
         for (int d = 0; d < NDIMS; ++d) s[d] -= p_ref;
@@ -2393,6 +2399,10 @@ double compute_dt(const Param& param, Variables& var, const HydraulicStep *coupl
     if (hydro_bound > 0 && param.control.hydraulic_dt_multiplier != 0)
         dt_hydro_global = subcycled ? 0.5 * param.control.hydraulic_dt_multiplier / hydro_bound
                                     : 0.5 * minl * minl / hydro_bound * param.control.hydraulic_dt_multiplier;
+    // Below the limit, as each step finds its own: a mesh that moves until the next choice of dt then
+    // seldom costs one more substep.
+    if (param.control.is_compaction_flow())
+        dt_hydro_global = 0.9 * param.control.hydraulic_dt_multiplier * compaction_flow_step_limit(param, var);
     double dt = std::min({dt_elastic, dt_maxwell, dt_rsf, dt_advection,
                           dt_diffusion, dt_hydro_global, dt_hydro_wave, dt_thermal_advection, dt_surface}) *
                 param.control.dt_fraction;
@@ -2504,7 +2514,8 @@ void compute_mass(const Param &param, const Variables &var,
                     ? std::min(pseudo_speed_ATP,
                                std::sqrt(mass_scaling_modulus(param, bulk, shear) / var.mat->rho(e)))
                     : pseudo_speed;
-                rho = bulk / (speed * speed);
+                // The fluid stiffens the pores against a fast change of volume.
+                rho = (var.fluid_pressure ? bulk + undrained_stiffness(var, e) : bulk) / (speed * speed);
             } else if (param.control.has_hydraulic_diffusion) {
                 // The density gravity loads: pores filled to the element saturation.
                 rho = var.mat->has_partial_saturation ? partial_bulk_density(var, e)

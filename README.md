@@ -484,6 +484,9 @@ small examples and expected results for CPU MPI and multiple GPUs.
 * **What a time step does**: the order of the main loop and the equations of each stage,
   following the method section of Choi et al. (2013), are in
   [doc/time-step.md](doc/time-step.md).
+* **Fluids in the pores**: water in the crust follows Biot's model
+  ([benchmarks/poromechanics](benchmarks/poromechanics/README.md)); melt in rock that
+  compacts as it creeps follows compaction flow ([doc/compaction-flow.md](doc/compaction-flow.md)).
 * **Provenance**: every executable, run and frame records where it came from:
   `strings <exe> | grep '^build\.snapshot\.'` shows the build, `<modelname>.manifest`
   each run, and every frame its own origin. The fields are described in
