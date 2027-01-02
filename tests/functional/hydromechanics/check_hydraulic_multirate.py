@@ -40,7 +40,7 @@ def substeps(folder):
     return [int(n) for n in re.findall(r'Hydraulic substeps at step \d+: (\d+)', log)]
 
 
-def compare(candidate, reference, step_ratio, fields, *, bit_exact=False, parallel_sums=False):
+def compare(candidate, reference, step_ratio, fields, *, bit_exact=False):
     model, rows = candidate
     parent, other = reference
     assert model.ndims == parent.ndims
@@ -52,13 +52,7 @@ def compare(candidate, reference, step_ratio, fields, *, bit_exact=False, parall
             first = model.read_field(a['frame'], field)
             second = parent.read_field(b['frame'], field)
             assert np.isfinite(first).all() and np.isfinite(second).all()
-            if parallel_sums and field == 'fluid balance':
-                # OpenMP can add nodal contributions in different orders. Use
-                # the same reduction bound as the MPI field comparison.
-                nodes = parent.meta(b['frame'])['nnode']
-                limit = (nodes-1)*np.finfo(second.dtype).eps*np.max(np.abs(second))
-                np.testing.assert_allclose(first, second, rtol=0, atol=limit)
-            elif bit_exact:
+            if bit_exact:
                 assert first.tobytes() == second.tobytes(), (field, a['steps'])
             error[field] = max(error[field], float(np.max(np.abs(first - second))))
     return error
@@ -129,17 +123,11 @@ def wave_limited(exe, folder, dim):
                  output_interval=output_interval, local_time_stepping=False)
     assert default[0].ndims == dim
     fields = ('pore pressure', 'fluid balance', 'stress', 'strain', 'velocity')
-    log = (folder/'default'/'case.log').read_text()
-    threads = re.search(r'OMP_NUM_THREADS=(\d+)', log)
-    parallel = threads is not None and int(threads[1]) > 1
-    balance_error = 0.
     for case in (single, faster):
-        errors = compare(case, default, 1, fields, bit_exact=True, parallel_sums=parallel)
-        balance_error = max(balance_error, errors['fluid balance'])
+        compare(case, default, 1, fields, bit_exact=True)
     counts = substeps(folder/'raised-diffusion-limit')
     assert counts == [1]*steps, (len(counts), max(counts, default=0))
-    return dict(accepted_steps=steps, compared_frames=len(default[1]),
-                bit_exact=balance_error == 0, max_balance_difference=balance_error)
+    return dict(accepted_steps=steps, compared_frames=len(default[1]))
 
 
 def prescribed_flux(exe, folder, dim):

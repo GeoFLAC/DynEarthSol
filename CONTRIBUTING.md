@@ -26,6 +26,19 @@ the submodules.
   compiles with g++ 8, 9 and 15 on each push to a pull request, and with g++ 10
   to 14 weekly on master, to keep the pragmas portable. Keep the paired
   `#pragma acc parallel loop` clauses in step.
+* One executable on one machine gives the same bits for the same cfg, when a
+  run is repeated and with any number of OpenMP threads. So no result may depend
+  on the order in which threads finish:
+  * Do not sum doubles with `reduction(+:x)`. Use `add_terms()` (`utils.hpp`),
+    or sum integers. A minimum, a maximum and a sum over the patch of one node
+    are safe.
+  * Do not append to a shared list from several threads. Collect per element,
+    then join in the order of the elements.
+
+  `tests/functional/check_thread_count.py` checks this. A new sum over the whole
+  mesh needs a case there. Other machines, compilers and builds (GPU, MPI) can
+  differ in the last digits; for the CPU against the GPU see
+  [doc/cpu-gpu-comparison.md](doc/cpu-gpu-comparison.md).
 * Exit via `die(EXIT_...)` in `utils.hpp`, which prints the code and its
   category, so never `exit()` a bare number. `exit_codes.hpp` lists the codes
   and what their digits mean; a new code goes there.

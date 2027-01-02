@@ -1687,7 +1687,6 @@ static inline void update_explicit_motion(const Param &param, Variables &var, bo
     apply_platen_velocity(param, var, *var.vel);
     if (apply_velocity_bc)
         apply_vbcs(param, var, *var.vel);
-    var.l2_residual = calculate_residual_force(var, *var.force_residual);
 }
 
 static void run_physical_step_explicit(const Param &param, Variables &var,

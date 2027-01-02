@@ -14,6 +14,9 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 #include "parameters.hpp"
 #include "fields.hpp"
@@ -69,6 +72,7 @@ struct Fixture {
     tensor_t strain_rate, strain;
     int_vec2D markers;
     int_vec etmp_int;
+    double_vec ntmp, etmp;
 
     Fixture() {}
 };
@@ -167,6 +171,10 @@ static void build_mesh(Fixture& m) {
     m.param.control.damping_option = 0;
     m.param.control.damping_factor = 0.0;
     m.param.ic.has_body_force_adjustment = true;
+    m.ntmp.resize(m.var.nnode);
+    m.etmp.resize(m.var.nelem);
+    m.var.ntmp = &m.ntmp;
+    m.var.etmp = &m.etmp;
 }
 
 // Uniform temperature, pore pressure and pending pressure increment on the
@@ -3892,6 +3900,67 @@ static void test_activation_volume() {
     }
 }
 
+// The sum of terms over many decades is always the same double: in any order, shared among parts in any
+// way, on several threads and on a GPU.
+static void test_reproducible_sum() {
+    std::printf("[sums that do not depend on the order]\n");
+    const int count = max_sum_blocks + 904;   // enough terms for add_terms() to share them among threads
+#ifdef _OPENMP
+    const int threads = omp_get_max_threads();
+    omp_set_num_threads(4);
+#endif
+    std::vector<double> terms(3*count);
+    for (int i=0; i<count; ++i) {
+        terms[i] = std::ldexp((i%2 ? -1 : 1)*(1 + i*0.618), (i*37)%400 - 200);
+        terms[count+i] = std::ldexp(1 + i*0.618, i%5 - 1074);
+        terms[2*count+i] = i == 4321 ? 1e-300 : 0;
+    }
+    ReproducibleSum forward, parts[3], together[3];
+    for (int i=0; i<count; ++i) {
+        forward += terms[i];
+        parts[(i*7)%3] += terms[count-1-i];
+    }
+    parts[2] += parts[0];
+    parts[2] += parts[1];
+    add_terms(together, 3, terms.data(), count);
+    check("sum of parts in reverse order", parts[2] == double(forward), 1);
+    check("sum of an array", together[0] == double(forward), 1);
+    double tiny = 0;   // subnormal terms add up without rounding
+    for (int i=0; i<count; ++i) tiny += terms[count+i];
+    check("sum of the smallest doubles", together[1] == tiny, 1);
+    check("a single term", together[2] == 1e-300, 1);
+    forward += 1e-300;
+    for (int i=0; i<count; ++i) forward += -terms[i];
+    check("the smallest term is left", forward == 1e-300, 1);
+    // The largest entry that one term can add to a digit, on both sides of a carry in a merge
+    const double large = std::ldexp(std::nextafter(2., 0.), 51);
+    int wrong = 0;
+    for (int first : {0, 450, 899})
+        for (int second : {0, 449, 899}) {
+            ReproducibleSum a, b;
+            for (int i=0; i<first; ++i) a += large;
+            for (int i=0; i<second; ++i) b += large;
+            a += b;
+            for (int i=0; i<5000; ++i) a += large;
+            wrong += a != (first+second+5000)*large;
+        }
+    std::fill(terms.begin(), terms.end(), large);
+    ReproducibleSum full;
+    add_terms(&full, 1, terms.data(), 3*count);
+    wrong += full != 3*count*large;
+    check("sums that overflow no digit", wrong, 0);
+    terms[7] = std::numeric_limits<double>::infinity();
+    terms[2*count+4321] = std::numeric_limits<double>::quiet_NaN();
+    ReproducibleSum invalid[3];
+    add_terms(invalid, 3, terms.data(), count);
+    check("an infinite term makes its sum invalid", std::isnan(double(invalid[0])), 1);
+    check("a sum beside invalid ones", invalid[1] == count*large, 1);
+    check("a term that is not a number makes its sum invalid", std::isnan(double(invalid[2])), 1);
+#ifdef _OPENMP
+    omp_set_num_threads(threads);
+#endif
+}
+
 const int portable_functions = 17, portable_samples = 3000;
 
 // Function number f of portable_math.hpp for the arguments x and y; the last one is an eigenvalue from 3x3-C.
@@ -4401,6 +4470,7 @@ int main(int argc, char** argv) {
     test_mixture_energy();
     test_mixed_opening_tangent();
     test_activation_volume();
+    test_reproducible_sum();
     test_portable_math();
     test_directional_transport();
 #ifndef ACC

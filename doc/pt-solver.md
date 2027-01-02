@@ -167,9 +167,8 @@ reached `PT_max_iter=50000` with `PT_option=0` converges.
 These are implementation-stage measurements recorded in the ADR commit, not
 general performance guarantees. The separate [finalization record](pt-validation-20261006.md)
 distinguishes checks rerun for submission from those earlier measurements.
-OpenMP ADR reductions can change the last bits across restarts; use one thread
-when byte-exact continuation is required. Multi-thread comparisons need an
-explicit numerical tolerance and cannot be described as bit-exact.
+ADR sums do not depend on the threads, so runs and restarts repeat bit for bit
+with any number of threads.
 
 Neither scheme can converge where no stable quasi-static equilibrium exists.
 Rate-independent strain softening (for example a mature core-complex shear band)

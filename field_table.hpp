@@ -330,7 +330,6 @@ constexpr int slow_updates_interval = 10;
  F(fluid_pressure_consumed,     state(STEP, "HydraulicStep::advance", CHKPT, RESET),                       var.fixed_stress_buffer,               "hydraulic pressure consumed") \
  F(fluid_reference_temperature, state(INIT, CHKPT, KEPT),                                                  var.fixed_stress_buffer,               "fluid reference temperature, hydraulic reference law") \
  /* solver */ \
- F(l2_residual,                 output(STEP, "run_physical_step_pt, main", NONE, KEPT),                    ALWAYS,                                "") \
  F(PT_initial_residual_max,     state(STEP, "run_physical_step_pt", CHKPT, KEPT),                          param.control.has_PT && param.control.PT_use_running_scale, \
                                                                                                                                                   "PT initial residual maximum") \
  F(PT_skip_scale_update,        state(REMESH|STEP, "run_physical_step_pt", CHKPT, KEPT),                   param.control.has_PT && param.control.PT_use_running_scale, \

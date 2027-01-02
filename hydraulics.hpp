@@ -862,7 +862,7 @@ private:
     void compute_integration_stage_sources(const Param &param, const Variables &var, const Subcycle &run,
                                const StageTrial &trial, double time, double stop);
     int advance_nodes(const Param &param, Variables &var, const Subcycle &run, const Substep &pass,
-                      StageTrial trial, double &boundary_mass);
+                      StageTrial trial);
     bool advance_stage(const Param &param, Variables &var, Subcycle &run, Substep &pass);
     void set_hydraulic_retry_limits(const Variables &var, Subcycle &run, const Substep &pass) const;
     void restore_initial_fluid_state(Variables &var, Subcycle &run);
@@ -873,9 +873,8 @@ private:
     void update_pore_saturation(Variables &var);
     void update_pore_history(Variables &var);
     void report_transport(const Param &param, const Variables &var, const Subcycle &run) const;
-    void check_sensible_heat_balance(Variables &var, Subcycle &run) const;
-    void check_fluid_mass_balance(Variables &var, Subcycle &run, double stored, double buffer,
-                                  double reset, double scale) const;
+    void check_sensible_heat_balance(Variables &var, const Subcycle &run, const double *balance) const;
+    void check_fluid_mass_balance(Variables &var, const double *balance) const;
     void update_fluid_state(const Param &param, Variables &var, Subcycle &run);
 
     #pragma acc routine seq
@@ -927,7 +926,7 @@ private:
     };
     std::vector<ElasticStep> elastic;
     double_vec energy, initial_energy, energy_rate, heat_source, source_heat, boundary_heat;
-    double_vec candidate_temperature, candidate_energy, internal_heat;
+    double_vec candidate_temperature, candidate_energy, internal_heat, balance_terms;
     array_t initial_velocity;
     double content(const Param &param, const Variables &var, int n, double p, double t,
                    double fraction, double &slope, double *thermal_slope = nullptr) const;

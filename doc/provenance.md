@@ -401,7 +401,7 @@ The tool (h5py) writes the stored cfg below a header:
 * The tool does not read `defaults`. A fresh rerun on another revision takes that revision's
   defaults without a word: compare the frame's `defaults` with the executable's first
   (`h5dump -d /provenance/defaults -b -o defaults.txt` on a frame of each).
-* Not promised: the same bits on another machine, compiler or thread count. The header names them.
+* Not promised: the same bits on another machine or with another compiler. The header names them.
 
 ### Health over the run
 

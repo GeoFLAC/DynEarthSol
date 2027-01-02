@@ -700,31 +700,35 @@ void accumulate_shear_heat(const Variables &var, ShearHeatReport &report)
     #pragma acc wait
     int invalid = 0;
     int negative = 0;
-    double minimum = 0, omitted_energy = 0;
+    double minimum = 0;
+    double *const omitted_terms = var.etmp->data();
 #ifndef ACC
-    #pragma omp parallel for default(none) shared(var) firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum) if(sums_in_parallel())
+    #pragma omp parallel for default(none) shared(var) firstprivate(owned, omitted_terms) reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
 #endif
-    #pragma acc parallel loop if(sums_in_parallel() && des_acc_offload_enabled()) gang vector firstprivate(owned) reduction(|:invalid) reduction(+:negative,omitted_energy) reduction(min:minimum)
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(owned) deviceptr(omitted_terms) reduction(|:invalid) reduction(+:negative) reduction(min:minimum)
     for (int e = 0; e < owned; ++e) {
         const double power = (*var.shear_heating_rate)[e];
         const double density = power * var.dt;
         const double energy = density * (*var.volume)[e];
+        omitted_terms[e] = 0;
         if (power < 0) {
             ++negative;
             minimum = std::min(minimum, density);
-            omitted_energy -= energy;
+            omitted_terms[e] = -energy;
             (*var.shear_heating_rate)[e] = 0;
         }
         if (energy > 0) (*var.pending_shear_heat)[e] += energy;
         if (!(std::isfinite(energy) && std::isfinite((*var.pending_shear_heat)[e]))) invalid = 1;
     }
     if (invalid) die(EXIT_RUNTIME_NAN, "Non-finite accepted shear work or pending heat.");
+    ReproducibleSum omitted_energy;
+    if (negative) add_terms(&omitted_energy, 1, omitted_terms, owned);
 #ifdef USEMPI
     if (var.mpi && var.mpi->in_kernel()) {
         negative = var.mpi->sum(negative);
         if (negative) {
             var.mpi->minimum(&minimum, 1);
-            omitted_energy = var.mpi->sum(omitted_energy);
+            var.mpi->sum(&omitted_energy, 1);
         }
     }
 #endif
@@ -1159,38 +1163,6 @@ void update_force(const Param& param, const Variables& var, array_t& force, arra
     #pragma acc wait
 
 }
-
-double calculate_residual_force(const Variables& var, array_t& force_residual)
-{
-#ifdef USEMPI
-    if (var.mpi && var.mpi->dispatch(MpiOp::Residual, var, 0.0)) return var.mpi->result();
-#endif
-    const int mpi_eb = 0, mpi_ee = mpi_element_end(var);
-    const int mpi_nb = 0, mpi_ne = mpi_node_end(var);
-
-    PROFILE_RANGE(__FUNCTION__);
-    double l2 = 0.0;
-    double num = var.nnode * NDIMS;
-#ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel()) num = var.mpi->global_nodes() * NDIMS;
-#endif
-
-#ifndef ACC
-    #pragma omp parallel for default(none) shared(var, force_residual, num) reduction(+:l2) firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-#endif
-    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector collapse(2) reduction(+:l2) async firstprivate(mpi_eb,mpi_ee,mpi_nb,mpi_ne)
-    for (int i=mpi_nb; i<mpi_ne; ++i)
-        for (int j = 0; j < NDIMS; ++j)
-            l2 += std::pow(force_residual[i][j], 2) / num;
-
-    #pragma acc wait
-
-#ifdef USEMPI
-    if (var.mpi && var.mpi->in_kernel()) l2 = var.mpi->sum(l2);
-#endif
-    return std::sqrt(l2);
-}
-
 
 void update_velocity(const Variables& var, array_t& vel)
 {

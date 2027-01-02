@@ -12,7 +12,7 @@ Usage: restart_every_frame.py EXECUTABLE CONFIG OUTPUT_DIRECTORY [--set SECTION.
    Every frame of the fresh run and of each restart holds the same names.
    With monitor.enabled, each restart continues a copy of the fresh run's monitor CSV
    files, which must end equal to the fresh run's. The restarts run --jobs at a time, each
-   on one thread, so a comparison never depends on the order of a parallel sum.
+   on one thread.
 2. The markers in their own files (sim.has_separate_marker_file) must continue
    bit-exactly across a restart from frame 1: from such a run with the switch off, from
    a run with the markers in the frames with the switch on, and from such a run's frame

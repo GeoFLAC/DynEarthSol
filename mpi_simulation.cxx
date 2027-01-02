@@ -557,7 +557,6 @@ const char* op_name(MpiOp op) {
         OP_NAME(TimeStep);
         OP_NAME(OldMeanStress);
         OP_NAME(VelocityBC);
-        OP_NAME(Residual);
         OP_NAME(PhysicalPT);
         OP_NAME(InitialPT);
         OP_NAME(Surface);
@@ -692,6 +691,8 @@ struct MpiSimulation::Impl {
     mpi_host_vector<unsigned char> bytes;
     mpi_host_vector<double> send, recv, scatter, reduced;
     mpi_host_vector<int> reduced_int, send_int, recv_int;
+    mpi_host_vector<std::int64_t> reduced_digits;
+    std::vector<std::int64_t> packed_digits;
     int_vec counts, offsets, queries_n, queries_e;
     array_t average_coord;
     tensor_t average_strain, average_stress;
@@ -1437,17 +1438,12 @@ struct MpiSimulation::Impl {
                 master->global_dt_min = var.global_dt_min;
             }
             break;
-        case MpiOp::Residual:
-            scalar = calculate_residual_force(var, *var.force_residual);
-            if (rank == 0) master->l2_residual = scalar;
-            break;
         case MpiOp::PhysicalPT:
         case MpiOp::InitialPT:
             var.slip_step_increment = arg;
             pt = op == MpiOp::InitialPT ? run_initial_equilibrium_pt(param, var) :
                                           run_physical_step_pt(param, var, &hydraulic_step);
             if (rank == 0) {
-                master->l2_residual = var.l2_residual;
                 master->PT_initial_residual_max = var.PT_initial_residual_max;
                 master->PT_skip_scale_update = var.PT_skip_scale_update;
                 master->PT_force_residual_valid = var.PT_force_residual_valid;
@@ -1621,7 +1617,6 @@ struct MpiSimulation::Impl {
         case MpiOp::Average:
         case MpiOp::Metrics:
         case MpiOp::TimeStep:
-        case MpiOp::Residual:
         case MpiOp::Report:
             break;
         default:
@@ -1862,10 +1857,6 @@ int MpiSimulation::local_element(int global) const {
         if (at != range.second && *at == global) return int(at - rows.begin());
     }
     return -1;
-}
-
-int MpiSimulation::global_nodes() const {
-    return impl_->global_n;
 }
 
 double MpiSimulation::result() const {
@@ -2152,6 +2143,21 @@ double MpiSimulation::sum(double value) {
 
 void MpiSimulation::sum(double* data, int count) {
     impl_->allreduce(data, count, MPI_DOUBLE, MPI_SUM, impl_->reduced);
+}
+
+void MpiSimulation::sum(ReproducibleSum* data, int count) {
+    constexpr int digits = ReproducibleSum::digits;
+    std::vector<std::int64_t>& values = impl_->packed_digits;
+    values.resize(count*digits);
+    for (int i=0; i<count; ++i) {
+        data[i].carry();
+        std::copy_n(data[i].digit, digits, &values[i*digits]);
+    }
+    impl_->allreduce(values.data(), int(values.size()), MPI_INT64_T, MPI_SUM, impl_->reduced_digits);
+    for (int i=0; i<count; ++i) {
+        std::copy_n(&values[i*digits], digits, data[i].digit);
+        data[i].carry();
+    }
 }
 
 void MpiSimulation::maximum(double* data, int count) {

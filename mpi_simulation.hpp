@@ -2,6 +2,7 @@
 #define DES_MPI_SIMULATION_HPP
 #include "parameters.hpp"
 struct PTResult;
+struct ReproducibleSum;
 struct ShearHeatReport;
 struct MpiNodeRows {const int* ids; int count;};
 #ifndef USEMPI
@@ -29,7 +30,7 @@ int mpi_launcher_rank();
 enum class MpiOp {
     State, Temperature, PorePressure, PoreStart, Porosity, FluidStep, SurfaceExchange, FluidContent, ShearHeat, StrainRate, Stress, Force, Velocity,
     Coordinate, Rotation, Volume, Dvoldt, Edvoldt, Nmd, Mass, MassFixedHydraulics, TimeStep,
-    OldMeanStress, VelocityBC, Residual, PhysicalPT, InitialPT, Surface, SurfaceTopography,
+    OldMeanStress, VelocityBC, PhysicalPT, InitialPT, Surface, SurfaceTopography,
     Remesh, PhaseChange, PrescribedSlip, Collect, Geometry, Boundary, Sample, Average, Metrics, Report, Stop, Count
 };
 
@@ -57,7 +58,6 @@ public:
     // The whole mesh's number of one of this rank's elements, and back (-1: not on this rank).
     int global_element(int element) const;
     int local_element(int global) const;
-    int global_nodes() const;
     void exchange(MpiEntity, std::initializer_list<std::pair<double*,int>>);
     void begin_exchange(MpiEntity, std::initializer_list<std::pair<double*,int>>);
     void finish_exchange();
@@ -80,6 +80,7 @@ public:
     double maximum(double value);
     double sum(double value);
     void sum(double* data, int count);
+    void sum(ReproducibleSum* data, int count);
     void maximum(double* data, int count);
     int sum(int value);
     int prefix(int value);
