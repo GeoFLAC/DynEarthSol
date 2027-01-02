@@ -772,8 +772,8 @@ static bool weak_plane_of(const Param& param, const Variables& var, int e, doubl
                           + t * (mat.weak_plane_friction_angle1[m] - mat.weak_plane_friction_angle0[m]);
     const double dilation = mat.weak_plane_dilation_angle0[m]
                           + t * (mat.weak_plane_dilation_angle1[m] - mat.weak_plane_dilation_angle0[m]);
-    plane.tan_friction = std::tan(friction * DEG2RAD);
-    plane.tan_dilation = std::tan(dilation * DEG2RAD);
+    plane.tan_friction = portable::tan(friction * DEG2RAD);
+    plane.tan_dilation = portable::tan(dilation * DEG2RAD);
     // The cut-off stays below the apex as the plane weakens.
     plane.tension = plane.tan_friction > 0 ? std::min(mat.weak_plane_max_tension[m], plane.cohesion / plane.tan_friction)
                                            : mat.weak_plane_max_tension[m];

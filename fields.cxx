@@ -1380,7 +1380,7 @@ static void input_weak_plane_normal(const Param& param, int mt, Row n)
 #ifdef THREED
     for (int d = 0; d < NDIMS; ++d) n[d] = axis[d];
 #else
-    const double norm = std::hypot(axis[0], axis[2]);
+    const double norm = portable::hypot(axis[0], axis[2]);
     n[0] = axis[0] / norm;
     n[1] = axis[2] / norm;
 #endif
@@ -1443,9 +1443,9 @@ void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshSc
         const int major = w[0] >= w[1] ? (w[0] >= w[2] ? 0 : 2) : (w[1] >= w[2] ? 1 : 2);
         for (int d = 0; d < 3; ++d) n[d] = q[d][major];
 #else
-        const double angle = 0.5 * std::atan2(2 * m[2], m[0] - m[1]);
-        n[0] = std::cos(angle);
-        n[1] = std::sin(angle);
+        const double angle = 0.5 * portable::atan2(2 * m[2], m[0] - m[1]);
+        n[0] = portable::cos(angle);
+        n[1] = portable::sin(angle);
 #endif
     }
 }

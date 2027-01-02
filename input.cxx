@@ -2598,7 +2598,7 @@ static void read_weak_plane(const opt::Registry &vm, Param &p)
             if (!(dilation >= 0 && dilation <= friction))
                 die(EXIT_CONFIG_VALUE, "mat.weak_plane_dilation_angle0 and 1 must be >= 0 and at most the friction angle.");
             const double tension = mat.weak_plane_max_tension[m];
-            if (tension < 0 || (friction > 0 && tension > cohesion / std::tan(friction * DEG2RAD) * (1 + 1e-12)))
+            if (tension < 0 || (friction > 0 && tension > cohesion / portable::tan(friction * DEG2RAD) * (1 + 1e-12)))
                 die(EXIT_CONFIG_VALUE, "mat.weak_plane_max_tension must be >= 0 and at most weak_plane_cohesion / "
                                        "tan(weak_plane_friction_angle), at the start and the end of weakening.");
         }
