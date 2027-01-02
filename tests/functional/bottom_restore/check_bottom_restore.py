@@ -26,7 +26,7 @@ PLACE = 50.     # m; a marker or a bottom node this close to its exact place is 
 
 def config(name, dim, **changes):
     cfg = read_config(HERE/'box.cfg')
-    cfg['sim']['modelname'] = name
+    cfg['sim'].update(modelname=name, has_derived_fields='yes', derived_fields='[volume-drift]')
     if dim == 3:
         cfg['mesh']['resolution'] = '4e3'
         cfg['sim'].update(max_steps='6000', output_step_interval='3000')
@@ -39,8 +39,8 @@ def config(name, dim, **changes):
 def frame(out, name, number, dim):
     data = checkpoint_arrays(out/f'{name}.save.{number:06d}', (
         'coordinate', 'connectivity', 'coord0', 'velocity averaged', 'strain-rate averaged', 'plastic strain',
-        'stress', 'dhacc', 'bottom inflow', 'markerset.id', 'markerset.elem', 'markerset.genesis', 'markerset.mattype',
-        'markerset.coord'))
+        'stress', 'volume drift', 'dhacc', 'bottom inflow', 'markerset.id', 'markerset.elem', 'markerset.genesis',
+        'markerset.mattype', 'markerset.coord'))
     for key in ('coordinate', 'coord0', 'velocity averaged', 'markerset.coord'):
         data[key] = data[key].reshape(-1, dim)
     data['connectivity'] = data['connectivity'].reshape(-1, dim+1)
@@ -88,6 +88,8 @@ def check_flow(exe, out, dim, name, speed):
     strain_rate = last['strain-rate averaged'][:, dim-1]
     assert np.allclose(strain_rate, -rate, rtol=.03, atol=0), (strain_rate.min(), strain_rate.max(), -rate)
     check_deviator(last, dim, speed)
+    # All elements deform alike, and the move of the bottom is none of the rock.
+    assert abs(last['volume drift']).max() < 1e-4, abs(last['volume drift']).max()
     # The rock at the bottom came from there. Rock that enters keeps the height it entered with in
     # coord0, so it lacks the strain that the rock below the box would have had.
     height = -DEPTH*(np.log(stretch) if speed > 0 else stretch-1)

@@ -5,6 +5,7 @@ import itertools
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 
 # Records of a save or checkpoint that differ between a fresh and a restarted run of the same physics.
@@ -74,7 +75,8 @@ def edit_checkpoint(path, replace=None, rename=None, add=None, *, drop=()):
     (name -> value, or a function of the current array), move those in rename (name -> new
     name), and create the root datasets in add (name -> array) that the file does not hold, such
     as the material volume fractions of a frame before the first remesh. Delete datasets
-    named in drop. A virtual dataset is written through to the part of its source it maps,
+    named in drop. A file whose coordinate is replaced also loses its reference volumes, which
+    belong to the old mesh. A virtual dataset is written through to the part of its source it maps,
     such as the first two columns of a 2D vector stored with three components."""
     import h5py
     import numpy as np
@@ -96,6 +98,35 @@ def edit_checkpoint(path, replace=None, rename=None, add=None, *, drop=()):
             stream.create_dataset(name, data=np.asarray(value))
         for name in drop:
             del stream[name]
+        if 'coordinate' in (replace or {}):
+            for key in ('volume_ref', 'Checkpoint/volume_ref'):
+                if key in stream:
+                    del stream[key]
+
+
+def volume_drift(volume, reference, conn):
+    """The drift of volume_drift() in geometry.hpp, with nodal averages of these volumes."""
+    import numpy as np
+    z = (volume - reference)/(volume + reference)
+    growth = 2*z*(1 + z**2*(1/3 + z**2/5))   # the series of log_ratio(), for ln(volume/reference)
+    weight = np.repeat(volume, conn.shape[1])
+    nodal = (np.bincount(conn.ravel(), np.repeat(growth, conn.shape[1])*weight) /
+             np.bincount(conn.ravel(), weight))
+    return growth - nodal[conn].mean(axis=1)
+
+
+def drift_penalty_law():
+    """The soft and dilating shares, knee and exponent of volume_drift_stress(), as geometry.hpp states them."""
+    text = (Path(__file__).resolve().parents[2]/'geometry.hpp').read_text()
+    return [float(re.search(rf'constexpr double drift_penalty_{name} = ([0-9.e+-]+);', text)[1])
+            for name in ('soft', 'dilating', 'knee', 'exponent')]
+
+
+def volume_drift_stress(bulk, drift, dilation=0):
+    """The penalty of volume_drift_stress() in geometry.hpp; the dilation angle is in degrees."""
+    import numpy as np
+    soft, stiff, knee, exponent = drift_penalty_law()
+    return bulk*drift*(soft + stiff*np.sin(np.radians(dilation))/(1 + np.abs(drift)/knee)**exponent)
 
 
 def record_name(key):

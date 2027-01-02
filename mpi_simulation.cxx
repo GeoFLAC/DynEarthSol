@@ -552,6 +552,9 @@ const char* op_name(MpiOp op) {
         OP_NAME(Dvoldt);
         OP_NAME(Edvoldt);
         OP_NAME(Nmd);
+        OP_NAME(VolumeGrowth);
+        OP_NAME(VolumeRelax);
+        OP_NAME(DriftWork);
         OP_NAME(Mass);
         OP_NAME(MassFixedHydraulics);
         OP_NAME(TimeStep);
@@ -1106,6 +1109,7 @@ struct MpiSimulation::Impl {
     Fields surface_element_fields(Variables& var) {
         Fields fields;
         fields.add(var.volume);
+        fields.add(var.volume_ref);
         fields.add(var.plstrain);
         fields.add(var.plastic_pore_content);
         fields.add(var.pending_plastic_pore_content);
@@ -1141,6 +1145,7 @@ struct MpiSimulation::Impl {
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
+            {var.volume_ref ? var.volume_ref->data() : nullptr, var.volume_ref ? 1 : 0},
             {var.stress->data(), NSTR}, {var.stressyy->data(), 1}, {var.strain->data(), NSTR},
             {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0},
             {var.pore_strain ? var.pore_strain->data() : nullptr, var.pore_strain ? 1 : 0},
@@ -1395,6 +1400,15 @@ struct MpiSimulation::Impl {
             break;
         case MpiOp::Nmd:
             NMD_stress(var, *var.stress, *var.ntmp, *var.etmp, arg != 0 ? var.stressyy : nullptr);
+            break;
+        case MpiOp::VolumeGrowth:
+            update_volume_growth(var);
+            break;
+        case MpiOp::DriftWork:
+            accumulate_drift_work(var, arg);
+            break;
+        case MpiOp::VolumeRelax:
+            relax_volume_drift(var, arg);
             break;
         case MpiOp::Force:
             update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);

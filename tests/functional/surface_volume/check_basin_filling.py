@@ -22,13 +22,15 @@ from Dynearthsol import Dynearthsol  # noqa: E402
 from des_test_utils import read_config, run_des, write_surface_poly  # noqa: E402
 
 LENGTH, DEPTH, RELIEF = 40e3, 5e3, 800.     # m
-STEPS, DT = 3, 1e10                         # s
+# The step must be stable: round-off in the forces grows without limit in a longer one. The rates
+# are high to match: the deposit depends on rate times step.
+STEPS, DT = 3, 1.                           # s
 ROUNDS = 10
 OVERFILL = 1e-2                             # m, basin_overfill in bc.cxx
-DIFFUSIVITY, DECAY = 1e-6, 5e-4             # m^2/s, 1/m
-HEMIPELAGIC, HEMIPELAGIC_DEPTH, HEMIPELAGIC_WIDTH = 3e-11, 40., 90.     # m/s, m, m
-PELAGIC, PELAGIC_WIDTH = 1.5e-12, 30.                                   # m/s, m
-SUPPLIES = (3e-7, 1e-4, 1e-3)               # m^2/s: diffuses; fills some basins; fills most
+DIFFUSIVITY, DECAY = 1e4, 5e-4              # m^2/s, 1/m
+HEMIPELAGIC, HEMIPELAGIC_DEPTH, HEMIPELAGIC_WIDTH = .3, 40., 90.        # m/s, m, m
+PELAGIC, PELAGIC_WIDTH = 1.5e-2, 30.                                    # m/s, m
+SUPPLIES = (3e3, 1e6, 1e7)                  # m^2/s: diffuses; fills some basins; fills most
 SURFACES = 12
 
 

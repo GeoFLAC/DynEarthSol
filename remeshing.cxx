@@ -4301,6 +4301,7 @@ void restore_inflow_profiles(const Param &param, Variables &var, const SideInflo
                 (*var.plstrain)[e] = 0.;
             (*var.delta_plstrain)[e] = 0.;
             if (averages) averages->plastic_strain_rate[e] = 0.;
+            (*var.volume_ref)[e] = 1.;   // still the ratio to the volume
             for (int d = 0; d < NSTR; ++d)
                 (*var.strain)[e][d] = 0.;
             // radiogenic source of the recorded wall element at this position
@@ -6859,8 +6860,12 @@ void prepare_interpolation(Variables &var, double_vec &old_surface_area)
     #pragma omp parallel for default(none) shared(var)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int e = 0; e < var.nelem; ++e)
+    for (int e = 0; e < var.nelem; ++e) {
         (*var.volume_old)[e] = (*var.volume)[e] / (*var.volume_old)[e] - 1.0;
+        // The interpolation carries volume_ref/volume; restore_interpolated_volumes multiplies it by the
+        // new volume. A new reference instead would drop the penalty that holds the weak elements.
+        (*var.volume_ref)[e] /= (*var.volume)[e];
+    }
 }
 
 void prepare_remap_stress(const Param &param, Variables &var, RemeshScratch &rs)
@@ -6869,8 +6874,11 @@ void prepare_remap_stress(const Param &param, Variables &var, RemeshScratch &rs)
 
     const bool remap_stress = param.mesh.force_balanced_stress_remap;
     rs.force_balanced_stress_remap = remap_stress;
-    if (remap_stress)
+    if (remap_stress) {
+        // The forces on the new mesh take new averages: with old ones in the target, the kept cells miss it.
+        update_volume_growth(var);
         rs.stress_remap_acceleration = donor_stress_acceleration(param,var,rs.stress_remap_platen_acceleration);
+    }
 
     // Without viscosity the Maxwell time is infinite. The high-De limit
     // keeps the nearest element stress, so there is no need for SPR.
@@ -7217,8 +7225,8 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
     const auto side_inflow = prepare_side_inflow(param, var);
     report_remesh_memory(param, "remesh start:");
     RemapDonors donor;
+    prepare_remap_stress(param, var, rs);   // first: its forces need volume_ref as a volume
     prepare_interpolation(var, donor.surface_area);
-    prepare_remap_stress(param, var, rs);
 
     // Finish device reads before moving the fields referenced by MatProps.
     #pragma acc wait
@@ -7289,9 +7297,11 @@ void restore_interpolated_volumes(Variables &var)
     #pragma omp parallel for default(none) shared(var)
 #endif
     #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector async
-    for (int e=0; e<var.nelem; ++e)
+    for (int e=0; e<var.nelem; ++e) {
         (*var.volume_old)[e] = (*var.volume)[e] / (1.0 + (*var.volume_old)[e]);
-    mark_carried(var, {FIELD(volume_old)});
+        (*var.volume_ref)[e] *= (*var.volume)[e];
+    }
+    mark_carried(var, {FIELD(volume_old), FIELD(volume_ref)});
 
     #pragma acc wait
 }
@@ -7442,6 +7452,9 @@ void remesh(const Param &param, Variables &var, int bad_quality)
         std::fill(var.pending_pressure_drop->begin(),var.pending_pressure_drop->end(),0.0);
         var.fluid_pressure_consumed = false;
     }
+    const DriftWork work = drift_work(var);   // the new mesh starts at zero
+    var.penalty_work_before = work.penalty;
+    var.internal_work_before = work.internal;
     ContentRemap fluid_remap(param,var);
 
     std::cout << "  Remeshing starts (#" << var.nremesh_prior + var.nremesh + 1
@@ -7460,6 +7473,7 @@ void remesh(const Param &param, Variables &var, int bad_quality)
     restore_pore_volume_and_temperature(param, var, fluid_remap, target);
     if (rs.force_balanced_stress_remap) apply_vbcs(param, var, *var.vel);
     restore_fluid_and_inertia(param, var, rs, fluid_remap);
+    update_volume_growth(var);   // for the stress remap and the next step's force
 
     if (rs.force_balanced_stress_remap)
         correct_remapped_stress(param,var,*rs.stress_remap_acceleration,target.stress_rebuilt,

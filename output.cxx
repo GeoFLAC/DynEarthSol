@@ -320,6 +320,15 @@ void write_derived_fields(HDF5Output& bin, const Param& param, const Variables& 
         update_ref_pressure_e(param, var, ref);
         bin.write_cell_array(ref, "reference pressure");
     }
+    if ((selected & derived_volume_drift) && var.volume_ref) {
+        double_vec drift(var.nelem), penalty(var.nelem);
+        for (int e = 0; e < var.nelem; ++e) {
+            drift[e] = volume_drift(var, e);
+            penalty[e] = volume_drift_stress(var, e);
+        }
+        bin.write_cell_array(drift, "volume drift");
+        bin.write_cell_array(penalty, "volume drift stress");
+    }
 }
 
 // A number drawn for one frame write, never from the run's state: every frame holds it, and so
@@ -1263,6 +1272,13 @@ void Output::_write(const Variables& var, bool is_checkpoint, bool disable_avera
         std::cout << "\n";
     }
 
+    if (var.volume_ref) {
+        const DriftWork work = drift_work(var);
+        if (work.internal > 0)
+            std::printf("    Volume drift penalty: %.3g %% of the internal work%s\n", 100 * work.penalty / work.internal,
+                        param_.sim.is_restarting ? " since the restart" : "");
+    }
+
     frame ++;
     last_frame_step_ = var.steps;
 }
@@ -1624,6 +1640,7 @@ void Output::write_checkpoint_arrays(HDF5Output& bin, const Variables& var,
 
     bin.write_cell_array(*var.volume_old, "volume_old");
     bin.write_cell_array(*var.plstrain_remesh, "plstrain_remesh");
+    if (var.volume_ref) bin.write_cell_array(*var.volume_ref, "volume_ref");
     if (var.vel_highpass_mean) {
         bin.write_point_array(*var.vel_highpass_mean, "high-pass mean velocity");
         bin.write_scalar(var.highpass_rate, "high-pass damping rate");

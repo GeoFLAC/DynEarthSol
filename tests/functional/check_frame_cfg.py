@@ -38,9 +38,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 CONVERTER = HERE.parents[1]/'utils'/'convert_checkpoint.py'
 RECREATE = HERE.parents[1]/'utils'/'recreate_cfg.py'
-sys.path.insert(0, str(CONVERTER.parent))
-from convert_checkpoint import RESTART_REVISION   # the revisions' one place
 TAG = '[restart][defaults] '
+NO_RECORDS_REVISION = 4   # the last restart revision without the records, in binaryio.hpp
 sys.path.insert(0, str(HERE))
 from des_test_utils import read_config, run_des, runtime_key
 
@@ -245,7 +244,7 @@ def check_restart_defaults(exe, out):
     old = out/'old.save.000001.vtkhdf'
     shutil.copyfile(out/'small.save.000001.vtkhdf', old)
     with h5py.File(old, 'r+') as f:
-        f.attrs['restart_revision'] = np.int32(RESTART_REVISION - 1)
+        f.attrs['restart_revision'] = np.int32(NO_RECORDS_REVISION)
         for name in ('cfg', 'defaults', 'build'):
             del f['provenance/' + name]
     assert restart(exe, out, 'from-old', 'old') [:2] == ([], [])
@@ -255,7 +254,7 @@ def check_restart_defaults(exe, out):
     with h5py.File(converted/'old.save.000001.vtkhdf', 'r') as f:
         assert all(f['provenance/' + n][()] in (b'', b'\0') for n in ('cfg', 'defaults', 'build'))
     assert restart(exe, out, 'from-converted', converted/'old') [:2] == ([], [])
-    print(f'restart: a frame of restart revision {RESTART_REVISION - 1}, and its conversion with empty records, print no block')
+    print(f'restart: a frame of restart revision {NO_RECORDS_REVISION}, and its conversion with empty records, print no block')
 
 
 def frame_data(path):

@@ -25,7 +25,8 @@
 // 3: mixture version and the mixed-frame pore coordinate.
 // 4: the earthquake tracker of a run with rate-and-state friction; the coupling of one with GoSPL.
 // 5: the cfg, defaults and build texts of /provenance.
-#define RESTART_REVISION 5
+// 6: volume_ref, of a run with a moving mesh.
+#define RESTART_REVISION 6
 // The first restart revision whose frames hold the cfg, defaults and build texts of /provenance:
 // a restart reads them (get_input_parameters()) from a frame of this revision on.
 #define RECORDS_RESTART_REVISION 5

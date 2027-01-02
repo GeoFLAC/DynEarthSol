@@ -403,8 +403,9 @@ static const char *no_rate_state_friction(const Param &param)
 // record, and why the run's keys need it (nullptr if they do not). A restart reads a frame whose
 // records it does not need. Others need utils/convert_checkpoint.py. Not listed: the mixture version of
 // revision 3, without which restart() recovers the pore state itself, GoSPL's coupling, on which
-// read_gospl_coupling() decides, and the texts of /provenance, which get_input_parameters() reads
-// from RECORDS_RESTART_REVISION on.
+// read_gospl_coupling() decides, the texts of /provenance, which get_input_parameters() reads
+// from RECORDS_RESTART_REVISION on, and volume_ref, without which the volume drift starts from the
+// frame's mesh.
 struct MissingRecord {
     int last_revision;
     const char *(*refusal)(const Param &param);
@@ -655,6 +656,17 @@ static bool check_hydraulic_order(const Param &param, HDF5Input &bin, Variables 
             die(EXIT_IO_RESTART, "Hydraulic step ordering differs from this checkpoint; use its matching solver/formulation.");
     }
     return hydraulic_order_changed;
+}
+
+
+// The volume drift of the NMD penalty starts from the present mesh.
+static void start_volume_drift(Variables& var)
+{
+    #pragma acc wait
+    var.volume_ref = new double_vec(*var.volume);
+    var.volume_growth_n = new double_vec(var.nnode, 0.);
+    var.penalty_work = new double_vec(var.nelem, 0.);
+    var.internal_work = new double_vec(var.nelem, 0.);
 }
 
 
@@ -1176,6 +1188,14 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     var.output->resume_at(var.steps);
 
     update_volume(var);
+    if (param.control.has_moving_mesh) {
+        start_volume_drift(var);
+        if (has_records(bin, {"volume_ref"})) {
+            bin.read_array(*var.volume_ref, "volume_ref");
+        } else {
+            std::cout << "  The frame has no reference volumes: the volume drift starts from its mesh.\n";
+        }
+    }
     // Source placement and checkpoint recovery read volumes on the host.
     const bool check_inventory = var.fixed_stress_buffer &&
         (old_mixture || !bin.has_array("pore closure version")) &&
@@ -1357,6 +1377,10 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
     clear_inactive_pressure_nodes(var);
     compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass, *var.tmass,
                  *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);
+    if (var.volume_ref) {
+        update_volume_growth(var);   // from volume_n
+        #pragma acc wait
+    }
 
     if (param.monitor.enabled) {
         // A changed point set relocates the configured points.
@@ -1862,6 +1886,10 @@ int main(int argc, const char* argv[])
             if (!stop.stopped_by.empty()) end_in_adjustment(run_manifest, stop);
             adjusted = true;
         }
+        if (param.control.has_moving_mesh) {
+            start_volume_drift(var);
+            update_volume_growth(var);
+        }
 
         // Option 13: record the inflow walls' columns (detect_side_profile) after mesh and markers
         // exist and before the initial checkpoint. A restart reads the checkpointed ones instead.
@@ -2137,10 +2165,24 @@ int main(int argc, const char* argv[])
                 if (param.control.is_using_mixed_stress)
                     NMD_stress(var, *var.stress, *var.ntmp, *var.etmp,
                                param.mat.is_plane_strain ? var.stressyy : nullptr);
+                if (var.volume_ref) update_volume_growth(var);   // update_mesh() moved the nodes
                 update_explicit_motion(param, var, /*apply_velocity_bc=*/true);
             }
             prepare_next_coupled_step(param, var, hydraulic_step);
             dt_chosen = true;
+        }
+
+        if (var.volume_ref) {
+            // Volume and average of the same time, for the relaxation and for the next force: an old average
+            // would make a uniform change a drift.
+            if (param.mat.rheol_type & MatProps::rh_viscous) {
+                update_volume_growth(var);
+                relax_volume_drift(var, var.last_step_dt);
+            }
+            update_volume_growth(var);
+            // An explicit step stands for all since the last sample: a sum over every step costs 8-10 % more time.
+            if (slow_step || param.control.has_PT)
+                accumulate_drift_work(var, var.last_step_dt * (param.control.has_PT ? 1 : slow_updates_interval));
         }
 
         // Rebuild the serpentinization grid at each quality check. Markers of

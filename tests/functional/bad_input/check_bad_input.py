@@ -166,6 +166,9 @@ REJECTED = [
     ("unknown derived-field name",
      append("[sim]\nderived_fields = [invariants, heatflux]"), EXIT_CONFIG_VALUE,
      "sim.derived_fields lists 'heatflux'"),
+    ("volume drift of a fixed mesh",
+     append("[sim]\nhas_derived_fields = yes\nderived_fields = [volume-drift]"), EXIT_CONFIG_VALUE,
+     "sim.derived_fields = volume-drift requires has_moving_mesh=true."),
     ("derived-field name with an underscore",
      append("[sim]\nderived_fields = [heat_flux]"), EXIT_CONFIG_VALUE, "must be a list"),
     ("list of only a comma",
@@ -378,7 +381,8 @@ ACCEPTED = [
      replace("max_steps = 2", "max_steps = 02"), None),
     ("every derived-field name",
      append("[sim]\nderived_fields = [initial-position, invariants, tensor-components, "
-            "principal-stress, heat-flux, darcy-flux, reference-pressure]"), None),
+            "principal-stress, heat-flux, darcy-flux, reference-pressure, "
+            "volume-drift]"), None),
     ("no derived field",
      append("[sim]\nderived_fields = []"), None),
     ("derived fields on",

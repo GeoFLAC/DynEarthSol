@@ -20,7 +20,9 @@ performs, in this order:
    node positions, surface processes, element volumes and nodal masses (sections 2.1.2, 2.4,
    2.8), and the next time step where it is chosen every step (section 2.1.3). On a fixed mesh,
    only the nodal masses, where the pores, the temperature or the velocity scale changes them,
-   and that time step;
+   and that time step. On a moving mesh, the reference volume of the drift penalty then relaxes in
+   viscous rock, the nodal averages of the drift are renewed and, every 10 steps or in each
+   pseudo-transient step, the work of the penalty is summed (section 2.2.3);
 6. the objective rotation of stress and strain, for rheologies with an elastic part
    (section 2.3.6);
 7. monitor and frame output;
@@ -41,7 +43,8 @@ finite-density water, `update_porosity()` follows the mechanics in every mode.
 | finite density, pseudo-transient | once after the solve and any mesh motion, before surface diffusion if enabled. No second force update | with the water |
 
 Three cadences therefore exist: every step, every 10 steps (the "slow" updates: phase
-changes and, when no other branch has chosen it, the next time step), and every quality
+changes, the nodal averages of the volume drift in an explicit run and, when no other branch has
+chosen it, the next time step), and every quality
 check (marker correction at the surface and at a restored bottom, remeshing and the end of an
 averaging window).
 
@@ -81,11 +84,12 @@ m_a \mathbf a_a = \mathbf f_a = \mathbf f_a^{\rm int} + \mathbf f_a^{\rm bc} + \
 $$
 
 with the internal force (C13-4), boundary tractions (C13-5) and body force (C13-6) assembled
-as in the 2013 paper (`update_force()` in `fields.cxx`). Three additions enter $\mathbf f_a$
+as in the 2013 paper (`update_force()` in `fields.cxx`). Four additions enter $\mathbf f_a$
 today. With pore fluid, the body force of an element uses the bulk density of its solid and
 water, and only the saturated share of the water weight in partly saturated pores. An elastic
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
-their boundary forces. The force before damping is kept as the residual force.
+their boundary forces. The penalty on the volume drift adds to the internal force
+(section 2.2.3). The force before damping is kept as the residual force.
 
 ### 2.1.1 Damping
 
@@ -269,6 +273,99 @@ one, while the deviatoric stress is unchanged; this smooths the element-to-eleme
 oscillations of nearly incompressible plastic and viscous flow. The initial isostasy adjustment
 (`ic.isostasy_adjustment_time_in_yr`), which repeats the explicit mechanical step before the
 main loop, applies it after each stress update as well.
+
+### 2.2.3 Penalty on the volume drift
+
+The nodes move with the velocity itself, so the volume of an element also follows the part of
+its volumetric strain rate that (7) averages away. No stress opposes that part. Where the
+material is weak it can accumulate until elements collapse. On a moving mesh a soft penalty
+resists it. With $\Pi$ the averaging of section 2.2.1 to the nodes and back, the drift of an element
+from its reference volume $\Omega^{\rm ref}_e$ is
+
+$$
+d_e = \ln\frac{\Omega_e}{\Omega^{\rm ref}_e} - \Pi\!\left[\ln\frac{\Omega}{\Omega^{\rm ref}}\right]_e , \tag{8a}
+$$
+
+since, with a constant reference, $\ln(\Omega/\Omega^{\rm ref})$ is the time integral of the volumetric
+strain rate of a linear element (`volume_drift()`). The nodal averages of $\Pi$ are renewed in each step,
+after a remesh and before a force-balanced stress remap (`update_volume_growth()`), and in viscous rock
+also before the reference volume relaxes. So both terms of (8a) are of the same time, and a uniform change
+of volume is no drift. The force (`update_force()`) sees the normal stresses
+
+$$
+\sigma_{e,ii} + p_e , \qquad
+p_e = K_e\,d_e \left[ 0.002 + \frac{0.2\,\sin\psi_e}{(1 + |d_e|/0.001)^{3/4}} \right] , \tag{8b}
+$$
+
+with $K_e$ the bulk modulus of the element and $\psi_e$ the dilation angle of its flow rule, 0 if that is
+negative (`volume_drift_stress()`). This follows the stabilization of nodally averaged tetrahedra by Puso
+and Solberg (2006), a small elastic stiffness on the strain of the element less its nodal average, here on
+the volumetric part only. As in the subzonal pressures of Caramana and Shashkov (1998), the stress comes
+from volumes and not from a sum of strain increments, so it does not gather their errors. The stored
+stress does not change, so no constitutive law sees the penalty. With `volume-drift` in
+`sim.derived_fields` a frame holds it as `volume drift stress`, positive in tension. A uniform change of
+volume gives no drift; a real change that differs between neighbors does, and meets the same soft penalty.
+
+Two needs pull against each other, and each part of (8b) serves one. In strong rock that dilates, the
+drift is a way to deform that the flow rule does not see, so a soft penalty leaves the rock too weak. The
+second part holds it: it is stiff for a small drift and grows like the fourth root of a large one. Take a
+box of known limit load on a 500 m mesh, with a friction and a dilation angle of 30° and a cohesion of 44
+MPa. After 1.3 % of shortening it carries all of its load with (8b), 0.94 of it with a constant modulus of
+$0.01\,K$, the default bulk weight of the nodal tetrahedron of Sierra/SolidMechanics (2023, sec. 6.2.1.1),
+and about half of it without a penalty. Rock that does not dilate keeps its load without help. There only
+the first part acts, and it holds the elements of a weak zone. A stiffer one makes a thin weak zone much
+too strong. The numbers of (8b) were tuned on such boxes and zones, with a strength of $4\cdot10^{-6}$ to
+$4\cdot10^{-3}$ of the bulk modulus.
+
+A thin weak band stays too strong on an irregular mesh. The border between its elements and the strong
+ones is jagged, so the slip needs a volume change of single elements. In a box that slides on a band
+without friction (cohesion 1 MPa, 1.2 km wide) the push after 1 % of shortening is 3.6 to 5.4 times the
+exact one with three elements across the band and 1.2 times with six; without the penalty, 1.9 and 1.03
+times. The excess grows with the slip. Lines along the two edges of a known weak zone in the `.poly` file
+(`mesh.meshing_option = 90`) remove most of it: 1.04 times with three elements.
+
+In `examples/core-complex.cfg` the penalty peaks at 29 to 37 MPa in single elements of the fault, about
+half of the strength of the rock. Its sign alternates between neighbors, and its mean over the fault is
+within 1 % of the strength there. In a dilatant band a few elements wide the drift has one sign, and the
+penalty holds the band back. In the sliding box above with a dilation and a friction angle of 10° this is
+a limit of the resolution: with three, six and twelve elements across, the band opens 1.3 to 1.6, 1.07 and
+1.01 to 1.04 times as much as the flow rule gives, and the push is 2.5 to 3.5, 1.3 to 1.4 and 1.1 times
+the exact one. Without the penalty the band opens 1.8 times as much even with twelve, at half of the exact
+push. With a friction angle of 30° the motion converges in the same way, but the push more slowly: 6 MPa
+with twelve elements, against about 4 MPa by the estimate of Davis (1968) for a dilation angle below the
+friction angle. After 48 kyr of the core complex with a dilation angle of 10°, the fault has slipped about
+15 % less and the mean horizontal tension of the box is 5 % larger. The elements of the band have then
+swelled by 1.3 to 1.6 times the volume strain of the flow rule; without the penalty, by 1.5 to 1.7 times.
+
+At each frame the log prints the work of the penalty over all internal work since the start of the run, or
+since its restart. This ratio tells how much a run leans on the penalty: about 1 % after 50 kyr of
+`examples/core-complex.cfg`, 4 to 6 % with a fault of 0.2 MPa or a dilation angle of 10°, and below 0.1 %
+in rifting, subduction and convection. Both sums add the absolute work of the elements on each mesh,
+sampled at every tenth step (`accumulate_drift_work()`), and each sample stands for its ten steps: where
+the timestep changes much within them, the ratio is rough. The ratio is one number for the whole box, so a
+small fault in a large box hardly shows in it; `volume drift stress` shows where the penalty acts.
+
+In viscous rock the reference volume of the penalty relaxes with the Maxwell time $\eta_e/G_e$ of the
+element. The stored stress, and with it the elastic bulk response of every rheology, is not affected: only
+the numerical penalty fades, as a spring in series with a dashpot. At the end of each step
+`relax_volume_drift()` moves the reference volume by
+
+$$
+\ln\Omega^{\rm ref}_e \leftarrow \ln\Omega^{\rm ref}_e +
+\frac{\Delta t\,G_e/\eta_e}{1 + \Delta t\,G_e/\eta_e}\, d_e . \tag{8c}
+$$
+
+A penalty that never fades slows a viscous flow: in the steady convection of Blankenbach et al. (1989,
+case 1a) on 16 cells per side it lowers the velocity by 3 %. With (8c) the penalty acts there as a
+viscosity of about $0.002\,\eta_e K_e/G_e$ on the drift alone. A plastic strain does not move the
+reference: the elements that yield are those that drift, so a weak fault would collapse as it does without
+a penalty.
+
+The reference is the volume at the start of the run, after the isostasy adjustment. It follows
+each mesh move that is not by the velocity: the surface processes and the restored bottom
+(section 2.8) scale it by the growth of the elements there, and a remesh carries
+$\Omega^{\rm ref}/\Omega$ to the new mesh, so the penalty that holds the weak elements is not lost.
+Material that enters through a side wall starts from its own volume.
 
 ## 2.3 Constitutive update
 
@@ -603,8 +700,24 @@ After the averages and before the frames, once per step, rank zero looks for a s
 and for the end of `sim.max_walltime`. Such a stop writes a frame and ends the loop before the remesh of
 the step, which a restart from that frame does.
 
-## Reference
+## References
 
 Choi, E., Tan, E., Lavier, L. L., and Calo, V. M. (2013). DynEarthSol2D: An efficient
 unstructured finite element method to study long-term tectonic deformation. *J. Geophys. Res.
 Solid Earth*, 118, 2429–2444. doi:10.1002/jgrb.50148
+
+Blankenbach, B., Busse, F., Christensen, U., et al. (1989). A benchmark comparison for mantle
+convection codes. *Geophys. J. Int.*, 98, 23–38. doi:10.1111/j.1365-246X.1989.tb05511.x
+
+Caramana, E. J., and Shashkov, M. J. (1998). Elimination of artificial grid distortion and
+hourglass-type motions by means of Lagrangian subzonal masses and pressures. *J. Comput. Phys.*,
+142, 521–561. doi:10.1006/jcph.1998.5952
+
+Davis, E. H. (1968). Theories of plasticity and the failure of soil masses. In I. K. Lee (Ed.), *Soil
+Mechanics: Selected Topics*, Butterworths, London.
+
+Puso, M. A., and Solberg, J. (2006). A stabilized nodally integrated tetrahedral. *Int. J. Numer.
+Meth. Eng.*, 67, 841–867. doi:10.1002/nme.1651
+
+SIERRA Solid Mechanics Team (2023). *Sierra/SolidMechanics 5.16 User's Guide*. Sandia National
+Laboratories, SAND2023-08528.

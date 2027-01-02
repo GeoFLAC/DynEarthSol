@@ -1,8 +1,11 @@
 #ifndef DYNEARTHSOL3D_GEOMETRY_HPP
 #define DYNEARTHSOL3D_GEOMETRY_HPP
 
+#include <cmath>
 #include <functional>
 #include <vector>
+
+#include "matprops.hpp"
 
 template <typename T>
 double dist2(T a, T b);
@@ -95,6 +98,61 @@ void compute_dvoldt(const Variables &var, double_vec &dvoldt,
 
 void compute_edvoldt(const Variables &var, double_vec &dvoldt,
                      double_vec &edvoldt);
+
+void update_volume_growth(const Variables &var);
+void relax_volume_drift(const Variables &var, double dt);
+
+// ln(a/b) by three terms of 2 atanh((a-b)/(a+b)): within 0.2 % for a/b from 1/e to e. It costs less
+// than a call of portable::log(), which keeps the loop of update_volume_growth() from being vectorized.
+#pragma acc routine seq
+inline double log_ratio(double a, double b)
+{
+    const double z = (a - b) / (a + b), z2 = z * z;
+    return 2 * z * (1 + z2 * (1./3 + z2 / 5));
+}
+
+// The volume change of element e that the antilocking correction leaves out of the strain:
+// ln(V/V_ref) less the average over the neighbors by the operator of compute_dvoldt and
+// compute_edvoldt. Without a relaxation of V_ref (relax_volume_drift()), ln(V/V_ref) is the time
+// integral of the volumetric strain rate. update_force() puts a soft stress on the drift, as
+// Puso and Solberg (2006) stabilize nodally averaged tetrahedra, and takes it from volumes, not from a
+// sum of increments, as the subzonal pressures of Caramana and Shashkov (1998) do. See doc/time-step.md.
+#pragma acc routine seq
+inline double volume_drift(const Variables &var, int e)
+{
+    ConstConnAccessor conn = (*var.connectivity)[e];
+    double sum = 0;
+    for (int i=0; i<NODES_PER_ELEM; ++i)
+        sum += (*var.volume_growth_n)[conn[i]];
+    return log_ratio((*var.volume)[e], (*var.volume_ref)[e]) - sum / NODES_PER_ELEM;
+}
+
+// The law of volume_drift_stress(). The tests read the four numbers from here.
+constexpr double drift_penalty_soft = 0.002;       // share of the bulk modulus, in all rock
+constexpr double drift_penalty_dilating = 0.2;     // the same at a small drift, times the sine of the dilation angle
+constexpr double drift_penalty_knee = 0.001;       // the drift beyond which the second part softens
+constexpr double drift_penalty_exponent = 0.75;
+
+// The stress on the volume drift of element e, tension positive:
+//     K d [soft + dilating sin(psi) / (1 + |d|/knee)^exponent],   psi: the dilation angle of the flow rule.
+// The first part keeps weak rock from collapsing, and is soft, or a thin weak zone gets too strong. The second
+// keeps the load of strong rock that dilates, already at a small drift. The numbers were tuned on boxes of
+// known limit load and on such zones (doc/time-step.md, 2.2.3).
+// The law takes no stress: one that softens at the shear stress of the element makes strong rock vibrate.
+#pragma acc routine seq
+inline double volume_drift_stress(const Variables &var, int e)
+{
+    static_assert(drift_penalty_exponent == 0.75, "two square roots take the power");
+    const double drift = volume_drift(var, e);
+    const double root = std::sqrt(1 + std::fabs(drift) / drift_penalty_knee);
+    const double dilating = drift_penalty_dilating * var.mat->sin_dilation(e, (*var.plstrain)[e]) / (root * std::sqrt(root));
+    return var.mat->bulkm(e) * drift * (drift_penalty_soft + dilating);
+}
+
+void accumulate_drift_work(const Variables &var, double dt);
+
+struct DriftWork { double penalty, internal; };   // J; J/m in 2D
+DriftWork drift_work(const Variables &var);
 
 void NMD_stress(const Variables &var, tensor_t& stress, double_vec &dp_nd,
                 double_vec &etmp, double_vec *stressyy = nullptr);

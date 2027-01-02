@@ -158,7 +158,7 @@ static void declare_parameters(opt::Registry &cfg,
          "file of any other write; the marker properties may be edited before a restart.")
         ("sim.has_derived_fields", opt::value<bool>(&p.sim.has_derived_fields)->default_value(false),
          "Output the fields that sim.derived_fields lists? With no, a frame holds none of them, and "
-         "2vtk.py -u can add them later, except heat-flux, darcy-flux and reference-pressure.")
+         "2vtk.py -u can add them later, except heat-flux, darcy-flux, reference-pressure and volume-drift.")
         ("sim.derived_fields", opt::list()->default_value("[initial-position, invariants, tensor-components]"),
          "Fields calculated from the frame's other fields, to output with them when sim.has_derived_fields "
          "= yes: a list '[name, name, ...]', '[]' for none. The names take hyphens. The default is what "
@@ -178,6 +178,9 @@ static void declare_parameters(opt::Registry &cfg,
          "below the frame's surface as control.ref_pressure_option says, with the water of "
          "bc.has_water_loading: the background the initial stress starts from, at the frame's state. "
          "The overpressure is -(stress I) minus it, as the stress is tension positive.\n"
+         "volume-drift: \"volume drift\", the logarithm of the volume change of each element that the antilocking "
+         "correction hides from its stress, and \"volume drift stress\", the penalty on it in Pa, tension "
+         "positive. Requires control.has_moving_mesh.\n"
          "Where a frame holds averaged fields, these fields use the averaged stress and strain rate.\n"
          "The initial position and the components are HDF5 virtual datasets of a column of coord0 or of the "
          "tensor, which add no data to the frame.")
@@ -3341,7 +3344,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
             {"principal-stress", derived_principal_stress},
             {"heat-flux", derived_heat_flux},
             {"darcy-flux", derived_darcy_flux},
-            {"reference-pressure", derived_reference_pressure}};
+            {"reference-pressure", derived_reference_pressure},
+            {"volume-drift", derived_volume_drift}};
         p.sim.derived_fields = 0;
         for (const std::string& name : vm.tokens("sim.derived_fields")) {
             unsigned bit = 0;
@@ -3359,6 +3363,8 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
         if (! p.sim.has_derived_fields) p.sim.derived_fields = 0;
         if ((p.sim.derived_fields & derived_darcy_flux) && ! p.control.has_hydraulic_diffusion)
             die(EXIT_CONFIG_VALUE, "sim.derived_fields = darcy-flux requires has_hydraulic_diffusion=true.");
+        if ((p.sim.derived_fields & derived_volume_drift) && ! p.control.has_moving_mesh)
+            die(EXIT_CONFIG_VALUE, "sim.derived_fields = volume-drift requires has_moving_mesh=true.");
     }
 
     //

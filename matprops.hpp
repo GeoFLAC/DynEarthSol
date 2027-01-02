@@ -181,10 +181,18 @@ public:
     #pragma acc routine seq
     const DiffusionShape& conductivity_shape_at(int e) const;
 
+    // Inline for the loops over all elements: without pores that soften the frame it is a stored mean.
     #pragma acc routine seq
-    double bulkm(int e) const;
+    double bulkm(int e) const
+    {
+        return frames.empty() && !finite_density ? cache_props[e][MPC_BULKM] : porous_bulkm(e);
+    }
     #pragma acc routine seq
-    double shearm(int e) const;
+    double porous_bulkm(int e) const;
+    #pragma acc routine seq
+    double shearm(int e) const { return frames.empty() ? cache_props[e][MPC_SHEARM] : porous_shearm(e); }
+    #pragma acc routine seq
+    double porous_shearm(int e) const;
     #pragma acc routine seq
     double visc(int e) const;
 
@@ -272,6 +280,9 @@ public:
     double dilation_capacity(int e, double trial) const;
     #pragma acc routine seq
     bool has_dilation_limit() const { return !critical_state_porosity.empty(); }
+    // The sine of the flow rule's dilation angle at plastic strain pls; 0 for an angle below zero.
+    #pragma acc routine seq
+    double sin_dilation(int e, double pls) const { return rock_dilates ? dilating_sine(e, pls) : 0; }
 
     // Volume-weighted properties of the initially intact constituents.
     struct PoreFrame {
@@ -574,6 +585,7 @@ private:
     double_vec cohesion0, cohesion1;
     double_vec friction_angle0, friction_angle1;
     double_vec dilation_angle0, dilation_angle1, critical_state_porosity;
+    bool rock_dilates = false;   // a material yields with a dilation angle above zero
     double_vec duvaut_lions_time;
     // Change of cohesion and friction and dilation angles per unit plastic
     // strain on each material's weakening segment, built by the constructor.
@@ -618,6 +630,8 @@ private:
                    double terms[2]) const;
     #pragma acc routine seq
     AngleFactors angle_factors(int e, double phi, double psi) const;
+    #pragma acc routine seq
+    double dilating_sine(int e, double pls) const;
     // The angle factors of the piece at friction angle phi and dilation angle
     // psi; a piece with rate-and-state terms (rsf 1) adds them to tan(phi).
     #pragma acc routine seq

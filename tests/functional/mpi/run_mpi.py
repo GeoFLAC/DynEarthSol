@@ -694,7 +694,7 @@ def main():
 
     # Exercise optional kernels that the stock examples leave disabled.
     optional = [(name,ndims) for name in ("hydraulic","hydraulic-sources","pt-hydraulic","thermal-off",
-                                          "material-fractions")
+                                          "material-fractions","volume-drift")
                 for ndims in ((2,3) if args.serial3d else (2,))]
     for name,ndims in optional:
         if name=="material-fractions":
@@ -707,11 +707,20 @@ def main():
                              mattype_layer_depths=f"[{.45*float(cfg['mesh']['zlength'])}]")
             cfg["mat"].update(num_materials="2",rho0="[2700, 3300]",cohesion0="[4.4e7, 1e7]",
                               cohesion1="[4e6, 1e6]")
+        elif name=="volume-drift":
+            # The surface processes, the remeshes and the viscous rock move the reference volume.
+            cfg=configure(ndims,True,1000,steps=40,output_interval=10)
+            cfg["sim"].update(has_derived_fields="yes",derived_fields="[volume-drift]")
+            cfg["control"].update(surface_process_option="1",surface_diffusivity="1e-3")
+            # In weak rock that yields, the dilation angle and with it the penalty change.
+            cfg["mat"].update(rheology_type="elasto-visco-plastic",min_viscosity="1e18",max_viscosity="1e18",
+                              cohesion0="[1e5]",cohesion1="[1e5]",friction_angle0="[2]",friction_angle1="[2]",
+                              dilation_angle0="[30]",dilation_angle1="[10]")
         else:
             cfg=configure(ndims,False,1000,steps=8,output_interval=2)
         if name=="thermal-off":
             cfg["control"]["has_thermal_diffusion"]="no"
-        elif name!="material-fractions":
+        elif name not in ("material-fractions","volume-drift"):
             cfg["control"]["has_hydraulic_diffusion"]="yes"
             cfg["ic"]["porosity_by_mattype"]="[0.01]"
             cfg["mat"]["hydraulic_perm"]="[1e-20]"
@@ -754,10 +763,10 @@ def main():
             cfg["ic"].update(porosity_by_mattype="[0.3]", weakzone_option="0")
         label=f"optional-{name}-{ndims}d"
         reference,_=run(label+"-parent",cfg,executables["serial" if ndims==2 else "serial3d"])
-        if name=="material-fractions":
+        if name in ("material-fractions","volume-drift"):
             log=(reference/"run.log").read_text()
             if "Remeshing finished" not in log:
-                raise RuntimeError(f"{label}: no remesh created the fractions")
+                raise RuntimeError(f"{label}: no remesh")
         ranks_to_check = (2, 3, 4) if name == "pt-hydraulic" else (2,)
         for ranks in ranks_to_check:
             current,timing=run(f"{label}-mpi{ranks}",cfg,
@@ -765,6 +774,12 @@ def main():
             if name=="pt-hydraulic":
                 compare_physical_hdf5(reference,current,0)
             exact=all([compare(reference,current,frame,env) for frame in range(1,5)])
+            if name=="volume-drift":
+                # The frames do not hold the work of the penalty, only the log its share.
+                shares=[[line for line in (folder/"run.log").read_text().splitlines()
+                         if "Volume drift penalty" in line] for folder in (reference,current)]
+                if len(shares[0])!=4 or shares[0]!=shares[1]:
+                    raise RuntimeError(f"{label}: the work of the penalty differs: {shares}")
             results["checks"].append(dict(case=label,ranks=ranks,bit_exact=exact,timing=timing))
             print(f"{label}: ranks={ranks}: "
                   f"{'bit-exact' if exact else 'within rounding of the node sums'}",flush=True)

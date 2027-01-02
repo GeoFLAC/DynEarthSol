@@ -737,6 +737,9 @@ MatProps::MatProps(const Param& p, const Variables& var) :
         friction_slope[m] = (param_at(friction_angle1, m) - param_at(friction_angle0, m)) / span;
         dilation_slope[m] = (param_at(dilation_angle1, m) - param_at(dilation_angle0, m)) / span;
     }
+    if (rheol_type & rh_plastic)
+        for (int m = 0; m < nmat; ++m)
+            rock_dilates |= param_at(dilation_angle0, m) > 0 || param_at(dilation_angle1, m) > 0;
 
     // Hydraulic parameters
     porosity0 = p.ic.porosity;
@@ -1594,7 +1597,7 @@ MatProps::ElasticFrame MatProps::elastic_frame(int e, double x, double opened, b
     return {f.bulk,f.shear,slope,f.biot,phi};
 }
 
-double MatProps::bulkm(int e) const
+double MatProps::porous_bulkm(int e) const
 {
     if (mixed_frame(e)) {
         const auto &curve = mixtures[e].shear_curve;
@@ -1622,10 +1625,9 @@ double MatProps::bulkm(int e) const
 }
 
 
-double MatProps::shearm(int e) const
+double MatProps::porous_shearm(int e) const
 {
-    if (!frames.empty()) return drained_frame(e).shear;
-    return cache_props[e][MPC_SHEARM];
+    return drained_frame(e).shear;
 }
 
 const DiffusionShape& MatProps::permeability_shape_at(int e) const
@@ -2197,6 +2199,17 @@ double MatProps::dilation_capacity(int e, double trial) const
     if (gap <= 0) return 0;
     if (trial*slope <= gap || slope <= gap) return trial;
     return -portable::log1p(-gap/slope);
+}
+
+// sin(psi) of angle_factors() without the cost of the other factors. With rate-and-state friction the static
+// friction angle limits it here.
+double MatProps::dilating_sine(int e, double pls) const
+{
+    const Weakening w = weakening_means(e, pls);
+    if (w.dilation <= 0) return 0;
+    const double spsi = portable::sin(w.dilation * DEG2RAD);
+    if (critical_state_porosity.empty()) return spsi;
+    return std::min(portable::sin(w.friction * DEG2RAD), spsi * dilation_factor(e));
 }
 
 MatProps::AngleFactors MatProps::angle_factors(int e, double phi, double psi) const

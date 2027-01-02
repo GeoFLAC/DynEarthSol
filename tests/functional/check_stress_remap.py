@@ -13,9 +13,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from Dynearthsol import Dynearthsol, scan_frames
 from des_test_utils import (edit_checkpoint, lumped_volumes, read_config, region_budget, run_des,
-                            simplex_gradients, simplex_volumes)
+                            simplex_gradients, simplex_volumes, volume_drift, volume_drift_stress)
 
 RHO = 2600.
+BULK = 1e7   # of pt_remesh_restart.cfg
 GRAVITY = 10.
 DT = 4e-4
 CONTACT = -.43
@@ -117,11 +118,12 @@ def free_components(x, case):
     return free
 
 
-def stress_force(x, cells, volume, density, stress, gravity):
+def stress_force(x, cells, volume, density, stress, gravity, penalty=0.):
+    """The nodal force of the stored stress and the penalty on the volume drift."""
     dim = x.shape[1]
     tensor = np.zeros((len(cells), dim, dim))
     for d in range(dim):
-        tensor[:, d, d] = stress[:, d]
+        tensor[:, d, d] = stress[:, d] + penalty
     shear = ((0, 1),) if dim == 2 else ((0, 1), (0, 2), (1, 2))
     for d, (a, b) in enumerate(shear, start=dim):
         tensor[:, a, b] = tensor[:, b, a] = stress[:, d]
@@ -181,6 +183,13 @@ def state(model, row):
     names = ('coordinate', 'connectivity', 'density', 'stress', 'force', 'velocity',
              'plastic strain', 'plastic strain-rate')
     fields = [model.read_field(row['frame'], name) for name in names]
+    x, cells = fields[:2]
+    try:
+        reference = model.read_field(row['frame'], 'volume_ref').ravel()
+        # The penalty of update_force(), by the averages that a remesh renews before it takes its force target.
+        fields.append(volume_drift_stress(BULK, volume_drift(simplex_volumes(x, cells), reference, cells)))
+    except KeyError:   # a fixed mesh has none
+        fields.append(np.zeros(len(cells)))
     assert all(np.isfinite(field).all() for field in fields), (model.modelname, row)
     return fields
 
@@ -206,12 +215,12 @@ def geometry(x, cells):
 
 
 def measures(fields, samples=None, gravity=GRAVITY):
-    x, cells, density, stress, _, velocity, plastic, delta = fields
+    x, cells, density, stress, _, velocity, plastic, delta, penalty = fields
     volume = simplex_volumes(x, cells)
     mass = lumped_volumes(x, cells, density*volume)
     inside = interior_nodes(x)
     assert inside.any()
-    force = stress_force(x, cells, volume, density, stress, gravity)
+    force = stress_force(x, cells, volume, density, stress, gravity, penalty)
     cell_velocity = velocity[cells]
     speed_p1 = np.sum(cell_velocity**2, axis=(1, 2)) + np.sum(cell_velocity.sum(axis=1)**2, axis=1)
     speed_p1 /= cells.shape[1]*(cells.shape[1]+1)
@@ -362,8 +371,11 @@ def compare(exe, reference, folder, dim, case, resolution, steps):
                     # moment of its nodal forces: the force target's part along the patch's rigid
                     # motions stays unmatched, and the remap reports it as an RMS over the
                     # patches' free nodes. The printed value carries six significant digits.
+                    # A kept cell beside a patch also takes new nodal averages of the volume drift, which
+                    # changes the force by up to 4e-5 of its RMS in these cases.
                     reported = rigid_rms*np.sqrt(free_nodes)
-                    assert force_error*np.sqrt(len(target)) <= (1 + 1e-5)*reported + tolerance*np.sqrt(len(target)), \
+                    allowed = (tolerance + 5e-5*rms(target))*np.sqrt(len(target))
+                    assert force_error*np.sqrt(len(target)) <= (1 + 1e-5)*reported + allowed, \
                         (step, force_error*np.sqrt(len(target)), reported)
                     entry['reported_rigid_force_rms'] = rigid_rms
                 entry['nodes_outside_old_mesh'] = int(ambiguous.sum())
@@ -507,10 +519,10 @@ def check_rigid_platen(exe, reference, folder, dim):
     assert before['time'] == after['time']
 
     def nodal_load(row):
-        x, cells, density, stress = state(model, row)[:4]
+        x, cells, density, stress, *_, penalty = state(model, row)
         volume = simplex_volumes(x, cells)
         mass = lumped_volumes(x, cells, density * volume)
-        force = stress_force(x, cells, volume, density, stress, 0.)
+        force = stress_force(x, cells, volume, density, stress, 0., penalty)
         top = np.isclose(x[:, -1], x[:, -1].max(), atol=1e-11, rtol=0.)
         assert top.sum() > 1
         return x, cells, mass, force, top

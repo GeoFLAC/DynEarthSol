@@ -201,7 +201,8 @@ constexpr int slow_updates_interval = 10;
                                                                                                                                   "hydraulic coupling version") \
  F(pending_temperature,            state(STEP, "HydraulicStep::advance", FRAME, INTEGRAL), var.fixed_stress_buffer,               "pending temperature increment") \
  F(init_elem_size_n,               state(INIT|REMESH, CHKPT, LINEAR),                      ALWAYS,                                "init_elem_size_n") \
- F(refined_elem_size_n,            state(INIT|REMESH, CHKPT, LINEAR),                      ALWAYS,                                "refined_elem_size_n")
+ F(refined_elem_size_n,            state(INIT|REMESH, CHKPT, LINEAR),                      ALWAYS,                                "refined_elem_size_n") \
+ F(volume_growth_n,                derived("update_volume_growth", STEP, "update_volume_growth", REBUILT), var.volume_growth_n,        "")
 
 #define MPI_NODE_ARRAYS(F) \
  /* field          kind                               held when  datasets */ \
@@ -223,6 +224,9 @@ constexpr int slow_updates_interval = 10;
                                              "surface_processes, update_element_volumes", REBUILT), \
                                                                                                                      ALWAYS,                                     "") \
  F(volume_old,                       state(STEP, "surface_processes, update_element_volumes", CHKPT, NEAREST),       ALWAYS,                                     "volume_old") \
+ F(volume_ref,                       state(STEP, "surface_processes, relax_volume_drift", CHKPT, NEAREST),           var.volume_ref,                             "volume_ref") \
+ F(penalty_work,                     output(STEP, "accumulate_drift_work", NONE, RESET),                             var.volume_ref,                             "") \
+ F(internal_work,                    output(STEP, "accumulate_drift_work", NONE, RESET),                             var.volume_ref,                             "") \
  F(edvoldt,                          scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
  F(plstrain,                         state(STEP, "run_physical_step_pt, update_stress, surface_processes", FRAME, NEAREST), \
                                                                                                                      ALWAYS,                                     "plastic strain") \
@@ -376,6 +380,8 @@ constexpr int slow_updates_interval = 10;
  F(segment,                      state(INIT|REMESH, CHKPT, MESHED),                                   ALWAYS,                           "segment") \
  F(segflag,                      state(INIT|REMESH, CHKPT, MESHED),                                   ALWAYS,                           "segflag") \
  F(ref_pressure_e,               derived("update_ref_pressure_e", WRITE, REBUILT),                    ALWAYS,                           "") \
+ F(penalty_work_before,          output(REMESH, NONE, KEPT),                                          var.volume_ref,                   "") \
+ F(internal_work_before,         output(REMESH, NONE, KEPT),                                          var.volume_ref,                   "") \
  F(side_profile,                 state(REMESH|SURFACE, "main", CHKPT, KEPT),                          has_side_profiles(var),           "side_prof_sizes, side_prof_wall_shift, side_prof_top_rise, " \
                                                                                                                                         "side_prof_*") \
  F(well_pieces,                  state(INIT|REMESH, CHKPT, RELOCATED),                                !var.well_pieces.element.empty(), "well piece count, well piece wells, well piece elements, " \
@@ -536,7 +542,9 @@ constexpr int slow_updates_interval = 10;
  F("conductive heat flux",                            computed(FRAME),                           param.sim.derived_fields & derived_heat_flux,  "heat flux") \
  F("Darcy flux",                                      computed(FRAME),                           param.sim.derived_fields & derived_darcy_flux, "darcy flux") \
  F("reference pressure",                              computed(FRAME),                           param.sim.derived_fields & derived_reference_pressure, \
-                                                                                                                                                "reference pressure")
+                                                                                                                                                "reference pressure") \
+ F("volume drift",                                    computed(FRAME),                           (param.sim.derived_fields & derived_volume_drift) && var.volume_ref, \
+                                                                                                                                                "volume drift, volume drift stress")
 
 // The members of Variables and SurfaceInfo, but for the ones only some builds have.
 #define MEMBER_FIELDS(F) \
@@ -691,20 +699,28 @@ constexpr bool names_members(const FieldList& list)
  F(HydraulicStep::advance,     STEP,           var.fixed_stress_buffer && !has_surface_exchange(param)) \
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && \
                                                param.control.is_using_mixed_stress) \
+ F(update_volume_growth,       STEP,           var.volume_ref && !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(update_force,               STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(update_velocity,            STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(apply_platen_velocity,      STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && param.bc.vbc_z1 == 8) \
  F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(compute_dt,                 STEP,           param.control.fluid_mass_option == 1) \
+ F(update_volume_growth,       STEP,           var.volume_ref && (param.mat.rheol_type & MatProps::rh_viscous)) \
+ F(relax_volume_drift,         STEP,           var.volume_ref && (param.mat.rheol_type & MatProps::rh_viscous)) \
+ F(update_volume_growth,       STEP,           var.volume_ref) \
+ F(accumulate_drift_work,      STEP,           var.volume_ref && param.control.has_PT) \
+ F(accumulate_drift_work,      SLOW,           var.volume_ref && !param.control.has_PT) \
  F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
  F(compute_dt,                 SLOW,           !chooses_dt_every_step(param)) \
  F(compute_dt,                 EVENT,          sediment_limits_dt(param)) \
  F(Output::average_fields,     STEP,           param.sim.is_outputting_averaged_fields) \
  F(update_earthquake_tracking, STEP,           var.earthquake) \
+ F(update_volume_growth,       REMESH,         param.mesh.force_balanced_stress_remap) \
  F(center_stress_to_ref,       REMESH,         true) \
  F(spr_elem_to_node,           REMESH,         (param.mat.rheol_type & MatProps::rh_viscous) && !param.mesh.force_balanced_stress_remap) \
  F(restore_side_fields,        REMESH,         param.mesh.remeshing_option == 13) \
  F(compute_dt,                 REMESH,         true) \
+ F(update_volume_growth,       REMESH,         true) \
  F(update_strain_rate,         REMESH,         writes_after_remesh(param)) \
  F(update_viscosity,           REMESH,         writes_after_remesh(param) && (param.mat.rheol_type & MatProps::rh_viscous)) \
  F(update_force,               REMESH,         writes_after_remesh(param) && !param.mesh.force_balanced_stress_remap)
@@ -721,6 +737,8 @@ constexpr bool names_members(const FieldList& list)
 /* input                    derived              when */ \
  F(coord,                  "volume",            true) \
  F(volume,                 MASS_FIELDS,         true) \
+ F(volume,                 "volume_growth_n",   var.volume_ref) \
+ F(volume_ref,             "volume_growth_n",   var.volume_ref) \
  F(mat,                    MASS_FIELDS,         true) \
  F(elemmarkers,            "mat, " MASS_FIELDS, !var.material_fractions) \
  F(material_fractions,     "mat, " MASS_FIELDS, var.material_fractions) \

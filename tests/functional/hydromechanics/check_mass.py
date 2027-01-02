@@ -3416,7 +3416,7 @@ def surface_checks(exe, out, timeout=600):
         folder = out/('layered' if layered else 'deposit' if sediment == 0 else 'intact' if initial == 0 else method)
         folder.mkdir()
         cfg = cell_tests.moving_surface_configuration(method, 0)
-        cfg['sim'].update(max_steps='4', output_step_interval='1')
+        cfg['sim'].update(max_steps='4', output_step_interval='1', has_derived_fields='yes', derived_fields='[volume-drift]')
         cfg['mesh'].update(resolution='.5', smallest_size='.5', largest_size='.5',
                            conservative_material_remap='true')
         cfg['control'].update(fluid_mass_option='1', porosity_evolution_option='2',
@@ -3484,6 +3484,7 @@ def surface_checks(exe, out, timeout=600):
             volumes = after
             np.testing.assert_allclose(get('pore pressure'), 0, atol=1e-6)
             np.testing.assert_allclose(get('stress'), 0, atol=1e-6)
+            np.testing.assert_allclose(get('volume drift'), 0, atol=1e-13)
             for field in ('porosity', 'structural porosity'):
                 np.testing.assert_allclose(get(field), phi, rtol=0, atol=2e-14)
             np.testing.assert_allclose(get('solid mass'), solid, rtol=2e-13)
