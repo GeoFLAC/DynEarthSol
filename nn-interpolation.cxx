@@ -16,6 +16,41 @@
 #include "remesh-scratch.hpp"
 
 
+// The dominant material of each old element, and the centre and the normal of those whose material
+// has a plane of weakness (RemeshScratch::weak_plane_donor_center), before the normals are replaced.
+static void keep_weak_plane_donors(const Variables& var, const array_t& old_coord,
+                                   const conn_t& old_connectivity, RemeshScratch& rs)
+{
+    const array_t& old_normal = *var.weak_plane_normal;
+    const int old_nelem = static_cast<int>(old_normal.size());
+    const int nmat = static_cast<int>(rs.has_weak_plane.size());
+    int_vec& old_material = rs.weak_plane_old_material;
+    old_material.resize(old_nelem);
+    int_vec count(nmat, 0);
+    for (int k = 0; k < old_nelem; ++k) ++count[old_material[k] = dominant_material(var, k)];
+    rs.weak_plane_donor_center.clear();
+    rs.weak_plane_donor_normal.clear();
+    rs.weak_plane_donor_center.resize(nmat);
+    rs.weak_plane_donor_normal.resize(nmat);
+    int_vec next(nmat, 0);
+    for (int mt = 0; mt < nmat; ++mt) {
+        if (!rs.has_weak_plane[mt] || !count[mt]) continue;
+        rs.weak_plane_donor_center[mt] = std::make_unique<array_t>(count[mt]);
+        rs.weak_plane_donor_normal[mt] = std::make_unique<array_t>(count[mt]);
+    }
+    for (int k = 0; k < old_nelem; ++k) {
+        const int mt = old_material[k];
+        if (!rs.weak_plane_donor_center[mt]) continue;
+        const int i = next[mt]++;
+        for (int d = 0; d < NDIMS; ++d) {
+            double center = 0;
+            for (int j = 0; j < NODES_PER_ELEM; ++j) center += old_coord[old_connectivity[k][j]][d];
+            (*rs.weak_plane_donor_center[mt])[i][d] = center / NODES_PER_ELEM;
+            (*rs.weak_plane_donor_normal[mt])[i][d] = old_normal[k][d];
+        }
+    }
+}
+
 namespace {
 
     // The first of the k elements nearest to each query that holds it, or -1. Returns how many
@@ -575,6 +610,22 @@ namespace {
             double_vec *new_delta_pls = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.delta_plstrain, *new_delta_pls, e);
 
+            // The plane's share of plstrain, remapped as plstrain is, so that it stays at most
+            // plstrain: here, or in the overlap pass of conservative_plstrain_remap.
+            if (var.weak_plane_plstrain) {
+                double_vec *mapped = new double_vec(e);
+                if (rs.conservative_plstrain_remap) {
+                    rs.old_weak_plane_plstrain.reset(var.weak_plane_plstrain);
+                } else {
+                    inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.weak_plane_plstrain, *mapped, e);
+                    boundary_field(is_changed, idx_changed, empty_vec, 0.0, *mapped, e);
+                    #pragma acc wait
+                    delete var.weak_plane_plstrain;
+                }
+                var.weak_plane_plstrain = mapped;
+                mark_carried(var, {FIELD(weak_plane_plstrain)});
+            }
+
             tensor_t *new_strain = new tensor_t(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.strain, *new_strain, e);
 
@@ -586,6 +637,45 @@ namespace {
             boundary_field(is_changed, idx_changed, empty_vec, 0.0, *new_strain, e);
 
             #pragma acc wait
+
+            // A plane of weakness has no sign: n and -n are one plane. Carry n n, which has none,
+            // for each material with a plane apart, over the old elements of that dominant
+            // material only, and their weight. finish_weak_plane_normal takes the new normal.
+            if (var.weak_plane_normal) {
+                const array_t& old_normal = *var.weak_plane_normal;
+                const int old_nelem = static_cast<int>(old_normal.size());
+                const int nmat = static_cast<int>(rs.has_weak_plane.size());
+                rs.weak_plane_orientation.clear();
+                rs.weak_plane_orientation.resize(nmat);
+                rs.weak_plane_weight.assign(nmat, double_vec());
+                const int_vec& old_material = rs.weak_plane_old_material;   // keep_weak_plane_donors()
+                for (int mt = 0; mt < nmat; ++mt) {
+                    if (!rs.has_weak_plane[mt]) continue;
+                    tensor_t orientation(old_nelem, 0);
+                    double_vec weight(old_nelem);
+                    for (int k = 0; k < old_nelem; ++k) {
+                        if (old_material[k] != mt) continue;   // orientation and weight stay 0
+                        const auto n = old_normal[k];
+#ifdef THREED
+                        const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[2]*n[2], n[0]*n[1], n[0]*n[2], n[1]*n[2]};
+#else
+                        const double m[NSTR] = {n[0]*n[0], n[1]*n[1], n[0]*n[1]};
+#endif
+                        for (int c = 0; c < NSTR; ++c) orientation[k][c] = m[c];
+                        weight[k] = 1;
+                    }
+                    rs.weak_plane_orientation[mt] = std::make_unique<tensor_t>(e);
+                    rs.weak_plane_weight[mt].resize(e);
+                    inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, orientation,
+                                 *rs.weak_plane_orientation[mt], e);
+                    inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, weight,
+                                 rs.weak_plane_weight[mt], e);
+                    #pragma acc wait
+                }
+                delete var.weak_plane_normal;
+                var.weak_plane_normal = new array_t(e);
+                mark_carried(var, {FIELD(weak_plane_normal)});
+            }
 
             double_vec *new_radiogenic_source = new double_vec(e);
             inject_field(idx, is_changed, idx_changed, elems_vec, ratios_vec, *var.radiogenic_source, *new_radiogenic_source, e);
@@ -810,6 +900,8 @@ void nearest_neighbor_interpolation(Variables &var,
             var.shear_heating_rate = power;
             mark_carried(var, {FIELD(shear_heating_rate)});
         }
+        if (!is_surface && var.weak_plane_normal)
+            keep_weak_plane_donors(var, old_coord, old_connectivity, rs);
         nn_interpolate_elem_fields(var, rs, idx, is_changed, idx_changed, elems_vec, ratios_vec, empty_vec, is_surface);
     }
 

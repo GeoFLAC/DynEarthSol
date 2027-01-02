@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 
+#include "3x3-C/dsyevh3.h"
 #include "constants.hpp"
 #include "parameters.hpp"
 #include "bc.hpp"
@@ -14,6 +15,7 @@
 #include "hydraulics.hpp"
 #include "utils.hpp"
 #include "point_sources.hpp"
+#include "remesh-scratch.hpp"
 
 // Nodal point-source fields, sized to the current mesh.
 static void allocate_source_fields(const Param &param, Variables &var)
@@ -123,6 +125,10 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.radiogenic_source = new double_vec(e, 0);
         var.dyn_fric_coeff = new double_vec(e);
         var.state_variable = new double_vec(e);
+        if (!param.mat.has_weak_plane.empty()) {
+            var.weak_plane_normal = new array_t(e);
+            var.weak_plane_plstrain = new double_vec(e, 0);
+        }
 
     }
 
@@ -1361,5 +1367,126 @@ void rotate_stress(const Variables &var, tensor_t &stress, tensor_t &strain,
         jaumann_rate_2d(strain[e], dt, w2);
 
 #endif
+    }
+}
+
+
+// The normal of a plane of weakness of material mt as the input sets it, mat.ti_axis; in 2D
+// (x, z) of the axis, as a unit vector.
+template <class Row>
+static void input_weak_plane_normal(const Param& param, int mt, Row n)
+{
+    const auto& axis = param.mat.ti_axes[mt];
+#ifdef THREED
+    for (int d = 0; d < NDIMS; ++d) n[d] = axis[d];
+#else
+    const double norm = portable::hypot(axis[0], axis[2]);
+    n[0] = axis[0] / norm;
+    n[1] = axis[2] / norm;
+#endif
+}
+
+// The normal of each element's plane of weakness along mat.ti_axis of its dominant material.
+void init_weak_plane_normal(const Param& param, Variables& var)
+{
+    MARK_CALL(var);
+    for (int e = 0; e < var.nelem; ++e)
+        input_weak_plane_normal(param, dominant_material(var, e), (*var.weak_plane_normal)[e]);
+}
+
+// After a remesh: the normal of each new element is the main axis of the orientation n n carried
+// from the old elements of its own dominant material (nn_interpolate_elem_fields). An element
+// that no old element of its material overlaps, at the edge of a layer or where the material has
+// just become dominant, takes the normal of the nearest old element of that material, and
+// mat.ti_axis only if the old mesh had none.
+void finish_weak_plane_normal(const Param& param, Variables& var, const RemeshScratch& rs)
+{
+    // The remap of the material fractions can still be on the device.
+    #pragma acc wait
+    const int nmat = static_cast<int>(rs.has_weak_plane.size());
+    int_vec material(var.nelem);
+    std::vector<char> nearest(var.nelem, 0), needs_tree(nmat, 0);
+    for (int e = 0; e < var.nelem; ++e) {
+        const int mt = material[e] = dominant_material(var, e);
+        if (rs.has_weak_plane[mt] && rs.weak_plane_weight[mt][e] <= 0 && rs.weak_plane_donor_center[mt])
+            nearest[e] = needs_tree[mt] = 1;
+    }
+    std::vector<std::unique_ptr<PointCloud>> clouds(nmat);
+    std::vector<std::unique_ptr<NANOKDTree>> trees(nmat);
+    for (int mt = 0; mt < nmat; ++mt) {
+        if (!needs_tree[mt]) continue;
+        clouds[mt] = std::make_unique<PointCloud>(*rs.weak_plane_donor_center[mt]);
+        trees[mt] = std::make_unique<NANOKDTree>(NDIMS, *clouds[mt]);
+    }
+    #pragma omp parallel for default(none) shared(param, var, rs, material, nearest, trees)
+    for (int e = 0; e < var.nelem; ++e) {
+        const int mt = material[e];
+        auto n = (*var.weak_plane_normal)[e];
+        if (nearest[e]) {
+            double center[NDIMS] = {};
+            for (int j = 0; j < NODES_PER_ELEM; ++j)
+                for (int d = 0; d < NDIMS; ++d) center[d] += (*var.coord)[(*var.connectivity)[e][j]][d] / NODES_PER_ELEM;
+            NANOKDTree::IndexType donor;
+            double distance2;
+            trees[mt]->knnSearch(center, 1, &donor, &distance2);
+            for (int d = 0; d < NDIMS; ++d) n[d] = (*rs.weak_plane_donor_normal[mt])[donor][d];
+            continue;
+        }
+        if (!rs.has_weak_plane[mt] || rs.weak_plane_weight[mt][e] <= 0) {
+            input_weak_plane_normal(param, mt, n);
+            continue;
+        }
+        const auto m = (*rs.weak_plane_orientation[mt])[e];
+#ifdef THREED
+        double a[3][3] = {{m[0], m[3], m[4]}, {m[3], m[1], m[5]}, {m[4], m[5], m[2]}}, q[3][3], w[3];
+        dsyevh3(a, q, w);
+        const int major = w[0] >= w[1] ? (w[0] >= w[2] ? 0 : 2) : (w[1] >= w[2] ? 1 : 2);
+        for (int d = 0; d < 3; ++d) n[d] = q[d][major];
+#else
+        const double angle = 0.5 * portable::atan2(2 * m[2], m[0] - m[1]);
+        n[0] = portable::cos(angle);
+        n[1] = portable::sin(angle);
+#endif
+    }
+}
+
+// The plane of weakness turns with the rock as a material plane does: its normal follows
+// n = F^-T N / |F^-T N|, so over a step n <- n - dt L^T n, normalized, with the velocity
+// gradient L_ij = dv_i/dx_j of the element. Spin rotates the plane; stretching turns it
+// toward the plane of flattening, as a cleavage does.
+void update_weak_plane_normal(const Variables& var, double dt)
+{
+    MARK_CALL(var);
+#ifdef USEMPI
+    if (var.mpi && var.mpi->dispatch(MpiOp::WeakPlaneNormal, var, dt)) return;
+#endif
+    // A rank turns the planes of the elements it owns, as rotate_stress() rotates their stress.
+    const int mpi_ee = mpi_element_end(var);
+#ifndef ACC
+    #pragma omp parallel for default(none) shared(var) firstprivate(dt, mpi_ee)
+#endif
+    #pragma acc parallel loop if(des_acc_offload_enabled()) gang vector firstprivate(dt, mpi_ee) async
+    for (int e = 0; e < mpi_ee; ++e) {
+        double shpd[NDIMS][NODES_PER_ELEM];
+#ifdef THREED
+        get_local_shape_fn(var, e, shpd[0], shpd[1], shpd[2]);
+#else
+        get_local_shape_fn(var, e, shpd[0], shpd[1]);
+#endif
+        ConstArrayIndirectAccessor v = var.vel->view_const((*var.connectivity)[e]);
+        double gradient[NDIMS][NDIMS] = {};        // gradient[i][j] = dv_i/dx_j
+        for (int k = 0; k < NODES_PER_ELEM; ++k)
+            for (int i = 0; i < NDIMS; ++i)
+                for (int j = 0; j < NDIMS; ++j)
+                    gradient[i][j] += v[k][i] * shpd[j][k];
+        auto n = (*var.weak_plane_normal)[e];
+        double turned[NDIMS], norm2 = 0;
+        for (int j = 0; j < NDIMS; ++j) {
+            turned[j] = n[j];
+            for (int i = 0; i < NDIMS; ++i) turned[j] -= dt * gradient[i][j] * n[i];
+            norm2 += turned[j] * turned[j];
+        }
+        const double norm = std::sqrt(norm2);
+        for (int j = 0; j < NDIMS; ++j) n[j] = turned[j] / norm;
     }
 }

@@ -2282,6 +2282,7 @@ static inline void correct_bottom_rock(const Variables& var, int i, int e, doubl
 
     const double kept = rdv > 1. ? 1. / rdv : 1.;   // share of the volume
     plstrain[e] *= kept;
+    if (var.weak_plane_plstrain) (*var.weak_plane_plstrain)[e] *= kept;
     (*var.plstrain_remesh)[e] *= kept;   // the remesh reads the growth since then
     for (int j = 0; j < NSTR; ++j) {
         const double before = strain[e][j];
@@ -2356,6 +2357,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
         (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
+        if (var.weak_plane_plstrain) (*var.weak_plane_plstrain)[e] /= rdv;
         if (var.plastic_pore_content) {
             (*var.plastic_pore_content)[e] /= rdv;
             (*var.pending_plastic_pore_content)[e] /= rdv;

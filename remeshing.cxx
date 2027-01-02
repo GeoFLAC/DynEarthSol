@@ -4297,8 +4297,10 @@ void restore_inflow_profiles(const Param &param, Variables &var, const SideInflo
             const bool in_band = lower ? (cw <= old_in + tol) : (cw >= old_in - tol);
             if (!in_band) continue;
             // Overlap transfer already assigns zero strain to the incoming part of the cell.
-            if (!param.mesh.conservative_plstrain_remap)
+            if (!param.mesh.conservative_plstrain_remap) {
                 (*var.plstrain)[e] = 0.;
+                if (var.weak_plane_plstrain) (*var.weak_plane_plstrain)[e] = 0.;
+            }
             (*var.delta_plstrain)[e] = 0.;
             if (averages) averages->plastic_strain_rate[e] = 0.;
             for (int d = 0; d < NSTR; ++d)
@@ -7047,6 +7049,7 @@ void rebuild_mesh_topology(const Param &param, Variables &var, RemeshScratch &rs
 void interpolate_mesh_fields(const Param &param, Variables &var, RemeshScratch &rs, const OldMesh &old, double_vec &old_surface_area)
 {
     Barycentric_transformation bary(old.coord, old.connectivity, *var.volume);
+    if (var.weak_plane_normal) rs.has_weak_plane = param.mat.has_weak_plane;
 
     // interpolating fields defined on elements
     nearest_neighbor_interpolation(var, bary, old.coord, old.connectivity, rs);
@@ -7195,6 +7198,9 @@ void transfer_cell_integrals(const Param &param, Variables &var, RemeshScratch &
                     bulk, fluid_remap, pores);
             if (rs.old_plstrain)
                 (*var.plstrain)[e] = project_cell_average(overlaps, *rs.old_plstrain, covered, uncovered, 0);
+            if (rs.old_weak_plane_plstrain)
+                (*var.weak_plane_plstrain)[e] = project_cell_average(overlaps, *rs.old_weak_plane_plstrain,
+                                                                     covered, uncovered, 0);
             if (!donor.radiogenic_power.empty())
                 project_radiogenic_power(param, var, e, donor, target, overlaps, covered, uncovered,
                                          side_plane, bottom_plane);
@@ -7235,7 +7241,16 @@ void transfer_to_new_mesh(const Param &param, Variables &var, RemeshScratch &rs,
     transfer_markers_and_inflow(param, var, rs, old, side_inflow);
     prepare_cell_targets(param, var, donor, target);
     transfer_cell_integrals(param, var, rs, fluid_remap, old, donor, target);
+    if (var.weak_plane_normal) {
+        finish_weak_plane_normal(param, var, rs);
+        rs.weak_plane_orientation.clear();
+        rs.weak_plane_weight.clear();
+        rs.weak_plane_donor_center.clear();
+        rs.weak_plane_donor_normal.clear();
+        int_vec().swap(rs.weak_plane_old_material);
+    }
     rs.old_plstrain.reset();
+    rs.old_weak_plane_plstrain.reset();
     rs.old_centered_stress.reset();
     rs.old_centered_stressyy.reset();
 }

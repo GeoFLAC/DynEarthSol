@@ -17,6 +17,19 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- A plane of weakness for slate, shale and other foliated rock
+  (`mat.weak_plane_mattypes`): besides the Mohr-Coulomb strength of the rock,
+  the plane normal to `mat.ti_axis` slips and opens at its own cohesion,
+  friction angle and tensile strength; the cohesion and friction soften with
+  the plastic strain, the tensile strength only where the apex of the shear
+  surface falls below it (Jaeger, 1960). The plane turns with the rock, and
+  frames hold its normal as `weak plane normal` and its share of the plastic
+  strain as `weak plane plastic strain`. Pore pressure acts on its
+  effective normal stress. It runs on the CPU and the GPU, with or without
+  MPI. `doc/weak-plane.md` describes it,
+  `examples/slate-cleavage.cfg` is an example, and
+  `tests/functional/check_weak_plane.py` checks its strength against Jaeger's
+  curve.
 - `compare.py --all` and `make cmp FRAME=--all` in `benchmarks-cores/` compare
   every number of every output file of two runs, and any difference is a
   failure. `doc/cpu-gpu-comparison.md` shows how to compare a CPU and a GPU

@@ -41,6 +41,7 @@ struct RemeshScratch {
     // Keep the old field through NN interpolation when the overlap pass supplies plastic strain.
     bool conservative_plstrain_remap = false;
     std::unique_ptr<double_vec> old_plstrain;
+    std::unique_ptr<double_vec> old_weak_plane_plstrain;   // with old_plstrain, the plane's share
     bool force_balanced_stress_remap = false;
     std::unique_ptr<tensor_t> old_centered_stress;
     std::unique_ptr<double_vec> old_centered_stressyy;
@@ -62,6 +63,19 @@ struct RemeshScratch {
     std::vector<char> node_outside;
 
     SplitParents split_parent;
+
+    // Per material with a plane of weakness (has_weak_plane, else empty): per NEW element, the
+    // orientation n n of the old elements of that dominant material, weighted as the other
+    // fields are, and the weight of those old elements. Filled by nearest_neighbor_interpolation,
+    // read by finish_weak_plane_normal once the new elements have their materials.
+    std::vector<char> has_weak_plane;
+    std::vector<std::unique_ptr<tensor_t>> weak_plane_orientation;
+    std::vector<double_vec> weak_plane_weight;
+    // The dominant material of each old element, and per material with a plane the centre and
+    // the normal of each old element of that material, for a new element that none of them
+    // overlaps. remesh() frees all of these once finish_weak_plane_normal() has run.
+    int_vec weak_plane_old_material;
+    std::vector<std::unique_ptr<array_t>> weak_plane_donor_center, weak_plane_donor_normal;
 };
 
 #endif

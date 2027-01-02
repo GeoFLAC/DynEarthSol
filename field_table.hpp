@@ -228,6 +228,7 @@ constexpr int slow_updates_interval = 10;
                                                                                                                      ALWAYS,                                     "plastic strain") \
  F(delta_plstrain,                   output(STEP, "run_physical_step_pt, update_stress", CHKPT, NEAREST),            ALWAYS,                                     "plastic strain increment") \
  F(plstrain_remesh,                  state(INIT|REMESH|SURFACE, "surface_processes", CHKPT, REBUILT),                ALWAYS,                                     "plstrain_remesh") \
+ F(weak_plane_plstrain,              state(STEP, "update_stress, surface_processes", FRAME, NEAREST),                var.weak_plane_plstrain,                    "weak plane plastic strain") \
  F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \
@@ -270,7 +271,9 @@ constexpr int slow_updates_interval = 10;
  F(strain_rate,      state(STEP, "run_physical_step_pt, update_strain_rate, update_stress, surface_processes", FRAME, REBUILT), \
                                                         ALWAYS,               "strain-rate") \
  F(slip_eigenstrain, state(STEP, "prepare_prescribed_slip", CHKPT, RESET), \
-                                                        var.slip_eigenstrain, "prescribed slip eigenstrain")
+                                                        var.slip_eigenstrain, "prescribed slip eigenstrain") \
+ F(weak_plane_normal, state(STEP, "update_weak_plane_normal", FRAME, NEAREST), \
+                                                        var.weak_plane_normal, "weak plane normal")
 
 // Copied at partitioning; kernels leave these tables unchanged, and root sends the rows
 // again when its phase changes or surface deposition change them.
@@ -648,6 +651,7 @@ constexpr bool names_members(const FieldList& list)
  F(initial_stress_state,       INIT,           true) \
  F(initial_hydrostatic_state,  INIT,           param.control.has_hydraulic_diffusion) \
  F(initial_weak_zone,          INIT,           true) \
+ F(init_weak_plane_normal,     INIT,           var.weak_plane_normal) \
  F(initial_friction_coeff,     INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
  F(initial_state_variable,     INIT,           param.mat.rheol_type & MatProps::rh_rsf) \
  F(update_viscosity,           INIT,           true) \
@@ -697,6 +701,7 @@ constexpr bool names_members(const FieldList& list)
  F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(compute_dt,                 STEP,           param.control.fluid_mass_option == 1) \
  F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
+ F(update_weak_plane_normal,   STEP,           var.weak_plane_normal) \
  F(compute_dt,                 SLOW,           !chooses_dt_every_step(param)) \
  F(compute_dt,                 EVENT,          sediment_limits_dt(param)) \
  F(Output::average_fields,     STEP,           param.sim.is_outputting_averaged_fields) \

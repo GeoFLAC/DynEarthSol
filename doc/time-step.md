@@ -321,6 +321,18 @@ With evolving porosity, compaction and dilation follow the pore volume, and dila
 the critical state. A return that finds no admissible stress stops the run with a message,
 rather than accepting a stress outside the yield surface.
 
+A material of `mat.weak_plane_mattypes` also has a plane of weakness (Jaeger, 1960), with the
+element's unit normal $\mathbf n$. After the return of the rock, elasto-plastic or
+elasto-visco-plastic, the traction on the plane, normal stress $\sigma_n$ and shear stress
+$\tau$, must meet $\tau + \sigma_n \tan\phi_w \le c_w$ and $\sigma_n \le T_w$. Where it does
+not, slip $\gamma$ along the shear traction, dilating by $\gamma\tan\psi_w$, or an opening along
+$\mathbf n$ returns the stress to the plane's surface with the isotropic elastic moduli. The plane
+opens alone where $\tau \le c_w - T_w\tan\phi_w$, the shear stress of the corner at
+$\sigma_n = T_w$, and above it slips, or slips and opens to the corner (`weak_plane_return()` in
+`weak_plane.hpp`). With hydraulic diffusion, $\sigma_n$ is the effective normal stress, shifted
+by the same pore pressure as the rock's strength. The slip adds to the plastic strain, and its
+plastic volume to the pore fluid. See `doc/weak-plane.md`.
+
 ### 2.3.3 Elasto-visco-plasticity
 
 For the elasto-visco-plastic rheologies, both the Maxwell stress $\boldsymbol\sigma_{\rm ve}$
@@ -369,6 +381,16 @@ Only the remainder of the strain increment loads the stress.
 For rheologies with an elastic part, the Jaumann rotation (C13-33)–(C13-35) is applied after
 the mesh update of section 2.4, to both stress and strain, with the time step of the step just taken (`rotate_stress()`). It
 uses the spin of the current velocity.
+
+The normal of a plane of weakness then turns with the rock as the normal of a material plane,
+$\mathbf n \propto \mathbf F^{-\mathsf T}\mathbf N$: over the step,
+$\mathbf n \leftarrow (\mathbf n - \Delta t\,\mathbf L^{\mathsf T}\mathbf n)/|\cdot|$ with the
+velocity gradient $L_{ij} = \partial u_i/\partial x_j$ of the element
+(`update_weak_plane_normal()`). A remesh carries the sign-free $\mathbf n\mathbf n$ from the
+old elements of the same dominant material only and takes its main eigenvector; a new element
+that no old element of its material overlaps takes the normal of the nearest one, and
+`mat.ti_axis` only if the old mesh had none (`finish_weak_plane_normal()`, after the markers and
+material fractions reach the new mesh).
 
 ## 2.4 Velocity and displacement update
 
