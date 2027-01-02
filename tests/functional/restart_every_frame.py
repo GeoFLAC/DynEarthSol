@@ -61,8 +61,6 @@ SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support re
 
 def run(executable, cfg, output, name, timeout, **sim):
     cfg['sim'].update(modelname=name, **sim)
-    if cfg.has_section('monitor'):
-        cfg['monitor']['output_prefix'] = name + '_monitor'
     return run_des(executable, output, name, cfg, timeout, check=False).returncode
 
 
@@ -99,7 +97,7 @@ def averaged_values(output, name, frame):
 
 
 def monitor_files(output, name):
-    return sorted(output.glob(name + '_monitor_*.csv'))
+    return sorted(output.glob(name + '.monitor_point_*.csv'))
 
 
 def step_of(output, name, frame):
@@ -497,7 +495,7 @@ def main():
         name = f'from{frame}'
         if monitored:
             for path in monitor_files(output, 'fresh'):
-                shutil.copyfile(path, output / path.name.replace('fresh_', name + '_', 1))
+                shutil.copyfile(path, output / path.name.replace('fresh.', name + '.', 1))
         own = read_config(strict=False)   # run() updates its config: one for each restart
         own.read_dict(cfg)
         return name, run(executable, own, output, name, args.timeout, is_restarting='yes',
@@ -515,7 +513,7 @@ def main():
             result[f'{name}.{frame}'] = ['averaged fields']
         if monitored:
             for path in monitor_files(output, 'fresh'):
-                if path.read_bytes() != (output / path.name.replace('fresh_', name + '_', 1)).read_bytes():
+                if path.read_bytes() != (output / path.name.replace('fresh.', name + '.', 1)).read_bytes():
                     result[f'{name}.{path.name}'] = ['monitor CSV']
     if args.restarts_only:
         (output / 'comparison.json').write_text(json.dumps(result, indent=2) + '\n')

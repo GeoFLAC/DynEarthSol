@@ -65,7 +65,8 @@ The manifest uses the cfg format, with these sections in this order:
 The record is written when the real run starts: after the input is checked and the mesh and the
 initial fields are built (or the restart frame is read), and before the adjustment and the first
 frame. A run that fails before that point, or a GPU build that finds no device, writes no file: the
-message on stderr and the exit code are its record.
+message on stderr and the exit code are its record. `--validate` and `--dry-run` stop before the real
+run, so they write no `.manifest` and leave that of an earlier run as it is.
 
 * A fresh run starts the file over.
 * A restart appends its record, after a `# ---- restart: another record follows ----` line.
@@ -281,7 +282,7 @@ Three text datasets of `/provenance` hold what made the frame:
 
 | Dataset | What it holds |
 |---|---|
-| `cfg` | the input file of the run, byte for byte, comments included; for a restart leg, the merged cfg (below) |
+| `cfg` | the input file of the run, byte for byte, comments included; with [keys from the command line](#keys-from-the-command-line), the file with these keys replaced; for a restart leg, the merged cfg (below) |
 | `defaults` | the default of every key of the executable, one `section.key = value` line each, sorted; a key without a default is its name alone |
 | `build` | the executable's `build.snapshot` block |
 
@@ -326,6 +327,22 @@ Warning: control.key_a takes this build's default 1e-10; result:12 ran with 1e-1
   prints no block.
 * `defaults` holds the declared defaults only. A default that DES resolves from other keys at
   start (`mat.porosity`, `mat.biot_coeff`, ...) is not compared.
+
+### Keys from the command line
+
+`dynearthsol2d run.cfg --sim.max_steps=5` runs as if the file held that value. The stored cfg has it
+too, with the value of the file in the comment, so that `utils/recreate_cfg.py` repeats the run:
+
+```ini
+max_steps = 5   # command line; was 1000
+```
+
+* A key that the file does not set gets a line at the end of its section.
+* The command line wins over the file, the file over a cfg that a restart inherits, and that over the
+  defaults.
+* `--output-dir=dir` is stored as the `sim.modelname` that it gives:
+  `modelname = dir/result   # command line; was result`.
+* The shell must not split or change a value: `'--mat.rho0=[3000, 3300]'`. A value cannot hold a `#`.
 
 ### A restart from the stored cfg
 

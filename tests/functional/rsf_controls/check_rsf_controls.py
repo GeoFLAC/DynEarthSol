@@ -126,7 +126,7 @@ def run_cfg(
 
 
 def monitor_rows(run_dir: Path) -> list[list[dict[str, str]]]:
-    paths = sorted(run_dir.glob("monitor_point_*.csv"))
+    paths = sorted(run_dir.glob("*.monitor_point_*.csv"))
     if len(paths) != 2:
         raise AssertionError(f"Expected two monitor files in {run_dir}, found {len(paths)}")
     output = []

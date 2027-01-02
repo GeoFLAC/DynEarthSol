@@ -14,29 +14,6 @@ from typing import Iterable, List
 sys.dont_write_bytecode = True
 
 
-def parse_modelname(cfg_path: Path) -> str:
-    for raw in cfg_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        if key.strip() == "modelname":
-            return val.strip()
-    return ""
-
-
-def ensure_output_dir(cfg_path: Path) -> None:
-    modelname = parse_modelname(cfg_path)
-    if not modelname or "/" not in modelname:
-        return
-    out_dir = modelname.rsplit("/", 1)[0]
-    target = cfg_path.parent / out_dir
-    target.mkdir(parents=True, exist_ok=True)
-    print(f"[prep] output dir: {target}")
-
-
 def candidate_executables(script_dir: Path) -> Iterable[Path]:
     repo_root = script_dir.parent.parent
     yield repo_root / "dynearthsol2d"
@@ -111,7 +88,6 @@ def main() -> None:
         print("==========================================")
         print(f"[run] {idx}/{len(cfgs)} : {cfg.name}")
         print("==========================================")
-        ensure_output_dir(cfg)
         subprocess.run([str(exe), str(cfg)], cwd=script_dir, check=True)
 
     print("[done] all CFG runs completed")

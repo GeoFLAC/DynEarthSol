@@ -131,7 +131,6 @@ def render_cfg(template_text: str, spec: RunSpec, *, pseudo_transient: bool = Fa
         "__RSF_RATE_CONTROL__": (
             "" if case.group == "ep" else "rsf_slip_rate_projection_option = 1"
         ),
-        "__MONITOR_PREFIX__": "monitor",
         "__MONITOR_STEP_INTERVAL__": str(spec.monitor_step_interval),
     }
 

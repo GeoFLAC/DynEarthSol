@@ -91,6 +91,8 @@ TESTS = [
      'python3 frame_layout.py {exe} 2d-ep-irregular.cfg {out}'),
     # The cfg, the defaults and the build block that each frame stores.
     ('23', 'records of each frame: cfg, defaults and build', 'python3 check_frame_cfg.py {exe} {out}'),
+    ('23', 'cfg keys on the command line', 'python3 check_command_line.py {exe} {out}'),
+    ('23', 'cfg files of the examples and benchmarks', 'python3 check_example_cfgs.py {exe}'),
     ('2', 'frames at the end of a run and after a restart between mesh checks',
      'python3 run_end_frames.py {exe} 2d-ep-irregular.cfg {out}'),
     ('23', 'time step limits at restart', 'python3 check_restart_dt.py {exe} {out}'),

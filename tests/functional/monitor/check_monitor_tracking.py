@@ -31,6 +31,7 @@ import argparse
 import csv
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -69,7 +70,7 @@ def config(name, steps, point_type, restart_from=None, interval=1, remesh_output
     cfg['monitor'] = dict(enabled='yes', step_interval=str(interval), num_points=str(len(POINTS)),
                           points_x='[' + ','.join(repr(p[0]) for p in POINTS) + ']',
                           points_z='[' + ','.join(repr(p[1]) for p in POINTS) + ']',
-                          output_prefix='monitor', output_coord='yes', output_velocity='yes')
+                          output_coord='yes', output_velocity='yes')
     if point_type: cfg['monitor']['point_type'] = point_type
     if remesh_output: cfg['monitor']['remesh_output'] = remesh_output
     return cfg
@@ -128,12 +129,18 @@ def rows(path):
     with open(path) as f: return list(csv.DictReader(f))
 
 
-def errors(folder, models, grid):
+def copy_histories(folder, first, second):
+    """A restart under another name continues the CSV files that it finds under its own."""
+    for i in range(len(POINTS)):
+        shutil.copyfile(folder/f'{first}.monitor_point_{i}.csv', folder/f'{second}.monitor_point_{i}.csv')
+
+
+def errors(folder, name, models, grid):
     result = []
     for i, query in enumerate(POINTS):
         ref = references(models, query); post = references(models, query, after=True)
         worst_x = worst_v = 0.0; steps = []
-        for row in rows(folder/f'monitor_point_{i}.csv'):
+        for row in rows(folder/f'{name}.monitor_point_{i}.csv'):
             step = int(row['step']); steps.append(step)
             kind = int(row.get('row', 0))
             position, velocity, node, node_velocity = (post if kind == 2 else ref)[step]
@@ -161,11 +168,12 @@ def main():
         folder = out/f'{label}-material'; folder.mkdir()
         remeshes = run(a.executable, folder, 'box', config('box', STEPS, point_type))
         report['cases'][f'{label}-material'] = dict(remesh_log_lines=remeshes, points=errors(
-            folder, [Dynearthsol(str(folder/'box'))], label == 'grid'))
+            folder, 'box', [Dynearthsol(str(folder/'box'))], label == 'grid'))
         folder = out/f'{label}-restart'; folder.mkdir(); half = STEPS//2
         run(a.executable, folder, 'first', config('first', half, point_type))
+        copy_histories(folder, 'first', 'second')
         run(a.executable, folder, 'second', config('second', STEPS, point_type, restart_from=('first', half)))
-        points = errors(folder, [Dynearthsol(str(folder/'first')), Dynearthsol(str(folder/'second'))], label == 'grid')
+        points = errors(folder, 'second', [Dynearthsol(str(folder/'first')), Dynearthsol(str(folder/'second'))], label == 'grid')
         for q in points: q['kept_rows_before_restart'] = q['first_step'] == 0 and q['rows'] >= STEPS + 1
         report['cases'][f'{label}-restart'] = dict(points=points); restarts += points
     passed = all(q['position_error_over_h'] <= a.tolerance and q['velocity_error_over_V'] <= a.tolerance
@@ -175,9 +183,9 @@ def main():
         folder = out/'remesh-rows-material'; folder.mkdir()
         run(a.executable, folder, 'box', config('box', STEPS, 'particle', interval=4, remesh_output='both'))
         model = Dynearthsol(str(folder/'box')); remeshes = remesh_steps(model)
-        points = errors(folder, [model], False)
+        points = errors(folder, 'box', [model], False)
         kinds = {}
-        for r in rows(folder/'monitor_point_0.csv'):
+        for r in rows(folder/'box.monitor_point_0.csv'):
             kinds.setdefault(int(r['step']), []).append(int(r['row']))
         regular_ok = all(k != 0 or s % 4 == 0 for s, ks in kinds.items() for k in ks)
         before_ok = all((1 in kinds.get(s, [])) == (s % 4 != 0) for s in remeshes)
@@ -187,12 +195,13 @@ def main():
         start = between[0]
         folder = out/'remesh-rows-restart'; folder.mkdir()
         run(a.executable, folder, 'first', config('first', start, 'particle', interval=4, remesh_output='both'))
+        copy_histories(folder, 'first', 'second')
         run(a.executable, folder, 'second', config('second', STEPS, 'particle', restart_from=('first', start),
                                                    interval=4, remesh_output='both'))
         same = True
         for i in range(len(POINTS)):
-            whole = rows(out/'remesh-rows-material'/f'monitor_point_{i}.csv')
-            resumed = rows(folder/f'monitor_point_{i}.csv')
+            whole = rows(out/'remesh-rows-material'/f'box.monitor_point_{i}.csv')
+            resumed = rows(folder/f'second.monitor_point_{i}.csv')
             keys = lambda rr: [(r['step'], r['row']) for r in rr]
             same &= keys(whole) == keys(resumed) and all(
                 abs(float(u[c]) - float(w[c])) <= 1e-9*max(1.0, abs(float(w[c])))

@@ -34,6 +34,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(ROOT, 'utils'))
 from convert_checkpoint import FILE_REVISION, PAIR_REVISION   # the revisions' one place
+from inspect_run import nonfinite
 SIDE_SUPPORT_DIRECT = 1   # the restart revision before the side wall support reference
 MODEL = 'compat'
 CFG = os.path.join(HERE, 'compat-2d.cfg')
@@ -165,18 +166,12 @@ def main():
     with h5py.File(os.path.join(work, 'restart', '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
         step = int(h['steps'][0])
         averaged = 'stress averaged' in h
-    keys = ('[sim]\nis_restarting = yes\nrestarting_from_modelname = %s\nrestarting_from_frame = %d\n'
-            'is_outputting_averaged_fields = %s\n'
-            % (os.path.join(work, 'restart', MODEL), last, 'yes' if averaged else 'no'))
-    cfg = open(CFG).read()
-    cfg = re.sub(r'^max_steps = .*$', 'max_steps = %d' % (step + 100), cfg, flags=re.M)
-    cfg = re.sub(r'^modelname = .*$', 'modelname = rst', cfg, flags=re.M)
-    if '[sim]\n' not in cfg:
-        fail('%s has no "[sim]" line for the restart keys' % CFG)
-    cfg = cfg.replace('[sim]\n', keys, 1)
-    with open(os.path.join(work, 'run', 'rst.cfg'), 'w') as f:
-        f.write(cfg)
-    run([exe, 'rst.cfg'], os.path.join(work, 'run'), os.path.basename(exe))
+    def restart(name, parent):
+        run([exe, CFG, '--sim.modelname=' + name, '--sim.max_steps=%d' % (step + 100), '--sim.is_restarting=yes',
+             '--sim.restarting_from_modelname=' + parent, '--sim.restarting_from_frame=%d' % last,
+             '--sim.is_outputting_averaged_fields=' + ('yes' if averaged else 'no')],
+            os.path.join(work, 'run'), os.path.basename(exe))
+    restart('rst', os.path.join(work, 'restart', MODEL))
     new = os.path.join(work, 'run', 'rst.save.%06d.vtkhdf' % (last + 1))
     if not os.path.isfile(new):
         fail('the restart wrote no %s' % new)
@@ -185,18 +180,11 @@ def main():
     # Every dataset but reference_frame_time, which is infinite without a time interval.
     with h5py.File(new, 'r') as h:
         new_step = int(h['steps'][0])
-        bad = []
-        def check(name, obj):
-            if (isinstance(obj, h5py.Dataset) and obj.dtype.kind == 'f'
-                    and name.split('/')[-1] != 'reference_frame_time'
-                    and not np.all(np.isfinite(obj[()]))):
-                bad.append(name)
-        for group in ('VTKHDF', 'Checkpoint'):
-            h[group].visititems(check)
+        bad = nonfinite(h).keys() - {'reference_frame_time'}
     if new_step != step + 100:
         fail('%s is step %d, not %d' % (new, new_step, step + 100))
     if bad:
-        fail('%s has non-finite values in %s' % (new, ', '.join(bad)))
+        fail('%s has non-finite values in %s' % (new, ', '.join(sorted(bad))))
     print('3. %s restarted from frame %d (step %d) and wrote frame %d, all fields finite'
           % (os.path.basename(exe), last, step, last + 1))
     print('   ' + check_first_frame(old, work, last, is_vtkhdf, args.yielding))
@@ -206,16 +194,7 @@ def main():
         with h5py.File(os.path.join(old, '%s.save.%06d.vtkhdf' % (MODEL, last)), 'r') as h:
             revision = (int(h.attrs['revision']), int(h.attrs.get('restart_revision', 0)))
         if revision == (FILE_REVISION, SIDE_SUPPORT_DIRECT):
-            direct = cfg
-            for a, b in (('modelname = rst', 'modelname = direct'),
-                         ('restarting_from_modelname = %s' % os.path.join(work, 'restart', MODEL),
-                          'restarting_from_modelname = %s' % os.path.join(old, MODEL))):
-                if a not in direct:
-                    fail('the restart cfg has no "%s" for the direct restart' % a)
-                direct = direct.replace(a, b, 1)
-            with open(os.path.join(work, 'run', 'direct.cfg'), 'w') as f:
-                f.write(direct)
-            run([exe, 'direct.cfg'], os.path.join(work, 'run'), os.path.basename(exe))
+            restart('direct', os.path.join(old, MODEL))
             for frame in (last, last + 1):
                 a, b = (os.path.join(work, 'run', '%s.save.%06d.vtkhdf' % (m, frame))
                         for m in ('rst', 'direct'))

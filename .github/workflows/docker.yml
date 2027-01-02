@@ -150,10 +150,8 @@ jobs:
         docker run --rm --network none -e CXX_ARG=${{ startsWith(matrix.image, 'clang') && 'CXX=clang++' || '' }} des-test bash -c '
           set -e
           mkdir -p /tmp/t && cd /tmp/t
-          sed -e "s/^max_steps = .*/max_steps = 200/" \
-              -e "s/^output_step_interval = .*/output_step_interval = 100/" \
-              ~/DynEarthSol/examples/defaults.cfg > t.cfg
-          ~/DynEarthSol/dynearthsol2d t.cfg
+          ~/DynEarthSol/dynearthsol2d ~/DynEarthSol/examples/defaults.cfg \
+            --sim.max_steps=200 --sim.output_step_interval=100
           python3 ~/DynEarthSol/2vtk.py result
           cd ~/DynEarthSol
           make -j$(nproc) ndims=3 $CXX_ARG
@@ -164,16 +162,13 @@ jobs:
       if: env.GOSPL == '1'
       run: |
         mkdir -p runs && chown $IMAGE_UID runs
-        # 400 steps = 2 couplings at gospl_coupling_frequency = 200.
-        sed -e 's/^#max_steps = .*/max_steps = 400/' \
-          gospl_driver/examples/gaussian-weakzone-3d-with-gospl.cfg > runs/t.cfg
-        grep -qx 'max_steps = 400' runs/t.cfg
-        grep -q '^gospl_coupling_frequency = 200\b' runs/t.cfg
-        cp gospl_driver/examples/gospl_config_gaussian_weakzone_3D.yml runs/
+        cp gospl_driver/examples/gaussian-weakzone-3d-with-gospl.cfg \
+          gospl_driver/examples/gospl_config_gaussian_weakzone_3D.yml runs/
         docker run --rm --network none -v "$PWD/runs":/home/human/DynEarthSol/runs des-test bash -lc '
           set -e
           cd runs
-          ../dynearthsol-gospl t.cfg > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
+          ../dynearthsol-gospl gaussian-weakzone-3d-with-gospl.cfg --sim.max_steps=400 \
+            --control.gospl_coupling_frequency=200 > run-default.log 2>&1 && grep -q "GoSPL: 2 couplings" run-default.log \
             || { tail -40 run-default.log; exit 1; }
           python ../tests/functional/check_gospl.py ../dynearthsol-gospl check-gospl \
             || { tail -n 40 check-gospl/gospl.log check-gospl/from*/resumed.log; exit 1; }
@@ -202,7 +197,8 @@ jobs:
           pip install -q --force-reinstall --no-deps --only-binary=h5py h5py==3.16.0
           test -d "$(python -c "import h5py, os; print(os.path.dirname(h5py.__file__))")/../h5py.libs"
           cd runs
-          ../dynearthsol-gospl t.cfg > run-wheel.log 2>&1 && grep -q "GoSPL: 2 couplings" run-wheel.log \
+          ../dynearthsol-gospl gaussian-weakzone-3d-with-gospl.cfg --sim.max_steps=400 \
+            --control.gospl_coupling_frequency=200 > run-wheel.log 2>&1 && grep -q "GoSPL: 2 couplings" run-wheel.log \
             || { tail -40 run-wheel.log; exit 1; }
         '
 

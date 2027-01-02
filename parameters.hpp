@@ -781,7 +781,6 @@ struct Monitor {
     double_vec points_y;
     double_vec points_z;
 
-    std::string output_prefix;
     bool write_header;
 
     bool output_coord;

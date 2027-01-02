@@ -19,7 +19,7 @@ from des_test_utils import run_des
 
 DEFAULT_EXE = REPO_ROOT / "dynearthsol2d"
 DEFAULT_CFG = HERE / "monitor_restart_base.cfg"
-POINT_FILES = tuple(f"monitor_history_point_{point}.csv" for point in range(2))
+POINT_FILES = tuple(f"monitor_restart.monitor_point_{point}.csv" for point in range(2))
 
 
 def render_cfg(
@@ -228,7 +228,9 @@ def check_fail_fast(
     for name, cfg in (("fresh_open_failure", fresh_cfg), ("restart_open_failure", restart_cfg)):
         folder = run_root / name
         clone_baseline(baseline, folder)
-        cfg = cfg.replace("output_prefix = monitor_history", "output_prefix = missing/monitor_history")
+        for path in point_paths(folder):
+            path.unlink()
+            path.symlink_to("missing/" + path.name)   # cannot be created
         result = run_des(exe, folder, name, cfg, threads=threads, check=False)
         assert result.returncode == 20, (name, result.returncode, result.stdout)
         assert "cannot open" in result.stdout and "monitor file" in result.stdout

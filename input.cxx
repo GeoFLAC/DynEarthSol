@@ -13,6 +13,7 @@
 
 #include "options.hpp"
 #include "parameters.hpp"
+#include "input.hpp"
 #include "fields.hpp"
 #include "matprops.hpp"
 #include "binaryio.hpp"
@@ -106,7 +107,7 @@ static void declare_parameters(opt::Registry &cfg,
          "Injection with no temperature supplied and all extraction use the local fluid temperature.")
         ;
     cfg.add_options()
-        ("sim.modelname", opt::value<std::string>(&p.sim.modelname),
+        ("sim.modelname", opt::value<std::string>(&p.sim.modelname)->required(),
          "Prefix for the output files. The run creates a missing directory in it.")
 
         ("sim.max_steps", opt::value<int>(&p.sim.max_steps),
@@ -216,7 +217,8 @@ static void declare_parameters(opt::Registry &cfg,
          "Earthquake end threshold factor: vmax < factor * max_vbc_val.")
         ("sim.seismic_moment_calculate_output", opt::value<bool>(&p.sim.seismic_moment_calculate_output)->default_value(false),
          "If true, the seismic moment, sum of 2 G V times the plastic-strain increment over\n"
-         "all elements, is accumulated during earthquake mode and written with Mw at its end.\n"
+         "all elements, is accumulated during earthquake mode and written with Mw at its end to\n"
+         "<sim.modelname>.seismic_moment_magnitude.txt.\n"
          "In 2D V is the element area and M0 is per unit length out of the plane, without Mw.")
         ("sim.hdf5_compression_level", opt::value<int>(&p.sim.hdf5_compression_level)->default_value(4),
             "Compression level of the output files (0-9). 0: stored in the same gzip format,\n"
@@ -245,8 +247,6 @@ static void declare_parameters(opt::Registry &cfg,
          "Rows at a remesh, marked in the last CSV column, row. before: the state before each remesh "
          "(row 1) unless that step already has a regular row (row 0); both: also the remapped state "
          "after it (row 2).")
-        ("monitor.output_prefix", opt::value<std::string>(&p.monitor.output_prefix)->default_value("monitor"),
-         "Prefix of monitoring output files.")
         ("monitor.write_header", opt::value<bool>(&p.monitor.write_header)->default_value(true),
          "Write CSV header row for monitoring outputs?")
         ("monitor.output_coord", opt::value<bool>(&p.monitor.output_coord)->default_value(true),
@@ -1859,6 +1859,8 @@ static void declare_parameters(opt::Registry &cfg,
         ("debug.dt", opt::value<bool>(&p.debug.dt)->default_value(false),
          "Print all dt criteria")
         ;
+
+    cfg.retire("monitor.output_prefix", "the files are <sim.modelname>.monitor_point_N.csv; remove the key");
 }
 
 namespace {
@@ -1918,6 +1920,8 @@ struct CfgText {
     std::vector<CfgLine> body;
 };
 
+std::string section_of(const std::string& key) { return key.substr(0, key.find('.')); }
+
 CfgText split_cfg(const std::string& text)
 {
     CfgText cfg;
@@ -1943,6 +1947,63 @@ CfgText split_cfg(const std::string& text)
         cfg.body.push_back(l);
     }
     return cfg;
+}
+
+// The text of the cfg file with the "--section.key=value" overrides in it, as if the file held them:
+// each takes the line of its key, or a new line at the end of its section, and a comment that says so.
+// The file's grammar checks the values later. Throws opt::ConfigError.
+std::string apply_overrides(const std::string& text, const std::vector<std::string>& overrides,
+                            const opt::Registry& registry)
+{
+    if (overrides.empty()) return text;
+    CfgText cfg = split_cfg(text);
+    std::set<std::string> given;
+    for (const std::string& arg : overrides) {
+        const std::size_t eq = arg.find('=');
+        const std::string key = arg.compare(0, 2, "--") == 0 ? arg.substr(2, eq - 2) : "";
+        if (eq == std::string::npos || !opt::detail::is_option_name(key))
+            throw opt::ConfigError(arg + ": no argument of DES; a key has the form --section.key=value", false);
+        if (!registry.knows(key))
+            throw opt::ConfigError(arg + ": " + registry.unknown(key), true);
+        if (!given.insert(key).second)
+            throw opt::ConfigError(arg + ": given more than once", true);
+        const std::string value = opt::detail::trim(arg.substr(eq + 1));
+        if (value.find_first_of("#\n\r") != std::string::npos)
+            throw opt::ConfigError(arg + ": a value cannot hold '#' or a line break", true);
+
+        CfgLine line{"", key, key.substr(key.find('.') + 1), value, "# command line"};
+        const auto set_text = [&] { line.text = line.name + " = " + value + "   " + line.comment; };
+        const auto old = std::find_if(cfg.body.begin(), cfg.body.end(),
+                                      [&](const CfgLine& l) { return l.key == key; });
+        if (old != cfg.body.end()) {
+            line.name = old->name;
+            line.comment += "; was " + old->value + (old->comment.empty() ? "" : " " + old->comment);
+            set_text();
+            *old = line;
+            continue;
+        }
+        set_text();
+        const std::string section = section_of(key);
+        const auto header = [](const CfgLine& l) {
+            const std::string t = opt::detail::trim(l.text);
+            return t.empty() || t[0] != '[' ? "" : opt::detail::trim(t.substr(1, t.find(']') - 1));
+        };
+        auto at = std::find_if(cfg.body.begin(), cfg.body.end(),
+                               [&](const CfgLine& l) { return header(l) == section; });
+        if (at == cfg.body.end()) {
+            if (!cfg.body.empty() && !opt::detail::trim(cfg.body.back().text).empty()) cfg.body.push_back(CfgLine{});
+            at = cfg.body.insert(cfg.body.end(), CfgLine{"[" + section + "]", "", "", "", ""});
+        }
+        // Below the last key of the section, or its header.
+        auto last = at;
+        for (++at; at != cfg.body.end() && header(*at).empty(); ++at)
+            if (!at->key.empty()) last = at;
+        cfg.body.insert(last + 1, line);
+    }
+    std::string result;
+    for (const std::string& line : cfg.top) result += line + "\n";
+    for (const CfgLine& line : cfg.body) result += line.text + "\n";
+    return result;
 }
 
 bool same_item(const std::string& a, const std::string& b)
@@ -1977,8 +2038,6 @@ bool is_restart_key(const std::string& key)
     return key == "sim.is_restarting" || key == "sim.restarting_from_modelname"
         || key == "sim.restarting_from_frame";
 }
-
-std::string section_of(const std::string& key) { return key.substr(0, key.find('.')); }
 
 struct MergedCfg {
     std::string text;
@@ -3449,8 +3508,11 @@ static void validate_parameters(const opt::Registry &vm, Param &p)
 
     // The status line prints only on quality-check steps, so round the interval up to a
     // multiple of quality_check_step_interval.
-    if (p.sim.info_display_step_interval <= 0)
-        p.sim.info_display_step_interval = p.mesh.quality_check_step_interval * 100;
+    if (p.sim.info_display_step_interval <= 0) {
+        const int q = p.mesh.quality_check_step_interval;
+        // A cfg turns the quality check off with a huge interval, 100 times which is no int.
+        p.sim.info_display_step_interval = q <= std::numeric_limits<int>::max() / 100 ? q * 100 : q;
+    }
     if (p.sim.info_display_step_interval % p.mesh.quality_check_step_interval != 0) {
         int q = p.mesh.quality_check_step_interval;
         p.sim.info_display_step_interval = ((p.sim.info_display_step_interval + q - 1) / q) * q;
@@ -4542,13 +4604,58 @@ static bool cfg_flag(const std::map<std::string, std::string>& raw, const char *
 }
 
 
-bool input_inherits_frame_cfg(const char* filename)
+std::optional<CommandLine> parse_command_line(int argc, const char* const argv[])
+{
+    const std::string OUTPUT_DIR = "--output-dir=";
+    CommandLine line;
+    int files = 0;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const bool validate = arg == "--validate";
+        if (validate || arg == "--dry-run") {
+            if (line.mode != RunMode::run) return std::nullopt;
+            line.mode = validate ? RunMode::validate : RunMode::dry_run;
+        }
+        else if (arg.rfind(OUTPUT_DIR, 0) == 0) {
+            if (!line.output_dir.empty() || arg == OUTPUT_DIR) return std::nullopt;
+            line.output_dir = arg.substr(OUTPUT_DIR.size());
+        }
+        else if (arg[0] == '-' && arg != "-h" && arg != "--help" && arg != "--list-fields")
+            line.overrides.push_back(arg);
+        else {
+            line.filename = arg;
+            ++files;
+        }
+    }
+    if (files != 1) return std::nullopt;
+    return line;
+}
+
+
+void print_usage(std::ostream& out, const std::string& program)
+{
+    out << "Usage: " << program << " config_file [arguments]\n"
+           "       " << program << " -h or --help\n"
+           "       " << program << " --list-fields\n"
+           "Arguments, in any order:\n"
+           "  --section.key=value   replace this key of the file, or add it\n"
+           "  --output-dir=dir      put all output in dir, which takes the place of the directory in\n"
+           "                        sim.modelname; a run coupled with GoSPL still needs a working\n"
+           "                        directory of its own\n"
+           "  --validate            check the input and stop; does not look for a mesh file or a restart frame,\n"
+           "                        and writes no file\n"
+           "  --dry-run             also set up the model, print its size and dt, and stop; writes no file\n";
+}
+
+
+bool input_inherits_frame_cfg(const CommandLine& arguments)
 {
     opt::Registry cfg;
     Param p;
     declare_parameters(cfg, p);
     try {
-        std::istringstream lines(opt::Registry::load_file(filename));
+        std::istringstream lines(apply_overrides(opt::Registry::load_file(arguments.filename.c_str()),
+                                                 arguments.overrides, cfg));
         return cfg_flag(cfg.scan_lines(lines), "sim.is_inheriting_frame_cfg");
     }
     catch (const std::exception&) {
@@ -4557,16 +4664,14 @@ bool input_inherits_frame_cfg(const char* filename)
 }
 
 
-void get_input_parameters(const char* filename, Param& p, RunRecords& records, bool reads_frames,
+void get_input_parameters(const CommandLine& arguments, Param& p, RunRecords& records, bool reads_frames,
                           const std::function<std::string(const std::string&)>& share)
 {
     opt::Registry cfg;
 
     declare_parameters(cfg, p);
     // print help message
-    if (std::strncmp(filename, "-h", 3) == 0 ||
-        std::strncmp(filename, "--help", 7) == 0) {
-        std::cout << "Config file options:\n" << cfg.help();
+    if (arguments.filename == "-h" || arguments.filename == "--help") {
         const char* exe =
 #ifdef THREED
             "dynearthsol3d"
@@ -4577,6 +4682,8 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
             ".gpu"
 #endif
             ;
+        print_usage(std::cout, std::string("./") + exe);
+        std::cout << "\nConfig file options:\n" << cfg.help();
         // The patterns are split across literals: a whole copy in .rodata would surface as a
         // stray match in the very extraction they describe.
         std::cout << "\nFields of a run, their datasets and the functions that it must call:\n"
@@ -4596,16 +4703,20 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
         // failures, and --help is a successful run with nothing to diagnose.
         std::exit(EXIT_OK);
     }
-    if (std::strcmp(filename, "--list-fields") == 0) {
+    if (arguments.filename == "--list-fields") {
         print_field_table(std::cout);
         std::exit(EXIT_OK);
     }
     records.defaults = cfg.defaults_text();
-    const std::string input = read_config(filename, "", [&] { return opt::Registry::load_file(filename); });
-    const auto raw = read_config(filename, "", [&] {
+    const std::string filename = arguments.filename + (arguments.overrides.empty() ? "" : " with the command line");
+    std::string input = read_config(filename, "", [&] {
+        return apply_overrides(opt::Registry::load_file(arguments.filename.c_str()), arguments.overrides, cfg);
+    });
+    const auto scan = [&] {
         std::istringstream lines(input);
         return cfg.scan_lines(lines);
-    });
+    };
+    auto raw = read_config(filename, "", scan);
     const auto flag = [&](const char *key) { return cfg_flag(raw, key); };
     const bool inheriting = flag("sim.is_inheriting_frame_cfg");
     // main() chose the start order of MPI from input_inherits_frame_cfg(), the same scan.
@@ -4620,6 +4731,20 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
 
     const ParentRecords parent = reads_frames && flag("sim.is_restarting") ? read_parent_records(raw)
                                                                             : ParentRecords{};
+    if (!arguments.output_dir.empty()) {
+        std::string name;
+        if (raw.count("sim.modelname")) name = raw.at("sim.modelname");
+        else if (inheriting)
+            for (const CfgLine& l : split_cfg(parent.cfg).body)
+                if (l.key == "sim.modelname") name = l.value;
+        if (!name.empty()) {
+            const std::string dir = arguments.output_dir + (arguments.output_dir.back() == '/' ? "" : "/");
+            input = read_config("--output-dir", "", [&] {
+                return apply_overrides(input, {"--sim.modelname=" + dir + name.substr(name.rfind('/') + 1)}, cfg);
+            });
+            raw = read_config(filename, "", scan);
+        }
+    }
     std::vector<std::string> replaced;   // MergedCfg::replaced, for restart_report()
     if (inheriting) {
         std::string merged;
@@ -4637,7 +4762,7 @@ void get_input_parameters(const char* filename, Param& p, RunRecords& records, b
         else
             merged = share("");   // rank 0 sends it once it parsed and validated it, below
         read_config("the cfg of " + raw.at("sim.restarting_from_modelname") + ":"
-                    + raw.at("sim.restarting_from_frame") + " merged with " + std::string(filename),
+                    + raw.at("sim.restarting_from_frame") + " merged with " + filename,
                     "Restore the stored cfg with utils/recreate_cfg.py, edit it, and restart with it.",
                     [&] { cfg.read_text(merged); });
         records.cfg = merged;

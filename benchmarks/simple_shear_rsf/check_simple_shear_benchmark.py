@@ -51,7 +51,7 @@ def selected_cases(case_names: list[str], use_all: bool) -> list[BenchmarkCase]:
 
 
 def check_healing(case_dir: Path) -> tuple[float, float]:
-    paths = sorted(case_dir.glob("monitor_point_*.csv"))
+    paths = sorted(case_dir.glob("*.monitor_point_*.csv"))
     if len(paths) != 2:
         raise FileNotFoundError(f"Expected two monitor CSVs in {case_dir}")
 
