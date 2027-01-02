@@ -38,7 +38,7 @@ COMPUTE_MASS = '''        if (param.control.use_global_velocity_scaling) var.dt 
 # The ones of the time step, not the ones of the isostasy adjustment.
 FORCE = '''    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
 '''
-VELOCITY = '''    update_velocity(var, *var.vel);
+VELOCITY = '''    update_velocity(param, var, *var.vel);
 '''
 SLOW_DT = '''        if ((slow_step || new_ti_limit) && !dt_chosen)
             var.dt = compute_dt(param, var);'''
@@ -46,7 +46,7 @@ SLOW_DT = '''        if ((slow_step || new_ti_limit) && !dt_chosen)
 ROTATE_STRESS = '''        if (param.mat.rheol_type & MatProps::rh_elastic)
             rotate_stress('''
 
-UPDATE_VELOCITY = '''void update_velocity(const Variables& var, array_t& vel)
+UPDATE_VELOCITY = '''void update_velocity(const Param& param, const Variables& var, array_t& vel)
 {
     MARK_CALL(var);
 '''

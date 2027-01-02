@@ -87,6 +87,12 @@ water, and only the saturated share of the water weight in partly saturated pore
 (Winkler) foundation, a pushing platen, prescribed traction boundaries and water loading add
 their boundary forces. The force before damping is kept as the residual force.
 
+A rigid top platen (`bc.vbc_z1 = 8`) shares a vertical acceleration
+$\sum_i F_{iz}/\sum_i m_i$ and a velocity $\sum_i m_i v_{iz}/\sum_i m_i$.
+The sums count each top node once on its owning rank. The initial velocity
+is projected before distribution. Each velocity update projects the owned
+nodes before exchanging the velocity halo.
+
 ### 2.1.1 Damping
 
 The default damping (`control.damping_option = 1`, `damping_factor` $c_d = 0.8$) is that of
@@ -421,8 +427,9 @@ $$
 \mathbf u_a^{t+\Delta t} = \mathbf u_a^t + \Delta t\,\frac{\mathbf f_a}{m_a} , \tag{11}
 $$
 
-then the platen and velocity boundary conditions are imposed (`apply_platen_velocity()`,
-`apply_vbcs()`). Boundaries can be slant (a frame turned to each facet's normal), and each side
+and `update_velocity()` applies the platen constraint before it returns.
+`apply_vbcs()` then imposes the velocity boundary conditions. Boundaries can be
+slant (a frame turned to each facet's normal), and each side
 can prescribe its components independently. On a moving mesh (`control.has_moving_mesh`) the
 node positions follow (C13-37), $\mathbf x_a^{t+\Delta t} = \mathbf x_a^t + \Delta t\,
 \mathbf u_a^{t+\Delta t}$ (`update_coordinate()`). The surface processes and
@@ -671,8 +678,13 @@ Temperature, under its option, and the pore water, whenever hydraulic diffusion 
 nodal and conserved instead. The transfer integrates the sensible heat, and the fluid content or mass, with
 shape-function weights over the overlaps, then corrects the nodal temperatures and recovers
 the pore pressure from the transferred water. Markers keep their positions and are relocated in the new mesh; empty elements are
-refilled. With the experimental `mesh.force_balanced_stress_remap`, in a dry explicit run, the stress is
+refilled. With the experimental `mesh.force_balanced_stress_remap`, in an explicit run without PT, the stress is
 instead transferred by overlap and then corrected toward force balance.
+In hydraulic models, the yield limits use the same element-mean equivalent
+pore-pressure shift as the constitutive update. The correction uses homogeneous velocity constraints. It projects both the
+force residual and the preconditioned search direction onto the admissible
+space, removes rigid modes and checks the remaining force against the
+relative tolerance and the roundoff scale of the applied loads.
 
 ## 2.10 Output
 

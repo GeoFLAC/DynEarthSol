@@ -209,7 +209,7 @@ constexpr int slow_updates_interval = 10;
                                                       ALWAYS,    "coordinate") \
  F(coord0,         state(INIT|REMESH|SURFACE, "surface_processes", FRAME, LINEAR), \
                                                       ALWAYS,    "coord0") \
- F(vel,            state(STEP, "run_physical_step_pt, update_velocity, apply_platen_velocity, apply_vbcs, HydraulicStep::advance", FRAME, LINEAR), \
+ F(vel,            state(STEP, "run_physical_step_pt, update_velocity, apply_vbcs, HydraulicStep::advance", FRAME, LINEAR), \
                                                       ALWAYS,    "velocity") \
  F(force,          output(STEP, "run_physical_step_pt, update_force", FRAME, REBUILT), \
                                                       ALWAYS,    "force") \
@@ -668,8 +668,6 @@ constexpr bool names_members(const FieldList& list)
                                                (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
  F(update_velocity,            STEP|ISOSTASY,  !param.control.has_PT && \
                                                (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
- F(apply_platen_velocity,      STEP|ISOSTASY,  !param.control.has_PT && \
-                                               (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh) && param.bc.vbc_z1 == 8) \
  F(accumulate_shear_heat,      STEP,           var.pending_shear_heat) \
  F(update_pore_pressure,       STEP,           param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0 && \
                                                !hydraulic_strain_form(param)) \
@@ -691,7 +689,6 @@ constexpr bool names_members(const FieldList& list)
                                                param.control.is_using_mixed_stress) \
  F(update_force,               STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(update_velocity,            STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
- F(apply_platen_velocity,      STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && param.bc.vbc_z1 == 8) \
  F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
  F(compute_dt,                 STEP,           param.control.fluid_mass_option == 1) \
  F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \

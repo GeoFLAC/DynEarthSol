@@ -1628,8 +1628,7 @@ void isostasy_adjustment(const Param &param, Variables &var, EarlyStop &stop)
         var.last_step_dt = var.dt;
 
         update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-        update_velocity(var, *var.vel);
-        apply_platen_velocity(param, var, *var.vel);
+        update_velocity(param, var, *var.vel);
 
         #pragma acc wait
 
@@ -1698,8 +1697,7 @@ static void prepare_next_coupled_step(const Param &param, Variables &var, Hydrau
 static inline void update_explicit_motion(const Param &param, Variables &var, bool apply_velocity_bc)
 {
     update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-    update_velocity(var, *var.vel);
-    apply_platen_velocity(param, var, *var.vel);
+    update_velocity(param, var, *var.vel);
     if (apply_velocity_bc)
         apply_vbcs(param, var, *var.vel);
     var.l2_residual = calculate_residual_force(var, *var.force_residual);
@@ -1970,13 +1968,13 @@ int main(int argc, const char* argv[])
     }
 #endif
 
-#ifdef USEMPI
-    mpi->attach(var);
-#endif
     // Publish and monitor the accepted initial state, not the pre-equilibrium
     // candidate. The first checkpoint therefore records initialization as done.
     if (param.bc.vbc_z1 == 8)
         apply_platen_velocity(param, var, *var.vel);
+#ifdef USEMPI
+    mpi->attach(var);
+#endif
     if (param.ic.has_body_force_adjustment && !var.initial_equilibrium_done) {
         if (param.control.has_PT) {
             require_pt_convergence(param, var, run_initial_equilibrium_pt(param, var));
