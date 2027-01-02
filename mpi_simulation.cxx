@@ -1108,6 +1108,7 @@ struct MpiSimulation::Impl {
         Fields fields;
         fields.add(var.volume);
         fields.add(var.plstrain);
+        fields.add(var.weak_plane_plstrain);
         fields.add(var.plastic_pore_content);
         fields.add(var.pending_plastic_pore_content);
         fields.add(var.stress);
@@ -1142,6 +1143,7 @@ struct MpiSimulation::Impl {
         double* porosity = var.porosity && param.control.surface_process_option != 0
             ? var.porosity->data() : nullptr;
         exchange(MpiEntity::Element, {{var.volume->data(), 1}, {var.plstrain->data(), 1},
+            {var.weak_plane_plstrain ? var.weak_plane_plstrain->data() : nullptr, var.weak_plane_plstrain ? 1 : 0},
             {var.stress->data(), NSTR}, {var.stressyy->data(), 1}, {var.strain->data(), NSTR},
             {var.strain_rate->data(), NSTR}, {porosity, porosity ? 1 : 0},
             {var.pore_strain ? var.pore_strain->data() : nullptr, var.pore_strain ? 1 : 0},

@@ -3350,6 +3350,7 @@ void update_stress(const Param& param, Variables& var, tensor_t& stress,
                                                     plane_volume, plane_work);
                 plstrain[e] += slip;
                 delta_plstrain[e] += slip;
+                (*var.weak_plane_plstrain)[e] += slip;
             }
         }
         const bool yielded = delta_plstrain[e] > 0;

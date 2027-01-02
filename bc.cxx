@@ -2354,6 +2354,7 @@ void correct_boundary_elements(const Param& param, const Variables& var, const i
         const bool porous = hydraulic && hydraulic_element(*var.mat, e);
         (*var.stressyy)[e] /= rdv;   // the out-of-plane stress of plane strain; else zero
         plstrain[e] /= rdv;
+        if (var.weak_plane_plstrain) (*var.weak_plane_plstrain)[e] /= rdv;
         if (var.plastic_pore_content) {
             (*var.plastic_pore_content)[e] /= rdv;
             (*var.pending_plastic_pore_content)[e] /= rdv;

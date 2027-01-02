@@ -125,7 +125,10 @@ void allocate_variables(const Param &param, Variables& var, bool saved_structure
         var.radiogenic_source = new double_vec(e, 0);
         var.dyn_fric_coeff = new double_vec(e);
         var.state_variable = new double_vec(e);
-        if (!param.mat.has_weak_plane.empty()) var.weak_plane_normal = new array_t(e);
+        if (!param.mat.has_weak_plane.empty()) {
+            var.weak_plane_normal = new array_t(e);
+            var.weak_plane_plstrain = new double_vec(e, 0);
+        }
 
     }
 

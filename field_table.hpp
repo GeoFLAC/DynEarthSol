@@ -228,6 +228,7 @@ constexpr int slow_updates_interval = 10;
                                                                                                                      ALWAYS,                                     "plastic strain") \
  F(delta_plstrain,                   output(STEP, "run_physical_step_pt, update_stress", CHKPT, NEAREST),            ALWAYS,                                     "plastic strain increment") \
  F(plstrain_remesh,                  state(INIT|REMESH|SURFACE, "surface_processes", CHKPT, REBUILT),                ALWAYS,                                     "plstrain_remesh") \
+ F(weak_plane_plstrain,              state(STEP, "update_stress, surface_processes", FRAME, NEAREST),                var.weak_plane_plstrain,                    "weak plane plastic strain") \
  F(stressyy,                         state(STEP, "run_physical_step_pt, update_stress, NMD_stress, surface_processes, HydraulicStep::advance", CHKPT, RECOVERED), \
                                                                                                                      param.mat.is_plane_strain,                  "stressyy") \
  F(dpressure,                        scratch(STEP, RESET),                                                           ALWAYS,                                     "") \

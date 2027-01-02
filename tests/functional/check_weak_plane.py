@@ -17,7 +17,9 @@ from x; theta = 90 - beta is the angle between its normal and sigma_1 along x.
    is not the point's strength (0.96 to 1.4 of it here); item 1 checks that strength. The return
    leaves each element on the plane's surface; the pressure of the mixed stress
    (control.is_using_mixed_stress) moves it off by up to 2 % of the load (0.00005 MPa without it).
-   The planes turn with the rock, by a few degrees here, where the bands slip.
+   The planes turn with the rock, by a few degrees here, where the bands slip. Frames hold the
+   plane's share of the plastic strain, 'weak plane plastic strain': zero where the plane cannot
+   slip, though the rock yields, and elsewhere above zero and at most the plastic strain.
 3. The planes turn with the rock: without a remesh, each element's normal is F^-T N, normalized,
    with F from the element's start (coord0) and present corners and N from mat.ti_axis. A restart
    from the middle frame gives the same normal and stress, bit for bit; through remeshes the normal
@@ -277,14 +279,19 @@ def main():
                 assert abs(fs) < 1e-9*PLANE_COHESION and after[0] < PLANE_TENSION, (sn, tau, after)
 
     rock = jaeger(0)
-    print('DES: beta  load/rock  load/plane  largest f_s (MPa)  most turned normal (degree)')
+    print('DES: beta  load/rock  load/plane  largest f_s (MPa)  most turned normal (degree)  plane share of plastic strain')
     for beta in (0, 15, 30, 45, 60, 90):
         run(exe, out/f'beta{beta}', beta)
         result = box(out/f'beta{beta}')
         sxx, s_all, normal = result.sxx, result.stress, result.normal
         shear, _ = plane_excess(s_all, normal, three_d)
         turned = np.degrees(np.arccos(np.minimum(1, np.abs(normal @ initial_normal(beta, three_d))))).max()
-        print(f'  {beta:4d}  {-sxx/rock:.4f}  {-sxx/jaeger(beta):.4f}  {shear/1e6:.4f}  {turned:.2f}', flush=True)
+        plane_pls, pls = read_frame(max((out/f'beta{beta}').glob('wp.save.*.vtkhdf')), 'weak plane plastic strain',
+                                    'plastic strain')
+        share = plane_pls.sum() / pls.sum()
+        print(f'  {beta:4d}  {-sxx/rock:.4f}  {-sxx/jaeger(beta):.4f}  {shear/1e6:.4f}  {turned:.2f}  {share:.3f}', flush=True)
+        assert pls.max() > 0 and np.all(plane_pls >= 0) and np.all(plane_pls <= pls), beta
+        assert (plane_pls.max() == 0) == (beta in (0, 90)), (beta, plane_pls.max())
         assert turned < 5, (beta, turned)
         assert shear < 2e-2*-sxx, (beta, shear)
         if beta in (0, 90):
@@ -300,10 +307,11 @@ def main():
     halves = (('output_step_interval = {s}', 'output_step_interval = {h}'),)
     run(exe, out/'whole', 30, replace=halves)
     run(exe, out/'whole', 30, replace=halves, restart=True)
-    whole, resumed = (read_frame(out/'whole'/f'{name}.save.000002.vtkhdf', 'weak plane normal', 'stress')
+    whole, resumed = (read_frame(out/'whole'/f'{name}.save.000002.vtkhdf', 'weak plane normal', 'stress',
+                                 'weak plane plastic strain')
                       for name in ('wp', 'wpr'))
     assert all(np.array_equal(a, b) for a, b in zip(whole, resumed)), 'restart'
-    print('restart from the middle frame: normal and stress bit for bit')
+    print('restart from the middle frame: normal, stress and plane plastic strain bit for bit')
     run(exe, out/'remesh', 30, replace=(('min_quality = 0.01', 'min_quality = 0.99'),
                                          ('quality_check_step_interval = 1000000', 'quality_check_step_interval = 500')))
     normal, = read_frame(max((out/'remesh').glob('wp.save.*.vtkhdf')), 'weak plane normal')
@@ -370,6 +378,8 @@ def main():
           f'lower {-np.average(sxx[lower], weights=volume[lower])/1e6:.1f} MPa')
     assert -np.average(sxx[upper], weights=volume[upper]) < 0.5*rock
     assert -np.average(sxx[lower], weights=volume[lower]) > 0.9*rock
+    plane_pls, material = read_frame(max((out/'layers').glob('wp.save.*.vtkhdf')), 'weak plane plastic strain', 'material')
+    assert plane_pls[material == 0].max() == 0 and plane_pls[material == 1].max() > 0
 
     # Viscous rock, too weak in viscosity to yield, around a plane that slips: the heat is the work.
     viscous = (('rheology_type = elasto-plastic',

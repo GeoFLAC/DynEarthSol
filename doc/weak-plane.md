@@ -93,6 +93,17 @@ only if the old mesh had none. Frames hold the normal as `weak plane normal`, an
 continues it. A restart that turns the plane on in a run that
 did not have it stops: the normal of the run so far is unknown.
 
+## Which yielded: the rock or the plane
+
+The slip and opening of the plane add to the element's plastic strain, and frames also hold their
+own share of it as `weak plane plastic strain`. The rest, `plastic strain` minus that, is the
+rock's own. Where the plane cannot slip, as with the load along or across it, the share stays
+zero although the rock yields; where the plane carries the deformation, it is nearly all of the
+plastic strain. The share is diluted by deposition and carried through a remesh and a restart as
+the plastic strain is, without the overlap pass of `mesh.conservative_plstrain_remap`, so after a
+remesh with that option it can differ slightly from the plane's part of the remapped plastic
+strain.
+
 ## What it shows and what it does not
 
 - The strength of the rock depends on the angle of the plane: the curve above, exact at a

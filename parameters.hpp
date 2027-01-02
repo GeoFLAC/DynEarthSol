@@ -1337,6 +1337,9 @@ struct Variables {
     // (x, z); null without any. It starts along mat.ti_axis of the element's dominant material
     // and turns with the rock as the normal of a material plane does (update_weak_plane_normal).
     array_t *weak_plane_normal = nullptr;
+    // The share of plstrain that slip and opening on the plane of weakness made (update_stress):
+    // plstrain minus it is the rock's own share.
+    double_vec *weak_plane_plstrain = nullptr;
     double slip_step_increment = 0;  // fraction of the prescribed slip in the current physical step
     elem_cache *tmp_result = nullptr;
     double_vec *etmp = nullptr;

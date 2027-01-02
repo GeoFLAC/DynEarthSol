@@ -983,10 +983,11 @@ void restart(const Param& param, Variables& var, MonitorCheckpoint& monitor)
         bin.read_array(*var.plstrain, "plastic strain");
         if (var.weak_plane_normal) {
             // The normal has turned with the rock since the run began, so it cannot start again from mat.ti_axis.
-            if (!bin.has_array("weak plane normal"))
-                die(EXIT_IO_RESTART, "The frame holds no weak plane normal: mat.weak_plane_mattypes can only continue a "
-                                     "run that had it.");
+            if (!bin.has_array("weak plane normal") || !bin.has_array("weak plane plastic strain"))
+                die(EXIT_IO_RESTART, "The frame holds no weak plane normal or weak plane plastic strain: "
+                                     "mat.weak_plane_mattypes can only continue a run that had them.");
             bin.read_array(*var.weak_plane_normal, "weak plane normal");
+            bin.read_array(*var.weak_plane_plstrain, "weak plane plastic strain");
         }
         const bool plastic_content = bin.has_array("plastic pore content");
         const bool plastic_pending = bin.has_array("pending plastic pore content");
