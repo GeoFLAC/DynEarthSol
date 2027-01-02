@@ -23,7 +23,7 @@ performs, in this order:
    and that time step;
 6. the objective rotation of stress and strain, for rheologies with an elastic part
    (section 2.3.6);
-7. monitor and frame output;
+7. monitor output, any remaining time step selection, then frame output;
 8. at each quality check, every `mesh.quality_check_step_interval` steps (default 100),
    the mesh-quality test and, if needed, remeshing (section 2.9).
 
@@ -31,6 +31,11 @@ With pore fluid the place of the pressure update depends on the coupling mode
 (`update_pore_pressure()` and `HydraulicStep::advance()`, sections 2.5–2.7). Without
 finite-density water, `update_porosity()` follows the mechanics in every mode.
 
+When finite-density flow uses local waves, `update_velocity()` carries out two
+half steps. The first sets the velocity for strain and mesh motion. The second
+uses the corrected force after flow. Both impose velocity constraints before
+exchanging boundary values. The other explicit paths use the full velocity
+update described in section 2.4.
 
 | mode | pore pressure | heat |
 |---|---|---|
@@ -45,23 +50,28 @@ changes and, when no other branch has chosen it, the next time step), and every 
 check (marker correction at the surface and at a restored bottom, remeshing and the end of an
 averaging window).
 
-**Time-step hierarchy.** The existing global-step path is the default:
-`control.has_local_time_stepping` defaults to `false`. When enabled, eligible stages
-use local clocks or substeps inside a synchronized outer interval. This switch does not
-replace the solver used by every process. Hydraulic local stepping requires finite-density
-storage (`control.fluid_mass_option = 1`), isothermal flow, no fluid sources, and no
-time-varying hydraulic boundaries. Linear storage keeps its globally synchronized pressure
-update, including any explicit substeps, and is rejected when local stepping is requested.
-Constant prescribed flux boundaries are integrated
-on each node's active clock and accumulated over a slow node's synchronization interval.
-Automatic multiplier 0 is limited to finite-density explicit coupling.
-`control.fixed_dt` prescribes the outer
-interval. `control.hydraulic_dt_multiplier` defaults to 1 whether it is omitted
-or written explicitly. Set it to 0 to request automatic hydraulic timing; this
-requires local stepping, finite-density explicit hydraulic coupling, and
-`control.fixed_dt = 0`. Unsupported local-step combinations are checked at
-input time.
-The following sections give the process-specific limits and integration methods.
+### Time-step controls
+
+The global-step path remains the default. `control.has_local_time_stepping` defaults to
+`false`; enabling it adds local clocks or substeps only to eligible stages. Local
+updates synchronize at the outer interval. Local hydraulic integration requires constant
+boundary data and excludes wells and point sources. This option does not select a different solver for
+every process.
+
+| Layer | Input | Role |
+|---|---|---|
+| Mechanical solve | `control.has_PT` | Selects pseudo-transient or physical explicit mechanics. |
+| Outer interval | `control.fixed_dt`, `control.dt_fraction` | A positive `fixed_dt` prescribes the interval. Otherwise DES applies the active limits and `dt_fraction`. |
+| Local integration | `control.has_local_time_stepping` (default `false`) | Enables local explicit updates where supported. |
+| Wave work limit | `control.local_wave_max_substeps` (default 2) | Sets the local wave-step ceiling from 2 to 4. |
+| Hydraulic timing | `control.hydraulic_dt_multiplier` | 1 keeps the global limit; values above 1 scale it. 0 explicitly requests automatic hydraulic timing (below). |
+| RSF accuracy | `control.rsf_dtheta_max` (default 0) | Optionally limits aging-law state change per outer interval; it does not enable local stepping. |
+
+Omitting `hydraulic_dt_multiplier` keeps the global diffusion limit. Setting it to
+0 requires local stepping, explicit finite-density coupling and `fixed_dt = 0`.
+The pressure solver still applies its
+assembled stability limit. Detailed formulas and eligibility conditions are
+given below.
 
 `dynearthsol2d --list-fields` prints the functions that each step must call, in this order, with the
 fields that each one changes, and for each field the steps in which it can change. A build with
@@ -220,9 +230,12 @@ if a 2D segment has zero projected width or a 3D facet has nonpositive
 oriented projected area.
 The net height change drives the solid, water and heat exchange once per interval.
 
-The step is recomputed every step with global velocity scaling, evolving porosity or
-finite-density water, and on a fixed mesh with `control.rsf_dtheta_max`; otherwise every 10
-steps, at the slow updates of section 2.0.
+DES chooses the next interval every step with global velocity scaling, evolving
+porosity, finite-density water or a fixed mesh with a rate-and-state limit.
+With local stepping enabled, mesh motion, hydraulic diffusion or local friction
+steps also require a fresh schedule each step. Otherwise DES uses the slow
+updates of section 2.0. A remesh or a change in sediment that introduces a
+faster anisotropic Maxwell mode can trigger an earlier update.
 
 **Pressure feedback and the wave limit.** In explicit coupling, pressure can stiffen
 the rock by the undrained increment $B_e$. Without `control.has_local_time_stepping`, the
@@ -245,8 +258,9 @@ larger of two lower bounds on $\min_e \rho_e h_e^2/B_e$, one from the scaled den
 and one from the density floor in (5). As porosity and $\alpha$ go to zero,
 $B_e$ vanishes and $r$ approaches one, recovering the dry wave limit.
 
-**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$, default 1) controls how
-diffusion limits $H$. The pressure solver still checks its own stability limit.
+**Darcy diffusion.** `control.hydraulic_dt_multiplier` ($m$) controls how
+diffusion limits $H$. Its default is 1. The pressure solver still checks
+its own stability limit.
 With hydraulic diffusivity bound $D_e$ in element $e$,
 
 - $m=1$ keeps the global limit $h_{\min}^2/(2\max_e D_e)$.
@@ -284,11 +298,12 @@ finite-density restart keeps the saved next interval when the controls are uncha
 The checkpoint records `hydraulic timestep ratio` for both $m=0$ and $m>1$.
 If the entry is absent, the saved calculation used $m=1$.
 
-**Local wave steps.** Without hydraulic diffusion, `control.has_local_time_stepping` allows a common
-interval for eligible explicit waves. The default is off. After `update_force()` and before
+**Local wave steps.** `control.has_local_time_stepping` allows a common interval for eligible explicit
+waves. The default is off. After `update_force()` and before
 `update_velocity()`, `integrate_local_waves()` corrects the force on a graded
-mesh. Each rank builds its own work arrays. On a moving mesh an active
-schedule is refreshed after rotation, before output. At two substeps the correction to force $F$ is
+mesh. Each rank builds its own work arrays. With local stepping on, mesh motion
+or active flow can change the fine region at every step. Refresh the schedule
+with the next time step, even between slow updates. At two substeps the correction to force $F$ is
 $-H^2 K P M^{-1}F/16$, using the tangent stiffness, the free fine-node
 projector and the diagonal mass. The mesh and tangent are frozen for this
 correction. For a mode confined to the fine region with squared frequency
@@ -301,6 +316,20 @@ with shift $1+0.01/p^2$ for $p$ substeps. This modal argument assumes
 a frozen, linear system with no damping.
 Other stability limits still apply. Rebuild the selection after remeshing
 or restart. Step counters advance once per common interval.
+
+For coupled waves, double only the dry travel time in the CFL estimate.
+Keep the pressure stiffness and all other limits. Automatic coupling
+starts with an ordinary interval and tests extensions with the existing
+error controller. A rejected extension uses the ordinary ceiling for
+the cutback. A prescribed `fixed_dt` is never extended. It uses two wave
+steps only if it exceeds the ordinary interval and fits the coupled
+two-step ceiling. A larger prescribed interval retains the user's fixed
+step and has no added stability guarantee. Pseudo-transient equilibrium
+has no physical wave interval.
+
+Reuse the fine-node selection on a fixed mesh with unchanged material
+support and wave speeds. Rebuild it after mesh motion, a change of phase,
+remeshing or restart. Evolving openings use current corner weights.
 
 ## 2.2 Nodal mixed discretization
 
@@ -468,6 +497,21 @@ After flow and any surface exchange (sections 2.6 and 2.8), DES applies mixed st
 if enabled and evaluates (11) from the original velocity with the corrected force.
 The coordinates advance only once. The next step uses the updated masses.
 
+**Local wave forces.** The wave correction acts on recoverable deformation. Use the current
+elastic stiffness for a plastic frame, the Maxwell increment at fixed old
+stress for a relaxing frame and the bulk response for a viscous frame.
+The directional CPU path uses the same Kelvin stiffness as the stress
+update. Return mapping, phase changes, prescribed slip and frictional
+work keep their own update times. They are never applied again to a
+trial displacement. A rigid platen has one normal degree of freedom.
+
+With finite-density flow and local waves, first advance velocity by half of the old
+impulse. Use that midpoint velocity for strain and mesh motion. Recover
+pressure, apply the stress correction and assemble the new force. Apply
+the local wave correction to that force, then complete the second half
+impulse. The checkpoint carries the accepted force. Linear Biot flow
+keeps the ordinary full velocity update.
+
 ## 2.5 Thermal evolution
 
 The heat equation (C13-38) is integrated explicitly on the lumped capacitance (C13-39)–(C13-42)
@@ -479,6 +523,15 @@ anisotropic conductivity tensor, radiogenic heating, shear heating (the accepted
 work of the previous step, `control.has_shear_heating`, or of the current one with finite-density
 water), Darcy heat advection by the pore fluid
 (`control.has_darcy_heat_advection`), and point heat sources.
+
+**Local heat transport.** For local conduction, reuse each slow element's complete flux on the
+second half step. If the assembled row bound is stricter, recompute all
+fluxes at the required substeps. Finite-density transport uses its own
+hydraulic partition within the mechanical interval. The smaller of the
+mass and heat limits sets each node's clock. Each Darcy pair transports
+the donor's enthalpy over the same interval as its mass. Timed sources
+and newly opening pores keep the fine thermal update. The pressure-only
+midpoint predictor and stabilized cycles stay off during heat transport.
 
 ## 2.6 Pore fluid
 
@@ -512,6 +565,30 @@ from the mean-stress change for a purely elastic run without mixed stress, and o
 strain with the fixed-stress correction above. Without feedback there is no coupling term. For linear storage,
 `update_pore_pressure()` takes explicit substeps using the assembled stability limit.
 
+**Linear Darcy substeps.** When local stepping is enabled, saturated
+single-network flow can reuse a slow element's flux over two Euler ticks of
+length $h$. The assembled row bound still determines $h$. An element stays
+slow only if every local row satisfies
+$$
+  2h \sum_j |K^e_{ij}| \le C_i^e ,
+$$
+where $K^e$ is the Darcy stiffness and $C_i^e$ is the lumped storage
+contribution. Both use the current element volume. After the first tick only
+the fast elements add $K^e(p^1-p^0)$ to their residuals. Every node uses
+the same updated element rows, including across ranks. Internal transfers
+sum to zero. Each tick integrates the constant imposed flux once.
+
+For fixed coefficients and fixed pressure data, restrict to free nodes and
+scale by the square root of the diagonal storage $C$. Write
+$A=C^{-1/2}KC^{-1/2}$ and $F$ for its fast-element part. The two-tick
+homogeneous update is $I-h(2I-hF)A$. The assembled bound gives
+$0\preceq hF\preceq hA\preceq I$. Thus in the Darcy energy norm the
+symmetric correction $h A^{1/2}(2I-hF)A^{1/2}$ has spectrum in $[0,2]$.
+This first-order update leaves the constant null mode unchanged.
+An unpaired tick, retention and dual-porosity exchange use synchronized
+Euler updates. The finite-density automatic interval is independent of
+this choice.
+
 With `control.fluid_mass_option = 1` the finite-density form conserves water mass,
 with partly saturated pores, evolving
 pore volume and local recovery of pressure after remeshing. `HydraulicStep::advance()`
@@ -543,11 +620,43 @@ hydraulic time scales differ.
   with a local exponential update of the linearized response. The remaining modes
   still obey their step limits.
 
-Local stepping, RKL2 and exponential integration require isothermal flow with
-constant pressure or sealed boundaries and no wells or point sources. Only explicit
-mechanics uses the last two methods. A failed stage can trigger a shorter hydraulic
+Local stepping accepts sealed faces, constant pressure and constant prescribed
+flux. It excludes wells, point sources and time-varying hydraulic boundaries. Thermal transport can share these intervals when
+`control.has_local_time_stepping` is enabled. RKL2 and exponential integration
+require isothermal flow and explicit mechanics. A failed stage can trigger a shorter hydraulic
 step or a return to Euler. All substeps finish before surface exchange, remeshing or
 output. Use `debug.dt` to see which methods ran.
+
+**Pressure response during a local wave step.** For a trial volumetric strain $\delta\epsilon_e$ after the nodal dilation
+projection, let $V_e$ be the current volume, $N$ the number of corners and
+$C_i$ the derivative of stored mass or volume with respect to pressure.
+At a free node the pressure drop and the extra tensile stress are
+
+$$
+\delta p_i^{\rm drop} =
+\frac{\sum_{e\ni i} V_e a_{ei} \delta\epsilon_e}{N C_i},
+\qquad
+\delta\sigma_e^{\rm fluid} =
+\frac{I}{N}\sum_{i\in e} b_{ei}\delta p_i^{\rm drop}.
+$$
+
+- For water mass, $C_i=\partial_p m_i$, $a_{ei}=\rho_i b_{ei}$ and
+  the host contribution to $b_{ei}$ is $\alpha_e S_{ei}$. An opening
+  contributes its current Biot coefficient once it is full. Until then
+  it fills at vent pressure.
+- For linear storage, $C_i$ includes the retention slope. Use the same
+  element source $a_{ei}=\alpha_e\overline{S_e}$ as the pressure step,
+  where the bar averages effective saturation over the corners. The load
+  derivative is $b_{ei}=\alpha_e(S_e+p_i\partial_p S_e)$ at the node.
+  In saturation both coefficients reduce to $\alpha_e$.
+
+A prescribed pressure or a node with no storage gives zero drop. Smooth
+the total mean stress after adding the pressure load when mixed stress
+is enabled. These trial quantities only change the force. The transport
+step alone advances the water and heat inventories. With finite density,
+`HydraulicStep::advance()` stores the pressure derivative in
+`nodal_pressure_storage`. A surface exchange updates it at changed nodes.
+After the wave correction, `compute_mass()` restores the ordinary storage.
 
 ## 2.7 The pseudo-transient alternative
 
@@ -725,6 +834,12 @@ space, removes rigid modes and checks the remaining force against the
 relative tolerance and the roundoff scale of the applied loads.
 
 ## 2.10 Output
+
+When a local schedule is active, the checkpoint stores the base interval
+in `dt` so a restart can use ordinary stepping. With hydraulic flow it also
+writes `local wave interval`. Its presence tells the controller to reconstruct
+the extended interval from the restored state. The fine partition and the
+temporary pressure and heat arrays are rebuilt on each rank.
 
 Frames are written on a time or step schedule, or, with global velocity scaling, more often
 during an earthquake (`sim.earthquake_output_step_interval`). Each frame is a VTKHDF file that

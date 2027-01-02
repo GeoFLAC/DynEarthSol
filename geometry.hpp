@@ -261,10 +261,17 @@ inline bool chooses_dt_every_step(const Param& param)
            param.control.porosity_evolution_option != 0 ||
            (!param.control.has_moving_mesh && param.control.rsf_dtheta_max > 0);
 }
-// Recheck the fast state variables and any fine region on a moving mesh.
+// PT mechanics takes no local steps. Darcy flow keeps its local clocks.
+inline bool local_mechanics_steps(const Param& param)
+{
+    return param.control.has_local_time_stepping && !param.control.has_PT;
+}
+// Phase changes already trigger a slow update. Flow and mesh motion can
+// change the fine region between slow updates, even if it was empty.
 inline bool needs_local_step_refresh(const Param& param, const Variables& var)
 {
-    return var.local_step.subcycle_state || (param.control.has_moving_mesh && var.local_step.active());
+    return local_mechanics_steps(param) && (var.local_step.subcycle_state ||
+        param.control.has_moving_mesh || param.control.has_hydraulic_diffusion);
 }
 // Whether new sediment can introduce a faster Maxwell mode between the slow updates.
 bool sediment_limits_dt(const Param& param);

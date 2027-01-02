@@ -179,7 +179,8 @@ constexpr int slow_updates_interval = 10;
                                                                                            ALWAYS,                                "") \
  F(mass,                           derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
  F(tmass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
- F(nodal_pressure_storage,         derived("compute_mass", STEP, "HydraulicStep::begin, compute_mass", REBUILT), \
+ F(nodal_pressure_storage,         derived("compute_mass", STEP, "HydraulicStep::begin, HydraulicStep::advance, " \
+                                          "HydraulicStep::surface_exchange, compute_mass", REBUILT), \
                                                                                            ALWAYS,                                "") \
  F(ymass,                          derived("compute_mass", STEP, REBUILT),                 ALWAYS,                                "") \
  F(temperature,                    state(STEP, "update_temperature, surface_processes, HydraulicStep::advance", FRAME, LINEAR), \
@@ -490,6 +491,7 @@ constexpr int slow_updates_interval = 10;
  F("dt options",                                      state(INIT, CHKPT, KEPT),                  ALWAYS,                                        "dt controls, dt controls version") \
  F("material mixture",                                state(INIT, CHKPT, KEPT),                  param.mat.nmat > 1,                            "mixture version") \
  F("dynamic step inputs",                             state(INIT, CHKPT, KEPT),                  !param.control.is_quasi_static && param.control.fixed_dt == 0, "dynamic step inputs") \
+ F("local wave interval",                            state(NEW_DT, CHKPT, REBUILT),              param.control.has_hydraulic_diffusion && var.local_step.active(), "local wave interval") \
  F("hydraulic dt multiplier",                         state(INIT, CHKPT, KEPT),                  param.control.hydraulic_dt_multiplier != 1,    "hydraulic timestep ratio") \
  F("drained wave limit",                              state(INIT, CHKPT, KEPT),                  hydraulic_uses_drained_wave_limit(param),      "drained hydraulic timestep") \
  F("hydraulic step order",                            state(INIT, CHKPT, KEPT),                  hydraulic_strain_form(param),                  "physical hydraulic step") \
@@ -657,6 +659,7 @@ constexpr bool names_members(const FieldList& list)
                                                hydraulic_mean_stress_source(param)) \
  F(prepare_prescribed_slip,    STEP,           param.source.slip_option != 0) \
  F(run_physical_step_pt,       STEP,           param.control.has_PT) \
+ F(update_velocity,            STEP,           var.local_step.centers_velocity(param.control)) \
  F(update_strain_rate,         STEP|ISOSTASY,  !param.control.has_PT) \
  F(compute_dvoldt,             STEP|ISOSTASY,  !param.control.has_PT) \
  F(compute_edvoldt,            STEP|ISOSTASY,  !param.control.has_PT) \
@@ -666,17 +669,17 @@ constexpr bool names_members(const FieldList& list)
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.is_using_mixed_stress && \
                                                param.control.fluid_mass_option == 0) \
  F(update_force,               STEP|ISOSTASY,  !param.control.has_PT && \
-                                               (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
- F(integrate_local_waves,      STEP,           var.local_step.wave_height_cutoff > 0.) \
+                                               (param.control.fluid_mass_option == 0 || (param.control.has_moving_mesh && !var.local_step.has_waves()))) \
+ F(integrate_local_waves,      STEP,           var.local_step.has_waves() && param.control.fluid_mass_option == 0) \
  F(update_velocity,            STEP|ISOSTASY,  !param.control.has_PT && \
-                                               (param.control.fluid_mass_option == 0 || param.control.has_moving_mesh)) \
+                                               (param.control.fluid_mass_option == 0 || (param.control.has_moving_mesh && !var.local_step.has_waves()))) \
  F(accumulate_shear_heat,      STEP,           var.pending_shear_heat) \
  F(update_pore_pressure,       STEP,           param.control.has_hydraulic_diffusion && param.control.fluid_mass_option == 0 && \
                                                !hydraulic_strain_form(param)) \
  F(update_porosity,            STEP,           var.pore_strain && param.control.fluid_mass_option == 0) \
  F(phase_changes,              SLOW,           param.mat.nmat > 1 && param.mat.phase_change_option != 0) \
- F(apply_vbcs,                 STEP,           !param.control.has_PT) \
- F(update_highpass_mean,       STEP,           var.vel_highpass_mean) \
+ F(apply_vbcs,                 STEP,           !param.control.has_PT && !var.local_step.centers_velocity(param.control)) \
+ F(update_highpass_mean,       STEP,           var.vel_highpass_mean && !var.local_step.centers_velocity(param.control)) \
  F(update_coordinate,          STEP|ISOSTASY,  param.control.has_moving_mesh) \
  F(update_element_volumes,     STEP,           has_surface_exchange(param)) \
  F(HydraulicStep::advance,     STEP,           has_surface_exchange(param)) \
@@ -690,8 +693,10 @@ constexpr bool names_members(const FieldList& list)
  F(NMD_stress,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && \
                                                param.control.is_using_mixed_stress) \
  F(update_force,               STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
+ F(integrate_local_waves,      STEP,           var.local_step.centers_velocity(param.control)) \
  F(update_velocity,            STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
- F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1) \
+ F(apply_vbcs,                 STEP,           !param.control.has_PT && param.control.fluid_mass_option == 1 && !var.local_step.has_waves()) \
+ F(update_highpass_mean,       STEP,           var.vel_highpass_mean && var.local_step.centers_velocity(param.control)) \
  F(compute_dt,                 STEP,           param.control.fluid_mass_option == 1) \
  F(rotate_stress,              STEP,           param.mat.rheol_type & MatProps::rh_elastic) \
  F(compute_dt,                 STEP,           !chooses_dt_every_step(param) && needs_local_step_refresh(param, var)) \

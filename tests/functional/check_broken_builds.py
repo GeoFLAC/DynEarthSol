@@ -31,14 +31,13 @@ UPDATE_STRAIN_RATE = '''    update_strain_rate(var, *var.strain_rate);
     compute_dvoldt(var, *var.ntmp, *var.etmp);'''
 
 # The one in update_mesh().
-COMPUTE_MASS = '''        if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var);
+COMPUTE_MASS = '''        if (param.control.use_global_velocity_scaling) var.dt = compute_dt(param, var, nullptr, local_steps);
         compute_mass(param, var, var.max_vbc_val, *var.volume_n, *var.mass,
                      *var.tmass, *var.nodal_pressure_storage, *var.ymass, *var.tmp_result);'''
 
 # The ones of the time step, not the ones of the isostasy adjustment.
 FORCE = '''    update_force(param, var, *var.force, *var.force_residual, *var.tmp_result);
-    if (var.local_step.wave_height_cutoff > 0.) integrate_local_waves(param,var,wave_displacement);
-'''
+    if (var.local_step.has_waves()) {'''
 VELOCITY = '''    update_velocity(param, var, *var.vel);
 '''
 SLOW_DT = '''        if ((slow_step || new_ti_limit || refresh_local) && !dt_chosen)
@@ -47,7 +46,7 @@ SLOW_DT = '''        if ((slow_step || new_ti_limit || refresh_local) && !dt_cho
 ROTATE_STRESS = '''        if (param.mat.rheol_type & MatProps::rh_elastic)
             rotate_stress('''
 
-UPDATE_VELOCITY = '''void update_velocity(const Param& param, const Variables& var, array_t& vel)
+UPDATE_VELOCITY = '''void update_velocity(const Param& param, const Variables& var, array_t& vel, double fraction)
 {
     MARK_CALL(var);
 '''
@@ -81,13 +80,13 @@ CASES = {
                   'The step skipped rotate_stress(), at step 2'),
     'before-frame': ('dynearthsol.cxx', ROTATE_STRESS, ROTATE_STRESS.replace('if (', 'if (var.steps != 93 && '),
                      'Output: before this frame, the run skipped rotate_stress(), at step 93'),
-    'second-update': ('dynearthsol.cxx', 'if (!param.control.has_PT) apply_vbcs(param, var, *var.vel);', '',
+    'second-update': ('dynearthsol.cxx', 'if (!param.control.has_PT && !centered_motion) apply_vbcs(param, var, *var.vel);', '',
                       'The run calls update_coordinate() before apply_vbcs()'),
     'rebuild': ('dynearthsol.cxx', 'if (!result.flow_advanced_before_surface_diffusion) update_element_volumes(var);', '',
                 'The isostasy adjustment skipped update_element_volumes()'),
     'step': ('dynearthsol.cxx', UPDATE_STRAIN_RATE, UPDATE_STRAIN_RATE.split('\n')[1],
              'The run calls compute_dvoldt() before update_strain_rate()'),
-    'order': ('dynearthsol.cxx', FORCE+VELOCITY, VELOCITY+FORCE, 'The run calls update_velocity() before update_force()'),
+    'order': ('dynearthsol.cxx', FORCE, VELOCITY+FORCE, 'The run calls update_velocity() before update_force()'),
     'slow-step': ('dynearthsol.cxx', SLOW_DT, '', 'The step skipped compute_dt(), at step 10'),
     'change': ('fields.cxx', UPDATE_VELOCITY, UPDATE_VELOCITY + '    (*var.temperature)[0] += 1;\n',
                'Error: update_velocity() changes temperature in step 1,'),

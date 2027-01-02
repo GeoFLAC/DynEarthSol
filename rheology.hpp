@@ -3,6 +3,10 @@
 
 #include "matprops.hpp"
 
+#ifndef ACC
+void ti_wave_stress(const Variables &var, int e, ElemCacheAccessor strain, double dilation);
+#endif
+
 void update_stress(const Param& param , Variables& var, tensor_t& stress, double_vec& stressyy,
                    double_vec& dpressure, double_vec& viscosity, tensor_t& strain, double_vec& plstrain,
                    double_vec& delta_plstrain, tensor_t& strain_rate,

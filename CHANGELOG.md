@@ -17,9 +17,12 @@ For a release, the full auto-generated list of merged pull requests is in its
 
 ### Added
 
+- Share local intervals between Darcy mass and heat fluxes and reuse slow conductive fluxes.
+
 - Allow local rate-and-state updates on a fixed mesh with explicit local stepping.
 
-- Without hydraulic diffusion, `control.has_local_time_stepping` lets eligible elastic and Maxwell cells use smaller explicit wave steps.
+- `control.has_local_time_stepping` lets explicit waves take smaller steps on fixed and moving meshes.
+  It includes linear Biot and finite-density pressure feedback, mixed stress and opening pores. The default is off.
 
 - `control.hydrostatic_density` balances a reference density column in the stress, body force and boundary loads.
 
@@ -84,9 +87,11 @@ For a release, the full auto-generated list of merged pull requests is in its
   limit. Set it to 0 to request automatic hydraulic timing with local stepping,
   finite-density explicit hydraulic coupling and `control.fixed_dt = 0`.
   Constant prescribed hydraulic flux is accumulated on local clocks;
-  unsupported local combinations now fail during input validation. Local
-  hydraulic stepping requires finite-density storage (`control.fluid_mass_option = 1`);
-  linear storage keeps its globally synchronized pressure update and is rejected with this option.
+  time-dependent hydraulic boundaries, wells and point sources are rejected.
+  With saturated linear Biot storage, slow elements can reuse their flux for
+  two explicit pressure substeps. Retention and dual-porosity exchange keep
+  synchronized pressure updates. For finite-density flow, slow nodes count
+  prescribed water flux and its sensible heat over the same interval.
   Mechanics still chooses the outer interval from the coupled wave limit
   and the other active limits. The finite-density solver can
   use stabilized RKL2 stages and local clocks. Local clocks can
