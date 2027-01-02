@@ -3,6 +3,9 @@
 Each rank keeps the attributes of its model that changed since GoSPL's setup: PETSc vectors, matrices
 and solver settings as numbers, the rest pickled. A restart sets GoSPL up again, which gives the others,
 so it needs the configuration, the versions and the number of GoSPL ranks of the run.
+
+PETSc makes and destroys a distributed object on all ranks together. So if an attribute changed on one
+rank, all ranks keep it, and they restore their attributes in the same order.
 """
 from collections.abc import Mapping
 import hashlib
@@ -13,12 +16,11 @@ from pathlib import Path
 import pickle
 import shutil
 import types
-import zlib
 
 import numpy as np
 from petsc4py import PETSc
 
-FORMAT = 1
+FORMAT = 2
 MANIFEST = 'manifest.json'
 MESH = 'mesh.npz'
 # Attributes that belong to the process or to the output folder of this run.
@@ -40,6 +42,36 @@ def together(comm, action):
     if error:
         raise StateError(error)
     return result
+
+
+def plain_hash(value, into=None):
+    """A SHA-256 hash of what the value holds. Equal values have equal hashes, unlike their pickles, which
+    also depend on which parts are the same object."""
+    top = into is None
+    into = hashlib.sha256() if top else into
+
+    def add(text, data=b''):
+        into.update(f'{text}:{len(data)}:'.encode() + data)
+
+    if isinstance(value, np.ndarray) and value.dtype.hasobject:
+        add(f'objects {value.shape}')
+        plain_hash(value.ravel().tolist(), into)
+    elif isinstance(value, (np.ndarray, np.generic)):
+        add(f'{value.dtype} {value.shape}', value.tobytes())
+    elif isinstance(value, Mapping):
+        add(f'mapping {len(value)}')
+        for key in sorted(value, key=repr):
+            plain_hash(key, into)
+            plain_hash(value[key], into)
+    elif isinstance(value, (list, tuple)):
+        add(f'{type(value).__name__} {len(value)}')
+        for item in value:
+            plain_hash(item, into)
+    elif value is None or isinstance(value, (bool, int, float, complex, str, bytes)):
+        add(type(value).__name__, repr(value).encode())
+    else:
+        add('pickle', pickle.dumps(value, protocol=5))
+    return into.hexdigest() if top else None
 
 
 def configuration(model):
@@ -77,7 +109,8 @@ def capture(model):
             kept['matrices'][name] = (value.getSizes(), value.getComm().size, value.getValuesCSR()) if value else None
         elif isinstance(value, PETSc.KSP):
             kept['solvers'][name] = dict(
-                type=value.getType(), pc=value.getPC().getType(), prefix=value.getOptionsPrefix(),
+                ranks=value.getComm().size, type=value.getType(), pc=value.getPC().getType(),
+                prefix=value.getOptionsPrefix(),
                 tolerances=value.getTolerances(), nonzero=value.getInitialGuessNonzero(),
                 operators=[names.get(m.handle) for m in value.getOperators()]) if value else None
         elif not isinstance(value, PETSc.Object):
@@ -86,7 +119,7 @@ def capture(model):
 
 
 def digests(kept):
-    return {(kind, name): hashlib.sha256(pickle.dumps(value, protocol=5)).digest()
+    return {(kind, name): plain_hash(value)
             for kind, values in kept.items() for name, value in values.items()}
 
 
@@ -95,13 +128,22 @@ def remember_setup(model):
     model._des_setup = digests(capture(model))
 
 
-def changed(model):
-    """The attributes that a new setup does not give."""
-    kept = capture(model)
-    now = digests(kept)
-    return {kind: {name: value for name, value in values.items()
-                   if now[kind, name] != model._des_setup.get((kind, name))}
-            for kind, values in kept.items()}
+def changed(model, comm):
+    """The attributes that a new setup does not give on some rank, and their hashes. A solver goes with its
+    matrices: a restart replaces those, and the solver of the setup would keep the old ones."""
+    def compare():
+        kept = capture(model)
+        now = digests(kept)
+        return kept, now, [key for key in now if now[key] != model._des_setup.get(key)]
+
+    kept, now, here = together(comm, compare)
+    names = set().union(*comm.allgather(here))
+    matrices = {name for kind, name in names if kind == 'matrices'}
+    names |= {('solvers', name) for name, solver in kept['solvers'].items()
+              if solver and matrices.intersection(solver['operators'])}
+    return ({kind: {name: values[name] for name in sorted(values) if (kind, name) in names}
+             for kind, values in kept.items()},
+            {key: now[key] for key in now if key in names})
 
 
 def save(model, comm, path):
@@ -115,22 +157,26 @@ def save(model, comm, path):
             new.mkdir(parents=True)
 
     def write_rank():
-        data = pickle.dumps(dict(changed(model), ids=(model.glbIDs, model.locIDs)), protocol=5)
+        ids = (model.glbIDs, model.locIDs)
+        data = pickle.dumps(dict(kept, ids=ids), protocol=5)
         (new/f'rank-{comm.rank:04d}.pkl').write_bytes(data)
-        surface = zlib.crc32(np.float64(model.tNow).tobytes(), zlib.crc32(model.hGlobal.getArray().tobytes()))
-        return hashlib.sha256(data).hexdigest(), surface
+        return hashlib.sha256(data).hexdigest(), plain_hash(dict(hashes, ids=ids))
+
+    def copy_mesh():
+        if comm.rank == 0:
+            shutil.copyfile(model.meshFile, new/MESH)
+            return mesh_hash(new/MESH)
 
     together(comm, make_folder)
-    checksum, surface = zip(*comm.allgather(together(comm, write_rank)))
-    # The number follows from GoSPL's surface and time, so equal runs have equal frames.
-    number = zlib.crc32(np.array(surface, dtype=np.uint32).tobytes()) & 0x7fffffff or 1
-    same = identity(model, comm)
+    kept, hashes = changed(model, comm)
+    files, contents = zip(*comm.allgather(together(comm, write_rank)))
+    manifest = dict(identity(model, comm), time_yr=float(model.tNow), sha256=files, contents=contents,
+                    mesh=comm.bcast(together(comm, copy_mesh)))
+    number = state_number(manifest)
 
     def finish():
         if comm.rank == 0:
-            shutil.copyfile(model.meshFile, new/MESH)
-            (new/MANIFEST).write_text(json.dumps(dict(same, state=number, time_yr=float(model.tNow),
-                                                      sha256=checksum), indent=2) + '\n')
+            (new/MANIFEST).write_text(json.dumps(dict(manifest, state=number), indent=2) + '\n')
             shutil.rmtree(path, ignore_errors=True)
             os.rename(new, path)
 
@@ -138,10 +184,21 @@ def save(model, comm, path):
     return number
 
 
+def mesh_hash(path):
+    with np.load(path) as mesh:
+        return plain_hash({name: mesh[name] for name in mesh.files})
+
+
+def state_number(manifest):
+    """The number of a state, from what all ranks keep and from the mesh, so equal runs have equal frames."""
+    everything = plain_hash([manifest['time_yr'], list(manifest['contents']), manifest['mesh']])
+    return int(everything[:8], 16) & 0x7fffffff or 1
+
+
 def read_manifest(comm, path, number):
     def read():
         manifest = json.loads((Path(path)/MANIFEST).read_text())
-        if manifest['state'] != number:
+        if manifest['state'] != number or state_number(manifest) != number:
             raise ValueError(f'{path} is not of this frame')
         if manifest['ranks'] != comm.size:
             raise ValueError(f'{path} is of {manifest["ranks"]} GoSPL ranks, and this run has {comm.size}')
@@ -150,8 +207,15 @@ def read_manifest(comm, path, number):
 
 
 def load_mesh(comm, path, number, mesh_file):
-    read_manifest(comm, path, number)
-    together(comm, lambda: comm.rank == 0 and shutil.copyfile(Path(path)/MESH, mesh_file))
+    manifest = read_manifest(comm, path, number)
+
+    def copy():
+        if comm.rank == 0:
+            if mesh_hash(Path(path)/MESH) != manifest['mesh']:
+                raise ValueError(f'{path} is damaged: {MESH}')
+            shutil.copyfile(Path(path)/MESH, mesh_file)
+
+    together(comm, copy)
 
 
 def load(model, comm, path, number):
@@ -217,7 +281,7 @@ def restore_solvers(model, comm, solvers):
         if kept is None:
             setattr(model, name, None)
             continue
-        solver = PETSc.KSP().create(comm)
+        solver = PETSc.KSP().create(comm if kept['ranks'] == comm.size else PETSc.COMM_SELF)
         solver.setType(kept['type'])
         solver.getPC().setType(kept['pc'])
         if kept['prefix'] is not None:
